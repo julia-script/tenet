@@ -1,5 +1,6 @@
 //! Differential checks for bootstrap view contracts. Each result obtained by
 //! running bytecode becomes a concrete equality against a checked Bend def.
+import initializer as Init
 import frame_inputs as FrameInputs
 import keccak { keccak256 }
 import decimal { number }
@@ -9,7 +10,7 @@ import validator
 import syntax as Syntax
 import views { abiType, Contract, Method, runtime }
 import machine as VM { Context, Slot, VmError }
-import evm { AssemblyError, creationForViews }
+import evm { AssemblyError }
 import word { Word }
 import laws as Laws
 import word_text { wordLiteral }
@@ -764,7 +765,20 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
 }
 
 effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &mut Allocator {
-  if contract.explicitInit {run out.append(b"{\"type\":\"constructor\",\"stateMutability\":\"nonpayable\",\"inputs\":[]}") }
+  if contract.explicitInit {
+    run out.append(b"{\"type\":\"constructor\",\"stateMutability\":\"")
+    run out.append(if contract.init.payable {b"payable"} else {b"nonpayable"})
+    run out.append(b"\",\"inputs\":[")
+    let mut i:usize=0
+    while i<contract.init.args.length() {
+      if i!=0 {run out.append(b",")}
+      run out.append(b"{\"name\":\"")
+      run out.append(contract.init.args.asSlice()[i].asSlice())
+      run out.append(b"\",\"type\":\"uint256\"}")
+      i=i+1
+    }
+    run out.append(b"]}")
+  }
   let mut err:usize=0
   while err<contract.errors.length() {
     if contract.explicitInit || err!=0 {run out.append(b",")}
@@ -889,10 +903,21 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   ! BackendError | VmError | AssemblyError | OutOfMemoryError ? &mut Allocator {
   let code = run runtime(contract)
   if code.length() > 24576 { fail BackendError.CodeTooLarge }
-  let init = run creationForViews(code.asSlice())
+  let init = run Init.creation(&contract.init,&contract.slots,code.asSlice())
+  let length=init.length()+32*contract.init.args.length()
+  if length>49152 {fail BackendError.CodeTooLarge}
+  let mut image=Bytes.make()
+  run image.append(init.asSlice())
+  let mut arg:usize=0
+  while arg<contract.init.args.length() {
+    run appendWord(&mut image,Word.fromU64(usize.toU64(17+arg)))
+    arg=arg+1
+  }
   let slots = List<Slot>.make()
   let mut ctx = Context.empty()
-  let created = run VM.execute(init.asSlice(), b"", slots.asSlice(), slots.asSlice(), &ctx, 100000)
+  if contract.init.payable {ctx.value=Word.fromU64(9)
+    ctx.balance=ctx.value}
+  let created = run VM.execute(image.asSlice(), b"", slots.asSlice(), slots.asSlice(), &ctx, 100000)
   if created.reverted || created.data.length() != code.length() { fail BackendError.OutcomeMismatch }
   let mut i: usize = 0
   while i < code.length() {
@@ -901,7 +926,12 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   }
   ctx.value = Word.fromU64(1)
   ctx.balance = ctx.value
-  run mustRevert(init.asSlice(), b"", &ctx, slots.asSlice(),slots.asSlice())
+  if !contract.init.payable {run mustRevert(image.asSlice(),b"",&ctx,slots.asSlice(),slots.asSlice())}
+  if contract.init.custom() {
+    ctx=Context.empty()
+    run image.append(b"\x00")
+    run mustRevert(image.asSlice(),b"",&ctx,slots.asSlice(),slots.asSlice())
+  }
   ctx = Context.empty()
   if contract.receiveIndex()==contract.methods.length() {run mustRevert(code.asSlice(), b"", &ctx, slots.asSlice(),slots.asSlice())}
   let mut goals = run Bytes.copy(b"import Base\nimport ./")
@@ -912,6 +942,30 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   if contract.hasComposed() {run goals.append(b"import ./checked_words.bend as CheckedWords\n")}
   let mut starts = List<usize>.make()
   if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals, &mut starts)) { fail BackendError.InvalidTranslation }
+  if contract.init.custom() {
+    let keys=List<Word>.make()
+    let samplePayment=Word.fromU64(if contract.init.payable {9} else {0})
+    i=0
+    while i<created.storage.length() {
+      if !declaredSlot(contract,keys.asSlice(),created.storage.get(i).key,false) {fail BackendError.OutcomeMismatch}
+      i=i+1
+    }
+    if created.logs.length()!=0 || created.calls.length()!=0 || created.transient.length()!=0 ||
+       created.balance.compare(samplePayment)!=0 {fail BackendError.OutcomeMismatch}
+    run goals.append(b"\ndef deployed_image() -> {V.initial_state(")
+    run literal(&mut goals,samplePayment)
+    i=0
+    while i<contract.init.args.length() {
+      run goals.append(b",")
+      run literal(&mut goals,Word.fromU64(usize.toU64(17+i)))
+      i=i+1
+    }
+    run goals.append(b") == ")
+    run stateLiteral(&mut goals,contract,keys.asSlice(),created.storage.asSlice(),created.transient.asSlice())
+    run goals.append(b" : V.")
+    run goals.append(contract.name.asSlice())
+    run goals.append(b"}: {==}\n")
+  }
   i = 0
   while i < contract.methods.length() {
     run testMethod(code.asSlice(),contract,i,&mut goals)

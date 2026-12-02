@@ -21,7 +21,7 @@ from eth_hash.auto import keccak
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def deploy_cancun(artifact):
+def deploy_cancun(artifact, constructor_data=b"", value=0):
     context = ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0)
     state = CancunVM.get_state_class()(AtomicDB(), context, BLANK_ROOT_HASH)
     account = (0x1234).to_bytes(20, "big")
@@ -30,7 +30,10 @@ def deploy_cancun(artifact):
     vm = state.computation_class
     init = bytes.fromhex(artifact["bytecode"][2:])
     runtime = bytes.fromhex(artifact["deployedBytecode"][2:])
-    assert not vm.apply_create_message(state, Message(5_000_000, b"", sender, 0, b"", init,
+    if value:
+        state.set_balance(sender, value)
+    init += constructor_data
+    assert not vm.apply_create_message(state, Message(5_000_000, b"", sender, value, b"", init,
                                                        create_address=account), tx).is_error
     assert state.get_code(account) == runtime
     bad_init = Message(5_000_000, b"", sender, 0, b"", init + b"\0", create_address=(1235).to_bytes(20, "big"))
@@ -146,6 +149,30 @@ def check_batch(artifact):
     refused = call()
     assert refused.is_error and refused.output == b"\xab" and not refused.get_log_entries()
     assert call(static=True).is_error and balances() == (10, 4, 4) and state.get_storage(account, 0) == 91
+
+
+def check_constructor(artifact, payable):
+    from eth_abi import encode
+
+    spec, = (item for item in artifact["abi"] if item["type"] == "constructor")
+    assert spec["stateMutability"] == ("payable" if payable else "nonpayable")
+    assert spec["inputs"] == [{"name": "start", "type": "uint256"}, {"name": "end", "type": "uint256"}]
+    raw = bytes.fromhex(artifact["bytecode"][2:])
+    for a, b in [(0, 0), (2**256 - 1, 1 << 255), (243, 10)]:
+        data = encode(["uint256", "uint256"], [a, b])
+        value = 19 if payable else 0
+        state, account, sender, tx, vm, _ = deploy_cancun(artifact, data, value)
+        assert [state.get_storage(account, i) for i in range(3)] == [a, b, value]
+        assert state.get_balance(account) == value
+        for invalid in (b"", data[:-1], data + bytes(32)):
+            msg = Message(5_000_000, b"", sender, 0, b"", raw + invalid,
+                          create_address=(0xbeef).to_bytes(20, "big"))
+            assert vm.apply_create_message(state, msg, tx).is_error
+        if not payable:
+            state.set_balance(sender, 19)
+            msg = Message(5_000_000, b"", sender, 19, b"", raw + data,
+                          create_address=(0xbeef).to_bytes(20, "big"))
+            assert vm.apply_create_message(state, msg, tx).is_error
 
 
 def check_helpers(artifact):
@@ -834,6 +861,20 @@ def main():
                           .replace("U256.check_le(before, after)", "U256.check_le(before, before)"))
         run("build", success=False)
         assert checked.read_bytes() == image
+        project = work / "constructor"
+        shutil.copytree(ROOT / "examples/constructor", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        check_constructor(json.loads(artifact.read_bytes()), True)
+        source = project / "main.tenet"
+        original = source.read_text()
+        source.write_text(original.replace("payable init", "init"))
+        run("build", "--release")
+        checked = artifact.read_bytes()
+        check_constructor(json.loads(checked), False)
+        source.write_text(original.replace("self.second := end", "self.second := start"))
+        run("build", success=False)
+        assert artifact.read_bytes() == checked
         project = work / "helpers"
         shutil.copytree(ROOT / "examples/helpers", project)
         run("build", "--release")
@@ -907,6 +948,12 @@ def main():
         source = project / "indicator.tenet"
         source.write_text(source.read_text().replace("U256.zero()", "U256.one()"))
         run("build", success=False)
+        assert artifact.read_bytes() == image
+        original = (ROOT / "examples/indicator/indicator.tenet").read_text()
+        source = project / "indicator.tenet"
+        source.write_text(original.replace("  entry clear():",
+            "  init():\n    do Tx<Indicator, Unit>:\n      self.light := U256.one()\n\n  entry clear():"))
+        assert "init" in run("build", success=False)
         assert artifact.read_bytes() == image
     print("CLI passed proof, export, reproducible build, Cancun execution, and refusal checks")
 

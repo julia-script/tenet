@@ -1,0 +1,99 @@
+//! Constructor arguments are appended to initcode by the Solidity ABI. Their
+//! offsets depend on the complete image and cannot be read with CALLDATALOAD.
+import decimal { number }
+import evm { creationForViews }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+pub enum Source { Arg, Zero, One, Payment }
+pub struct Store {pub field:usize,pub source:Source,pub arg:usize}
+impl Copy for Store {}
+pub struct Plan {
+  pub args:List<Bytes>, pub copies:List<bool>, pub stores:List<Store>, pub payable:bool
+}
+impl Plan {
+  pub fn make() -> Plan {return Plan{args:List<Bytes>.make(),copies:List<bool>.make(),stores:List<Store>.make(),payable:false}}
+  pub fn custom(self:&Self) -> bool {return self.payable || self.args.length()!=0 || self.stores.length()!=0}
+}
+
+effect fn push4(out:&mut List<u8>,value:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(0x63)
+  run out.appendBytes(&[usize.toU8((value/16777216)%256),usize.toU8((value/65536)%256),
+    usize.toU8((value/256)%256),usize.toU8(value%256)])
+}
+
+fn patch(out:&mut List<u8>,offset:usize,value:usize) -> () {
+  out.set(offset+1,usize.toU8((value/16777216)%256))
+  out.set(offset+2,usize.toU8((value/65536)%256))
+  out.set(offset+3,usize.toU8((value/256)%256))
+  out.set(offset+4,usize.toU8(value%256))
+}
+
+pub effect fn creation(plan:&Plan,slots:&List<usize>,runtime:&[u8]) -> List<u8>
+  ! OutOfMemoryError ? &mut Allocator {
+  if !plan.custom() {return run creationForViews(runtime)}
+  let mut code=List<u8>.make()
+  if !plan.payable {run code.appendBytes(b"\x34\x15\x60\x08\x57\x5f\x5f\xfd\x5b")}
+  let total=code.length()
+  run push4(&mut code,0)
+  run code.appendBytes(b"\x38\x14\x60")
+  let valid=usize.toU8(code.length()+5)
+  run code.append(valid)
+  run code.appendBytes(b"\x57\x5f\x5f\xfd\x5b")
+  let count=32*plan.args.length()
+  run push4(&mut code,count)
+  let arguments=code.length()
+  run push4(&mut code,0)
+  run code.appendBytes(b"\x5f\x39")
+  let mut i:usize=0
+  while i<plan.stores.length() {
+    let item=plan.stores.get(i)
+    match item.source {
+      Source.Arg => {run push4(&mut code,32*item.arg)
+        run code.append(0x51)}
+      Source.One => {run code.appendBytes(b"\x60\x01")}
+      Source.Zero => {run code.append(0x5f)}
+      Source.Payment => {run code.append(0x34)}
+    }
+    run push4(&mut code,slots.get(item.field))
+    run code.append(0x55)
+    i=i+1
+  }
+  run push4(&mut code,runtime.length)
+  run code.append(0x80)
+  let offset=code.length()
+  run push4(&mut code,0)
+  run code.appendBytes(b"\x5f\x39\x5f\xf3")
+  let start=code.length()
+  patch(&mut code,offset,start)
+  patch(&mut code,arguments,start+runtime.length)
+  patch(&mut code,total,start+runtime.length+count)
+  run code.appendBytes(runtime)
+  return move code
+}
+
+pub effect fn params(out:&mut Bytes,plan:&Plan,typed:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  if typed {run out.append(b"+payment: Word(256n)")} else {run out.append(b"payment")}
+  let mut i:usize=0
+  while i<plan.args.length() {
+    run out.append(b",")
+    if typed && plan.copies.get(i) {run out.append(b"+")}
+    run out.append(b"a")
+    run number(&mut out.*,i)
+    if typed {run out.append(b": Word(256n)")}
+    i=i+1
+  }
+}
+
+pub effect fn value(out:&mut Bytes,from:Store) -> () ! OutOfMemoryError ? &mut Allocator {
+  match from.source {
+    Source.Arg => {run out.append(b"a")
+      run number(&mut out.*,from.arg)}
+    Source.Zero => {run out.append(b"Word.zero(256n)")}
+    Source.One => {run out.append(b"Word.inc(256n,Word.zero(256n))")}
+    Source.Payment => {run out.append(b"payment")}
+  }
+}

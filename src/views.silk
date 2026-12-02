@@ -1,5 +1,6 @@
 //! Straight-line contracts with word storage, nonpayable entries, and views. The same
 //! expression tree supplies a transparent Bend definition and EVM instructions.
+import initializer as Init { Plan, Source, Store }
 import word_program { Step }
 import frame_inputs as FrameInputs
 import syntax as Syntax { Diagnostic, Form }
@@ -103,7 +104,7 @@ struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
 pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
 pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pub signature:Word}
-pub struct Contract { helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
+pub struct Contract { pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 impl Method {
   pub fn dynamic(self:&Self) -> bool {
@@ -770,6 +771,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
   let mut events=List<Event>.make()
   let mut errors=List<Event>.make()
   let mut explicitInit = false
+  let mut init=Plan.make()
   let mut state = Syntax.ROOT
   let mut i: usize = 0
   while i < tree.nodes.length() {
@@ -869,25 +871,77 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       }
       run fields.append(move field)
     } else if n.form == Form.Init && n.parent == root && root != Syntax.ROOT && !explicitInit {
+      init.payable=take(&mut c,b"payable")
       run need(&mut c,b"init")
       run need(&mut c,b"(")
-      run need(&mut c,b")")
+      if !take(&mut c,b")") {
+        while true {
+          let copy=take(&mut c,b"+")
+          let arg=run ident(&mut c)
+          let mut k:usize=0
+          while k<init.args.length() {
+            if Syntax.equal(init.args.asSlice()[k].asSlice(),arg.asSlice()) {fail SourceError.DuplicateName}
+            k=k+1
+          }
+          run need(&mut c,b":")
+          run need(&mut c,b"U256")
+          run init.args.append(move arg)
+          run init.copies.append(copy)
+          if take(&mut c,b")") {break}
+          run need(&mut c,b",")
+        }
+      }
       run need(&mut c,b":")
       run end(&mut c)
-      if i+2 >= tree.nodes.length() {fail SourceError.UnsupportedContract}
+      if i+2>=tree.nodes.length() || tree.nodes.get(i+1).parent!=i {fail SourceError.UnsupportedContract}
       let block=tree.nodes.get(i+1)
-      let body=tree.nodes.get(i+2)
-      if block.parent!=i || body.parent!=i+1 {fail SourceError.UnsupportedContract}
       run txBlock(Slice.view(source,block.start,block.end-block.start),name.asSlice())
-      let mut ret=Cursor {text:Slice.view(source,body.start,body.end-body.start),at:0}
-      run need(&mut ret,b"return")
-      let unit=run ident(&mut ret)
-      if !Syntax.equal(unit.asSlice(),b"Unit") {fail SourceError.UnsupportedContract}
-      run need(&mut ret,b"{")
-      run need(&mut ret,b"}")
-      run end(&mut ret)
+      i=i+1
+      let owner=i
+      let mut done=false
+      let mut used=List<bool>.make()
+      run used.appendRepeated(false,init.args.length())
+      while i+1<tree.nodes.length() && tree.nodes.get(i+1).parent==owner {
+        if done {fail SourceError.UnsupportedContract}
+        i=i+1
+        let body=tree.nodes.get(i)
+        let mut stmt=Cursor{text:Slice.view(source,body.start,body.end-body.start),at:0}
+        if take(&mut stmt,b"return") {
+          run need(&mut stmt,b"Unit")
+          run need(&mut stmt,b"{")
+          run need(&mut stmt,b"}")
+          done=true
+        } else {
+          run need(&mut stmt,b"self")
+          run need(&mut stmt,b".")
+          let field=run ident(&mut stmt)
+          let slot=run fieldIndex(fields.asSlice(),field.asSlice())
+          if maps.get(slot) || transients.get(slot) {fail SourceError.UnsupportedExpression}
+          run need(&mut stmt,b":=")
+          let val=run ident(&mut stmt)
+          let mut src=Source.Arg
+          let mut index:usize=0
+          if Syntax.equal(val.asSlice(),b"Tx") || Syntax.equal(val.asSlice(),b"U256") {
+            run need(&mut stmt,b".")
+            if Syntax.equal(val.asSlice(),b"Tx") {
+              run need(&mut stmt,b"value")
+              src=Source.Payment
+            } else if take(&mut stmt,b"one") {src=Source.One}
+            else {run need(&mut stmt,b"zero")
+              src=Source.Zero}
+            run need(&mut stmt,b"(")
+            run need(&mut stmt,b")")
+          } else {
+            index=run fieldIndex(init.args.asSlice(),val.asSlice())
+            if used.get(index) && !init.copies.get(index) {fail SourceError.UnsupportedExpression}
+            used.set(index,true)
+          }
+          run init.stores.append(Store{field:slot,source:src,arg:index})
+        }
+        run end(&mut stmt)
+      }
+      if owner==i || (init.custom() && fields.length()==0) {fail SourceError.UnsupportedContract}
       explicitInit=true
-      i=i+2
     } else if (n.form == Form.View || n.form == Form.Entry || n.form == Form.Receive) && n.parent == root && root != Syntax.ROOT {
       let writes = n.form != Form.View
       let mut method = run parseHeader(text,writes,false)
@@ -1118,7 +1172,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     i = i + 1
   }
   if root == Syntax.ROOT || methods.length() == 0 { fail SourceError.UnsupportedContract }
-  return Contract {helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
+  return Contract {init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
 }
 
 effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMemoryError ? &mut Allocator {

@@ -1,5 +1,6 @@
 //! Turn a checked source result into a chain-model frame. The ABI reader,
 //! log encoding and reply-dependent continuations stay inside BendTT.
+import initializer as Init
 import frame_inputs as FrameInputs
 import views as Views { Contract, Event, Method, wordType }
 import word { Word }
@@ -486,11 +487,56 @@ pub effect fn book(c:&Contract) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   return move model
 }
 
+effect fn constructor(out:&mut Bytes,c:&Contract) -> () ! OutOfMemoryError ? &mut Allocator {
+  let name=c.name.asSlice()
+  run out.append(b"\ndef initial_state(")
+  run Init.params(&mut out.*,&c.init,true)
+  run out.append(b") -> ")
+  run out.append(name)
+  run out.append(b": ")
+  run out.append(name)
+  run out.append(b"{")
+  let mut f:usize=0
+  while f<c.fields.length() {
+    if f!=0 {run out.append(b",")}
+    let mut i=c.init.stores.length()
+    let mut found=false
+    while i>0 {
+      i=i-1
+      let store=c.init.stores.get(i)
+      if store.field==f {run Init.value(&mut out.*,store)
+        found=true
+        break}
+    }
+    if !found {run out.append(if c.maps.get(f) {b"map_empty()"} else {b"Word.zero(256n)"})}
+    f=f+1
+  }
+  run template(&mut out.*,b"}\ndef initial_args(args: Maybe<&2,List<&2,Word(256n)>>,+payment: Word(256n),ok: Bool) -> C.Tx($0,F.Bytes):\n  match args ok:\n    case Some{", &[name])
+  let mut i:usize=0
+  while i<c.init.args.length() {
+    run out.append(b"Con{a")
+    run number(&mut out.*,i)
+    run out.append(b",")
+    i=i+1
+  }
+  run out.append(b"Nil{}")
+  while i>0 {run out.append(b"}")
+    i=i-1}
+  run out.append(b"} True{}: e => s => b => k => k(Nil{},initial_state(")
+  run Init.params(&mut out.*,&c.init,false)
+  run template(&mut out.*,b"),b)\n    case other flag: e => s => b => k => F.Stop{Nil{}}\ndef initialize(d: F.Bytes) -> C.Tx($0,F.Bytes):\n  +e => s => b => k => initial_args(RT.words(",&[name])
+  run number(&mut out.*,c.init.args.length())
+  run out.append(b"n,d),C.pay(e),")
+  run out.append(if c.init.payable {b"True{}"} else {b"RT.zero(C.pay(e))"})
+  run out.append(b")(e,s,b,k)\n")
+}
+
 effect fn append(out: &mut Bytes, c: &Contract) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
   if !c.hasBatch() && !c.hasComposed() {run payloads(&mut out.*, c)}
   run interpreter(&mut out.*, c)
+  if c.init.custom() {run constructor(&mut out.*,c)}
   let state = c.name.asSlice()
   run template(&mut out.*, b"\ndef empty_state() -> $0: $0{", &[state])
   let mut field: usize = 0

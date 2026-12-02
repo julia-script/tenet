@@ -4,6 +4,7 @@
 //! Bend equality against the definition used by the project's original laws.
 import frame_inputs as FrameInputs
 import word { Word }
+import initializer as Init { Source, Store }
 import views { CallSite, Contract, Event, Method, wordType, abiType }
 import decimal { number }
 import syntax { equal }
@@ -986,9 +987,66 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   return true
 }
 
+// Recover constructor stores from initcode. ABI data lives after the end
+// of the unmodified image. Only fixed word loads from that copy are accepted.
+effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> bool
+  ! OutOfMemoryError ? &mut Allocator {
+  if !c.init.custom() {return constructor(image,runtime)}
+  let mut r=Reader{code:image,pc:0}
+  if !c.init.payable && (!sequence(&mut r,b"\x34\x15") || !guardSuccess(&mut r)) {return false}
+  let n=c.init.args.length()
+  if immediate(&mut r)!=image.length+32*n || !sequence(&mut r,b"\x38\x14") || !guardSuccess(&mut r) ||
+     immediate(&mut r)!=32*n || immediate(&mut r)!=image.length || !sequence(&mut r,b"\x5f\x39") {return false}
+  let mut fields=List<Store>.make()
+  run fields.appendRepeated(Store{field:0,source:Source.Zero,arg:0},c.fields.length())
+  while r.pc<image.length {
+    let at=r.pc
+    let mut v=Store{field:0,source:Source.Payment,arg:0}
+    if !byte(&mut r,0x34) {
+      let arg=immediate(&mut r)
+      if arg==INVALID {return false}
+      if byte(&mut r,0x80) {
+        if arg!=runtime.length {return false}
+        let offset=immediate(&mut r)
+        if !sequence(&mut r,b"\x5f\x39\x5f\xf3") || offset!=r.pc || image.length-offset!=runtime.length ||
+            !equal(Slice.view(image,offset,runtime.length),runtime) {return false}
+        break
+      }
+      if byte(&mut r,0x51) {
+        if arg%32!=0 || arg/32>=n {return false}
+        v.source=Source.Arg
+        v.arg=arg/32
+      } else if arg<=1 {v.source=if arg==0 {Source.Zero} else {Source.One}}
+      else {return false}
+    }
+    let slot=immediate(&mut r)
+    let field=c.lookupSlot(slot,false)
+    if field>=c.fields.length() || c.maps.get(field) || !byte(&mut r,0x55) || r.pc<=at {return false}
+    fields.set(field,v)
+  }
+  if r.pc>=image.length {return false}
+  run goals.append(b"\ndef constructor_image(")
+  run Init.params(&mut goals.*,&c.init,true)
+  run goals.append(b") -> {V.")
+  run goals.append(c.name.asSlice())
+  run goals.append(b"{")
+  let mut i:usize=0
+  while i<fields.length() {
+    if i!=0 {run goals.append(b",")}
+    if c.maps.get(i) {run goals.append(b"V.map_empty()")} else {run Init.value(&mut goals.*,fields.get(i))}
+    i=i+1
+  }
+  run goals.append(b"} == V.initial_state(")
+  run Init.params(&mut goals.*,&c.init,false)
+  run goals.append(b") : V.")
+  run goals.append(c.name.asSlice())
+  run goals.append(b"}: {==}\n")
+  return true
+}
+
 pub effect fn verify(contract: &Contract, init: &[u8], runtime: &[u8], out: &mut Bytes, starts: &mut List<usize>) -> bool
   ! OutOfMemoryError ? &mut Allocator {
-  if !constructor(init, runtime) { return false }
+  if !(run deployment(contract,init,runtime,&mut out.*)) {return false}
   let mut r = Reader { code: runtime, pc: 0 }
   let mixed=contract.acceptsValue()
   let mut bad=INVALID
