@@ -31,6 +31,12 @@ The [register example](examples/register) stores two words in consecutive Solidi
 - Every build verifies the original proofs, runs the generated creation code, and executes ABI calls in the built-in EVM from several initial storage states. Concrete bytecode results become equality claims about the source definitions and go through the Lean-built kernel. The dispatcher also checks calldata lengths and rejects ETH. A separate [translation validator](src/validator.silk) reads the creation and runtime bytes. It checks the constructor, value guards, selectors, calldata lengths, branch destinations and the complete instruction stream. It symbolically executes each method and sends a universally quantified equality about its result or final storage and the checked source definition to BendTT. The manifest records `validated`, the supported fragment, and the comparison book hash. `--release` uses this same mandatory check.
 - The validator trusts its Cancun instruction decoding, symbolic semantics, ABI and layout conventions, and the pinned Bend checker. Out-of-gas executions may revert. Methods in this fragment cannot call out or emit logs.
 
+The artifact includes `sourceMap` for the executable constructor and `deployedSourceMap` for the runtime. Entries use the Solidity instruction-indexed format. Runtime method instructions map to their declaration and body in `sourceUris`, relative to the directory containing `PROOF.tenet`. Compiler-generated dispatch and construction use file index -1.
+
+### Editor integration
+
+Configure an LSP client for `*.tenet` with the command `tenet lsp` and stdio transport. The server reports syntax diagnostics on unsaved edits and supplies a document outline for contracts, entries, views, types and laws. It uses full-document synchronization and UTF-16 positions. Run `tenet prove --verdict` for proof diagnostics.
+
 ## Proofs and EVM coverage
 
 | Implementation | Checked behavior |
@@ -43,7 +49,7 @@ The [register example](examples/register) stores two words in consecutive Solidi
 | [Silk backend](src/evm.silk) and [interpreter](src/machine.silk) | Four-limb words, Ethereum Keccak-256, fixed-point label layout, creation code, stack and memory, persistent and transient storage, logs, scripted calls, and revert restoration. The interpreter distinguishes unsupported instructions and host limits from EVM outcomes |
 | [Hand-assembled vault](src/vault.silk) | The native interpreter checks the state visible at a payment. An independent Cancun VM checks deployment, deposits, withdrawals, indexed logs, strict calldata, mapping slots, custom errors, overflow, and rollback |
 
-The [revision 7 design](DESIGN.md) is the original handoff. The four laws for the stateful vault, transition proofs over every nested trace, guards and the flash-loan example, a full Cancun interpreter, the native kernel checker, general effectful lowering and translation validation for those effects, source maps, and the language server remain open. The hand-assembled vault exercises the backend independently of the source compiler.
+The [revision 7 design](DESIGN.md) is the original handoff. The four laws for the stateful vault, transition proofs over every nested trace, guards and the flash-loan example, a full Cancun interpreter, the native kernel checker, and general effectful lowering and translation validation for those effects remain open. The hand-assembled vault exercises the backend independently of the source compiler.
 
 ### Reproduce the checks
 

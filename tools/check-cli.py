@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from urllib.parse import unquote
 
 from eth.constants import BLANK_ROOT_HASH
 from eth.db.atomic import AtomicDB
@@ -78,6 +79,70 @@ def check_register(artifact):
         old = new
 
 
+def check_maps(artifact, project):
+    def instructions(code):
+        pc = 0
+        while pc < len(code):
+            yield pc
+            op = code[pc]
+            pc += 1 + (op - 0x5f if 0x60 <= op <= 0x7f else 0)
+
+    def spans(encoded):
+        current = None
+        for entry in encoded.split(";"):
+            if entry:
+                current = tuple(int(x) for x in entry.split(":"))
+            yield current
+
+    runtime = bytes.fromhex(artifact["deployedBytecode"][2:])
+    creation = bytes.fromhex(artifact["bytecode"][2:])
+    for pc, src in zip(instructions(creation[:-len(runtime)]), spans(artifact["sourceMap"]), strict=True):
+        assert src == (-1, -1, -1)
+    locations = set()
+    for pc, (start, size, idx) in zip(instructions(runtime), spans(artifact["deployedSourceMap"]), strict=True):
+        if idx >= 0:
+            path = project / unquote(artifact["sourceUris"][idx])
+            text = path.read_bytes()[start:start + size].decode()
+            locations.add(text.split("(", 1)[0].split()[-1])
+    assert locations == {m["name"] for m in artifact["abi"]}
+
+
+def check_lsp(exe):
+    import io
+    uri = 'file:///project/one%20register.tenet'
+    source = 'contract A:\n  view ok() -> U256:\n    U256.zero()\n'
+    requests = [
+        (1, "initialize", {}), (None, "initialized", {}),
+        (None, "textDocument/didOpen", {"textDocument": {"uri": uri, "text": source, "version": 1}}),
+        ('symbols"1', "textDocument/documentSymbol", {"textDocument": {"uri": uri}}),
+        (None, "textDocument/didChange", {"textDocument": {"uri": uri, "version": 2},
+                                         "contentChanges": [{"text": source + '# 🐍\nwrong 🐍)\n'}]}),
+        (None, "textDocument/didClose", {"textDocument": {"uri": uri}}),
+        (-2, "shutdown", {}), (None, "exit", {}),
+    ]
+    frames = bytearray()
+    for request_id, method, params in requests:
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request_id is not None:
+            message["id"] = request_id
+        payload = json.dumps(message, ensure_ascii=False).encode()
+        frames.extend(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+    result = subprocess.run([exe, "lsp"], input=frames, capture_output=True, check=True, timeout=10)
+    stream = io.BytesIO(result.stdout)
+    messages = []
+    while header := stream.readline():
+        assert header.startswith(b"Content-Length: ") and stream.readline() == b"\r\n"
+        messages.append(json.loads(stream.read(int(header.split(b":")[1]))))
+    initialized, opened, symbols, changed, closed, shutdown = messages
+    assert initialized["result"]["capabilities"]["textDocumentSync"]["change"] == 1
+    assert opened["params"]["diagnostics"] == closed["params"]["diagnostics"] == []
+    assert symbols["id"] == 'symbols"1' and len(symbols["result"]) == 2
+    assert symbols["result"][1]["location"]["range"]["start"] == {"line": 1, "character": 2}
+    unbalanced = next(d for d in changed["params"]["diagnostics"] if "delimiter" in d["message"])
+    assert unbalanced["range"]["start"] == {"line": 4, "character": 8}
+    assert shutdown == {"jsonrpc": "2.0", "id": -2, "result": None}
+
+
 def main():
     if not os.environ.get("TENET_BEND"):
         raise SystemExit("set TENET_BEND to the pinned Bend checkout")
@@ -85,6 +150,7 @@ def main():
         work = Path(scratch)
         exe = work / "tenet"
         subprocess.run(["silk", "build", "src/main.silk", "-o", exe], check=True, cwd=ROOT)
+        check_lsp(exe)
         project = work / "project with spaces"
         shutil.copytree(ROOT / "examples/word-views", project)
 
@@ -113,6 +179,7 @@ def main():
             assert manifest[key] == hashlib.sha256(bytes.fromhex(parsed[field][2:])).hexdigest()
         assert parsed["contractName"] == "Math" and manifest["backend"] == "validated"
         assert [f["name"] for f in parsed["abi"]] == ["difference", "double"]
+        check_maps(parsed, project)
         run_cancun(parsed)
         run("build", "-o", "again.json")
         assert (project / "again.json").read_bytes() == image
@@ -139,6 +206,7 @@ def main():
         run("build", "--release")
         artifact = project / "tenet-artifact.json"
         image = artifact.read_bytes()
+        check_maps(json.loads(image), project)
         check_register(json.loads(image))
         source = project / "register.tenet"
         source.write_text(source.read_text().replace("self.previous := self.value", "self.previous := U256.zero()"))

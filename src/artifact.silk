@@ -219,7 +219,30 @@ effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &
   }
 }
 
-pub effect fn prepare(contract: &Contract, moduleName: &[u8], lawsHash: &[u8; 32], hashes: &List<[u8; 32]>, laws: &[u8]) -> TestedBuild
+// Solidity source-map entries are indexed by instruction, skipping PUSH data.
+// An empty entry inherits the previous span. Generated code uses file -1.
+effect fn sourceMap(out: &mut Bytes, code: &[u8], contract: &Contract, module: usize, starts: &[usize]) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut pc: usize = 0
+  let mut method: usize = 0
+  while pc < code.length {
+    if pc == 0 { run out.append(b"-1:-1:-1") } else { run out.append(b";") }
+    if method < starts.length && starts[method] == pc {
+      let item = &contract.methods.asSlice()[method]
+      run number(&mut out.*, item.start)
+      run out.append(b":")
+      run number(&mut out.*, item.end - item.start)
+      run out.append(b":")
+      run number(&mut out.*, module)
+      method = method + 1
+    }
+    let op = code[pc]
+    pc = pc + 1
+    if op >= 0x60 && op <= 0x7f { pc = pc + u8.toUsize(op - 0x5f) }
+  }
+}
+
+pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sourceUris: &[u8], lawsHash: &[u8; 32], hashes: &List<[u8; 32]>, laws: &[u8]) -> TestedBuild
   ! BackendError | VmError | AssemblyError | OutOfMemoryError ? &mut Allocator {
   let code = run runtime(contract)
   if code.length() > 24576 { fail BackendError.CodeTooLarge }
@@ -241,7 +264,8 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], lawsHash: &[u8; 32
   let mut goals = run Bytes.copy(b"import Base\nimport ./")
   run goals.append(moduleName)
   run goals.append(b" as V\n")
-  if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals)) { fail BackendError.InvalidTranslation }
+  let mut starts = List<usize>.make()
+  if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals, &mut starts)) { fail BackendError.InvalidTranslation }
   i = 0
   while i < contract.methods.length() {
     run testMethod(code.asSlice(), contract, i, &mut goals, slots.asSlice())
@@ -270,6 +294,13 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], lawsHash: &[u8; 32
   run hex(&mut out, init.asSlice())
   run out.append(b"\",\"deployedBytecode\":\"0x")
   run hex(&mut out, code.asSlice())
+  run out.append(b"\",\"sourceUris\":[")
+  run out.append(sourceUris)
+  run out.append(b"],\"sourceMap\":\"")
+  let empty = List<usize>.make()
+  run sourceMap(&mut out, Slice.view(init.asSlice(), 0, init.length() - code.length()), contract, module, empty.asSlice())
+  run out.append(b"\",\"deployedSourceMap\":\"")
+  run sourceMap(&mut out, code.asSlice(), contract, module, starts.asSlice())
   run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"validationScope\":\"straight-line-word-storage-v1\",\"verifier\":\"BendTT\",\"unsafe\":[],\"lawsFileSha256\":\"")
   run hex(&mut out, lawsHash)
   run out.append(b"\",\"runtimeSha256\":\"")

@@ -19,6 +19,7 @@ import silk.system.child_process { ChildProcess, ProcessError, ProcessOutcome, P
 import silk.system.child_process_native { OsChildProcess }
 import silk.system.filesystem { AtomicWriteError, FileError, FileSystem, Path }
 import silk.system.host_input { HostInput, HostInputError }
+import silk.num.u8
 import silk.num.usize
 
 fn ends(text: &[u8], suffix: &[u8]) -> bool {
@@ -159,6 +160,44 @@ effect fn bend(scratch: &Path, checker: &Path, entry: &[u8], flag: &[u8], emitBo
   return run ChildProcess.submit(&request) |> Effect.provideMut<ChildProcess>(&mut child)
 }
 
+// A portable relative URI for each hashed input. Percent encoding preserves
+// arbitrary filesystem bytes and keeps host paths out of the artifact.
+effect fn sourceUris(files: &List<Path>) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let root = files.asSlice()[0].rawBytes()
+  let mut end = root.length
+  while end > 0 && root[end - 1] != 47 { end = end - 1 }
+  let mut uris = Bytes.make()
+  let digits = b"0123456789ABCDEF"
+  let mut i: usize = 0
+  while i < files.length() {
+    if i != 0 { run uris.append(b",") }
+    run uris.append(b"\"")
+    let name = files.asSlice()[i].rawBytes()
+    let mut common: usize = 0
+    let mut j: usize = 0
+    while j < end && j < name.length && name[j] == root[j] {
+      if name[j] == 47 { common = j + 1 }
+      j = j + 1
+    }
+    j = common
+    while j < end {
+      if root[j] == 47 { run uris.append(b"../") }
+      j = j + 1
+    }
+    j = common
+    while j < name.length {
+      let c = name[j]
+      if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+         c == 45 || c == 46 || c == 47 || c == 95 || c == 126 { run uris.append(&[c]) }
+      else { run uris.append(&[37, digits[u8.toUsize(c / 16)], digits[u8.toUsize(c % 16)]]) }
+      j = j + 1
+    }
+    run uris.append(b"\"")
+    i = i + 1
+  }
+  return move uris
+}
+
 effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<Path>, verdict: bool, build: bool) -> i32
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
@@ -204,7 +243,8 @@ effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<
   if let Option<Path>.Some { value: path } = &output.* {
     if build {
       let module = run name(inputs.indices.get(0))
-      let built = match move run Effect.result(Artifact.prepare(&inputs.contracts.asSlice()[0], module.asSlice(), &inputs.hashes.asSlice()[lawsIndex], &inputs.hashes, inputs.laws.asSlice())) {
+      let uris = run sourceUris(&files)
+      let built = match move run Effect.result(Artifact.prepare(&inputs.contracts.asSlice()[0], module.asSlice(), inputs.indices.get(0), uris.asSlice(), &inputs.hashes.asSlice()[lawsIndex], &inputs.hashes, inputs.laws.asSlice())) {
         Result<TestedBuild, BackendError | VmError | AssemblyError | OutOfMemoryError>.Success { value } => move value
         Result<TestedBuild, BackendError | VmError | AssemblyError | OutOfMemoryError>.Failure { error } => { drop error
           run write(b"backend validation failed while decoding or executing the emitted image\n", true)
