@@ -1,6 +1,6 @@
 # Tenet
 
-Tenet is a proof language for EVM contracts. This bootstrap compiler, written in Silk, builds **stateless contracts with U256 views and plain laws**. It checks the project’s proofs with BendTT and tests the emitted Cancun bytecode before publishing an artifact. The stateful vault in the design is available as source for inspection, a hand-assembled backend fixture, and a collection of formal models.
+Tenet is a proof language for EVM contracts. This bootstrap compiler, written in Silk, builds **contracts with U256 storage, views, straight-line updates, and plain laws**. It checks the project’s proofs with BendTT and tests the emitted Cancun bytecode before publishing an artifact. The stateful vault in the design is available as source for inspection, a hand-assembled backend fixture, and a collection of formal models.
 
 ## Try the compiler
 
@@ -21,12 +21,14 @@ From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `te
 
 The [word-views example](examples/word-views) has two methods. Its law relates `double(x)` to the transparent word addition in Bend Base. Changing the body to `x` makes the proof fail. An open proof, omitted law-file import, unsupported contract body, failed backend comparison, or failed release check stops the build before artifact publication.
 
+The [register example](examples/register) stores two words in consecutive Solidity slots. Its entry copies the current value into the previous slot, then reads that slot to compute a new value. Two universally quantified laws check both results. Run `./tenet build examples/register/PROOF.tenet -o /tmp/register.json` to build it.
+
 ## Current language support
 
 - `tenet laws CONTRACT.tenet` prints the contract’s state, transient fields, and method signatures alongside its sibling `LAWS.tenet`. It also works on the [vault from the handoff](examples/vault).
 - `tenet prove` uses the pinned Bend frontend for the shared term and plain-law language. `--verdict` adds the Lean-built kernel. Requesting a `.bendtt` export also runs the verdict. The compiler stages the local import graph privately and uses the same snapshot for checking and export.
-- `tenet build` supports one stateless contract in the proof graph, with one or more nonpayable views. Arguments and results are U256. A view can return an argument, `U256.zero()`, `U256.one()`, or nested `add_wrap`, `sub_wrap`, and `mul_wrap` calls qualified with `U256`. Copyable binders use `+x`. The reference model exposes each view as a transparent definition in the imported contract module.
-- Every build verifies the original proofs, runs the generated creation code, and executes ABI calls in the built-in EVM. Concrete bytecode results become equality claims about the source definitions and go through the Lean-built kernel. The dispatcher also checks calldata lengths and rejects ETH. The resulting manifest reports `tested`. `--release` requires translation validation, which is still pending.
+- `tenet build` supports one contract in the proof graph. A `state:` block declares U256 fields. Nonpayable entries can assign multiple fields in order inside `do Tx<Contract, Unit>:`. Views can read fields and arguments. Expressions support `U256.zero()`, `U256.one()`, or nested `add_wrap`, `sub_wrap`, and `mul_wrap` calls qualified with `U256`. Copyable binders use `+x`. The reference model exposes transparent definitions. For a stateful contract, the first argument is its state record. An entry returns the updated record.
+- Every build verifies the original proofs, runs the generated creation code, and executes ABI calls in the built-in EVM from several initial storage states. Concrete bytecode results become equality claims about the source definitions and go through the Lean-built kernel. The dispatcher also checks calldata lengths and rejects ETH. The resulting manifest reports `tested`. `--release` requires translation validation, which is still pending.
 
 ## Proofs and EVM coverage
 

@@ -20,7 +20,7 @@ from eth_hash.auto import keccak
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_cancun(artifact):
+def deploy_cancun(artifact):
     context = ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0)
     state = CancunVM.get_state_class()(AtomicDB(), context, BLANK_ROOT_HASH)
     account = (0x1234).to_bytes(20, "big")
@@ -34,6 +34,11 @@ def run_cancun(artifact):
     assert state.get_code(account) == runtime
     bad_init = Message(5_000_000, b"", sender, 0, b"", init + b"\0", create_address=(1235).to_bytes(20, "big"))
     assert vm.apply_create_message(state, bad_init, tx).is_error
+    return state, account, sender, tx, vm, runtime
+
+
+def run_cancun(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     for signature, args, value in [
         ("double(uint256)", [1 << 255], 0),
         ("difference(uint256,uint256)", [3, 7], 2**256 - 4),
@@ -45,6 +50,32 @@ def run_cancun(artifact):
         result = frame(data)
         assert not result.is_error and result.output == value.to_bytes(32, "big")
         assert not result.get_log_entries() and frame(data[:-1]).is_error and frame(data + b"\0").is_error
+
+
+def check_register(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    layout = artifact["storageLayout"]["storage"]
+    assert [(item["label"], item["slot"], item["offset"]) for item in layout] == [
+        ("value", "0", 0), ("previous", "1", 0)]
+    entry, current, previous = artifact["abi"]
+    assert entry["name"] == "advance" and entry["stateMutability"] == "nonpayable" and not entry["outputs"]
+    assert current["stateMutability"] == previous["stateMutability"] == "view"
+
+    def call(signature, args=(), static=False):
+        data = keccak(signature.encode())[:4] + b"".join(n.to_bytes(32, "big") for n in args)
+        return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=static), tx)
+
+    old = 0
+    for delta in [9, 13, (1 << 256) - 5, 42]:
+        assert call("advance(uint256)", [delta], static=True).is_error
+        update = call("advance(uint256)", [delta])
+        assert not update.is_error and update.output == b"" and not update.get_log_entries()
+        new = (old + delta) % (1 << 256)
+        for signature, slot, want in [("current()", 0, new), ("last()", 1, old)]:
+            read = call(signature, static=True)
+            assert not read.is_error and read.output == want.to_bytes(32, "big")
+            assert state.get_storage(account, slot) == want
+        old = new
 
 
 def main():
@@ -102,6 +133,16 @@ def main():
         assert artifact.read_bytes() == image and (project / "LAWS.tenet").read_bytes() == laws
         source.write_text(source.read_text() + "  entry write():\n    unknown\n")
         run("build", success=False)
+        project = work / "register"
+        shutil.copytree(ROOT / "examples/register", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_register(json.loads(image))
+        source = project / "register.tenet"
+        source.write_text(source.read_text().replace("self.previous := self.value", "self.previous := U256.zero()"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image
     print("CLI passed proof, export, reproducible build, Cancun execution, and refusal checks")
 
 
