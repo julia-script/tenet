@@ -1,5 +1,7 @@
 //! Bootstrap adapter for the shared Bend surface. Snapshot the import graph
 //! before checking it so the verifier and optional export see the same book.
+import kernel_check as KernelCheck
+import kernel_core { CheckError }
 import kernel_text as KernelText { FormatError }
 import kernel { Book }
 import kernel_export as KernelExport
@@ -294,9 +296,9 @@ effect fn exportAndReplay(scratch: &Path,checker: &Path,source: &[u8]) -> Option
   let artifact = run Path.join(scratch, "checked.bendtt")
   let book = run FileSystem.readFile(&artifact)
   let native = match move run Effect.result(nativeBook(book.asSlice())) {
-    Result<Bytes, FormatError | LiveError | WriterError | OutOfMemoryError>.Success {value} => move value
-    Result<Bytes, FormatError | LiveError | WriterError | OutOfMemoryError>.Failure {error} => { drop error
-      run write(b"native BendTT parser, live check or export failed\n",true)
+    Result<Bytes, FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Success {value} => move value
+    Result<Bytes, FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Failure {error} => { drop error
+      run write(b"native BendTT verification or export failed\n",true)
       return Option<Bytes>.none() }
   }
   let normalized = run Path.join(scratch,"native.bendtt")
@@ -305,7 +307,7 @@ effect fn exportAndReplay(scratch: &Path,checker: &Path,source: &[u8]) -> Option
   return Option<Bytes>.some(move native)
 }
 
-effect fn nativeBook(text: &[u8]) -> Bytes ! FormatError | LiveError | WriterError | OutOfMemoryError ? &mut Allocator {
+effect fn nativeBook(text: &[u8]) -> Bytes ! FormatError | LiveError | CheckError | WriterError | OutOfMemoryError ? &mut Allocator {
   let mut offset: usize = 0
   let book = match move run Effect.result(KernelText.parse(text,&mut offset)) {
     Result<Book,FormatError | OutOfMemoryError>.Success {value} => move value
@@ -321,6 +323,13 @@ effect fn nativeBook(text: &[u8]) -> Bytes ! FormatError | LiveError | WriterErr
   if let Result<(),LiveError | OutOfMemoryError>.Failure {error} = move checked {
     run write(b"native live check rejected ",true)
     run write(book.names.asSlice()[u32.toUsize(book.defs.asSlice()[index].name.index)].asSlice(),true)
+    run write(b"\n",true)
+    fail move error
+  }
+  let typed = run Effect.result(KernelCheck.book(&book,&mut index))
+  if let Result<(),CheckError | OutOfMemoryError>.Failure {error} = move typed {
+    run write(b"native type check rejected ",true)
+    if index<book.defs.length() {run write(book.names.asSlice()[u32.toUsize(book.defs.asSlice()[index].name.index)].asSlice(),true)}
     run write(b"\n",true)
     fail move error
   }
@@ -430,8 +439,8 @@ pub effect fn kernelFile(dir: &Path, filename: &[u8]) -> i32
   let path = run local(dir,filename)
   let input = run FileSystem.readFile(&path)
   let native = match move run Effect.result(nativeBook(input.asSlice())) {
-    Result<Bytes,FormatError | LiveError | WriterError | OutOfMemoryError>.Success {value} => move value
-    Result<Bytes,FormatError | LiveError | WriterError | OutOfMemoryError>.Failure {error} => {
+    Result<Bytes,FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Success {value} => move value
+    Result<Bytes,FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Failure {error} => {
       drop error
       return 1 }
   }

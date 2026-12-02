@@ -1,0 +1,368 @@
+//! Capture-avoiding substitution and weak-head conversion for BendTT.
+//! Definition bodies unfold only after their complete case tree matches.
+import kernel_core as K { Core, Node, CheckError }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub effect fn shift(c: &mut Core, t: usize, n: usize) -> usize
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  if n == 0 {
+    return t
+  }
+  let env = List<usize>.make()
+  return run sub(&mut c.*, t, env.asSlice(), n, K.NONE, 0)
+}
+
+// The environment is in binding order. A NONE entry preserves its index,
+// as needed for context zeta reduction. pick abstracts a chosen variable.
+pub effect fn sub(
+  c: &mut Core,
+  t: usize,
+  env: &[usize],
+  extra: usize,
+  pick: usize,
+  depth: usize,
+) -> usize
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  if c.free.get(t) <= depth {
+    return t
+  }
+  let mut n = c.nodes.get(t)
+  if n.op == K.VAR {
+    if n.a < depth {
+      return t
+    }
+    let i = n.a - depth
+    if pick != K.NONE {
+      return run c.put(
+        K.VAR,
+        1,
+        if i == pick {
+          depth
+        } else {
+          n.a + 1
+        },
+        0,
+        0,
+      )
+    }
+    if i < env.length {
+      let v = env[env.length - 1 - i]
+      if v == K.NONE {
+        return t
+      }
+      return run shift(&mut c.*, v, depth)
+    }
+    return run c.put(K.VAR, 1, n.a - env.length + extra, 0, 0)
+  }
+  let mut i: usize = 0
+  while i < K.kids(n.op) {
+    let k = run sub(&mut c.*, K.part(n, i), env, extra, pick, depth + K.bound(n.op, i))
+    K.replace(&mut n, i, k)
+    i = i + 1
+  }
+  return run c.makeNode(n)
+}
+
+pub effect fn inst(c: &mut Core, t: usize, v: usize) -> usize
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  return run sub(&mut c.*, t, &[v], 0, K.NONE, 0)
+}
+
+pub fn takes(op: u8) -> bool {
+  return op == K.LAM || op == K.PRJ || op == K.MAT || op == K.EFQ
+}
+
+pub fn elim(c: &Core, n: Node) -> bool {
+  if n.op != K.APP || c.nodes.get(n.b).op != K.VAR {
+    return false
+  }
+  let mut f = c.nodes.get(n.a)
+  while f.op == K.APP {
+    f = c.nodes.get(f.a)
+  }
+  return takes(f.op)
+}
+
+pub fn field(r: u8, q: u8) -> u8 {
+  return if r == 1 {
+    q
+  } else {
+    r
+  }
+}
+
+struct Arg {
+  q: u8,
+  id: usize
+}
+
+impl Copy for Arg {}
+
+pub struct Mode {
+  pub rigid: bool,
+  pub transparent: bool,
+  pub closed: bool
+}
+
+impl Copy for Mode {}
+
+pub fn open(m: Mode) -> Mode {
+  return Mode { rigid: m.rigid, transparent: m.transparent, closed: false }
+}
+
+pub effect fn tick(fuel: &mut usize) -> ()
+  ! CheckError {
+  if fuel.* == 0 {
+    fail CheckError.OutOfFuel
+  }
+  fuel.* = fuel.* - 1
+}
+
+effect fn assemble(c: &mut Core, head: usize, args: &List<Arg>) -> usize
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut t = head
+  let mut i = args.length()
+  while i > 0 {
+    i = i - 1
+    let x = args.get(i)
+    t = run c.put(K.APP, x.q, t, x.id, 0)
+  }
+  return t
+}
+
+effect fn val(c: &mut Core, m: Mode, fuel: &mut usize, q: u8, t: usize) -> usize
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  if !m.closed || q != 2 {
+    return t
+  }
+  let id = run head(&mut c.*, m, &mut fuel.*, t)
+  let n = c.nodes.get(id)
+  if n.op != K.TUP {
+    return id
+  }
+  let a = run val(&mut c.*, m, &mut fuel.*, field(n.q, 2), n.a)
+  let b = run val(&mut c.*, m, &mut fuel.*, 2, n.b)
+  return run c.put(K.TUP, n.q, a, b, 0)
+}
+
+// Try a case-tree walk using a private argument stack. A failed walk
+// preserves the caller's original application including all arguments.
+effect fn walk(
+  c: &mut Core,
+  m: Mode,
+  fuel: &mut usize,
+  tree: usize,
+  stack: &List<Arg>,
+  full: bool,
+) -> usize
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut args = List<Arg>.make()
+  run args.appendSlice(stack.asSlice())
+  let mut env = List<usize>.make()
+  let mut t = tree
+  while true {
+    run tick(&mut fuel.*)
+    let n = c.nodes.get(t)
+    if elim(&c.*, n) {
+      let v = run sub(&mut c.*, n.b, env.asSlice(), 0, K.NONE, 0)
+      run args.append(Arg { q: n.q, id: v })
+      t = n.a
+    } else if takes(n.op) && args.length() > 0 && n.op != K.EFQ {
+      let arg = args.get(args.length() - 1)
+      drop args.pop()
+      if n.op == K.LAM {
+        let v = run val(&mut c.*, m, &mut fuel.*, n.q, arg.id)
+        run env.append(v)
+        t = n.a
+      } else {
+        let id = run head(&mut c.*, m, &mut fuel.*, arg.id)
+        let x = c.nodes.get(id)
+        if n.op == K.PRJ && x.op == K.TUP {
+          run args.append(Arg { q: arg.q, id: x.b })
+          run args.append(Arg { q: field(x.q, arg.q), id: x.a })
+          t = n.a
+        } else if n.op == K.MAT && x.op == K.LAB {
+          if x.a == n.c {
+            t = n.a
+          } else {
+            t = n.b
+            run args.append(Arg { q: arg.q, id: id })
+          }
+        } else {
+          return K.NONE
+        }
+      }
+    } else {
+      if takes(n.op) || !full {
+        return K.NONE
+      }
+      break
+    }
+    if !full {
+      break
+    }
+  }
+  let leaf = run sub(&mut c.*, t, env.asSlice(), 0, K.NONE, 0)
+  return run assemble(&mut c.*, leaf, &args)
+}
+
+pub effect fn head(c: &mut Core, m: Mode, fuel: &mut usize, term: usize) -> usize
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut t = term
+  let mut args = List<Arg>.make()
+  while true {
+    run tick(&mut fuel.*)
+    let n = c.nodes.get(t)
+    if n.op == K.ANN {
+      t = n.a
+    } else if n.op == K.LET {
+      let v = run val(&mut c.*, m, &mut fuel.*, n.q, n.a)
+      t = run inst(&mut c.*, n.b, v)
+    } else if n.op == K.APP {
+      run args.append(Arg { q: n.q, id: n.b })
+      t = n.a
+    } else if n.op == K.RWT {
+      let e = run head(&mut c.*, m, &mut fuel.*, n.a)
+      if e == c.reflexive {
+        t = n.c
+      } else {
+        t = run c.put(K.RWT, 1, e, n.b, n.c)
+        break
+      }
+    } else if n.op == K.MEET {
+      let a = run head(&mut c.*, m, &mut fuel.*, n.a)
+      let b = run head(&mut c.*, m, &mut fuel.*, n.b)
+      if a == c.qs[2] {
+        t = b
+      } else if b == c.qs[2] {
+        t = a
+      } else if a == c.qs[0] || b == c.qs[0] {
+        t = c.qs[0]
+      } else if a == c.qs[1] && b == a {
+        t = a
+      } else {
+        t = run c.put(K.MEET, 1, a, b, 0)
+      }
+      break
+    } else {
+      let mut body = t
+      if n.op == K.REF {
+        if m.rigid {
+          break
+        }
+        let ix = c.indices.get(n.a)
+        if ix == K.NONE {
+          fail CheckError.UnknownName
+        }
+        let d = c.defs.get(ix)
+        if d.opaque && !m.transparent {
+          break
+        }
+        body = d.body
+      } else if !takes(n.op) || args.length() == 0 {
+        break
+      }
+      let reduced = run walk(&mut c.*, m, &mut fuel.*, body, &args, n.op == K.REF)
+      if reduced == K.NONE {
+        break
+      }
+      args.clear()
+      t = reduced
+    }
+  }
+  return run assemble(&mut c.*, t, &args)
+}
+
+pub enum Relation {
+  Equal,
+  Fits,
+  Quantity
+}
+
+pub effect fn compare(
+  c: &mut Core,
+  m: Mode,
+  fuel: &mut usize,
+  left: usize,
+  right: usize,
+  rel: Relation,
+) -> bool
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  run tick(&mut fuel.*)
+  if left == right {
+    return true
+  }
+  let a = run head(&mut c.*, m, &mut fuel.*, left)
+  let b = run head(&mut c.*, m, &mut fuel.*, right)
+  if a == b {
+    return true
+  }
+  let x = c.nodes.get(a)
+  let y = c.nodes.get(b)
+  if rel == Relation.Quantity {
+    if x.op == K.MEET {
+      return (run compare(&mut c.*, m, &mut fuel.*, x.a, b, rel))
+        && (run compare(&mut c.*, m, &mut fuel.*, x.b, b, rel))
+    }
+    if y.op == K.MEET {
+      return (run compare(&mut c.*, m, &mut fuel.*, a, y.a, rel))
+        || (run compare(&mut c.*, m, &mut fuel.*, a, y.b, rel))
+    }
+    if a == c.qs[2] || b == c.qs[0] || b == c.qs[1] {
+      return true
+    }
+  }
+  if x.op != y.op {
+    return false
+  }
+  if rel == Relation.Fits {
+    if x.op == K.KIND {
+      return run compare(&mut c.*, m, &mut fuel.*, x.a, y.a, Relation.Quantity)
+    }
+    if x.op == K.ENU {
+      let mut labels = x.a
+      while labels != 0 {
+        let label = c.nodes.get(labels)
+        if !c.has(y.a, label.a) {
+          return false
+        }
+        labels = label.b
+      }
+      return true
+    }
+    if x.op == K.ALL {
+      return x.q == y.q && (run compare(&mut c.*, m, &mut fuel.*, y.a, x.a, rel))
+        && (run compare(&mut c.*, open(m), &mut fuel.*, x.b, y.b, rel))
+    }
+  }
+  let size = K.kids(x.op)
+  if size == 0 || (x.op == K.MAT && x.c != y.c) {
+    return false
+  }
+  if x.q != y.q && (x.op != K.LAM || x.q == 0 || y.q == 0) {
+    return false
+  }
+  let children = if x.op == K.ALL || x.op == K.LAM || x.op == K.SIG || x.op == K.RWT {
+    open(m)
+  } else {
+    m
+  }
+  let mut i: usize = 0
+  while i < size {
+    if !(run compare(&mut c.*, children, &mut fuel.*, K.part(x, i), K.part(y, i), Relation.Equal)) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}

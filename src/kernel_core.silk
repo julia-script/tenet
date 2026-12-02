@@ -1,0 +1,376 @@
+//! Hash-consed terms for native reduction and conversion. Index zero denotes
+//! an empty label list. A term's free-variable bound lets substitutions skip
+//! closed subtrees and share their storage.
+import kernel { Book, Quantity, Term, TermId }
+import syntax { equal }
+import silk.collections.hash { Hash, HashKey, HashSeed }
+import silk.collections.hash_map { HashMap }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+
+pub const VAR: u8 = 1
+
+pub const REF: u8 = 2
+
+pub const ANN: u8 = 3
+
+pub const LET: u8 = 4
+
+pub const KIND: u8 = 5
+
+pub const MEET: u8 = 6
+
+pub const ALL: u8 = 7
+
+pub const LAM: u8 = 8
+
+pub const APP: u8 = 9
+
+pub const SIG: u8 = 10
+
+pub const TUP: u8 = 11
+
+pub const PRJ: u8 = 12
+
+pub const ENU: u8 = 13
+
+pub const LAB: u8 = 14
+
+pub const MAT: u8 = 15
+
+pub const EFQ: u8 = 16
+
+pub const EQL: u8 = 17
+
+pub const RFL: u8 = 18
+
+pub const RWT: u8 = 19
+
+pub const LABELS: u8 = 20
+
+pub const NONE: usize = usize.MAX
+
+pub enum CheckError {
+  UnknownName,
+  OutOfFuel,
+  ExpectedType,
+  Mismatch,
+  InvalidQuantity,
+  InvalidLabel
+}
+
+pub struct Node {
+  pub op: u8,
+  pub q: u8,
+  pub a: usize,
+  pub b: usize,
+  pub c: usize
+}
+
+impl Copy for Node {}
+
+impl Node {
+  fn same(x: &Node, y: &Node) -> bool {
+    return x.op == y.op && x.q == y.q && x.a == y.a && x.b == y.b && x.c == y.c
+  }
+
+  fn hash(x: &Node, s: &HashSeed) -> u64 {
+    return Hash.mix(s, u8.toU64(x.op) * 4 + u8.toU64(x.q))
+      |> Hash.combine(usize.toU64(x.a))
+      |> Hash.combine(usize.toU64(x.b))
+      |> Hash.combine(usize.toU64(x.c))
+  }
+}
+
+impl HashKey for Node {
+  equals: Node.same
+
+  hash: Node.hash
+}
+
+pub struct Definition {
+  pub ty: usize,
+  pub body: usize,
+  pub opaque: bool
+}
+
+impl Copy for Definition {}
+
+pub struct Core {
+  pub nodes: List<Node>,
+  pub free: List<usize>,
+  ids: HashMap<Node, usize>,
+  pub defs: List<Definition>,
+  pub indices: List<usize>,
+  pub qs: [usize; 3],
+  pub quantities: usize,
+  pub type1: usize,
+  pub type2: usize,
+  pub reflexive: usize,
+}
+
+pub fn kids(op: u8) -> usize {
+  if op == KIND || op == LAM || op == PRJ {
+    return 1
+  }
+  if op == ANN || op == LET || op == MEET || op == ALL || op == APP || op == SIG || op == TUP
+    || op == MAT {
+    return 2
+  }
+  if op == EQL || op == RWT {
+    return 3
+  }
+  return 0
+}
+
+pub fn bound(op: u8, i: usize) -> usize {
+  if (op == LAM && i == 0) || ((op == ALL || op == SIG || op == LET) && i == 1) {
+    return 1
+  }
+  if op == RWT && i == 1 {
+    return 2
+  }
+  return 0
+}
+
+pub fn part(n: Node, i: usize) -> usize {
+  return if i == 0 {
+    n.a
+  } else if i == 1 {
+    n.b
+  } else {
+    n.c
+  }
+}
+
+pub fn replace(n: &mut Node, i: usize, id: usize) -> () {
+  if i == 0 {
+    n.a = id
+  } else if i == 1 {
+    n.b = id
+  } else {
+    n.c = id
+  }
+}
+
+impl Core {
+  pub effect fn makeNode(self: &mut Self, n: Node) -> usize
+    ! CheckError | OutOfMemoryError
+    ? &mut Allocator {
+    if let Option<usize>.Some { value } = self.ids.get(n) {
+      return value
+    }
+    let id = self.nodes.length()
+    if id >= 4000000 {
+      fail CheckError.OutOfFuel
+    }
+    let mut open: usize = if n.op == VAR {
+      n.a + 1
+    } else {
+      0
+    }
+    let mut i: usize = 0
+    while i < kids(n.op) {
+      let child = self.free.get(part(n, i))
+      let k = bound(n.op, i)
+      if child > k && child - k > open {
+        open = child - k
+      }
+      i = i + 1
+    }
+    run self.nodes.append(n)
+    run self.free.append(open)
+    drop run self.ids.insert(n, id)
+    return id
+  }
+
+  pub effect fn put(self: &mut Self, op: u8, q: u8, a: usize, b: usize, c: usize) -> usize
+    ! CheckError | OutOfMemoryError
+    ? &mut Allocator {
+    return run self.makeNode(Node { op: op, q: q, a: a, b: b, c: c })
+  }
+
+  pub fn has(self: &Self, labels: usize, k: usize) -> bool {
+    let mut id = labels
+    while id != 0 {
+      let n = self.nodes.get(id)
+      if n.a == k {
+        return true
+      }
+      id = n.b
+    }
+    return false
+  }
+
+  pub effect fn omit(self: &mut Self, labels: usize, k: usize) -> usize
+    ! CheckError | OutOfMemoryError
+    ? &mut Allocator {
+    if labels == 0 {
+      return 0
+    }
+    let n = self.nodes.get(labels)
+    if n.a == k {
+      return n.b
+    }
+    let tail = run self.omit(n.b, k)
+    return run self.put(LABELS, 1, n.a, tail, 0)
+  }
+}
+
+fn quant(q: Quantity) -> u8 {
+  return if q == Quantity.Erased {
+    0
+  } else if q == Quantity.Copyable {
+    2
+  } else {
+    1
+  }
+}
+
+fn idx(map: &List<usize>, i: TermId) -> usize {
+  return map.get(u32.toUsize(i.index))
+}
+
+pub effect fn read(book: &Book) -> Core
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut c = Core {
+    nodes: List<Node>.make(),
+    free: List<usize>.make(),
+    ids: HashMap<Node, usize>.make(HashSeed { value: 0 }),
+    defs: List<Definition>.make(),
+    indices: List<usize>.make(),
+    qs: [0; 3],
+    quantities: 0,
+    type1: 0,
+    type2: 0,
+    reflexive: 0,
+  }
+  drop run c.put(0, 1, 0, 0, 0)
+  run c.indices.appendRepeated(NONE, book.names.length())
+  let mut tags: [usize; 3] = [book.names.length(), book.names.length() + 1, book.names.length() + 2]
+  let mut i: usize = 0
+  while i < book.names.length() {
+    let k = book.names.asSlice()[i].asSlice()
+    if equal(k, b"Q0") {
+      tags[0] = i
+    } else if equal(k, b"Q1") {
+      tags[1] = i
+    } else if equal(k, b"Q2") {
+      tags[2] = i
+    }
+    i = i + 1
+  }
+  let mut labels: usize = 0
+  i = 3
+  while i > 0 {
+    i = i - 1
+    labels = run c.put(LABELS, 1, tags[i], labels, 0)
+    let id = run c.put(LAB, 1, tags[i], 0, 0)
+    c.qs[i] = id
+  }
+  c.quantities = run c.put(ENU, 1, labels, 0, 0)
+  let t1 = c.qs[1]
+  let t2 = c.qs[2]
+  c.type1 = run c.put(KIND, 1, t1, 0, 0)
+  c.type2 = run c.put(KIND, 1, t2, 0, 0)
+  c.reflexive = run c.put(RFL, 1, 0, 0, 0)
+  let mut map = List<usize>.make()
+  i = 0
+  while i < book.terms.length() {
+    let id = match book.terms.get(i) {
+      Term.Var { index } => run c.put(VAR, 1, u32.toUsize(index), 0, 0)
+      Term.Ref { name } => run c.put(REF, 1, u32.toUsize(name.index), 0, 0)
+      Term.Ann { term, annotation } => run c.put(ANN, 1, idx(&map, term), idx(&map, annotation), 0)
+      Term.Let { quantity, value, body } => run c.put(
+        LET,
+        quant(quantity),
+        idx(&map, value),
+        idx(&map, body),
+        0,
+      )
+      Term.Kind { quantity } => run c.put(KIND, 1, idx(&map, quantity), 0, 0)
+      Term.Meet { left, right } => run c.put(MEET, 1, idx(&map, left), idx(&map, right), 0)
+      Term.All { quantity, domain, codomain } => run c.put(
+        ALL,
+        quant(quantity),
+        idx(&map, domain),
+        idx(&map, codomain),
+        0,
+      )
+      Term.Lam { quantity, body } => run c.put(LAM, quant(quantity), idx(&map, body), 0, 0)
+      Term.App { quantity, function, argument } => run c.put(
+        APP,
+        quant(quantity),
+        idx(&map, function),
+        idx(&map, argument),
+        0,
+      )
+      Term.Sig { quantity, first, second } => run c.put(
+        SIG,
+        quant(quantity),
+        idx(&map, first),
+        idx(&map, second),
+        0,
+      )
+      Term.Tup { quantity, first, second } => run c.put(
+        TUP,
+        quant(quantity),
+        idx(&map, first),
+        idx(&map, second),
+        0,
+      )
+      Term.Prj { handler } => run c.put(PRJ, 1, idx(&map, handler), 0, 0)
+      Term.Lab { name } => run c.put(LAB, 1, u32.toUsize(name.index), 0, 0)
+      Term.Mat { label, handler, otherwise } => run c.put(
+        MAT,
+        1,
+        idx(&map, handler),
+        idx(&map, otherwise),
+        u32.toUsize(label.index),
+      )
+      Term.Efq => run c.put(EFQ, 1, 0, 0, 0)
+      Term.Eql { left, right, annotation } => run c.put(
+        EQL,
+        1,
+        idx(&map, left),
+        idx(&map, right),
+        idx(&map, annotation),
+      )
+      Term.Rfl => c.reflexive
+      Term.Rwt { proof, motive, body } => run c.put(
+        RWT,
+        1,
+        idx(&map, proof),
+        idx(&map, motive),
+        idx(&map, body),
+      )
+      Term.Enu { labels: start, count } => {
+        let mut k = u32.toUsize(start) + u32.toUsize(count)
+        let mut ls: usize = 0
+        while k > u32.toUsize(start) {
+          k = k - 1
+          ls = run c.put(LABELS, 1, u32.toUsize(book.labels.get(k).index), ls, 0)
+        }
+        run c.put(ENU, 1, ls, 0, 0)
+      }
+    }
+    run map.append(id)
+    i = i + 1
+  }
+  i = 0
+  while i < book.defs.length() {
+    let d = &book.defs.asSlice()[i]
+    c.indices.set(u32.toUsize(d.name.index), i)
+    run c.defs.append(
+      Definition { ty: idx(&map, d.annotation), body: idx(&map, d.body), opaque: d.opaque },
+    )
+    i = i + 1
+  }
+  return move c
+}

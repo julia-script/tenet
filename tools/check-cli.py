@@ -173,10 +173,23 @@ def main():
             ("again : ∀x:<a> -> <a> = λx => (again x)", "native live check rejected again"),
             ("f : <a> = g\ng : <a> = .a", "native live check rejected f"),
             ("f : <a,a> = .a", "invalid native BendTT syntax"),
-            ("f : <a> = .b", "SOME PROOFS FAIL"),
+            ("f : <a> = .b", "native type check rejected f"),
+            ("bad : {.a == .b : <a,b>} = {==}", "native type check rejected bad"),
+            ("bad : ∀x:<a> -> <a> = λ-x => .a", "native type check rejected bad"),
+            ("bad : ∀x:<a,b> -> <a> = λ{.a: .a; λ{}}", "native type check rejected bad"),
+            ("opaque secret : <a,b> = .a\nbad : {secret == .a : <a,b>} = {==}",
+             "native type check rejected bad"),
         ]:
             raw.write_text(book)
             assert reason in run("kernel", raw.name, success=False)
+        for book in [
+            "f : ∀x:<a,b> -> <a,b> = λx => !v=x; v",
+            "f : ∀p:(Σx:<a> -> <b>) -> <a> = λ{(,): λx => λy => x}",
+            "f : ∀x:<a,b> -> <a,b> = λ{.a: .a; λ{.b: .b; λ{}}}",
+            "opaque secret : <a,b> = .a\nopaque proof : {secret == .a : <a,b>} = {==}",
+        ]:
+            raw.write_text(book)
+            assert "ALL PROOFS CHECK" in run("kernel", raw.name)
         run("build")
         artifact = project / "tenet-artifact.json"
         image = artifact.read_bytes()
