@@ -77,6 +77,10 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
 enum Kind { Constant, Input, Temp, Boolean, MappingSlot, Topic }
 struct Value { kind: Kind, n: usize }
 impl Copy for Value {}
+struct Comparison {name:usize,lo:Value,hi:Value,complement:bool}
+impl Copy for Comparison {}
+struct Branch {ok:Value,lo:Value,hi:Value,custom:bool}
+impl Copy for Branch {}
 struct MapKey {field:usize,index:Value}
 impl Copy for MapKey {}
 
@@ -163,6 +167,48 @@ effect fn digest(e:&Event) -> Word ! OutOfMemoryError ? &mut Allocator {
   let hash=keccak256(sig.asSlice())
   return Word.fromBytes(&hash)
 }
+// Decode a revert block independently. Captured arguments are loaded onto
+// the stack before the selector and ABI words are written to scratch memory.
+effect fn customFailure(r:&mut Reader<'_>,contract:&Contract,m:&Method,locals:&List<Value>,target:usize,out:&mut Bytes,branch:usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut args=List<Value>.make()
+  let mut selector:usize=0
+  while r.pc<target {
+    selector=immediate(&mut r.*)
+    if selector==INVALID {return false}
+    if byte(&mut r.*,0x35) {
+      if selector<4 || (selector-4)%32!=0 || (selector-4)/32>=m.args.length() {return false}
+      run args.append(Value {kind:Kind.Input,n:contract.fields.length()+(selector-4)/32})
+    } else if byte(&mut r.*,0x51) {
+      if selector<64 || selector%32!=0 || selector/32-2>=locals.length() {return false}
+      run args.append(locals.get(selector/32-2))
+    } else {break}
+  }
+  if immediate(&mut r.*)!=224 || !byte(&mut r.*,0x1b) || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x52) {return false}
+  let mut id:usize=0
+  while id<contract.errors.length() {
+    let signature=run digest(&contract.errors.asSlice()[id])
+    if signature.shiftRight(Word.fromU64(224)).compare(Word.fromU64(usize.toU64(selector)))==0 {break}
+    id=id+1
+  }
+  if id==contract.errors.length() {return false}
+  let err=&contract.errors.asSlice()[id]
+  if args.length()!=err.fields.length() {return false}
+  run out.append(b"+error")
+  run number(&mut out.*,branch)
+  run out.append(b" : V.Checked = V.Rejected{V.")
+  run out.append(err.name.asSlice())
+  run out.append(b"{")
+  let mut i:usize=0
+  while i<args.length() {
+    if immediate(&mut r.*)!=4+32*i || !byte(&mut r.*,0x52) {return false}
+    if i!=0 {run out.append(b", ")}
+    if !(run printValue(&mut out.*,args.get(args.length()-1-i))) {return false}
+    i=i+1
+  }
+  run out.append(b"}}\n  ")
+  return immediate(&mut r.*)==4+32*i && immediate(&mut r.*)==0 && byte(&mut r.*,0xfd) && r.pc==target && byte(&mut r.*,0x5b)
+}
+
 effect fn pushTopic(r:&mut Reader<'_>,contract:&Contract) -> usize ! OutOfMemoryError ? &mut Allocator {
   let width=u8.toUsize(r.code[r.pc]-0x5f)
   r.pc=r.pc+1
@@ -265,7 +311,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   let mut finished = false
   let mut locals = List<Value>.make()
   let mut keys=List<MapKey>.make()
-  let mut checks=List<Value>.make()
+  let mut checks=List<Branch>.make()
+  let mut comparisons=List<Comparison>.make()
   let mut logs:usize=0
   let mut mutates=false
   while r.pc < r.code.length && !finished {
@@ -289,9 +336,22 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       if method.fallible {
         let mut i:usize=0
         while i<checks.length() {
-          run out.append(b"V.accept(")
-          if !(run printValue(&mut out.*,checks.get(i))) {return false}
-          run out.append(b", ")
+          let branch=checks.get(i)
+          if branch.custom {
+            run out.append(b"V.require_bound(")
+            if !(run printValue(&mut out.*,branch.lo)) {return false}
+            run out.append(b", ")
+            if !(run printValue(&mut out.*,branch.hi)) {return false}
+            run out.append(b", error")
+            run number(&mut out.*,i)
+            run out.append(b", proof")
+            run number(&mut out.*,i)
+            run out.append(b" => ")
+          } else {
+            run out.append(b"V.accept(")
+            if !(run printValue(&mut out.*,branch.ok)) {return false}
+            run out.append(b", ")
+          }
           i=i+1
         }
         run out.append(b"V.Succeeded{")
@@ -312,6 +372,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       run number(&mut out.*,temp)
       if op==0x10 {
         if size<2 {return false}
+        run comparisons.append(Comparison {name:temp,lo:stack.get(size-2),hi:stack.get(size-1),complement:false})
         run out.append(b" = Cmp.is_lt(Word.cmp(256n, ")
         if !(run printValue(&mut out.*,stack.get(size-1))) {return false}
         run out.append(b", ")
@@ -320,6 +381,11 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         drop stack.pop()
       } else {
         if stack.get(size-1).kind!=Kind.Boolean {return false}
+        let arg=stack.get(size-1)
+        if comparisons.length()>0 {
+          let prev=comparisons.get(comparisons.length()-1)
+          if prev.name==arg.n && !prev.complement {run comparisons.append(Comparison {name:temp,lo:prev.lo,hi:prev.hi,complement:true})}
+        }
         run out.append(b" = Bool.not(")
         if !(run printValue(&mut out.*,stack.get(size-1))) {return false}
         run out.append(b")\n  ")
@@ -331,8 +397,17 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       if !method.fallible || mutates || size!=2 {return false}
       let target=stack.get(1)
       let ok=stack.get(0)
-      if target.kind!=Kind.Constant || ok.kind!=Kind.Boolean || !arithmeticFailure(&mut r.*,target.n) {return false}
-      run checks.append(ok)
+      if target.kind!=Kind.Constant || ok.kind!=Kind.Boolean {return false}
+      let start=r.pc
+      if arithmeticFailure(&mut r.*,target.n) {
+        run checks.append(Branch {ok:ok,lo:ok,hi:ok,custom:false})
+      } else {
+        r.pc=start
+        if comparisons.length()==0 {return false}
+        let cmp=comparisons.get(comparisons.length()-1)
+        if !cmp.complement || cmp.name!=ok.n || !(run customFailure(&mut r.*,contract,method,&locals,target.n,&mut out.*,checks.length())) {return false}
+        run checks.append(Branch {ok:ok,lo:cmp.lo,hi:cmp.hi,custom:true})
+      }
       stack.clear()
     } else if op>=0xa1 && op<=0xa4 {
       if !method.emits || !(run readLog(&mut out.*,contract,&mut stack,&locals,u8.toUsize(op-0xa0),logs)) {return false}

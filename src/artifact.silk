@@ -225,6 +225,40 @@ effect fn logLiteral(out:&mut Bytes,contract:&Contract,logs:&List<VM.Event>) -> 
     i=i-1}
 }
 
+effect fn errorLiteral(out:&mut Bytes,contract:&Contract,data:&[u8]) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+  if data.length<4 {fail BackendError.OutcomeMismatch}
+  let mut selector:u64=0
+  let mut i:usize=0
+  while i<4 {selector=selector*256+u8.toU64(data[i])
+    i=i+1}
+  if selector==0x4e487b71 {
+    if data.length!=36 || data[35]!=17 {fail BackendError.OutcomeMismatch}
+    while i<35 {if data[i]!=0 {fail BackendError.OutcomeMismatch}
+      i=i+1}
+    return run out.append(b"V.ArithmeticPanic{}")
+  }
+  let mut id:usize=0
+  while id<contract.errors.length() && contract.errors.asSlice()[id].signature.shiftRight(Word.fromU64(224)).compare(Word.fromU64(selector))!=0 {id=id+1}
+  if id==contract.errors.length() {fail BackendError.OutcomeMismatch}
+  let err=&contract.errors.asSlice()[id]
+  if data.length!=4+32*err.fields.length() {fail BackendError.OutcomeMismatch}
+  run out.append(b"V.Rejected{V.")
+  run out.append(err.name.asSlice())
+  run out.append(b"{")
+  i=0
+  while i<err.fields.length() {
+    let mut bytes:[u8;32]=[0;32]
+    Slice.copyInto(&mut bytes,0,Slice.view(data,4+i*32,32))
+    let w=Word.fromBytes(&bytes)
+    let addr=err.fields.asSlice()[i].address
+    if addr && w.byteLength()>20 {fail BackendError.OutcomeMismatch}
+    if i!=0 {run out.append(b", ")}
+    run wordLiteral(&mut out.*,w,if addr {160} else {256})
+    i=i+1
+  }
+  run out.append(b"}}")
+}
+
 effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut Bytes, empty: &[Slot]) -> ()
   ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
   let view = &contract.methods.asSlice()[index]
@@ -294,22 +328,16 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     ctx.readOnly = !view.writes && which % 2 == 0
     let actual = run VM.execute(code, calldata.asSlice(), slots.asSlice(), empty, &ctx, 100000)
     if actual.reverted {
-      if !view.fallible || actual.data.length()!=36 || actual.logs.length()!=0 || actual.calls.length()!=0 ||
+      if !view.fallible || actual.logs.length()!=0 || actual.calls.length()!=0 ||
          actual.transient.length()!=0 || actual.storage.length()!=slots.length() {fail BackendError.OutcomeMismatch}
-      let mut payload:[u8;36]=[0;36]
-      payload[0]=0x4e
-      payload[1]=0x48
-      payload[2]=0x7b
-      payload[3]=0x71
-      payload[35]=17
-      if !Syntax.equal(actual.data.asSlice(),&payload) {fail BackendError.OutcomeMismatch}
+      run errorLiteral(&mut goals.*,contract,actual.data.asSlice())
       j=0
       while j<slots.length() {
         let initial=slots.get(j)
         if VM.load(actual.storage.asSlice(),initial.key).compare(initial.value)!=0 {fail BackendError.OutcomeMismatch}
         j=j+1
       }
-      run goals.append(b"V.ArithmeticPanic{} : V.Checked}:\n  {==}\n")
+      run goals.append(b" : V.Checked}:\n  {==}\n")
       which=which+1
       continue
     }
@@ -378,9 +406,30 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
 
 effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &mut Allocator {
   if contract.explicitInit {run out.append(b"{\"type\":\"constructor\",\"stateMutability\":\"nonpayable\",\"inputs\":[]}") }
+  let mut err:usize=0
+  while err<contract.errors.length() {
+    if contract.explicitInit || err!=0 {run out.append(b",")}
+    let e=&contract.errors.asSlice()[err]
+    run out.append(b"{\"type\":\"error\",\"name\":\"")
+    run out.append(e.name.asSlice())
+    run out.append(b"\",\"inputs\":[")
+    let mut i:usize=0
+    while i<e.fields.length() {
+      if i!=0 {run out.append(b",")}
+      let f=&e.fields.asSlice()[i]
+      run out.append(b"{\"name\":\"")
+      run out.append(f.name.asSlice())
+      run out.append(b"\",\"type\":\"")
+      run out.append(abiType(f.address))
+      run out.append(b"\"}")
+      i=i+1
+    }
+    run out.append(b"]}")
+    err=err+1
+  }
   let mut e:usize=0
   while e<contract.events.length() {
-    if contract.explicitInit || e!=0 {run out.append(b",")}
+    if contract.explicitInit || err!=0 || e!=0 {run out.append(b",")}
     let event=&contract.events.asSlice()[e]
     run out.append(b"{\"type\":\"event\",\"anonymous\":false,\"name\":\"")
     run out.append(event.name.asSlice())
@@ -402,7 +451,7 @@ effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &
   let mut i: usize = 0
   while i < contract.methods.length() {
     let view = &contract.methods.asSlice()[i]
-    if i != 0 || contract.explicitInit || contract.events.length()!=0 { run out.append(b",") }
+    if i != 0 || contract.explicitInit || err!=0 || contract.events.length()!=0 { run out.append(b",") }
     run out.append(b"{\"type\":\"function\",\"stateMutability\":\"")
     run out.append(if view.payable {b"payable"} else if view.writes { b"nonpayable" } else { b"view" })
     run out.append(b"\",\"name\":\"")

@@ -118,6 +118,17 @@ def check_deposits(artifact):
             assert not view.is_error and int.from_bytes(view.output, "big") == amount
         assert not state.get_storage(account, 0)
     slot = int.from_bytes(keccak(first.rjust(32,b"\0") + bytes(32)),"big")
+    selector = keccak(b"debit(uint256)")[:4]
+    for amount in [22, 20, 1]:
+        data = selector + amount.to_bytes(32,"big")
+        result = vm.apply_message(state, Message(500_000,account,first,0,data,runtime),tx)
+        old = expected[first]
+        assert result.is_error == (amount > old)
+        if amount > old:
+            assert result.output == keccak(b"Insufficient(uint256,uint256)")[:4] + old.to_bytes(32,"big") + amount.to_bytes(32,"big")
+        else:
+            expected[first] -= amount
+        assert state.get_storage(account,slot) == expected[first]
     state.set_storage(account,slot,2**256-1)
     before = state.get_balance(account),state.get_balance(first)
     overflow = vm.apply_message(state,Message(500_000,account,first,1,keccak(b"deposit()")[:4],runtime),tx)
@@ -323,6 +334,12 @@ def main():
         check_maps(json.loads(image),project)
         source=project / "deposits.tenet"
         original=source.read_text()
+        for bad in [original.replace("U256.sub(old, amount, mine)", "U256.sub(amount, old, mine)"),
+                    original.replace("U256.check_le(amount, old)", "U256.check_le(old, amount)"),
+                    original.replace("Insufficient{old, amount}", "Insufficient{amount, old}")]:
+            source.write_text(bad)
+            run("build",success=False)
+            assert artifact.read_bytes()==image
         source.write_text(original.replace("Tx.emit(Deposited{who, value})", "Tx.emit(Deposited{who, U256.one()})"))
         run("build",success=False)
         assert artifact.read_bytes()==image
