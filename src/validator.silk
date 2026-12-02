@@ -7,7 +7,8 @@ import frame_inputs as FrameInputs
 import word { Word }
 import initializer as Init { Source, Store }
 import helper_proofs as HelperProofs
-import views { CallSite, Contract, Event, Method, wordType, abiType }
+import scalar { abiType, wordType, ScalarKind }
+import views { CallSite, Contract, Event, Method }
 import decimal { number }
 import word_text { wordLiteral }
 import syntax { equal }
@@ -1178,6 +1179,13 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
   let n=c.init.args.length()
   if immediate(&mut r)!=image.length+32*n || !sequence(&mut r,b"\x38\x14") || !guardSuccess(&mut r) ||
      immediate(&mut r)!=32*n || immediate(&mut r)!=image.length || !sequence(&mut r,b"\x5f\x39") {return false}
+  let mut arg:usize=0
+  while arg<n {
+    let width=c.init.types.get(arg).bits()
+    if width<256 && (immediate(&mut r)!=32*arg || !byte(&mut r,0x51) || immediate(&mut r)!=width ||
+       !sequence(&mut r,b"\x1c\x15") || !guardSuccess(&mut r)) {return false}
+    arg=arg+1
+  }
   let mut fields=List<Store>.make()
   run fields.appendRepeated(Store{field:0,source:Source.Literal,arg:0,literal:Word.zero()},c.fields.length())
   while r.pc<image.length {
@@ -1212,7 +1220,10 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
     }
     if !byte(&mut r,0x55) || r.pc<=at {return false}
     let width=c.packing.get(field).width
-    if width!=32 && (v.source!=Source.Literal || width!=1 || v.literal.compare(Word.fromU64(1))>0) {return false}
+    if v.source==Source.Arg {
+      let arg=c.init.types.get(v.arg)
+      if (width==1 && arg.kind!=ScalarKind.Flag) || (width==20 && !arg.address) || (width==32 && arg.address) {return false}
+    } else if width!=32 && (width!=1 || v.source!=Source.Literal || v.literal.compare(Word.fromU64(1))>0) {return false}
     fields.set(field,v)
   }
   if r.pc>=image.length {return false}
@@ -1225,7 +1236,7 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
   while i<fields.length() {
     if i!=0 {run goals.append(b",")}
     run Records.openMember(c.groups.asSlice(),i,b"V.",&mut goals.*)
-    if c.maps.get(i)==2 {run goals.append(b"V.nested_empty()")} else if c.maps.get(i)==1 {run goals.append(b"V.map_empty()")} else if c.packing.get(i).width==1 {run goals.append(if fields.get(i).literal.byteLength()==0 {b"False{}"} else {b"True{}"})} else if c.packing.get(i).width==20 {run goals.append(c.zeroField(i))} else {run Init.value(&mut goals.*,fields.get(i))}
+    if c.maps.get(i)==2 {run goals.append(b"V.nested_empty()")} else if c.maps.get(i)==1 {run goals.append(b"V.map_empty()")} else {run Init.value(&mut goals.*,&c.init,fields.get(i),c.packing.get(i).width)}
     run Records.closeMember(c.groups.asSlice(),i,&mut goals.*)
     i=i+1
   }

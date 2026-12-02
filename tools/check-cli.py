@@ -154,6 +154,46 @@ def check_batch(artifact):
     assert call(static=True).is_error and balances() == (10, 4, 4) and state.get_storage(account, 0) == 91
 
 
+def check_typed_constructor(artifact):
+    from eth_abi import encode
+
+    kinds = ["address", "bool", "bytes32", "int256", "uint256", "bool"]
+    ctor, = (item for item in artifact["abi"] if item["type"] == "constructor")
+    assert ctor["stateMutability"] == "payable"
+    assert [p["type"] for p in ctor["inputs"]] == kinds
+    assert [p["name"] for p in ctor["inputs"]] == ["who", "on", "digest", "offset", "n", "unused"]
+    solidity = check_solc_layout(artifact, """
+        address owner; bool enabled; bool neighbor; uint256 bits; uint256 signed; uint256 amount; uint256 flag_word;
+        constructor(address who, bool on, bytes32 digest, int256 offset, uint256 n, bool) payable {
+            neighbor = true;
+            owner = who;
+            enabled = on;
+            bits = uint256(digest);
+            signed = uint256(offset);
+            amount = n;
+            flag_word = on ? 1 : 0;
+        }
+    """, bytecode=True)
+    for who, flag, signed, n in ((bytes(20), False, 0, 0), (bytes(range(20)), True, -1, 7),
+                                 (b"\xff"*20, False, -(2**255), 2**256-1),
+                                 (b"\x80"+bytes(19), True, 2**255-1, 2**255)):
+        digest = bytes((i+n) % 256 for i in range(32))
+        data = encode(kinds, [who, flag, digest, signed, n, not flag])
+        expected = [int.from_bytes(who, "big") | (int(flag) << 160) | (1 << 168),
+                    int.from_bytes(digest, "big"), signed % 2**256, n, int(flag)]
+        for image in (artifact, solidity) if solidity else (artifact,):
+            state, account, sender, tx, vm, _ = deploy_cancun(image, data, 17, reject_trailing=image is artifact)
+            assert [state.get_storage(account, i) for i in range(len(expected))] == expected
+            assert state.get_balance(account) == 17
+            for i, invalid in ((0, 1 << 160), (0, 2**256-1), (1, 2), (5, 1 << 255)):
+                dirty = data[:32*i] + invalid.to_bytes(32, "big") + data[32*i+32:]
+                code = bytes.fromhex(image["bytecode"][2:]) + dirty
+                target = (0xDEAD).to_bytes(20, "big")
+                failed = vm.apply_create_message(state, Message(5_000_000, b"", sender, 0, b"", code,
+                                                                 create_address=target), tx)
+                assert failed.is_error and not state.get_code(target) and state.get_storage(target, 0) == 0
+
+
 def check_constructor(artifact, payable):
     from eth_abi import encode
 
@@ -1314,6 +1354,58 @@ def main():
         run("build", "--release")
         check_packed_fields(json.loads((project / "tenet-artifact.json").read_bytes()))
 
+        project = work / "typed-constructor"
+        shutil.copytree(ROOT / "examples/typed-constructor", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        native = json.loads(artifact.read_bytes())
+        check_typed_constructor(native)
+        run("build", "--release")
+        image = artifact.read_bytes()
+        released = json.loads(image)
+        assert released["bytecode"] == native["bytecode"]
+        assert released["manifest"]["kernels"] == ["silk", "lean-bendtt"]
+        source = project / "main.tenet"
+        original = source.read_text()
+        for before, after in [
+            ("self.owner := who", "self.owner := n"),
+            ("self.enabled := on", "self.enabled := n"),
+            ("Bytes32.to_word(digest)", "digest"),
+            ("I256.to_word(offset)", "Bytes32.to_word(offset)"),
+            ("self.amount := n", "self.amount := on"),
+            ("unused: Bool", "unused: Bytes"),
+            ("self.neighbor := True{}", "self.neighbor := on"),
+            ("+on: Bool", "on: Bool"),
+        ]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
+        project = work / "empty-constructor"
+        project.mkdir()
+        (project / "main.tenet").write_text("""import Base
+contract DeployedFlag:
+  init(unused: Bool):
+    do Tx<DeployedFlag, Unit>:
+      return Unit{}
+
+  view one() -> U256:
+    U256.one()
+""")
+        (project / "LAWS.tenet").write_text("""import Base
+import ./main.tenet as V
+law returns_one:
+  {V.one() == Word.inc(256n,Word.zero(256n)) : Word(256n)}
+""")
+        (project / "PROOF.tenet").write_text("""import Base
+import ./LAWS.tenet as L
+def L.returns_one(): {==}
+""")
+        run("build", "--release")
+        stateless = json.loads((project / "tenet-artifact.json").read_bytes())
+        state, _, sender, tx, vm, _ = deploy_cancun(stateless, bytes(32))
+        code = bytes.fromhex(stateless["bytecode"][2:])
+        assert vm.apply_create_message(state, Message(500_000, b"", sender, 0, b"", code + (2).to_bytes(32, "big"),
+                                                      create_address=bytes(20)), tx).is_error
         project = work / "packed-constructor"
         project.mkdir()
         source = project / "boot.tenet"

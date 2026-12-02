@@ -4,6 +4,7 @@ import decimal { number }
 import evm { creationForViews, push, assemble, Instruction, AssemblyError }
 import storage_codegen as PackedCode
 import storage_layout { Member }
+import scalar { Scalar, ScalarKind }
 import word { Word }
 import word_text { wordLiteral }
 import silk.collections.bytes { Bytes }
@@ -16,10 +17,19 @@ pub enum Source { Arg, Literal, Payment }
 pub struct Store {pub field:usize,pub source:Source,pub arg:usize,pub literal:Word}
 impl Copy for Store {}
 pub struct Plan {
-  pub args:List<Bytes>, pub copies:List<bool>, pub stores:List<Store>, pub payable:bool
+  pub args:List<Bytes>,pub types:List<Scalar>, pub copies:List<bool>, pub stores:List<Store>, pub payable:bool
 }
 impl Plan {
-  pub fn make() -> Plan {return Plan{args:List<Bytes>.make(),copies:List<bool>.make(),stores:List<Store>.make(),payable:false}}
+  pub fn make() -> Plan {return Plan{types:List<Scalar>.make(),args:List<Bytes>.make(),copies:List<bool>.make(),stores:List<Store>.make(),payable:false}}
+  pub fn typed(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.types.length() {
+      let arg=self.types.get(i)
+      if arg.address || arg.kind!=ScalarKind.Word {return true}
+      i=i+1
+    }
+    return false
+  }
   pub fn custom(self:&Self) -> bool {return self.payable || self.args.length()!=0 || self.stores.length()!=0}
 }
 
@@ -53,6 +63,20 @@ pub effect fn creation(plan:&Plan,slots:&List<usize>,packing:&List<Member>,runti
   run push4(&mut code,0)
   run code.appendBytes(b"\x5f\x39")
   let mut i:usize=0
+  while i<plan.types.length() {
+    let bits=plan.types.get(i).bits()
+    if bits<256 {
+      run push4(&mut code,32*i)
+      run code.appendBytes(&[0x51,0x60,usize.toU8(bits),0x1c,0x15])
+      let branch=code.length()
+      run push4(&mut code,0)
+      run code.appendBytes(b"\x57\x5f\x5f\xfd\x5b")
+      let valid=code.length()-1
+      patch(&mut code,branch,valid)
+    }
+    i=i+1
+  }
+  i=0
   while i<plan.stores.length() {
     let item=plan.stores.get(i)
     match item.source {
@@ -93,16 +117,29 @@ pub effect fn params(out:&mut Bytes,plan:&Plan,typed:bool) -> () ! OutOfMemoryEr
     if typed && plan.copies.get(i) {run out.append(b"+")}
     run out.append(b"a")
     run number(&mut out.*,i)
-    if typed {run out.append(b": Word(256n)")}
+    if typed {
+      let arg=plan.types.get(i)
+      run out.append(b": ")
+      run out.append(arg.kind.ty(arg.address))
+    }
     i=i+1
   }
 }
 
-pub effect fn value(out:&mut Bytes,from:Store) -> () ! OutOfMemoryError ? &mut Allocator {
+pub effect fn value(out:&mut Bytes,plan:&Plan,from:Store,width:usize) -> () ! OutOfMemoryError ? &mut Allocator {
   match from.source {
-    Source.Arg => {run out.append(b"a")
-      run number(&mut out.*,from.arg)}
-    Source.Literal => {run wordLiteral(&mut out.*,from.literal,256)}
+    Source.Arg => {
+      let arg=plan.types.get(from.arg)
+      let cast=width==32 && arg.kind!=ScalarKind.Word
+      if cast {run out.append(arg.kind.toWord())}
+      run out.append(b"a")
+      run number(&mut out.*,from.arg)
+      if cast {run out.append(b")")}
+    }
+    Source.Literal => {
+      if width==1 {run out.append(if from.literal.byteLength()==0 {b"False{}"} else {b"True{}"})}
+      else {run wordLiteral(&mut out.*,from.literal,width*8)}
+    }
     Source.Payment => {run out.append(b"payment")}
   }
 }

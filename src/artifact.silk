@@ -15,7 +15,8 @@ import silk.core.result { Result }
 import validator
 import syntax as Syntax
 import helper_proofs as HelperProofs
-import views { abiType, Contract, Method, runtime }
+import scalar { abiType, Scalar, ScalarKind }
+import views { Contract, Method, runtime }
 import machine as VM { Context, Slot, VmError }
 import pipeline as Pipeline { Outcome }
 import evm { AssemblyError }
@@ -429,6 +430,12 @@ effect fn batchResult(out:&mut Bytes,contract:&Contract,keys:&[Word],frame:&Outc
   run out.append(b"} : V.Checked")
 }
 
+fn initSample(arg:Scalar,i:usize) -> Word {
+  if arg.kind==ScalarKind.Flag {return Word.fromU64(1)}
+  let value=Word.fromU64(usize.toU64(17+i))
+  if arg.kind.nominal() {return value.bitNot()}
+  return value
+}
 effect fn appendWord(out:&mut Bytes,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
   let mut i:usize=32
   while i>0 {
@@ -874,7 +881,10 @@ effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &
       if i!=0 {run out.append(b",")}
       run out.append(b"{\"name\":\"")
       run out.append(contract.init.args.asSlice()[i].asSlice())
-      run out.append(b"\",\"type\":\"uint256\"}")
+      run out.append(b"\",\"type\":\"")
+      let arg=contract.init.types.get(i)
+      run out.append(arg.kind.abi(arg.address))
+      run out.append(b"\"}")
       i=i+1
     }
     run out.append(b"]}")
@@ -1095,7 +1105,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run image.append(init.asSlice())
   let mut arg:usize=0
   while arg<contract.init.args.length() {
-    run appendWord(&mut image,Word.fromU64(usize.toU64(17+arg)))
+    run appendWord(&mut image,initSample(contract.init.types.get(arg),arg))
     arg=arg+1
   }
   let slots = List<Slot>.make()
@@ -1108,6 +1118,18 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   while i < code.length() {
     if code.get(i) != created.data.get(i) { fail BackendError.OutcomeMismatch }
     i = i + 1
+  }
+  arg=0
+  while arg<contract.init.types.length() {
+    if contract.init.types.get(arg).bits()<256 {
+      let offset=init.length()+32*arg
+      let mut malformed=Bytes.make()
+      run malformed.append(Slice.view(image.asSlice(),0,offset))
+      run malformed.append(b"\x80")
+      run malformed.append(Slice.view(image.asSlice(),offset+1,image.length()-offset-1))
+      run mustRevert(malformed.asSlice(),b"",&ctx,slots.asSlice(),slots.asSlice())
+    }
+    arg=arg+1
   }
   ctx.value = Word.fromU64(1)
   ctx.balance = ctx.value
@@ -1134,9 +1156,8 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   let mut starts = List<usize>.make()
   if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals, &mut starts)) { fail BackendError.InvalidTranslation }
   let mut projections=List<ProjectionCase>.make()
-  if contract.fields.length()==0 {
-    if created.storage.length()!=0 || created.transient.length()!=0 {fail BackendError.OutcomeMismatch}
-  } else {
+  if contract.fields.length()==0 && (created.storage.length()!=0 || created.transient.length()!=0) {fail BackendError.OutcomeMismatch}
+  if contract.fields.length()!=0 || contract.init.custom() {
     run goals.append(b"\ndef projectedInitial() -> V.")
     run goals.append(contract.name.asSlice())
     run goals.append(b": ")
@@ -1146,12 +1167,18 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
       i=0
       while i<contract.init.args.length() {
         run goals.append(b",")
-        run literal(&mut goals,Word.fromU64(usize.toU64(17+i)))
+        let arg=contract.init.types.get(i)
+        let value=initSample(arg,i)
+        if arg.kind==ScalarKind.Flag {run goals.append(b"True{}")} else {
+          if arg.kind.nominal() {run goals.append(arg.kind.fromWord())}
+          run wordLiteral(&mut goals,value,arg.bits())
+          if arg.kind.nominal() {run goals.append(b")")}
+        }
         i=i+1
       }
       run goals.append(b")\n")
     } else {run goals.append(b"V.empty_state()\n")}
-    run projections.append(run projectionCase(b"projectedInitial",created.storage.asSlice(),created.transient.asSlice()))
+    if contract.fields.length()!=0 {run projections.append(run projectionCase(b"projectedInitial",created.storage.asSlice(),created.transient.asSlice()))}
   }
   if contract.init.custom() {
     let keys=List<Word>.make()

@@ -3,7 +3,8 @@
 import records as Records
 import initializer as Init
 import frame_inputs as FrameInputs
-import views as Views { Contract, Event, Method, wordType }
+import scalar { wordType, ScalarKind }
+import views as Views { Contract, Event, Method }
 import word { Word }
 import decimal { number }
 import word_text { wordLiteral }
@@ -487,7 +488,7 @@ pub effect fn book(c:&Contract) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   let mut encoders=Bytes.make()
   if c.hasBatch() || c.hasComposed() {run payloads(&mut encoders,c)}
   let mut model=run Views.book(c,encoders.asSlice())
-  if c.fields.length()!=0 {run append(&mut model,c)}
+  if c.fields.length()!=0 {run append(&mut model,c)} else if c.init.custom() {run constructor(&mut model,c)}
   return move model
 }
 
@@ -510,8 +511,7 @@ effect fn constructor(out:&mut Bytes,c:&Contract) -> () ! OutOfMemoryError ? &mu
       i=i-1
       let store=c.init.stores.get(i)
       if store.field==f {
-        if c.packing.get(f).width==1 {run out.append(if store.literal.byteLength()==0 {b"False{}"} else {b"True{}"})}
-        else {run Init.value(&mut out.*,store)}
+        run Init.value(&mut out.*,&c.init,store,c.packing.get(f).width)
         found=true
         break}
     }
@@ -519,22 +519,48 @@ effect fn constructor(out:&mut Bytes,c:&Contract) -> () ! OutOfMemoryError ? &mu
     run Records.closeMember(c.groups.asSlice(),f,&mut out.*)
     f=f+1
   }
-  run template(&mut out.*,b"}\ndef initial_args(args: Maybe<&2,List<&2,Word(256n)>>,+payment: Word(256n),ok: Bool) -> C.Tx($0,F.Bytes):\n  match args ok:\n    case Some{", &[name])
+  let typed=c.init.typed()
+  run template(&mut out.*,b"}\ndef initial_args(args: Maybe<&2,List<&2,$0>>,+payment: Word(256n),ok: Bool) -> C.Tx($1,F.Bytes):\n  match args ok:\n    case Some{", &[if typed {b"DABI.Value"} else {b"Word(256n)"},name])
   let mut i:usize=0
   while i<c.init.args.length() {
-    run out.append(b"Con{a")
-    run number(&mut out.*,i)
+    let arg=c.init.types.get(i)
+    run out.append(b"Con{")
+    if typed {run out.append(if arg.address {b"DABI.AccountValue{"} else if arg.kind==ScalarKind.Flag {b"DABI.TruthValue{"} else {b"DABI.ScalarValue{"})}
+    run indexed(&mut out.*,b"a",i)
+    if typed {run out.append(b"}")}
     run out.append(b",")
     i=i+1
   }
   run out.append(b"Nil{}")
-  while i>0 {run out.append(b"}")
-    i=i-1}
-  run out.append(b"} True{}: e => s => b => k => k(Nil{},initial_state(")
-  run Init.params(&mut out.*,&c.init,false)
-  run template(&mut out.*,b"),b)\n    case other flag: e => s => b => k => F.Stop{Nil{}}\ndef initialize(d: F.Bytes) -> C.Tx($0,F.Bytes):\n  +e => s => b => k => initial_args(RT.words(",&[name])
-  run number(&mut out.*,c.init.args.length())
-  run out.append(b"n,d),C.pay(e),")
+  run endBraces(&mut out.*,i)
+  run out.append(b"} True{}: e => s => b => k => k(Nil{},initial_state(payment")
+  i=0
+  while i<c.init.args.length() {
+    let arg=c.init.types.get(i)
+    run out.append(b",")
+    if arg.kind.nominal() {run out.append(arg.kind.fromWord())}
+    run indexed(&mut out.*,b"a",i)
+    if arg.kind.nominal() {run out.append(b")")}
+    i=i+1
+  }
+  run template(&mut out.*,b"),b)\n    case other flag: e => s => b => k => F.Stop{Nil{}}\ndef initialize(d: F.Bytes) -> C.Tx($0,F.Bytes):\n  +e => s => b => k => initial_args(",&[name])
+  if typed {
+    run out.append(b"DABI.decode(")
+    i=0
+    while i<c.init.types.length() {
+      let arg=c.init.types.get(i)
+      run out.append(if arg.address {b"Con{DABI.Account{},"} else if arg.kind==ScalarKind.Flag {b"Con{DABI.Truth{},"} else {b"Con{DABI.Scalar{},"})
+      i=i+1
+    }
+    run out.append(b"Nil{}")
+    run endBraces(&mut out.*,i)
+    run out.append(b",d)")
+  } else {
+    run out.append(b"RT.words(")
+    run number(&mut out.*,c.init.args.length())
+    run out.append(b"n,d)")
+  }
+  run out.append(b",C.pay(e),")
   run out.append(if c.init.payable {b"True{}"} else {b"RT.zero(C.pay(e))"})
   run out.append(b")(e,s,b,k)\n")
 }
