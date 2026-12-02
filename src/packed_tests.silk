@@ -1,7 +1,10 @@
 import storage_layout { StorageCursor }
+import views as Views { SourceError }
+import validator as Validator
+import silk.collections.bytes { Bytes }
 import storage_codegen as Access
 import machine as VM { Context, Slot, VmError }
-import evm { assemble, AssemblyError, Instruction, Opcode }
+import evm { assemble, creationForViews, AssemblyError, Instruction, Opcode }
 import word { Word }
 import silk.collections.list { List }
 import silk.core.effect { Effect }
@@ -46,7 +49,43 @@ effect fn exercise() -> () ! VmError | AssemblyError | AssertionError<'static> |
   run Testing.expect(result.data.length()==32 && result.data.get(31)==1,"a dirty nonzero boolean byte is returned as one")
 }
 
-pub effect fn packedFields() -> () ! VmError | AssemblyError | AssertionError<'static> | OutOfMemoryError {
+effect fn accepts(c:&Views.Contract,code:&List<u8>) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let init=run creationForViews(code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  return run Validator.verify(c,init.asSlice(),code.asSlice(),&mut goals,&mut starts)
+}
+
+effect fn corruptedMasks() -> () ! SourceError | AssemblyError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let source=b"import Base\ncontract Packed:\n  state:\n    owner: Address\n    active: Bool\n  entry set(who: Address):\n    do Tx<Packed, Unit>:\n      self.owner := who\n  view flag() -> Bool:\n    self.active\n"
+  let c=run Views.parse(source)
+  let mut code=run Views.runtime(&c)
+  run Testing.expect(run accepts(&c,&code),"original packed image validates")
+  let mut corruptedStore=false
+  let mut corruptedLoad=false
+  let mut i:usize=0
+  while i<code.length() {
+    let op=code.get(i)
+    if op==0x7f && code.length()-i>=35 && code.get(i+33)==0x16 && code.get(i+34)==0x90 {
+      let low=code.get(i+32)
+      code.set(i+32,low^1)
+      run Testing.expect(!(run accepts(&c,&code)),"reject a mask allowing a neighboring bit to survive replacement")
+      code.set(i+32,low)
+      corruptedStore=true
+    }
+    if op==0x60 && code.length()-i>=3 && code.get(i+1)==160 && code.get(i+2)==0x1c {
+      code.set(i+1,168)
+      run Testing.expect(!(run accepts(&c,&code)),"reject a read that shifts the next byte into the flag")
+      code.set(i+1,160)
+      corruptedLoad=true
+    }
+    i=i+1
+  }
+  run Testing.expect(corruptedStore && corruptedLoad,"exercise actual store mask and load shift in emitted bytecode")
+}
+
+pub effect fn packedFields() -> () ! SourceError | VmError | AssemblyError | AssertionError<'static> | OutOfMemoryError {
   let mut allocator=Allocator.systemAllocatorProvider()
   run exercise() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptedMasks() |> Effect.provideMut<Allocator>(&mut allocator)
 }
