@@ -642,6 +642,34 @@ def check_addition(artifact):
                 assert result.is_error and result.output == expected and state.get_storage(account, 0) == value
 
 
+def check_conditional_writes(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    maximum=2**256-1
+
+    def call(signature, *args, fail=False, static=False):
+        data = keccak(signature.encode())[:4] + b"".join(n.to_bytes(32, "big") for n in args)
+        frame = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=static), tx)
+        assert frame.is_error == fail, signature
+        return tuple(state.get_storage(account, key) for key in range(4))
+
+    assert call("route(bool,uint256)", 1, 7) == (7, 0, 7, 0)
+    assert call("route(bool,uint256)", 0, 9) == (7, 9, maximum-1, 0)
+    assert call("compare(uint256,uint256)", 2, 11) == (2, 2, 4, 1)
+    assert call("nested(bool,bool,uint256)", 1, 1, 13) == (13, 2, 13, 1)
+    assert call("nested(bool,bool,uint256)", 1, 0, 17) == (13, 17, 13, 1)
+    assert call("compare(uint256,uint256)", 8, 3) == (8, 3, 11, 0)
+    assert call("nested(bool,bool,uint256)", 0, 1, 19) == (8, 3, 38, 0)
+    assert call("nested(bool,bool,uint256)", 1, 1, 5) == (5, 3, 43, 0)
+    assert call("nested(bool,bool,uint256)", 1, 0, 6) == (5, 6, 49, 0)
+    current = call("compare(uint256,uint256)", 4, 4)
+    assert current == (4, 4, 8, 0)
+    assert call("assign(bool,uint256)", 1, 12) == (12, 4, 8, 0)
+    current = call("assign(bool,uint256)", 0, 17)
+    assert current == (12, 17, 8, 0)
+    assert call("route(bool,uint256)", 2, 99, fail=True) == current
+    assert call("route(bool,uint256)", 1, 99, static=True, fail=True) == current
+
+
 def check_packed_fields(artifact):
     reference = check_solc_layout(artifact, """
         uint256 first; address owner; bool enabled; bool paused; uint256 counter; bool transient active;
@@ -1211,6 +1239,22 @@ def main():
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project = work / "conditional-writes"
+        shutil.copytree(ROOT / "examples/conditional-writes", project)
+        run("build", "--release")
+        image = project / "tenet-artifact.json"
+        verified = image.read_bytes()
+        check_conditional_writes(json.loads(verified))
+        router = project / "router.tenet"
+        original = router.read_text()
+        for source in (
+            original.replace("if on:", "if amount:"),
+            original.replace("self.left := value", "self.left := U256.add_wrap(value, value)"),
+            original.replace("U256.sub_wrap(self.left, self.right)", "U256.add_wrap(self.left, self.right)"),
+        ):
+            router.write_text(source)
+            run("build", success=False)
+            assert image.read_bytes() == verified
         project = work / "packed-fields"
         shutil.copytree(ROOT / "examples/packed-fields", project)
         run("build", "--release")
