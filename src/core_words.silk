@@ -2,8 +2,7 @@
 //! applications, let bindings, and case trees. Word primitives stay neutral until selection.
 import silk.core.effect { Effect }
 import silk.core.result { Result }
-import flat { Program }
-import evm { AssemblyError }
+import evm { AssemblyError, Instruction }
 import kernel { Book, NameId }
 import kernel_core as K { Core, CheckError }
 import pipeline as Pipeline
@@ -102,6 +101,15 @@ effect fn events(book:&Book,module:&[u8],contract:&Contract) -> List<State.Event
   return move result
 }
 
+effect fn install(parts:&State.Phases,m:&mut Method) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let mut first=List<Instruction>.make()
+  let mut next=List<Instruction>.make()
+  run Pipeline.selectState(&parts.before,&mut first)
+  if parts.after.nodes.length()!=0 {run Pipeline.selectPart(&parts.after,&mut next,true)}
+  m.checkedWrites=move first
+  m.checkedResume=move next
+}
+
 pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
   ! CheckError | FormatError | OutOfMemoryError ? &mut Allocator {
   let mut first:usize=0
@@ -125,7 +133,11 @@ pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
       declarations=run events(&book,module,&contract.*)
     }
     let emitted=if logs && !sends {u32.toUsize((run symbol(&book,module,b"Emitted")).index)} else {K.NONE}
-    let payment=if sends {u32.toUsize((run symbol(&book,module,b"Payment")).index)} else {K.NONE}
+    let continued=sends && contract.methods.asSlice()[first].resumes
+    let payment=if sends {
+      let wrapper=run symbol(&book,module,if continued {b"Continued"} else {b"Payment"})
+      u32.toUsize(wrapper.index)
+    } else {K.NONE}
     let method=&mut contract.methods.asMutSlice()[first]
     if method.helpers.length()!=0 {
       let root=Views.viewRoot(&method.*)
@@ -139,10 +151,12 @@ pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
     if planned {
       let entry=run symbol(&book,module,method.name.asSlice())
       let ctor=run symbol(&book,module,contract.name.asSlice())
-      let result=run Effect.result(Pipeline.lowerState(&book,&mut c,entry,ctor,contract.slots.asSlice(),contract.transients.asSlice(),method.args.length(),method.payable,State.ResultShape{emitted:emitted,payment:payment,mustMutate:method.changedBeforeSend,declarations:declarations.asSlice()}))
+      let shape=State.ResultShape{emitted:emitted,payment:payment,mustMutate:method.changedBeforeSend,continued:continued,declarations:declarations.asSlice()}
+      let result=run Effect.result(Pipeline.lowerState(&book,&mut c,entry,ctor,contract.slots.asSlice(),contract.transients.asSlice(),
+                                                        method.args.length(),method.payable,move shape))
       match move result {
-        Result<Program,CheckError | OutOfMemoryError>.Success{value} => {
-          let selected=run Effect.result(Pipeline.selectState(&value,&mut method.checkedWrites))
+        Result<State.Phases,CheckError | OutOfMemoryError>.Success{value} => {
+          let selected=run Effect.result(install(&value,&mut method.*))
           if let Result<(),AssemblyError | OutOfMemoryError>.Failure{error}=move selected {
             match move error {
               OutOfMemoryError e => {fail move e}
@@ -150,7 +164,7 @@ pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
             }
           }
         }
-        Result<Program,CheckError | OutOfMemoryError>.Failure{error} => match move error {
+        Result<State.Phases,CheckError | OutOfMemoryError>.Failure{error} => match move error {
           OutOfMemoryError e => {fail move e}
           CheckError e => {if e!=CheckError.Mismatch && e!=CheckError.OutOfFuel {fail e}}
         }

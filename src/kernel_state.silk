@@ -1,7 +1,8 @@
 //! Reduce a checked, infallible state transformer on a symbolic pre-state.
 //! Every residual field is a word expression over the original storage and ABI
 //! inputs. Event lists retain their own evaluated payloads. This stage handles
-//! infallible local effects and the state and request of a single terminal send.
+//! straight-line local effects and one ordinary payment. Its continuation can
+//! read the returned storage and balance and previously captured words.
 import kernel { Book, NameId }
 import kernel_core as K { Core, CheckError }
 import kernel_eval as Eval
@@ -17,7 +18,7 @@ import silk.num.usize
 /// The ABI specifies the indexed positions. Constructor tags identify events
 /// in the checked result independently of which Tx.emit statements were parsed.
 pub struct Event {pub tag:usize,pub signature:Word,pub indexed:List<bool>,pub supported:bool}
-pub struct ResultShape<'a> {pub emitted:usize,pub payment:usize,pub mustMutate:bool,pub declarations:&'a [Event]}
+pub struct ResultShape<'a> {pub emitted:usize,pub payment:usize,pub mustMutate:bool,pub continued:bool,pub declarations:&'a [Event]}
 
 effect fn lowerLogs(book:&Book,c:&mut Core,labels:&Model.Labels,list:usize,events:&[Event],inputs:usize,width:usize,budget:&mut usize,
                     program:&mut Program,effects:&mut List<Flat>) -> () ! CheckError | OutOfMemoryError ? &mut Allocator {
@@ -56,7 +57,57 @@ effect fn lowerLogs(book:&Book,c:&mut Core,labels:&Model.Labels,list:usize,event
   }
 }
 
-pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool,shape:ResultShape<'_>) -> Program
+pub struct Phases {pub before:Program,pub after:Program}
+
+effect fn openState(c:&mut Core,labels:&Model.Labels,tag:usize,start:usize,count:usize) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut fields=List<usize>.make()
+  let mut i:usize=0
+  while i<count {
+    run fields.append(run c.put(K.VAR,1,start+i,0,0))
+    i=i+1
+  }
+  return run Model.data(&mut c.*,labels,tag,fields.asSlice())
+}
+
+effect fn programFor(slots:&[usize],arguments:usize) -> Program ! OutOfMemoryError ? &mut Allocator {
+  let mut program=Program.make()
+  let mut i:usize=0
+  while i<slots.length {
+    drop run program.add(Flat.Constant{value:Word.fromU64(usize.toU64(slots[i]))})
+    i=i+1
+  }
+  program.parameters=arguments
+  return move program
+}
+
+// 'origin' identifies the field variables visible at this point in the frame.
+effect fn stores(book:&Book,c:&mut Core,labels:&Model.Labels,node:Model.Tagged,tag:usize,origin:usize,inputs:usize,width:usize,transient:&[bool],budget:&mut usize,
+                 program:&mut Program,effects:&mut List<Flat>) -> () ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if node.tag!=tag {fail CheckError.Mismatch}
+  let mut fields=node.fields
+  let mut i:usize=0
+  while i<transient.length {
+    let field=run Model.take(&mut c.*,&mut fields,&mut budget.*)
+    let id=run Words.wordTerm(&mut c.*,book,field,inputs,width,&mut budget.*,&mut program.*)
+    let prior=match program.nodes.get(u32.toUsize(id)) {
+      Flat.Parameter{index} => u32.toUsize(index)==origin+i
+      _ => false
+    }
+    if !prior {
+      let slot=usize.toU32(i)
+      run effects.append(if transient[i] {Flat.TransientStore{slot:slot,value:id}} else {Flat.Store{slot:slot,value:id}})
+    }
+    i=i+1
+  }
+  run Model.end(&mut c.*,labels,fields,&mut budget.*)
+}
+
+fn fieldLoad(i:usize,transient:&[bool]) -> Flat {
+  let slot=usize.toU32(i)
+  return if transient[i] {Flat.TransientLoad{slot:slot}} else {Flat.Load{slot:slot}}
+}
+
+pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool,shape:ResultShape<'_>) -> Phases
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   if slots.length==0 || slots.length>64 || transient.length!=slots.length {fail CheckError.Mismatch}
   let id=u32.toUsize(method.index)
@@ -66,33 +117,32 @@ pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slot
   if def==K.NONE {fail CheckError.UnknownName}
   let mut budget:usize=1000000
   let labels=Model.labels(book)
-  let mut fields=List<usize>.make()
-  let mut program=Program.make()
-  let mut i:usize=0
-  while i<slots.length {
-    run fields.append(run c.put(K.VAR,1,arguments+i,0,0))
-    drop run program.add(Flat.Constant{value:Word.fromU64(usize.toU64(slots[i]))})
-    i=i+1
-  }
-  let initial=run Model.data(&mut c.*,&labels,tag,fields.asSlice())
+  let mut program=run programFor(slots,arguments)
+  let initial=run openState(&mut c.*,&labels,tag,arguments,slots.length)
   let mut term=run c.put(K.REF,1,id,0,0)
   let mut ty=c.defs.get(def).ty
   let paid:usize=if payable {1} else {0}
+  // Assign disjoint free-variable ranges to ABI arguments, original fields,
+  // payment value, callback-return fields, and callback-return balance.
+  let callback=arguments+slots.length+paid
   let count=1+arguments+paid
-  i=0
-  while i<count {
+  let extra:usize=if shape.continued {2} else {0}
+  let mut i:usize=0
+  while i<count+extra {
     let head=run Model.head(&mut c.*,ty,&mut budget)
     let binder=c.nodes.get(head)
     if binder.op!=K.ALL {fail CheckError.ExpectedType}
-    let value=if i==0 {initial} else {run c.put(K.VAR,1,if i>arguments {arguments+slots.length} else {i-1},0,0)}
+    let value=if i==0 {initial} else if i==count {run openState(&mut c.*,&labels,tag,callback,slots.length)}
+      else {run c.put(K.VAR,1,if i==count+1 {callback+slots.length} else if i>arguments {arguments+slots.length} else {i-1},0,0)}
     term=run c.put(K.APP,binder.q,term,value,0)
     ty=run Eval.inst(&mut c.*,binder.b,value)
     i=i+1
   }
   let mut result=run Model.tagged(&mut c.*,term,&mut budget)
-  let inputs=arguments+slots.length+paid
+  let inputs=if shape.continued {callback+slots.length+1} else {callback}
   let width=run Words.natural(&mut c.*,book,256,&mut budget)
   let mut effects=List<Flat>.make()
+  let mut finalState=K.NONE
   let mut target:u32=0
   let mut amount:u32=0
   if shape.payment!=K.NONE {
@@ -102,6 +152,7 @@ pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slot
     let value=run Model.take(&mut c.*,&mut result.fields,&mut budget)
     target=run Words.wordTerm(&mut c.*,book,to,inputs,width,&mut budget,&mut program)
     amount=run Words.wordTerm(&mut c.*,book,value,inputs,width,&mut budget,&mut program)
+    if shape.continued {finalState=run Model.take(&mut c.*,&mut result.fields,&mut budget)}
     if shape.declarations.length!=0 {
       let before=run Model.take(&mut c.*,&mut result.fields,&mut budget)
       let after=run Model.take(&mut c.*,&mut result.fields,&mut budget)
@@ -121,22 +172,7 @@ pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slot
     if effects.length()==0 {fail CheckError.Mismatch}
     result=run Model.tagged(&mut c.*,state,&mut budget)
   }
-  if result.tag!=tag {fail CheckError.Mismatch}
-  i=0
-  while i<slots.length {
-    let field=run Model.take(&mut c.*,&mut result.fields,&mut budget)
-    let id=run Words.wordTerm(&mut c.*,book,field,inputs,width,&mut budget,&mut program)
-    let prior=match program.nodes.get(u32.toUsize(id)) {
-      Flat.Parameter{index} => u32.toUsize(index)==arguments+i
-      _ => false
-    }
-    if !prior {
-      let slot=usize.toU32(i)
-      run effects.append(if transient[i] {Flat.TransientStore{slot:slot,value:id}} else {Flat.Store{slot:slot,value:id}})
-    }
-    i=i+1
-  }
-  run Model.end(&mut c.*,&labels,result.fields,&mut budget)
+  run stores(book,&mut c.*,&labels,move result,tag,arguments,inputs,width,transient,&mut budget,&mut program,&mut effects)
   // A syntactic write can fault in a static frame even when its final value
   // is identical. Let the ordinary validated path retain that write.
   if effects.length()==0 && (shape.payment==K.NONE || shape.mustMutate) {fail CheckError.Mismatch}
@@ -145,17 +181,49 @@ pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slot
   while i<program.nodes.length() {
     if let Flat.Parameter{index}=program.nodes.get(i) {
       let input=u32.toUsize(index)
-      if input>=arguments+slots.length {
+      if input>=callback {fail CheckError.Mismatch}
+      if input==arguments+slots.length {
         program.nodes.set(i,Flat.Environment{fact:Fact.Value})
-      } else if input>=arguments {
-        let field=input-arguments
-        let slot=usize.toU32(field)
-        program.nodes.set(i,if transient[field] {Flat.TransientLoad{slot:slot}} else {Flat.Load{slot:slot}})
-      }
+      } else if input>=arguments {program.nodes.set(i,fieldLoad(input-arguments,transient))}
     }
     i=i+1
   }
+  let mut after=Program.make()
+  if shape.continued {
+    after=run programFor(slots,arguments)
+    let mut changes=List<Flat>.make()
+    let end=run Model.tagged(&mut c.*,finalState,&mut budget)
+    run stores(book,&mut c.*,&labels,move end,tag,callback,inputs,width,transient,&mut budget,&mut after,&mut changes)
+    // This fragment accepts continuations with a write. Preserve an identity
+    // write's static fault through the original validated emitter.
+    if changes.length()==0 {fail CheckError.Mismatch}
+    // Each returned-field symbol becomes a fresh storage load. An original
+    // field in this graph needs its own saved value from before the CALL.
+    let mut captured=List<bool>.make()
+    run captured.appendRepeated(false,slots.length)
+    let mut saves=List<Flat>.make()
+    i=slots.length
+    while i<after.nodes.length() {
+      if let Flat.Parameter{index}=after.nodes.get(i) {
+        let input=u32.toUsize(index)
+        if input==callback+slots.length {after.nodes.set(i,Flat.Environment{fact:Fact.Balance})}
+        else if input>=callback {after.nodes.set(i,fieldLoad(input-callback,transient))}
+        else if input==arguments+slots.length {after.nodes.set(i,Flat.Environment{fact:Fact.Value})}
+        else if input>=arguments {
+          let field=input-arguments
+          if !captured.get(field) {
+            let load=run program.add(fieldLoad(field,transient))
+            run saves.append(Flat.Capture{slot:usize.toU32(field),value:load})
+            captured.set(field,true)
+          }
+          after.nodes.set(i,Flat.Local{slot:usize.toU32(field)})
+        }
+      }
+      i=i+1
+    }
+    run program.nodes.appendSlice(saves.asSlice())
+    run after.nodes.appendSlice(changes.asSlice())
+  }
   run program.nodes.appendSlice(effects.asSlice())
-  program.parameters=arguments
-  return move program
+  return Phases{before:move program,after:move after}
 }

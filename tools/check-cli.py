@@ -168,6 +168,11 @@ def check_frame_context(artifact):
 
 def check_continuation(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    # The checked post-call record uses both fresh storage and actual returned
+    # balance. Both values are evaluated before either post-call store executes.
+    ops = [runtime[pc] for pc in instructions(runtime)]
+    post = ops[ops.index(0xf1)+1:]
+    assert post.index(0x47) < post.index(0x55) and post.count(0x55) == 2
     recipient = (0xcafe).to_bytes(20, "big")
     state.set_storage(account, 0, 7)
     state.set_balance(account, 11)
@@ -511,7 +516,7 @@ def check_kernel_send(artifact):
     ops = [code[pc] for pc in instructions(code)]
     # The checked payment is evaluated on symbolic pre-state. Its captured
     # amount stays on the stack through the store, then uses the common CALL.
-    assert ops.index(0xa1) < ops.index(0x55) < ops.index(0xf1) and 0x51 not in ops
+    assert ops.index(0xa1) < ops.index(0x55) < ops.index(0xf1) and 0x51 not in ops[:ops.index(0xf1)]
     reference = check_solc_layout(artifact, """
         uint256 marker;
         event Prepared(uint256 marker);
@@ -524,6 +529,15 @@ def check_kernel_send(artifact):
         function relay(address payable to, uint256 amount) external { send_(to,amount); }
         function touch(address payable to) external { marker = marker; send_(to,0); }
         function set(uint256 v) external { marker = v; }
+        function resume(address payable to, uint256 delta) external {
+            unchecked {
+                uint256 prior = marker;
+                marker = prior + delta;
+                send_(to,prior);
+                marker = marker - prior + address(this).balance;
+            }
+        }
+        function resume_identical(address payable to) external {send_(to,0); marker = marker;}
         function send_(address payable to, uint256 amount) private {
             (bool ok,bytes memory reason) = to.call{value:amount}("");
             if (reason.length > 4096) revert();
@@ -556,9 +570,11 @@ def check_kernel_send(artifact):
         state.set_balance(account, 40)
         state.set_storage(account, 0, 5)
         # The recipient calls back to replace the stored marker with 17.
-        child = (b"\x63" + keccak(b"set(uint256)")[:4] + bytes.fromhex("60e01b5f526011600452") +
-                 bytes.fromhex("5f5f60245f5f") + b"\x73" + account + bytes.fromhex("5af15000"))
-        state.set_code(peer, child)
+        def callback(restored):
+            return (b"\x63" + keccak(b"set(uint256)")[:4] + bytes.fromhex("60e01b5f52") +
+                    bytes((0x60, restored)) + bytes.fromhex("6004525f5f60245f5f") +
+                    b"\x73" + account + bytes.fromhex("5af15000"))
+        state.set_code(peer, callback(17))
         result = call("pay(address,uint256)", [8], value=3)
         event = (account, (prepared,), (13).to_bytes(32,"big"))
         assert not result.is_error and result.get_log_entries() == (event,)
@@ -579,6 +595,20 @@ def check_kernel_send(artifact):
         assert observations == [(b"",0,True,17,38,5,())]
         assert call("relay(address,uint256)", [1], static=True).is_error and not observations
         assert call("touch(address)", [], static=True).is_error and not observations
+        # An identity write in the continuation must still fault *after* the
+        # zero-value static call. The recipient sees the original state.
+        assert call("resume_identical(address)", [], static=True).is_error
+        assert observations == [(b"",0,True,17,38,5,())]
+
+        state.set_code(peer,callback(5))
+        result = call("resume(address,uint256)", [3])
+        assert not result.is_error and observations == [(b"",17,False,20,21,22,())]
+        assert state.get_storage(account,0) == (5-17+21) and state.get_balance(account)==21
+        state.set_code(peer,bytes.fromhex("60ab5f5360015ffd"))
+        result = call("resume(address,uint256)", [1])
+        assert result.is_error and result.output == b"\xab"
+        assert observations == [(b"",9,False,10,12,31,())]
+        assert state.get_storage(account,0)==9 and state.get_balance(account)==21
         for size in (4096, 4097):
             for failed in (False, True):
                 stop = 0xfd if failed else 0xf3
@@ -3956,9 +3986,12 @@ def L.initialized(payment): {==}
         image = artifact.read_bytes()
         check_kernel_send(json.loads(image))
         source = project / "wallet.tenet"
-        source.write_text(source.read_text().replace("Tx.send(target, prior)", "Tx.send(target, self.marker)"))
-        run("build", success=False)
-        assert artifact.read_bytes() == image
+        original = source.read_text()
+        for before, after in (("Tx.send(target, prior)", "Tx.send(target, self.marker)"),
+                              ("U256.sub_wrap(self.marker, prior)", "U256.sub_wrap(prior, prior)")):
+            source.write_text(original.replace(before, after, 1))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
         project = work / "event-history"
         shutil.copytree(ROOT / "examples/event-history", project)
         run("build", "--release")

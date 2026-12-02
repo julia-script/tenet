@@ -105,7 +105,7 @@ pub effect fn lower(book:&Book,core:&mut Core,entry:NameId) -> Program
   return run WordLowering.lower(book,&mut core.*,entry)
 }
 
-pub effect fn lowerState(book:&Book,core:&mut Core,entry:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool,shape:StateLowering.ResultShape<'_>) -> Program
+pub effect fn lowerState(book:&Book,core:&mut Core,entry:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool,shape:StateLowering.ResultShape<'_>) -> StateLowering.Phases
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   return run StateLowering.lower(book,&mut core.*,entry,constructor,slots,transient,arguments,payable,move shape)
 }
@@ -238,14 +238,14 @@ effect fn emitNode(p:&Program,index:usize,parent:usize,depth:usize,budget:&mut u
   }
 }
 
-effect fn validateExpressions(program:&Program,limit:usize,wordProgram:bool) -> () ! AssemblyError {
+effect fn validateExpressions(program:&Program,limit:usize,wordProgram:bool,frameLocals:bool) -> () ! AssemblyError {
   let mut node:usize=0
   while node<limit {
     let valid=match program.nodes.get(node) {
       Flat.Parameter{index:arg} => u32.toUsize(arg)<program.parameters
       Flat.Constant{..} | Flat.CalldataWord{..} | Flat.Environment{..} => true
       // State transformers use scratch memory to encode log payloads.
-      Flat.Local{..} => wordProgram
+      Flat.Local{..} => frameLocals
       Flat.Load{slot} => u32.toUsize(slot)<node
       Flat.TransientLoad{slot} => u32.toUsize(slot)<node
       Flat.Primitive{operator,arguments,count} => {
@@ -274,7 +274,7 @@ pub effect fn select(program:&Program,code:&mut List<Instruction>) -> ()
   ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let n=program.nodes.length()
   if n==0 {fail AssemblyError.InvalidProgram}
-  run validateExpressions(program,n,true)
+  run validateExpressions(program,n,true,true)
   let mut remaining:usize=24576
   let mut selected=List<Instruction>.make()
   match program.nodes.get(n-1) {
@@ -325,14 +325,20 @@ effect fn selectLog(p:&Program,first:usize,topics:u32,count:u32,data:u32,words:u
 /// A state transformer's final stores use the same pre-state. Evaluate every
 /// right-hand side before committing any store, preserving captured old values.
 pub effect fn selectState(program:&Program,code:&mut List<Instruction>) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  return run selectPart(program,&mut code.*,false)
+}
+
+pub effect fn selectPart(program:&Program,code:&mut List<Instruction>,resumed:bool) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let n=program.nodes.length()
   // The last node can hand off control. The status from its CALL enters
   // the same bounded-reply and revert handling as every outbound request.
   let send=n!=0 && match program.nodes.get(n-1) {Flat.Send{..} => true _ => false}
+  if resumed && send {fail AssemblyError.InvalidProgram}
   let end=if send {n-1} else {n}
   let mut first=end
   while first>0 {
     match program.nodes.get(first-1) {
+      Flat.Capture{..} => {}
       Flat.Log{..} => {}
       Flat.Store{..} => {}
       Flat.TransientStore{..} => {}
@@ -341,15 +347,25 @@ pub effect fn selectState(program:&Program,code:&mut List<Instruction>) -> () ! 
     first=first-1
   }
   if first==n {fail AssemblyError.InvalidProgram}
-  run validateExpressions(program,first,false)
+  run validateExpressions(program,first,false,resumed)
   let mut selected=List<Instruction>.make()
   let mut budget:usize=24576
-  // With no external handoff, ordered event payloads and final stores are
-  // independently reconstructed from the same symbolic pre-state. LOG cannot
-  // change storage, and frame failure rolls back both effects.
+  // These logs and stores use the storage visible at the start of this
+  // phase. LOG cannot change it. Only CALL crosses between the phases.
   let mut stores=first
   while stores<end {
+    if let Flat.Capture{slot,value}=program.nodes.get(stores) {
+      if !send || resumed || slot>=64 {fail AssemblyError.InvalidProgram}
+      run emitNode(program,u32.toUsize(value),first,0,&mut budget,&mut selected)
+      run push(&mut selected,64+32*u32.toUsize(slot))
+      run plain(&mut selected,Opcode.Mstore)
+    } else {break}
+    stores=stores+1
+  }
+  let captures=stores!=first
+  while stores<end {
     if let Flat.Log{topics,count,data,words}=program.nodes.get(stores) {
+      if resumed || captures {fail AssemblyError.InvalidProgram}
       run selectLog(program,first,topics,count,data,words,&mut budget,&mut selected)
     } else {break}
     stores=stores+1
@@ -389,7 +405,7 @@ pub effect fn selectState(program:&Program,code:&mut List<Instruction>) -> () ! 
     run plain(&mut selected,op)
     i=i+1
   }
-  if send {run invoke(&mut selected,false)} else {run plain(&mut selected,Opcode.Stop)}
+  if send {run invoke(&mut selected,false)} else if !resumed {run plain(&mut selected,Opcode.Stop)}
   run code.appendSlice(selected.asSlice())
 }
 
