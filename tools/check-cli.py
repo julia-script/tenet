@@ -241,6 +241,8 @@ def check_bit_layout(artifact):
     for x in words:
         expected = {
             "lower": x >> 2,
+            "high_to_low": x >> 255,
+            "low_to_high": (x & 1) << 255,
             "raised": ((x & ~1) << 1 | 1) & maximum,
             "rotated": (x & ~7) | (x & 3) << 1 | (x >> 2 & 1),
             "selected": (x & 1) << 2 | 2 | (x >> 2 & 1),
