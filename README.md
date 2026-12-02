@@ -4,18 +4,23 @@ Tenet is a proof language for EVM contracts. The Silk compiler builds Cancun con
 
 ## Try the compiler
 
-Build Tenet with Silk `0.1.0-dev.109+17bfab96ada9`. The resulting executable builds word-views, stateless Bool, I256 and Bytes32 views, and stateful examples offline on its own. Register checks storage updates, calldata dispatch and a payable entry. The frame-context example also exercises the receive entry, account balance and block context. The records example checks storage writes through nested constructors and proves that the previous record is preserved. Allowances verifies updates to a two-level address mapping using checked trie definitions. Deposits verifies checked arithmetic, error replies, events and a withdrawal payment. The executable carries kernel definitions for frame and ABI functions and checks their staged source hashes before linking them. [Register](examples/register) · [Frame context](examples/frame-context) · [Records](examples/records) · [Allowances](examples/allowances) · [Deposits](examples/deposits) · [Typed events](examples/typed-events)
+Build Tenet with Silk `0.1.0-dev.109+17bfab96ada9`. The resulting executable builds the original four-law vault offline on its own. The same native frontend builds stateless Bool, I256 and Bytes32 views and the stateful examples below. Register checks storage updates, calldata dispatch and a payable entry. The frame-context example also exercises the receive entry, account balance and block context. The records example checks storage writes through nested constructors and proves that the previous record is preserved. Allowances verifies updates to a two-level address mapping using checked trie definitions. Deposits verifies checked arithmetic, error replies, events and a withdrawal payment. The executable carries kernel definitions for frame and ABI functions and checks their staged source hashes before linking them. [Register](examples/register) · [Frame context](examples/frame-context) · [Records](examples/records) · [Allowances](examples/allowances) · [Deposits](examples/deposits) · [Typed events](examples/typed-events)
 
 The native frontend checks curried functions and local bindings, imported methods, dependent functions, existential and refined laws, tuples, and equality rewrites. Datatypes can have quantity parameters, strictly positive continuation fields, or no constructors. Functions can match several arguments exhaustively and recurse on constructor fields. Contract features beyond that subset use Bun `1.4.5` and the pinned Bend source frontend to elaborate the whole project. The native Silk kernel checks the resulting book in both cases. The Linux CI workflow includes the Silk download and archive digest. [Linux CI](.github/workflows/check.yml)
 
+On x86-64 Linux, build and run the vault with
+
 ```sh
-git clone https://github.com/bendlang/bend ../tenet-bend
-git -C ../tenet-bend checkout 6180be5b21c4af6895395b27ad3cde026909364e
-export TENET_BEND="$(cd ../tenet-bend && pwd)"
 silk build
 export PATH="$PWD/build/x86_64-unknown-linux-gnu/dev:$PATH"
 
-tenet build --release examples/vault/PROOF.tenet -o /tmp/vault.json
+tenet build examples/vault/PROOF.tenet -o /tmp/vault.json
+```
+
+With Bun installed, run the additional release verification or export a checked proof with
+
+```sh
+tenet build --release examples/vault/PROOF.tenet -o /tmp/vault-release.json
 tenet laws examples/word-views/math.tenet
 tenet prove examples/word-views/PROOF.tenet -o /tmp/math.bendtt
 tenet build examples/word-views/PROOF.tenet -o /tmp/math.json
@@ -29,6 +34,14 @@ From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `te
 | `tenet build --release` | Native Silk and the independent Lean-built BendTT verifier | `["silk", "lean-bendtt"]` |
 
 Projects using the Bend source frontend also build offline once Bun and the pinned sources are installed. Release builds and `tenet prove --verdict` fetch a standalone BendTT executable on first use and verify its SHA-256 against the platform digest embedded in Tenet. Subsequent checks reuse the verified cache. For offline verification, set `TENET_BENDTT` to the absolute path of the matching release asset. The same digest check applies. Only maintainers rebuilding the verifier assets need a Lean installation. [Verifier binaries](https://github.com/julia-script/tenet/releases/tag/bendtt-6180be5-lean4.34.0) · [Pinned digests](runtime/verifiers.json)
+
+To use the supplemental pinned source frontend for other projects, set its checkout path in the shell.
+
+```sh
+git clone https://github.com/bendlang/bend ../tenet-bend
+git -C ../tenet-bend checkout 6180be5b21c4af6895395b27ad3cde026909364e
+export TENET_BEND="$(cd ../tenet-bend && pwd)"
+```
 
 The [word-views example](examples/word-views) has two methods. Its law relates `double(x)` to the transparent word addition in Bend Base. Changing the body to `x` makes the proof fail. An open proof, omitted law-file import, unsupported contract body, failed backend comparison, or failed release check stops the build before artifact publication.
 
