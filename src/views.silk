@@ -9,6 +9,7 @@ import frame_inputs as FrameInputs
 import syntax as Syntax { Diagnostic, Form }
 import evm { Instruction, Label, Opcode, AssemblyError, assemble }
 import word { Word }
+import storage_layout as Packed { StorageCursor }
 import decimal { number }
 import word_text { wordLiteral }
 import keccak { keccak256 }
@@ -155,7 +156,7 @@ struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
 pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
 pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pub signature:Word}
-pub struct Contract { pub imports:Bytes,pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
+pub struct Contract { pub imports:Bytes,pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub packing:List<Packed.Member>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 impl Method {
   pub fn usesLiteral(self:&Self,value:Word) -> bool {
@@ -241,6 +242,11 @@ impl Method {
 }
 
 impl Contract {
+  pub fn fieldType(self:&Self,field:usize) -> &'static [u8] {
+    let width=self.packing.get(field).width
+    return if width==1 {b"Bool"} else if width==20 {b"Word(160n)"} else {b"Word(256n)"}
+  }
+
   pub fn receiveIndex(self:&Self) -> usize {
     let mut i:usize=0
     while i<self.methods.length() {
@@ -1024,6 +1030,9 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
   let mut maps=List<bool>.make()
   let mut transients=List<bool>.make()
   let mut slots=List<usize>.make()
+  let mut packing=List<Packed.Member>.make()
+  let mut storageCursor=StorageCursor.make()
+  let mut transientCursor=StorageCursor.make()
   let mut transientCount:usize=0
   let mut transientBlock=Syntax.ROOT
   let mut events=List<Event>.make()
@@ -1107,7 +1116,6 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     } else if n.parent!=Syntax.ROOT && (n.parent==state || n.parent==transientBlock) && n.form==Form.Statement {
       let transient=n.parent==transientBlock
       run transients.append(transient)
-      run slots.append(if transient {transientCount} else {fields.length()-transientCount})
       if transient {transientCount=transientCount+1}
       let field = run ident(&mut c)
       run need(&mut c, b":")
@@ -1118,8 +1126,14 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         run need(&mut c,b"Address")
         run need(&mut c,b",")
       }
-      run need(&mut c,b"U256")
+      let width:usize=if !mapping && take(&mut c,b"Address") {20}
+        else if !mapping && take(&mut c,b"Bool") {1}
+        else {run need(&mut c,b"U256")
+          32}
       if mapping {run need(&mut c,b">")}
+      let placed=if transient {transientCursor.place(width)} else {storageCursor.place(width)}
+      run slots.append(placed.slot)
+      run packing.append(placed.member)
       run maps.append(mapping)
       run end(&mut c)
       let mut j: usize = 0
@@ -1445,7 +1459,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     i = i + 1
   }
   if root == Syntax.ROOT || methods.length() == 0 { fail SourceError.UnsupportedContract }
-  return Contract {imports:run importsOf(source),init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
+  return Contract {imports:run importsOf(source),init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,packing:move packing,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
 }
 
 effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMemoryError ? &mut Allocator {
