@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from eth._utils.address import generate_contract_address, generate_safe_contract_address
 from eth.constants import BLANK_ROOT_HASH
 from eth.db.atomic import AtomicDB
 from eth.exceptions import Revert
@@ -47,11 +48,11 @@ def account(code=b"", balance=0, nonce=0, storage=None):
             "storage": {hex(k): hex(v) for k, v in (storage or {}).items()}}
 
 
-def expected(spec):
+def expected(spec, extra_accounts=()):
     sender, to = (address(int(spec[f], 16)) for f in ("caller", "to"))
     ctx = ExecutionContext(bytes(20), 0, 0, 0, bytes(32), 0, [], 0, 0, 0)
     state = CancunVM.get_state_class()(AtomicDB(), ctx, BLANK_ROOT_HASH)
-    watched = {address(int(x, 16)) for x in spec["alloc"]} | {address(EMPTY)}
+    watched = {address(int(x, 16)) for x in spec["alloc"]} | {address(EMPTY)} | set(extra_accounts)
     for key, acct in spec["alloc"].items():
         addr = address(int(key, 16))
         state.set_code(addr, bytes.fromhex(acct["code"][2:]))
@@ -66,9 +67,14 @@ def expected(spec):
                   is_static=spec.get("static", False))
     result = state.computation_class.apply_message(
         state, msg, CancunTransactionContext(0, sender, blob_versioned_hashes=[]))
+    deleted = set(result.get_accounts_for_deletion())
+    for addr in deleted:
+        state.delete_account(addr)
     accounts = {}
     for addr in watched:
-        if hex(int.from_bytes(addr, "big")) not in spec["alloc"] and not state.get_balance(addr):
+        if addr in deleted:
+            continue
+        if hex(int.from_bytes(addr, "big")) not in spec["alloc"] and not state.account_exists(addr):
             continue
         storage, transient = {}, {}
         for key in range(16):
@@ -78,7 +84,8 @@ def expected(spec):
             raw = state.get_transient_storage(addr, key)
             if any(raw):
                 transient[word(key)] = word(int.from_bytes(raw, "big"))
-        accounts["0x" + addr.hex()] = {"balance": word(state.get_balance(addr)), "storage": storage,
+        accounts["0x" + addr.hex()] = {"balance": word(state.get_balance(addr)), "nonce": state.get_nonce(addr),
+                                       "code": "0x" + state.get_code(addr).hex(), "storage": storage,
                                        "transientStorage": transient}
     return {
         "status": "revert" if isinstance(getattr(result, "_error", None), Revert) else "exception" if result.is_error else "success",
@@ -87,6 +94,72 @@ def expected(spec):
         "logs": [{"address": "0x" + addr.hex(), "topics": [word(n) for n in topics], "data": "0x" + data.hex()}
                  for addr, topics, data in result.get_log_entries()],
     }
+
+
+def constructor(runtime, prefix=b""):
+    # Copy bytes appended after the constructor into memory and return them.
+    size = push(len(runtime))
+    body = size + b"\x61\x00\x00\x5f\x39" + size + b"\x5f\xf3"
+    offset = (len(prefix) + len(body)).to_bytes(2, "big")
+    return prefix + size + b"\x61" + offset + b"\x5f\x39" + size + b"\x5f\xf3" + runtime
+
+
+def create_opcode(value, salt):
+    return (b"" if salt is None else push(salt)) + b"\x36\x5f" + push(value) + bytes([0xf0 if salt is None else 0xf5])
+
+
+def creation_cases(compare):
+    copy = b"\x36\x5f\x5f\x37"
+    revert = b"\x5f\x5f\xfd"
+    returns = b"\x60\x3c\x5f\x52\x60\x20\x5f\xf3"
+    runtime = b"\x30" + save(1) + b"\x33" + save(2) + b"\x60\x04\x5f\x55" + returns
+
+    def execute(name, init, salt=None, value=2, nonce=1, suffix=b"", collision=None, gas=700_000,
+                callback=False, static=False):
+        child = (generate_contract_address(address(A), nonce) if salt is None
+                 else generate_safe_contract_address(address(A), salt, init))
+        target = int.from_bytes(child, "big")
+        factory = copy + create_opcode(value, salt) + save(0)
+        if callback:
+            factory += call(target, value=1, out=32) + save(3)
+        factory += suffix
+        alloc = {hex(SENDER): account(balance=100), hex(A): account(factory, 50, nonce)}
+        if collision is not None:
+            alloc[hex(target)] = collision
+        spec = {"caller": hex(SENDER), "to": hex(A), "data": "0x" + init.hex(), "value": 0,
+                "gas": gas, "alloc": alloc, "static": static}
+        return compare(name, spec, [child])
+
+    for salt in (None, 0xdeadbeef):
+        init = constructor(runtime, b"\x34" + save(4) + b"\x60\x0b\x5f\x5f\xa1")
+        execute("deploy then call", init, salt=salt, callback=True)
+        execute("prefunded creation address", init, salt=salt, collision=account(balance=12), callback=True)
+        for nonce in (0, 127, 128, 256, 2**64 - 2, 2**64 - 1):
+            execute("RLP nonce boundary", init, salt=salt, nonce=nonce)
+        execute("insufficient endowment", init, salt=salt, value=51)
+        execute("static factory", init, salt=salt, static=True)
+        execute("collision with live code", init, salt=salt, collision=account(returns))
+        execute("collision with account nonce", init, salt=salt, collision=account(nonce=1))
+        execute("parent revert after creation", init, salt=salt, suffix=revert)
+        suffix = b"\x3d\x5f\x5f\x3e\x3d\x5f\xf3"
+        execute("constructor revert data", bytes.fromhex("60425f5260205ffd"), salt=salt, suffix=suffix)
+        execute("invalid runtime prefix", constructor(b"\xef"), salt=salt, suffix=suffix)
+        execute("max runtime", push(24576) + b"\x5f\xf3", salt=salt, gas=7_000_000)
+        execute("runtime too large", push(24577) + b"\x5f\xf3", salt=salt, gas=7_000_000)
+        execute("insufficient code deposit gas", push(1024) + b"\x5f\xf3", salt=salt, gas=80_000)
+        execute("largest initcode", bytes(49152), salt=salt)
+        execute("oversized initcode", bytes(49153), salt=salt)
+        execute("empty initcode", b"", salt=salt)
+        execute("constructor selfdestruction", push(EMPTY) + b"\xff", salt=salt)
+        init = constructor(push(EMPTY) + b"\xff")
+        child = (generate_contract_address(address(A), 1) if salt is None
+                 else generate_safe_contract_address(address(A), salt, init))
+        # The doomed account's code is still accessible until the outer frame commits.
+        after_destruct = push(int.from_bytes(child, "big")) + b"\x3b" + save(5)
+        if salt is not None:
+            after_destruct += copy + create_opcode(0, salt) + save(6)
+        execute("fresh selfdestruct then inspect and recreate", init, salt=salt, callback=True, suffix=after_destruct)
+        execute("fresh self-beneficiary burns balance", constructor(b"\x30\xff"), salt=salt, callback=True)
 
 
 def main():
@@ -127,11 +200,11 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         filename = Path(tmp) / "frame.json"
 
-        def compare(name, spec):
+        def compare(name, spec, extra_accounts=()):
             nonlocal count
             filename.write_text(json.dumps(spec))
             actual = json.loads(subprocess.check_output([TENET, "frame", "--world", filename]))
-            reference = expected(spec)
+            reference = expected(spec, extra_accounts)
             assert actual == reference, (name, spec["gas"], actual, reference)
             count += 1
             return actual
@@ -152,6 +225,7 @@ def main():
                     "gas": 100}
             compare("top-level precompile", spec)
             compare("top-level precompile OOG", dict(spec, gas=1))
+        creation_cases(compare)
         for malformed in [dict(static, alloc={hex(A): {"nonce": -1}}),
                           dict(static, alloc={"0x01": {}, "0x1": {}}),
                           dict(static, alloc={hex(A): {"code": "0x1"}}),

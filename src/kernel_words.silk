@@ -1,7 +1,7 @@
 //! Normalize a checked kernel definition at symbolic inputs and lower its
 //! residual word data and primitives to a first-order expression graph.
 import kernel { Book, NameId }
-import kernel_core as K { Core, CheckError }
+import kernel_core as K { Core, Node, CheckError }
 import kernel_eval as Eval { Relation }
 import flat { Flat, Operator, Program }
 import word { Word }
@@ -49,6 +49,18 @@ pub fn nameId(book:&Book, name:&[u8]) -> usize {
   return K.NONE
 }
 
+// A constructor's label or argument tuple can itself be a transparent computation.
+effect fn data(c: &mut Core, term: usize, budget: &mut usize) -> Node
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let node = c.nodes.get(term)
+  if node.op == K.LAB || node.op == K.TUP { return node }
+  let mode = Eval.Mode { rigid: false, transparent: true, closed: false }
+  let reduced = run Eval.head(&mut c.*, mode, &mut budget.*, term)
+  return c.nodes.get(reduced)
+}
+
+// Read closed Word(256) data through the kernel evaluator, including values
+// computed by user-defined recursors. All constructor tags and field ends are checked.
 pub effect fn readWord(c:&mut Core,book:&Book,term:usize,budget:&mut usize) -> Word
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   return run readWidth(&mut c.*,book,term,256,&mut budget.*)
@@ -71,8 +83,8 @@ pub effect fn readWidth(c:&mut Core,book:&Book,term:usize,width:usize,budget:&mu
     let head=run Eval.head(&mut c.*,mode,&mut budget.*,current)
     let cell=c.nodes.get(head)
     if cell.op!=K.TUP {fail CheckError.Mismatch}
-    let tag=c.nodes.get(cell.a)
-    let fields=c.nodes.get(cell.b)
+    let tag=run data(&mut c.*,cell.a,&mut budget.*)
+    let fields=run data(&mut c.*,cell.b,&mut budget.*)
     if tag.op!=K.LAB {fail CheckError.Mismatch}
     if i==width {
       if tag.a!=nil || fields.op!=K.LAB || fields.a!=unit {fail CheckError.Mismatch}
@@ -81,11 +93,11 @@ pub effect fn readWidth(c:&mut Core,book:&Book,term:usize,width:usize,budget:&mu
     if tag.a!=cons || fields.op!=K.TUP {fail CheckError.Mismatch}
     let bitId=run Eval.head(&mut c.*,mode,&mut budget.*,fields.a)
     let bit=c.nodes.get(bitId)
-    let rest=c.nodes.get(fields.b)
+    let rest=run data(&mut c.*,fields.b,&mut budget.*)
     if bit.op!=K.TUP || rest.op!=K.TUP {fail CheckError.Mismatch}
-    let label=c.nodes.get(bit.a)
-    let bitEnd=c.nodes.get(bit.b)
-    let restEnd=c.nodes.get(rest.b)
+    let label=run data(&mut c.*,bit.a,&mut budget.*)
+    let bitEnd=run data(&mut c.*,bit.b,&mut budget.*)
+    let restEnd=run data(&mut c.*,rest.b,&mut budget.*)
     if label.op!=K.LAB || bitEnd.op!=K.LAB || bitEnd.a!=unit || restEnd.op!=K.LAB || restEnd.a!=unit {fail CheckError.Mismatch}
     if label.a==yes {value=value.bitOr(Word.fromU64(1).shiftLeft(Word.fromU64(usize.toU64(i))))}
     else if label.a!=no {fail CheckError.Mismatch}

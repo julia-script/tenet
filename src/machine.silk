@@ -1,6 +1,6 @@
 //! Cancun frame interpreter. Metered messages use an immutable allocation and
 //! per-call state snapshots. Source proofs can supply independent scripted callbacks.
-import frame_gas as Gas { Meter }
+import frame_gas as Gas { Meter, NewContract }
 import cancun_spec as Cancun { ProviderError }
 import word { Word }
 import keccak { keccak256 }
@@ -36,17 +36,21 @@ pub fn accountIndex(accounts:&[Account],address:Word) -> usize {
   while i<accounts.length && accounts[i].address.compare(address)!=0 {i=i+1}
   return i
 }
-fn codeAt<'a>(accounts:&'a [Account],address:Word) -> &'a [u8] {
+fn originalCode<'a>(accounts:&'a [Account],address:Word) -> &'a [u8] {
   let i=accountIndex(accounts,address)
   return if i<accounts.length {accounts[i].code.asSlice()} else {b""}
+}
+pub fn codeAt<'a>(accounts:&'a [Account],meter:&'a Meter,address:Word) -> &'a [u8] {
+  let i=meter.creation(address)
+  if i<meter.created.length() {return meter.created.asSlice()[i].runtime.asSlice()}
+  return originalCode(accounts,address)
 }
 fn initialSlots<'a>(accounts:&'a [Account],address:Word) -> &'a [Slot] {
   let i=accountIndex(accounts,address)
   return if i<accounts.length {accounts[i].storage.asSlice()} else {&[]}
 }
 fn dead(accounts:&[Account],meter:&Meter,address:Word) -> bool {
-  let i=accountIndex(accounts,address)
-  return meter.balance(address).byteLength()==0 && (i==accounts.length || (accounts[i].nonce==0 && accounts[i].code.length()==0))
+  return meter.balance(address).byteLength()==0 && meter.nonce(address)==0 && codeAt(accounts,meter,address).length==0
 }
 pub effect fn currentSlots(accounts:&[Account],meter:&Meter,address:Word,transient:bool) -> List<Slot>
   ! OutOfMemoryError ? &mut Allocator {
@@ -297,6 +301,107 @@ effect fn precompile(target:Word,gas:Word,stipend:u64,input:&[u8],output:&mut Li
   return true
 }
 
+fn addressWord(hash:&[u8;32]) -> Word {
+  return Word.fromBytes(hash).bitAnd(Word{limbs:[18446744073709551615,18446744073709551615,4294967295,0]})
+}
+
+// CREATE hashes RLP([creator, nonce]); CREATE2 hashes its fixed-width preimage.
+fn creationAddress(sender:Word,nonce:u64,deterministic:bool,salt:Word,init:&[u8]) -> Word {
+  if deterministic {
+    let digest=keccak256(init)
+    let mut input:[u8;85]=[0;85]
+    input[0]=0xff
+    let mut i:usize=0
+    while i<20 {input[1+i]=sender.lowByte(19-i)
+      i=i+1}
+    i=0
+    while i<32 {input[21+i]=salt.lowByte(31-i)
+      input[53+i]=digest[i]
+      i=i+1}
+    let hash=keccak256(&input)
+    return addressWord(&hash)
+  }
+  let mut rlp:[u8;31]=[0;31]
+  rlp[1]=0x94
+  let mut i:usize=0
+  while i<20 {rlp[2+i]=sender.lowByte(19-i)
+    i=i+1}
+  let mut used:usize=23
+  if nonce==0 {rlp[22]=0x80} else if nonce<128 {rlp[22]=u64.toU8(nonce)} else {
+    let value=Word.fromU64(nonce)
+    let width=u8.toUsize(value.byteLength())
+    rlp[22]=0x80+usize.toU8(width)
+    i=0
+    while i<width {rlp[23+i]=value.lowByte(width-1-i)
+      i=i+1}
+    used=23+width
+  }
+  rlp[0]=0xc0+usize.toU8(used-1)
+  let hash=keccak256(Slice.view(&rlp,0,used))
+  return addressWord(&hash)
+}
+
+effect fn create(m:&mut Machine,deterministic:bool,ctx:&Context,fuel:&mut usize,depth:usize,accounts:&[Account]) -> ()
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  if ctx.readOnly {fail VmError.WriteInStaticFrame}
+  let value=run pop(&mut m.*)
+  let offset=run pop(&mut m.*)
+  let size=run pop(&mut m.*)
+  let salt=if deterministic {run pop(&mut m.*)} else {Word.zero()}
+  run m.meter.charge(32000)
+  if size.compare(Word.fromU64(49152))>0 {fail VmError.OutOfGas}
+  run m.meter.sized(size,if deterministic {8} else {2},true)
+  let r=run region(&mut m.*,offset,size)
+  m.returnData.clear()
+  let nonce=m.meter.nonce(ctx.address)
+  if value.compare(m.balance)>0 || nonce==18446744073709551615 || depth+1>1024 {return run push(&mut m.*,Word.zero())}
+  let init=Slice.view(m.memory.asSlice(),r.start,r.size)
+  let address=creationAddress(ctx.address,nonce,deterministic,salt,init)
+  let gas=m.meter.left-m.meter.left/64
+  run m.meter.charge(gas)
+  run m.meter.touch(address)
+  run m.meter.setNonce(ctx.address,nonce+1)
+  if m.meter.nonce(address)!=0 || codeAt(accounts,&m.meter,address).length!=0 {return run push(&mut m.*,Word.zero())}
+  let oldSlots=run currentSlots(accounts,&m.meter,address,false)
+  let mut i:usize=0
+  while i<oldSlots.length() {
+    if oldSlots.get(i).value.byteLength()!=0 {return run push(&mut m.*,Word.zero())}
+    i=i+1
+  }
+  let mut snapshot=run m.meter.child(gas)
+  let remaining=m.balance.wrappingSub(value)
+  run snapshot.setBalance(ctx.address,remaining)
+  let initialBalance=snapshot.balance(address)
+  let balance=initialBalance.wrappingAdd(value)
+  if balance.compare(initialBalance)<0 {fail VmError.InvalidSchedule}
+  run snapshot.setBalance(address,balance)
+  run snapshot.setNonce(address,1)
+  let index=snapshot.created.length()
+  run snapshot.created.append(NewContract{address:address,runtime:List<u8>.make(),destroyed:false})
+  let child=Context{address:address,caller:ctx.address,value:value,balance:balance,timestamp:ctx.timestamp,
+    number:ctx.number,chain:ctx.chain,readOnly:false}
+  let mut receipt=run frame(init,b"",&[],&[],&child,&mut fuel.*,&[],&[],false,depth+1,move snapshot,&[],accounts,false)
+  run m.calls.appendList(move receipt.calls)
+  if receipt.reverted {
+    m.meter.left=m.meter.left+receipt.meter.left
+    m.returnData=move receipt.data
+    return run push(&mut m.*,Word.zero())
+  }
+  let length=receipt.data.length()
+  if length>24576 || (length!=0 && receipt.data.get(0)==0xef) || receipt.meter.left<200*usize.toU64(length) {
+    return run push(&mut m.*,Word.zero())
+  }
+  receipt.meter.left=receipt.meter.left-200*usize.toU64(length)+m.meter.left
+  let installed=&mut receipt.meter.created.asMutSlice()[index]
+  installed.runtime=move receipt.data
+  m.meter=move receipt.meter
+  m.balance=m.meter.balance(ctx.address)
+  m.storage=run currentSlots(accounts,&m.meter,ctx.address,false)
+  m.transient=run currentSlots(accounts,&m.meter,ctx.address,true)
+  run m.logs.appendList(move receipt.logs)
+  return run push(&mut m.*,address)
+}
+
 // Capture the state at handoff before executing any nested callbacks.
 effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel: &mut usize,
                    replies: &[Reply<'_>], foreign: &[CallPlan<'_>], scripted: bool, depth: usize,accounts:&[Account]) -> ()
@@ -328,7 +433,7 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
     run m.meter.charge(requestedGas.limbs[0])
     childGas=requestedGas.limbs[0]+stipend
   }
-  if value.compare(m.balance)>0 || depth+1>=1024 {
+  if value.compare(m.balance)>0 || depth+1>1024 {
     if metered {m.meter.left=m.meter.left+childGas}
     return run push(&mut m.*,Word.zero())
   }
@@ -360,7 +465,7 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
       childGas=if succeeded {childGas-spent.limbs[0]} else {0}
     }
   } else if metered {
-    let program=codeAt(accounts,target)
+    let program=codeAt(accounts,&m.meter,target)
     if program.length!=0 {
       let owner=if opcode==0xf2 || opcode==0xf4 {ctx.address} else {target}
       let mut snapshot=run m.meter.child(childGas)
@@ -430,7 +535,7 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
   }
   if metered {
     m.meter.left=m.meter.left+childGas
-    if succeeded && opcode==0xf1 && target.compare(ctx.address)!=0 && (isPrecompile || codeAt(accounts,target).length==0) {
+    if succeeded && opcode==0xf1 && target.compare(ctx.address)!=0 && (isPrecompile || codeAt(accounts,&m.meter,target).length==0) {
       run m.meter.setBalance(ctx.address,afterPayment)
       run m.meter.deposit(target,value)
     }
@@ -545,8 +650,10 @@ effect fn allocated(accounts:&[Account],calldata:&[u8],ctx:&Context,gas:u64,mess
   while i<accounts.length {
     if accounts[i].address.byteLength()>20 || accountIndex(accounts,accounts[i].address)!=i {fail VmError.InvalidSchedule}
     run meter.setBalance(accounts[i].address,accounts[i].balance)
+    run meter.setNonce(accounts[i].address,accounts[i].nonce)
     i=i+1
   }
+  let mut initialMeter=run meter.child(gas)
   let mut entered=ctx.*
   if message && ctx.value.byteLength()!=0 {
     let available=meter.balance(ctx.caller)
@@ -560,7 +667,7 @@ effect fn allocated(accounts:&[Account],calldata:&[u8],ctx:&Context,gas:u64,mess
   let mut fuel:usize=10000000
   let original=initialSlots(accounts,ctx.address)
   let builtin=message && ctx.address.byteLength()!=0 && ctx.address.compare(Word.fromU64(10))<=0
-  let accountCode=codeAt(accounts,ctx.address)
+  let accountCode=originalCode(accounts,ctx.address)
   let code=Slice.view(accountCode,0,if builtin {0} else {accountCode.length})
   let mut result=run frame(code,calldata,original,&[],&entered,&mut fuel,&[],&[],false,0,move meter,original,accounts,false)
   if builtin {
@@ -574,11 +681,8 @@ effect fn allocated(accounts:&[Account],calldata:&[u8],ctx:&Context,gas:u64,mess
     }
   }
   if result.reverted {
-    result.meter.writes.clear()
-    result.meter.balances.clear()
-    i=0
-    while i<accounts.length {run result.meter.setBalance(accounts[i].address,accounts[i].balance)
-      i=i+1}
+    initialMeter.left=result.meter.left
+    result.meter=move initialMeter
     result.balance=result.meter.balance(ctx.address)
   }
   return move result
@@ -587,7 +691,7 @@ effect fn allocated(accounts:&[Account],calldata:&[u8],ctx:&Context,gas:u64,mess
 effect fn frame(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slot], ctx: &Context, fuel: &mut usize,
                 replies: &[Reply<'_>], plan: &[CallPlan<'_>], scripted: bool, depth: usize, meter:Meter,original:&[Slot],accounts:&[Account],observeFault:bool) -> FrameResult
   ! VmError | OutOfMemoryError ? &mut Allocator {
-  if depth >= 1024 { fail VmError.ResourceLimit }
+  if depth > 1024 { fail VmError.ResourceLimit }
   if ctx.readOnly && ctx.value.byteLength() != 0 { fail VmError.InvalidSchedule }
   let metered=meter.enabled
   let mut exceptional=false
@@ -681,6 +785,8 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
     } else if op >= 0xa0 && op <= 0xa4 {
       if ctx.readOnly { fail VmError.WriteInStaticFrame }
       run event(&mut m.*,op,ctx.address)
+    } else if m.meter.enabled && (op==0xf0 || op==0xf5) {
+      run create(&mut m.*,op==0xf5,ctx,&mut fuel.*,depth,accounts)
     } else if op==0xf1 || op==0xfa || (m.meter.enabled && (op==0xf2 || op==0xf4)) {
       run external(&mut m.*,op,ctx,code,&mut fuel.*,replies,plan,scripted,depth,accounts)
     } else if op == 0x37 || op == 0x39 || op == 0x3e || op == 0x5e {
@@ -721,21 +827,31 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
         m.balance=Word.zero()
         run m.meter.setBalance(ctx.address,m.balance)
       }
+      let born=m.meter.creation(ctx.address)
+      if born<m.meter.created.length() {
+        // Removal happens at transaction end. Code and nonce still participate
+        // in calls and collisions after SELFDESTRUCT in the same transaction.
+        let doomed=&mut m.meter.created.asMutSlice()[born]
+        doomed.destroyed=true
+        m.balance=Word.zero()
+        run m.meter.setBalance(ctx.address,m.balance)
+      }
       break
     } else if m.meter.enabled && (op==0x31 || op==0x3b || op==0x3c || op==0x3f) {
       let addr=(run pop(&mut m.*)).bitAnd(Word{limbs:[18446744073709551615,18446744073709551615,4294967295,0]})
       run m.meter.account(addr,100)
-      let externalCode=codeAt(accounts,addr)
       if op==0x3c {
         let dest=run pop(&mut m.*)
         let source=run pop(&mut m.*)
         let length=run pop(&mut m.*)
         run m.meter.sized(length,3,true)
         let r=run region(&mut m.*,dest,length)
+        let externalCode=codeAt(accounts,&m.meter,addr)
         let mut i:usize=0
         while i<r.size {m.memory.set(r.start+i,at(externalCode,source,i))
           i=i+1}
       } else {
+        let externalCode=codeAt(accounts,&m.meter,addr)
         let mut observed=Word.zero()
         if op==0x31 {observed=m.meter.balance(addr)}
         else if op==0x3b {observed=Word.fromU64(usize.toU64(externalCode.length))}
