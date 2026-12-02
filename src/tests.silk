@@ -19,6 +19,7 @@ import views as Views { SourceError }
 import validator as Validator
 import silk.collections.bytes { Bytes }
 import vault as Vault
+import frame_gas { Meter }
 import machine as Machine { Context, Slot, VmError, CallPlan }
 import evm { assemble, creation, creationForViews, Instruction, Label, Opcode, AssemblyError }
 import keccak { keccak256 }
@@ -288,6 +289,45 @@ effect fn precompileCases() -> () ! VmError | OutOfMemoryError | AssertionError<
   let lowGas = run Machine.execute(b"\x5f\x5f\x5f\x5f\x60\x02\x60\x3b\xfa\x5f\x52\x60\x20\x5f\xf3", b"", empty.asSlice(), empty.asSlice(), &ctx, 100)
   run Testing.expect(lowGas.data.length() == 32 && lowGas.data.get(31) == 0, "SHA256 call below 60 gas fails")
   run Testing.expect(run vmFault(b"\x5f\x5f\x5f\x5f\x60\x0b\x60\xff\xfa", VmError.MissingReply), "addresses after the Cancun precompiles require a foreign reply")
+}
+
+effect fn journalSnapshots() -> () ! VmError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let address=Word{limbs:[7,0,1,0]}
+  let other=Word{limbs:[7,0,2,0]}
+  let x=Word{limbs:[9,0,0,1]}
+  let y=Word{limbs:[9,0,0,2]}
+  let first=Word.fromU64(11)
+  let second=Word.fromU64(12)
+  let mut parent=Meter.make(true,50000)
+  run parent.remember(address,x,first,false)
+  run parent.remember(address,x,second,true)
+  run parent.remember(other,x,first,true)
+  run parent.remember(address,y,first,true)
+  run Testing.expect(parent.writes.length()==4 && parent.transientValue(address,x).compare(second)==0 && parent.transientValue(other,x).compare(first)==0,"journal keys include storage class and every address limb")
+  let mut child=run parent.child(25000)
+  run child.remember(address,x,Word.zero(),true)
+  run child.remember(address,y,second,true)
+  let deleted=run Machine.currentSlots(&[],&child,address,true)
+  run Testing.expect(deleted.length()==1 && deleted.get(0).key.compare(y)==0 && deleted.get(0).value.compare(second)==0,"zero writes disappear from the observable child state")
+  run child.remember(address,x,first,true)
+  let slots=run Machine.currentSlots(&[],&child,address,true)
+  run Testing.expect(child.writes.length()==4 && slots.length()==2 && slots.get(0).key.compare(x)==0 && slots.get(1).key.compare(y)==0,"a child updates its full-width keys in first-write order")
+  let persistent=run Machine.currentSlots(&[],&child,address,false)
+  run Testing.expect(persistent.length()==1 && persistent.get(0).value.compare(first)==0 && parent.transientValue(address,x).compare(second)==0,"child changes preserve the persistent slot and the parent rollback snapshot")
+  let z=Word.zero()
+  let ctx=Context{address:address,caller:other,value:z,balance:z,timestamp:z,number:z,chain:z,readOnly:false}
+  // Write 7, call identity, overwrite with 9, then return TLOAD(1).
+  let code=b"\x60\x07\x60\x01\x5d\x5f\x5f\x5f\x5f\x60\x04\x61\xff\xff\xfa\x50\x60\x09\x60\x01\x5d\x60\x01\x5c\x5f\x52\x60\x20\x5f\xf3"
+  let frame=run Machine.executeMetered(code,b"",&[],&ctx,100000)
+  run Testing.expect(!frame.reverted && frame.calls.length()==1 && frame.transient.length()==1 && frame.data.length()==32 && frame.data.get(31)==9,"metered TLOAD and returned transient state see the final write")
+  let handoff=frame.calls.asSlice()[0].transient.asSlice()
+  run Testing.expect(handoff.length==1 && handoff[0].value.compare(Word.fromU64(7))==0 && frame.transient.get(0).value.compare(Word.fromU64(9))==0,"call-time transient snapshot is independent of later writes")
+
+}
+
+test effect fn meteredJournalIsolation() -> () ! VmError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run journalSnapshots() |> Effect.provideMut<Allocator>(&mut allocator)
 }
 
 test effect fn cancunPrecompiles() -> () ! VmError | OutOfMemoryError | AssertionError<'static> {

@@ -1,5 +1,8 @@
 //! Cancun frame charges. Refunds accumulate separately from the remaining gas.
 import word { Word }
+import silk.collections.hash { Hash, HashKey, HashSeed }
+import silk.collections.hash_map { HashMap }
+import silk.core.option { Option }
 import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -13,6 +16,29 @@ impl Copy for AccountBalance {}
 
 pub struct ChangedSlot {pub address:Word,pub key:Word,pub value:Word,pub transient:bool}
 impl Copy for ChangedSlot {}
+// The hash selects a bucket. Full address, key and storage class decide equality.
+struct JournalKey {address:Word,key:Word,transient:bool}
+impl Copy for JournalKey {}
+impl JournalKey {
+  fn same(a:&Self,b:&Self) -> bool {
+    return a.transient==b.transient && a.address.compare(b.address)==0 && a.key.compare(b.key)==0
+  }
+  fn hash(self:&Self,seed:&HashSeed) -> u64 {
+    let mut hash=Hash.mix(seed,if self.transient {1} else {0})
+    let mut i:usize=0
+    while i<4 {
+      hash=Hash.combine(hash,self.address.limbs[i])
+      hash=Hash.combine(hash,self.key.limbs[i])
+      i=i+1
+    }
+    return hash
+  }
+}
+impl HashKey for JournalKey {
+  equals: JournalKey.same
+  hash: JournalKey.hash
+}
+
 struct AccountNonce {address:Word,value:u64}
 impl Copy for AccountNonce {}
 pub struct NewContract {pub address:Word,pub runtime:List<u8>,pub destroyed:bool}
@@ -35,7 +61,7 @@ impl Header {
 
 pub struct Meter {
   pub origin:Word,pub header:Header,pub history:List<BlockHash>,pub blobs:List<Word>,
-  pub writes:List<ChangedSlot>, nonces:List<AccountNonce>, pub created:List<NewContract>,
+  pub writes:List<ChangedSlot>, writeIndex:HashMap<JournalKey,usize>, nonces:List<AccountNonce>, pub created:List<NewContract>,
   pub enabled:bool,pub system:bool,
   pub left:u64,
   pub refund:u64,
@@ -43,7 +69,7 @@ pub struct Meter {
 }
 impl Meter {
   pub fn make(enabled:bool,gas:u64) -> Meter {
-    return Meter{enabled:enabled,system:false,left:gas,refund:0,origin:Word.zero(),header:Header.empty(),history:List<BlockHash>.make(),blobs:List<Word>.make(),writes:List<ChangedSlot>.make(),nonces:List<AccountNonce>.make(),created:List<NewContract>.make(),warm:List<AccessedSlot>.make(),accounts:List<Word>.make(),balances:List<AccountBalance>.make()}
+    return Meter{enabled:enabled,system:false,left:gas,refund:0,origin:Word.zero(),header:Header.empty(),history:List<BlockHash>.make(),blobs:List<Word>.make(),writes:List<ChangedSlot>.make(),writeIndex:HashMap<JournalKey,usize>.make(HashSeed{value:0}),nonces:List<AccountNonce>.make(),created:List<NewContract>.make(),warm:List<AccessedSlot>.make(),accounts:List<Word>.make(),balances:List<AccountBalance>.make()}
   }
   pub effect fn child(self:&Self,gas:u64) -> Meter ! OutOfMemoryError ? &mut Allocator {
     let mut next=Meter.make(true,gas)
@@ -53,6 +79,13 @@ impl Meter {
     run next.history.appendSlice(self.history.asSlice())
     run next.blobs.appendSlice(self.blobs.asSlice())
     run next.writes.appendSlice(self.writes.asSlice())
+    run next.writeIndex.reserve(self.writes.length())
+    let mut j:usize=0
+    while j<self.writes.length() {
+      let change=self.writes.get(j)
+      drop run next.writeIndex.insert(JournalKey{address:change.address,key:change.key,transient:change.transient},j)
+      j=j+1
+    }
     run next.nonces.appendSlice(self.nonces.asSlice())
     let mut i:usize=0
     while i<self.created.length() {
@@ -178,17 +211,20 @@ impl Meter {
     if delta.byteLength()>8 {fail VmError.OutOfGas}
     run self.charge(delta.limbs[0])
   }
+  pub fn transientValue(self:&Self,address:Word,key:Word) -> Word {
+    let slot=JournalKey{address:address,key:key,transient:true}
+    if let Option<usize>.Some{value:index}=self.writeIndex.get(slot) {return self.writes.get(index).value}
+    return Word.zero()
+  }
   pub effect fn remember(self:&mut Self,address:Word,key:Word,value:Word,transient:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+    let slot=JournalKey{address:address,key:key,transient:transient}
     let change=ChangedSlot{address:address,key:key,value:value,transient:transient}
-    let mut i:usize=0
-    while i<self.writes.length() {
-      let old=self.writes.get(i)
-      if old.address.compare(address)==0 && old.key.compare(key)==0 && old.transient==transient {
-        self.writes.set(i,change)
-        return
-      }
-      i=i+1
+    if let Option<usize>.Some{value:index}=self.writeIndex.get(slot) {
+      self.writes.set(index,change)
+      return
     }
+    run self.writes.reserve(1)
+    drop run self.writeIndex.insert(slot,self.writes.length())
     run self.writes.append(change)
   }
   pub effect fn storage(self:&mut Self,address:Word,key:Word,original:Word,current:Word,value:Word,write:bool) -> ()

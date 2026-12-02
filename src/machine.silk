@@ -61,10 +61,17 @@ pub effect fn currentSlots(accounts:&[Account],meter:&Meter,address:Word,transie
   ! OutOfMemoryError ? &mut Allocator {
   let mut result=List<Slot>.make()
   if !transient {run result.appendSlice(initialSlots(accounts,address))}
+  let overlay=result.length()!=0
   let mut i:usize=0
   while i<meter.writes.length() {
     let change=meter.writes.get(i)
-    if change.transient==transient && change.address.compare(address)==0 {run store(&mut result,change.key,change.value)}
+    if change.transient==transient && change.address.compare(address)==0 {
+      // A journal key appears once in first-write order. Only initial
+      // persistent storage can overlap those entries.
+      if overlay {run store(&mut result,change.key,change.value)} else if change.value.byteLength()!=0 {
+        run result.append(Slot{key:change.key,value:change.value})
+      }
+    }
     i=i+1
   }
   return move result
@@ -428,7 +435,6 @@ effect fn created(m:&mut Machine,ctx:&Context,accounts:&[Account],index:usize,ad
   m.meter=move receipt.meter
   m.balance=m.meter.balance(ctx.address)
   m.storage=run currentSlots(accounts,&m.meter,ctx.address,false)
-  m.transient=run currentSlots(accounts,&m.meter,ctx.address,true)
   run m.logs.appendList(move receipt.logs)
   return run push(&mut m.*,address)
 }
@@ -477,7 +483,8 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
     data: List<u8>.make(), storage: List<Slot>.make(), transient: List<Slot>.make() }
   run call.data.appendBytes(Slice.view(m.memory.asSlice(), args.start, args.size))
   run call.storage.appendSlice(m.storage.asSlice())
-  run call.transient.appendSlice(m.transient.asSlice())
+  if metered {call.transient=run currentSlots(accounts,&m.meter,ctx.address,true)}
+  else {run call.transient.appendSlice(m.transient.asSlice())}
   let mut logIndex:usize=0
   while logIndex<m.logs.length() {
     let log=&m.logs.asSlice()[logIndex]
@@ -802,6 +809,7 @@ pub effect fn allocated<'a>(accounts:&'a [Account],calldata:&'a [u8],ctx:&Contex
   if result.reverted {
     initialMeter.left=result.meter.left
     result.meter=move initialMeter
+    result.transient=run currentSlots(accounts,&result.meter,ctx.address,true)
     result.balance=result.meter.balance(ctx.address)
   }
   return move result
@@ -824,7 +832,7 @@ effect fn startMachine(code:&[u8],initial:&[Slot],transient:&[Slot],balance:Word
     logs: List<Event>.make(), calls: List<ExternalCall>.make(), callbacks: List<Receipt>.make(), stack: List<Word>.make(), memory: List<u8>.make(),
     jumps: run destinations(code), storage: List<Slot>.make(), transient: List<Slot>.make() }
   run m.storage.appendSlice(initial)
-  run m.transient.appendSlice(transient)
+  if !m.meter.enabled {run m.transient.appendSlice(transient)}
   return move m
 }
 
@@ -873,7 +881,7 @@ effect fn finishFrame(mut m:Machine,mut output:List<u8>,ctx:&Context,initial:&[S
     m.transient.clear()
     run m.storage.appendSlice(initial)
     run m.transient.appendSlice(transient)
-  }
+  } else if m.meter.enabled {m.transient=run currentSlots(&[],&m.meter,ctx.address,true)}
   return FrameResult { mapHashes:move m.mapHashes,meter:move m.meter,exceptional:exceptional,callbacks: move m.callbacks, balance: m.balance, logs: move m.logs, calls: move m.calls, reverted: reverted, data: move output, storage: move m.storage, transient: move m.transient }
 }
 
@@ -891,7 +899,6 @@ effect fn resumeWorld(m:&mut Machine,ctx:&Context,accounts:&[Account],returned:R
         m.meter=move receipt.meter
         m.meter.left=parentGas
         m.storage=run currentSlots(accounts,&m.meter,ctx.address,false)
-        m.transient=run currentSlots(accounts,&m.meter,ctx.address,true)
         run m.logs.appendList(move receipt.logs)
       }
       run m.mapHashes.appendList(move receipt.mapHashes)
@@ -1131,7 +1138,7 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
     } else if op == 0x54 || op == 0x55 || op == 0x5c || op == 0x5d {
       let key = run pop(&mut m.*)
       if op == 0x54 || op == 0x5c {
-        let value = if op == 0x54 { load(m.storage.asSlice(), key) } else { load(m.transient.asSlice(), key) }
+        let value = if op == 0x54 { load(m.storage.asSlice(), key) } else if m.meter.enabled {m.meter.transientValue(ctx.address,key)} else {load(m.transient.asSlice(),key)}
         if op==0x54 {run m.meter.storage(ctx.address,key,value,value,value,false)}
         run push(&mut m.*, value)
       } else {
@@ -1141,7 +1148,7 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
         if op == 0x55 {
           if m.meter.enabled {run m.meter.storage(ctx.address,key,load(initial,key),load(m.storage.asSlice(),key),value,true)}
           run store(&mut m.storage, key, value) }
-        else { run store(&mut m.transient, key, value) }
+        else if !m.meter.enabled {run store(&mut m.transient,key,value)}
       }
     } else if op == 0x56 || op == 0x57 {
       let dest = run pop(&mut m.*)
