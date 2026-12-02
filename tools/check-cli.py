@@ -1540,6 +1540,22 @@ def main():
         run("build", proof, "-o", scalar_image, env=no_tools)
         native_scalars = json.loads(scalar_image.read_bytes())
         assert native_scalars["manifest"]["kernels"] == ["silk"]
+        matrix = project / "case-table.bend"
+        cases = (
+            "import Base\ntype Choice is Data:\n  Blank{}\n  Mark{flag: Bool}\n"
+            "def choose(p: Bool,x: Choice,y: Choice,z: Bool) -> Bool:\n  match x y:\n"
+            "    case Blank{} Blank{}: p\n    case Blank{} Mark{v}: v\n"
+            "    case Mark{v} Mark{w}: v\n    case Mark{v} Blank{}: z\n"
+            "def order() -> {choose(False{},Mark{True{}},Mark{False{}},False{}) == True{} : Bool}: {==}\n"
+        )
+        matrix.write_text(cases)
+        run("prove", "--check-only", matrix.name, env=no_tools)
+        for bad in (cases.replace("    case Mark{v} Blank{}: z\n", ""),
+                    cases.replace("case Mark{v} Blank{}: z", "case Blank{} Mark{v}: v"),
+                    cases.replace("case Mark{v} Mark{w}: v", "case Mark{v} Mark{w}: w")):
+            matrix.write_text(bad)
+            run("prove", "--check-only", matrix.name, env=no_tools, success=False)
+        matrix.write_text(cases)
         flags = project / "native-flags.bend"
         flags.write_text(
             "import Base\nimport Tenet.BoolABI as B\n"
@@ -1630,6 +1646,7 @@ def main():
         release_scalars = json.loads(scalar_image.read_bytes())
         assert release_scalars["manifest"]["kernels"] == ["silk", "lean-bendtt"]
         assert release_scalars["deployedBytecode"] == native_scalars["deployedBytecode"]
+        run("prove", "--verdict", matrix.name, env=verified_env)
         run("prove", "--verdict", flags.name, env=verified_env)
         run("prove", "--verdict", signed.name, env=verified_env)
         run("prove", "--verdict", methods.name, env=verified_env)
