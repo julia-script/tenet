@@ -16,7 +16,7 @@ import silk.num.usize
 pub struct Layout<'a> {
   pub packing: &'a [Member],
   pub slots: &'a [usize],
-  pub maps: &'a [bool],
+  pub maps: &'a [u8],
   pub transients: &'a [bool],
 }
 
@@ -28,7 +28,10 @@ pub struct State {
 // Solidity encodes both the address key and the mapping's declaration slot
 // as full big-endian ABI words in the Keccak preimage.
 pub fn mappingSlot(field: usize, key: Word) -> Word {
-  let base = Word.fromU64(usize.toU64(field))
+  return keyedSlot(Word.fromU64(usize.toU64(field)), key)
+}
+
+pub fn keyedSlot(base: Word, key: Word) -> Word {
   let mut preimage: [u8; 64] = [0; 64]
   let mut i: usize = 0
   while i < 32 {
@@ -95,7 +98,7 @@ pub effect fn storeMember(cells:&mut List<Slot>,slot:Word,member:Member,value:Wo
 
 struct Branch { node: usize, depth: usize, key: Word }
 
-effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: usize, unit: usize,
+effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: Word, levels:u8, unit: usize,
                   cells: &mut List<Slot>, fuel: &mut usize) -> ()
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   let root = run unpack(&mut c.*, term, &mut fuel.*)
@@ -111,8 +114,13 @@ effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: usize, unit: usi
   run pending.append(Branch { node: node, depth: 0, key: Word.zero() })
   while let Option<Branch>.Some { value: branch } = pending.pop() {
     if branch.depth == 160 {
-      let value = run Words.readWord(&mut c.*, book, branch.node, &mut fuel.*)
-      run store(&mut cells.*, mappingSlot(slot, branch.key), value)
+      let addressed = keyedSlot(slot, branch.key)
+      if levels==2 {
+        run mapping(book, &mut c.*, branch.node, addressed, 1, unit, &mut cells.*, &mut fuel.*)
+      } else {
+        let value = run Words.readWord(&mut c.*, book, branch.node, &mut fuel.*)
+        run store(&mut cells.*, addressed, value)
+      }
     } else {
       let fork = run unpack(&mut c.*, branch.node, &mut fuel.*)
       if fork.tag != left && fork.tag != right && fork.tag != both { fail CheckError.InvalidLabel }
@@ -147,9 +155,9 @@ pub effect fn project(book: &Book, c: &mut Core, term: usize, constructor: NameI
   while i < count {
     let member = run field(&mut c.*, &mut tail, &mut fuel)
     let slot = layout.slots[i]
-    if layout.maps[i] {
-      if layout.transients[i] { fail CheckError.Mismatch }
-      run mapping(book, &mut c.*, member, slot, unit, &mut state.storage, &mut fuel)
+    if layout.maps[i]!=0 {
+      if layout.maps[i]>2 || layout.transients[i] || layout.packing[i].width!=32 || layout.packing[i].offset!=0 { fail CheckError.Mismatch }
+      run mapping(book, &mut c.*, member, Word.fromU64(usize.toU64(slot)), layout.maps[i], unit, &mut state.storage, &mut fuel)
     } else {
       let part=layout.packing[i]
       if part.width==0 || part.width>32 || part.offset>32-part.width {fail CheckError.Mismatch}
