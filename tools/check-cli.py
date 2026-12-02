@@ -858,6 +858,16 @@ def main():
             match_path.write_text(rejected)
             run("prove", "--check-only", match_path.name, env=no_tools, success=False)
         match_path.write_text(match_source)
+        functions = project / "polymorphic.bend"
+        functions.write_text(
+            "import Base\n"
+            "def keep(-A: Type,x: A) -> A: x\n"
+            "def apply(-A: Type,f: A -> A,x: A) -> A: f(x)\n"
+            "def curried(-A: Type,f: A -> A) -> A -> A: x => apply(A,f,x)\n"
+            "def ordering() -> {curried(Bool,Bool.not,keep(Bool,True{})) == False{} : Bool}: {==}\n"
+            "def identity() -> {apply(Bool,x => x,True{}) == True{} : Bool}: {==}\n"
+        )
+        run("prove", "--check-only", functions.name, env=no_tools)
         proof_path = project / "PROOF.tenet"
         original_proof = proof_path.read_text()
         for proof in (original_proof.replace("{==}", "False{}"),
@@ -895,6 +905,7 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        run("prove", "--verdict", functions.name, env=verified_env)
         run("prove", "--verdict", match_path.name, env=verified_env)
         invocations.unlink(missing_ok=True)
         run("prove", "--verdict", "PROOF.tenet", env=verified_env)
