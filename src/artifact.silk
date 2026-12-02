@@ -1,5 +1,7 @@
 //! Differential checks for bootstrap view contracts. Each result obtained by
 //! running bytecode becomes a concrete equality against a checked Bend def.
+import decimal { number }
+import validator
 import syntax as Syntax
 import views { Contract, runtime }
 import machine as VM { Context, Slot, VmError }
@@ -13,21 +15,8 @@ import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u8
 import silk.num.usize
 
-pub enum BackendError { OutcomeMismatch, CodeTooLarge }
+pub enum BackendError { OutcomeMismatch, CodeTooLarge, InvalidTranslation }
 pub struct TestedBuild { pub bundle: Bytes, pub obligations: Bytes }
-
-pub effect fn number(out: &mut Bytes, n: usize) -> () ! OutOfMemoryError ? &mut Allocator {
-  let mut digits: [u8; 20] = [0; 20]
-  let mut i: usize = 20
-  let mut value = n
-  while true {
-    i = i - 1
-    digits[i] = 48 + usize.toU8(value % 10)
-    value = value / 10
-    if value == 0 { break }
-  }
-  run out.append(Slice.view(&digits, i, 20 - i))
-}
 
 pub effect fn hex(out: &mut Bytes, bytes: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
   let digits = b"0123456789abcdef"
@@ -252,6 +241,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], lawsHash: &[u8; 32
   let mut goals = run Bytes.copy(b"import Base\nimport ./")
   run goals.append(moduleName)
   run goals.append(b" as V\n")
+  if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals)) { fail BackendError.InvalidTranslation }
   i = 0
   while i < contract.methods.length() {
     run testMethod(code.asSlice(), contract, i, &mut goals, slots.asSlice())
@@ -280,7 +270,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], lawsHash: &[u8; 32
   run hex(&mut out, init.asSlice())
   run out.append(b"\",\"deployedBytecode\":\"0x")
   run hex(&mut out, code.asSlice())
-  run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"tested\",\"verifier\":\"BendTT\",\"unsafe\":[],\"lawsFileSha256\":\"")
+  run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"validationScope\":\"straight-line-word-storage-v1\",\"verifier\":\"BendTT\",\"unsafe\":[],\"lawsFileSha256\":\"")
   run hex(&mut out, lawsHash)
   run out.append(b"\",\"runtimeSha256\":\"")
   let digest = Sha256.hash(code.asSlice())
@@ -297,7 +287,10 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], lawsHash: &[u8; 32
     run out.append(b"\"")
     i = i + 1
   }
-  run out.append(b"],\"laws\":[")
+  run out.append(b"],\"comparisonBookSha256\":\"")
+  let bookHash = Sha256.hash(goals.asSlice())
+  run hex(&mut out, &bookHash)
+  run out.append(b"\",\"laws\":[")
   run out.append(laws)
   run out.append(b"]}}\n")
   return TestedBuild { bundle: move out, obligations: move goals }

@@ -1,6 +1,9 @@
+import views as Views { SourceError }
+import validator as Validator
+import silk.collections.bytes { Bytes }
 import vault as Vault
 import machine as Machine { Context, Slot, VmError }
-import evm { assemble, creation, Instruction, Label, Opcode, AssemblyError }
+import evm { assemble, creation, creationForViews, Instruction, Label, Opcode, AssemblyError }
 import keccak { keccak256 }
 import word { Word }
 import silk.collections.list { List }
@@ -222,4 +225,27 @@ effect fn precompileCases() -> () ! VmError | OutOfMemoryError | AssertionError<
 test effect fn cancunPrecompiles() -> () ! VmError | OutOfMemoryError | AssertionError<'static> {
   let mut allocator = Allocator.systemAllocatorProvider()
   run precompileCases() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn corruptTranslation() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError ? &mut Allocator {
+  let contract = run Views.parse(b"import Base\ncontract C:\n  view diff(a: U256, b: U256) -> U256:\n    U256.sub_wrap(a, b)\n")
+  let mut runtime = run Views.runtime(&contract)
+  let mut init = run creationForViews(runtime.asSlice())
+  let mut goals = Bytes.make()
+  run Testing.expect(run Validator.verify(&contract, init.asSlice(), runtime.asSlice(), &mut goals), "accept original bytes")
+  init.set(0, 0x33)
+  run Testing.expect(!(run Validator.verify(&contract, init.asSlice(), runtime.asSlice(), &mut goals)), "reject altered constructor")
+  let last = runtime.length() - 1
+  runtime.set(last, 0x00)
+  init = run creationForViews(runtime.asSlice())
+  run Testing.expect(!(run Validator.verify(&contract, init.asSlice(), runtime.asSlice(), &mut goals)), "reject lost return")
+  runtime.set(last, 0xf3)
+  runtime.set(0, 0x33)
+  init = run creationForViews(runtime.asSlice())
+  run Testing.expect(!(run Validator.verify(&contract, init.asSlice(), runtime.asSlice(), &mut goals)), "reject altered value guard")
+}
+
+test effect fn translationValidation() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run corruptTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
 }

@@ -111,12 +111,13 @@ def main():
         assert law["sha256"] == hashlib.sha256(laws[law["start"]:law["end"]]).hexdigest()
         for field, key in [("bytecode", "creationSha256"), ("deployedBytecode", "runtimeSha256")]:
             assert manifest[key] == hashlib.sha256(bytes.fromhex(parsed[field][2:])).hexdigest()
-        assert parsed["contractName"] == "Math" and manifest["backend"] == "tested"
+        assert parsed["contractName"] == "Math" and manifest["backend"] == "validated"
         assert [f["name"] for f in parsed["abi"]] == ["difference", "double"]
         run_cancun(parsed)
         run("build", "-o", "again.json")
         assert (project / "again.json").read_bytes() == image
-        run("build", "--release", success=False)
+        run("build", "--release")
+        assert artifact.read_bytes() == image and len(manifest["comparisonBookSha256"]) == 64
         proof = project / "PROOF.tenet"
         original_proof = proof.read_bytes()
         for invalid in [original_proof.replace(b"{==}", b"?missing"),
@@ -135,7 +136,7 @@ def main():
         run("build", success=False)
         project = work / "register"
         shutil.copytree(ROOT / "examples/register", project)
-        run("build")
+        run("build", "--release")
         artifact = project / "tenet-artifact.json"
         image = artifact.read_bytes()
         check_register(json.loads(image))

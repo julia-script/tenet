@@ -1,0 +1,257 @@
+//! Translation validation for the straight-line word fragment. The input is
+//! the final creation and runtime image. Only the ABI and field layout come
+//! from the contract. Each decoded method generates a universally quantified
+//! Bend equality against the definition used by the project's original laws.
+import views { Contract, Method }
+import decimal { number }
+import syntax { equal }
+import keccak { keccak256 }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+
+struct Reader<'a> { code: &'a [u8], pc: usize }
+const INVALID: usize = usize.MAX
+
+fn byte(r: &mut Reader<'_>, expected: u8) -> bool {
+  if r.pc >= r.code.length || r.code[r.pc] != expected { return false }
+  r.pc = r.pc + 1
+  return true
+}
+
+// Only small immediates occur in the supported ABI, expressions and layout.
+// Larger PUSHes, malformed immediates and truncated instructions fail closed.
+fn immediate(r: &mut Reader<'_>) -> usize {
+  if r.pc >= r.code.length { return INVALID }
+  let op = r.code[r.pc]
+  if op < 0x5f || op > 0x63 { return INVALID }
+  r.pc = r.pc + 1
+  let count = u8.toUsize(op - 0x5f)
+  if count > r.code.length - r.pc { return INVALID }
+  let mut n: usize = 0
+  let end = r.pc + count
+  while r.pc < end {
+    n = n * 256 + u8.toUsize(r.code[r.pc])
+    r.pc = r.pc + 1
+  }
+  return n
+}
+
+fn reject(r: &mut Reader<'_>) -> bool {
+  return immediate(&mut r.*) == 0 && immediate(&mut r.*) == 0 && byte(&mut r.*, 0xfd)
+}
+
+fn constructor(image: &[u8], runtime: &[u8]) -> bool {
+  let mut r = Reader { code: image, pc: 0 }
+  if !byte(&mut r, 0x34) || !byte(&mut r, 0x15) { return false }
+  let noValue = immediate(&mut r)
+  if !byte(&mut r, 0x57) || !reject(&mut r) || noValue != r.pc || !byte(&mut r, 0x5b) { return false }
+  if !byte(&mut r, 0x38) || immediate(&mut r) != image.length || !byte(&mut r, 0x14) { return false }
+  let noArguments = immediate(&mut r)
+  if !byte(&mut r, 0x57) || !reject(&mut r) || noArguments != r.pc || !byte(&mut r, 0x5b) { return false }
+  if immediate(&mut r) != runtime.length || !byte(&mut r, 0x80) { return false }
+  let source = immediate(&mut r)
+  if immediate(&mut r) != 0 || !byte(&mut r, 0x39) || immediate(&mut r) != 0 || !byte(&mut r, 0xf3) { return false }
+  return source == r.pc && equal(Slice.view(image, r.pc, image.length - r.pc), runtime)
+}
+
+effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let mut signature = run Bytes.copy(method.name.asSlice())
+  run signature.append(b"(")
+  let mut i: usize = 0
+  while i < method.args.length() {
+    if i != 0 { run signature.append(b",") }
+    run signature.append(b"uint256")
+    i = i + 1
+  }
+  run signature.append(b")")
+  let digest = keccak256(signature.asSlice())
+  return ((u8.toUsize(digest[0]) * 256 + u8.toUsize(digest[1])) * 256 + u8.toUsize(digest[2])) * 256 + u8.toUsize(digest[3])
+}
+
+enum Kind { Constant, Input, Temp }
+struct Value { kind: Kind, n: usize }
+impl Copy for Value {}
+
+effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if v.kind == Kind.Constant {
+    if v.n > 1 { return false }
+    run out.append(if v.n == 0 { b"Word.zero(256n)" } else { b"Word.inc(256n, Word.zero(256n))" })
+  } else {
+    run out.append(if v.kind == Kind.Input { b"x" } else { b"v" })
+    run number(&mut out.*, v.n)
+  }
+  return true
+}
+
+effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i = start
+  while i < end {
+    if i != start { run out.append(b", ") }
+    run out.append(if typed { b"+x" } else { b"x" })
+    run number(&mut out.*, i)
+    if typed { run out.append(b": Word(256n)") }
+    i = i + 1
+  }
+}
+
+effect fn record(out: &mut Bytes, contract: &Contract, fields: &List<Value>) -> bool ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"V.")
+  run out.append(contract.name.asSlice())
+  run out.append(b"{")
+  let mut i: usize = 0
+  while i < fields.length() {
+    if i != 0 { run out.append(b", ") }
+    if !(run printValue(&mut out.*, fields.get(i))) { return false }
+    i = i + 1
+  }
+  run out.append(b"}")
+  return true
+}
+
+// The symbolic stack holds references to shared Bend bindings, so repeated
+// storage updates never expand an expression tree exponentially.
+effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, index: usize, out: &mut Bytes) -> bool
+  ! OutOfMemoryError ? &mut Allocator {
+  let fieldCount = contract.fields.length()
+  let count = fieldCount + method.args.length()
+  let mut initial = List<Value>.make()
+  let mut fields = List<Value>.make()
+  let mut i: usize = 0
+  while i < fieldCount {
+    let v = Value { kind: Kind.Input, n: i }
+    run fields.append(v)
+    run initial.append(v)
+    i = i + 1
+  }
+  run out.append(b"\ndef decoded")
+  run number(&mut out.*, index)
+  run out.append(b"(")
+  run params(&mut out.*, 0, count, true)
+  run out.append(b") -> ")
+  if method.writes { run out.append(b"V.")
+    run out.append(contract.name.asSlice()) }
+  else { run out.append(b"Word(256n)") }
+  run out.append(b":\n  ")
+  let mut stack = List<Value>.make()
+  let mut temp: usize = 0
+  let mut finished = false
+  let mut wrote = false
+  while r.pc < r.code.length && !finished {
+    let op = r.code[r.pc]
+    if op >= 0x5f && op <= 0x63 {
+      let n = immediate(&mut r.*)
+      if n == INVALID || stack.length() >= 1024 { return false }
+      run stack.append(Value { kind: Kind.Constant, n: n })
+      continue
+    }
+    r.pc = r.pc + 1
+    let size = stack.length()
+    if op == 0x00 {
+      if !method.writes || !wrote || size != 0 || !(run record(&mut out.*, contract, &fields)) { return false }
+      finished = true
+    } else if op == 0x35 || op == 0x54 {
+      if size == 0 { return false }
+      let offset = stack.get(size - 1)
+      if offset.kind != Kind.Constant { return false }
+      if op == 0x35 {
+        if offset.n < 4 || (offset.n - 4) % 32 != 0 || (offset.n - 4) / 32 >= method.args.length() { return false }
+        stack.set(size - 1, Value { kind: Kind.Input, n: fieldCount + (offset.n - 4) / 32 })
+      } else {
+        if offset.n >= fieldCount { return false }
+        stack.set(size - 1, fields.get(offset.n))
+      }
+    } else if op == 0x55 {
+      if !method.writes || size < 2 { return false }
+      let slot = stack.get(size - 1)
+      if slot.kind != Kind.Constant || slot.n >= fieldCount { return false }
+      wrote = true
+      fields.set(slot.n, stack.get(size - 2))
+      drop stack.pop()
+      drop stack.pop()
+    } else if op >= 1 && op <= 3 {
+      if size < 2 { return false }
+      run out.append(b"+v")
+      run number(&mut out.*, temp)
+      run out.append(if op == 1 { b" = Word.add(256n, " } else if op == 2 { b" = Word.mul(256n, " } else { b" = Word.sub(256n, " })
+      if !(run printValue(&mut out.*, stack.get(size - 1))) { return false }
+      run out.append(b", ")
+      if !(run printValue(&mut out.*, stack.get(size - 2))) { return false }
+      run out.append(b")\n  ")
+      drop stack.pop()
+      stack.set(size - 2, Value { kind: Kind.Temp, n: temp })
+      temp = temp + 1
+    } else if op == 0x52 {
+      if method.writes || size != 2 { return false }
+      let offset = stack.get(1)
+      if offset.kind != Kind.Constant || offset.n != 0 { return false }
+      if immediate(&mut r.*) != 32 || immediate(&mut r.*) != 0 || !byte(&mut r.*, 0xf3) { return false }
+      if !(run printValue(&mut out.*, stack.get(0))) { return false }
+      finished = true
+    } else { return false }
+  }
+  if !finished { return false }
+  run out.append(b"\n\ndef refinement")
+  run number(&mut out.*, index)
+  run out.append(b"(")
+  run params(&mut out.*, 0, count, true)
+  run out.append(b") -> {decoded")
+  run number(&mut out.*, index)
+  run out.append(b"(")
+  run params(&mut out.*, 0, count, false)
+  run out.append(b") == V.")
+  run out.append(method.name.asSlice())
+  run out.append(b"(")
+  if fieldCount != 0 {
+    if !(run record(&mut out.*, contract, &initial)) { return false }
+    if method.args.length() != 0 { run out.append(b", ") }
+  }
+  run params(&mut out.*, fieldCount, count, false)
+  run out.append(b") : ")
+  if method.writes { run out.append(b"V.")
+    run out.append(contract.name.asSlice()) }
+  else { run out.append(b"Word(256n)") }
+  run out.append(b"}:\n  {==}\n")
+  return true
+}
+
+pub effect fn verify(contract: &Contract, init: &[u8], runtime: &[u8], out: &mut Bytes) -> bool
+  ! OutOfMemoryError ? &mut Allocator {
+  if !constructor(init, runtime) { return false }
+  let mut r = Reader { code: runtime, pc: 0 }
+  if !byte(&mut r, 0x34) { return false }
+  let bad = immediate(&mut r)
+  if !byte(&mut r, 0x57) || immediate(&mut r) != 0 || !byte(&mut r, 0x35) ||
+     immediate(&mut r) != 224 || !byte(&mut r, 0x1c) { return false }
+  let mut targets = List<usize>.make()
+  let mut selectors = List<usize>.make()
+  let mut i: usize = 0
+  while i < contract.methods.length() {
+    let expected = run selector(&contract.methods.asSlice()[i])
+    let mut j: usize = 0
+    while j < selectors.length() {
+      if selectors.get(j) == expected { return false }
+      j = j + 1
+    }
+    run selectors.append(expected)
+    if !byte(&mut r, 0x80) || immediate(&mut r) != expected || !byte(&mut r, 0x14) { return false }
+    run targets.append(immediate(&mut r))
+    if !byte(&mut r, 0x57) { return false }
+    i = i + 1
+  }
+  if bad != r.pc || !byte(&mut r, 0x5b) || !reject(&mut r) { return false }
+  i = 0
+  while i < targets.length() {
+    let method = &contract.methods.asSlice()[i]
+    if targets.get(i) != r.pc || !byte(&mut r, 0x5b) || !byte(&mut r, 0x50) || !byte(&mut r, 0x36) { return false }
+    if immediate(&mut r) != 4 + method.args.length() * 32 || !byte(&mut r, 0x14) ||
+       !byte(&mut r, 0x15) || immediate(&mut r) != bad || !byte(&mut r, 0x57) { return false }
+    if !(run methodBody(&mut r, contract, method, i, &mut out.*)) { return false }
+    i = i + 1
+  }
+  return r.pc == runtime.length
+}

@@ -1,6 +1,6 @@
 # Tenet
 
-Tenet is a proof language for EVM contracts. This bootstrap compiler, written in Silk, builds **contracts with U256 storage, views, straight-line updates, and plain laws**. It checks the project’s proofs with BendTT and tests the emitted Cancun bytecode before publishing an artifact. The stateful vault in the design is available as source for inspection, a hand-assembled backend fixture, and a collection of formal models.
+Tenet is a proof language for EVM contracts. This bootstrap compiler, written in Silk, builds **contracts with U256 storage, views, straight-line updates, and plain laws**. It checks the project’s proofs with BendTT and validates the emitted Cancun bytecode for this fragment before publishing an artifact. The stateful vault in the design is available as source for inspection, a hand-assembled backend fixture, and a collection of formal models.
 
 ## Try the compiler
 
@@ -28,7 +28,8 @@ The [register example](examples/register) stores two words in consecutive Solidi
 - `tenet laws CONTRACT.tenet` prints the contract’s state, transient fields, and method signatures alongside its sibling `LAWS.tenet`. It also works on the [vault from the handoff](examples/vault).
 - `tenet prove` uses the pinned Bend frontend for the shared term and plain-law language. `--verdict` adds the Lean-built kernel. Requesting a `.bendtt` export also runs the verdict. The compiler stages the local import graph privately and uses the same snapshot for checking and export.
 - `tenet build` supports one contract in the proof graph. A `state:` block declares U256 fields. Nonpayable entries can assign multiple fields in order inside `do Tx<Contract, Unit>:`. Views can read fields and arguments. Expressions support `U256.zero()`, `U256.one()`, or nested `add_wrap`, `sub_wrap`, and `mul_wrap` calls qualified with `U256`. Copyable binders use `+x`. The reference model exposes transparent definitions. For a stateful contract, the first argument is its state record. An entry returns the updated record.
-- Every build verifies the original proofs, runs the generated creation code, and executes ABI calls in the built-in EVM from several initial storage states. Concrete bytecode results become equality claims about the source definitions and go through the Lean-built kernel. The dispatcher also checks calldata lengths and rejects ETH. The resulting manifest reports `tested`. `--release` requires translation validation, which is still pending.
+- Every build verifies the original proofs, runs the generated creation code, and executes ABI calls in the built-in EVM from several initial storage states. Concrete bytecode results become equality claims about the source definitions and go through the Lean-built kernel. The dispatcher also checks calldata lengths and rejects ETH. A separate [translation validator](src/validator.silk) reads the creation and runtime bytes. It checks the constructor, value guards, selectors, calldata lengths, branch destinations and the complete instruction stream. It symbolically executes each method and sends a universally quantified equality about its result or final storage and the checked source definition to BendTT. The manifest records `validated`, the supported fragment, and the comparison book hash. `--release` uses this same mandatory check.
+- The validator trusts its Cancun instruction decoding, symbolic semantics, ABI and layout conventions, and the pinned Bend checker. Out-of-gas executions may revert. Methods in this fragment cannot call out or emit logs.
 
 ## Proofs and EVM coverage
 
@@ -42,7 +43,7 @@ The [register example](examples/register) stores two words in consecutive Solidi
 | [Silk backend](src/evm.silk) and [interpreter](src/machine.silk) | Four-limb words, Ethereum Keccak-256, fixed-point label layout, creation code, stack and memory, persistent and transient storage, logs, scripted calls, and revert restoration. The interpreter distinguishes unsupported instructions and host limits from EVM outcomes |
 | [Hand-assembled vault](src/vault.silk) | The native interpreter checks the state visible at a payment. An independent Cancun VM checks deployment, deposits, withdrawals, indexed logs, strict calldata, mapping slots, custom errors, overflow, and rollback |
 
-The [revision 7 design](DESIGN.md) is the original handoff. The four laws for the stateful vault, transition proofs over every nested trace, guards and the flash-loan example, a full Cancun interpreter, the native kernel checker, general effectful lowering, translation validation, source maps, and the language server remain open. The hand-assembled vault exercises the backend independently of the source compiler.
+The [revision 7 design](DESIGN.md) is the original handoff. The four laws for the stateful vault, transition proofs over every nested trace, guards and the flash-loan example, a full Cancun interpreter, the native kernel checker, general effectful lowering and translation validation for those effects, source maps, and the language server remain open. The hand-assembled vault exercises the backend independently of the source compiler.
 
 ### Reproduce the checks
 
