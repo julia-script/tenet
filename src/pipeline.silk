@@ -6,7 +6,9 @@ import silk.num.usize
 import silk.num.u32
 import kernel { Book, NameId, TermId }
 import kernel_check as Types
-import kernel_core { CheckError }
+import kernel_core { Core, CheckError }
+import kernel_words as WordLowering
+import flat { Flat, Fact, Operator, Program }
 import kernel_live as Live { LiveError }
 import kernel_export { encode }
 import kernel_text { FormatError }
@@ -14,105 +16,6 @@ import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import word { Word }
-
-/// The operations of a word that read nothing and change nothing. `select` maps each to one
-/// opcode.
-pub enum Operator {
-  Add,
-  Sub,
-  Mul,
-  Div,
-  Mod,
-  SignedDiv,
-  SignedMod,
-  AddMod,
-  MulMod,
-  Exp,
-  SignExtend,
-  Less,
-  Greater,
-  SignedLess,
-  SignedGreater,
-  Equal,
-  IsZero,
-  And,
-  Or,
-  Xor,
-  Not,
-  Byte,
-  ShiftLeft,
-  ShiftRight,
-  ShiftRightSigned,
-  Keccak,
-}
-
-/// What a frame can read of itself and of the chain. Whether the frame was entered by a
-/// read-only call is not one of them: the EVM has no instruction that says so.
-pub enum Fact {
-  Caller,
-  Value,
-  Balance,
-  SelfAddress,
-  Timestamp,
-  Number,
-  ChainId,
-  CalldataSize,
-}
-
-/// What is left of a checked book once proofs, types and unused arguments are gone: first-order
-/// code over words. Every operand is the index of an earlier node. `Yield` and `Ask` are the only
-/// nodes at which foreign code runs; storage is read and written in place, so there is nothing
-/// to flush before them.
-pub union Flat {
-  Local { pub slot: u32 },
-  CalldataWord { pub offset: u32 },
-  Constant { pub value: Word },
-  /// One fact of the frame: who called, with what, on what balance, at what time.
-  Environment { pub fact: Fact },
-  /// One pure operator applied to `count` operands starting at `arguments`. An `Operator` has
-  /// no effect, so no storage write or call can hide in a `Primitive`.
-  Primitive { pub operator: Operator, pub arguments: u32, pub count: u32 },
-  Call { pub function: u32, pub arguments: u32, pub count: u32 },
-  /// Strict selection between two already computed words.
-  Pick { pub condition: u32, pub then: u32, pub otherwise: u32 },
-  Branch { pub condition: u32, pub then: u32, pub otherwise: u32 },
-  /// A storage read. `slot` is a node: a constant for a field, a hash for `m[k]`.
-  Load { pub slot: u32 },
-  Store { pub slot: u32, pub value: u32 },
-  TransientLoad { pub slot: u32 },
-  TransientStore { pub slot: u32, pub value: u32 },
-  /// A log with `count` topics starting at `topics`.
-  Log { pub topics: u32, pub count: u32, pub data: u32 },
-  /// A call that may change things, then `resume` on the reply.
-  Yield { pub request: u32, pub resume: u32 },
-  /// A read-only call, then `resume` on the reply.
-  Ask { pub request: u32, pub resume: u32 },
-  Return { pub value: u32 },
-  Revert { pub error: u32 },
-}
-
-impl Copy for Flat {}
-
-pub struct Program {
-  pub nodes: List<Flat>,
-  /// A primitive's arguments are indices into nodes, stored in source operand order.
-  pub operands: List<u32>,
-}
-
-impl Program {
-  pub fn make() -> Program {return Program{nodes:List<Flat>.make(),operands:List<u32>.make()}}
-  pub effect fn add(self:&mut Self,node:Flat) -> u32 ! OutOfMemoryError ? &mut Allocator {
-    let index=usize.toU32(self.nodes.length())
-    run self.nodes.append(node)
-    return index
-  }
-  pub effect fn apply(self:&mut Self,operator:Operator,inputs:&[u32]) -> u32 ! OutOfMemoryError ? &mut Allocator {
-    let start=usize.toU32(self.operands.length())
-    run self.nodes.reserve(1)
-    run self.operands.appendSlice(inputs)
-    return run self.add(Flat.Primitive{operator:operator,arguments:start,count:usize.toU32(inputs.length)})
-  }
-}
 
 /// One storage or transient slot and its value.
 pub struct Cell {
@@ -179,7 +82,7 @@ pub struct Artifact {
 }
 
 /// An unimplemented stage is an explicit failure, even for an empty input.
-pub enum StageUnavailable { Elaborate, Lower, Project, Evaluate, Execute }
+pub enum StageUnavailable { Elaborate, Project, Evaluate, Execute }
 
 /// Source text to a concrete block tree, with recoverable syntax diagnostics.
 pub effect fn parse(source: &[u8], diagnostics: &mut List<Diagnostic>) -> Syntax
@@ -213,9 +116,11 @@ pub effect fn exportKernel(book: &Book, out: &mut List<u8>) -> ()
   run out.appendBytes(bytes.asSlice())
 }
 
-/// Drops what running code never computes with, converts closures, plans storage.
-pub effect fn lower(book: &Book) -> Program ! StageUnavailable | OutOfMemoryError ? &mut Allocator {
-  fail StageUnavailable.Lower
+/// Specialize a checked word-valued entry at symbolic word arguments. Reuse
+/// the prepared kernel arena for every entry in the same checked book.
+pub effect fn lower(book:&Book,core:&mut Core,entry:NameId) -> Program
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run WordLowering.lower(book,&mut core.*,entry)
 }
 
 fn opcode(operator:Operator) -> Opcode {
@@ -283,6 +188,10 @@ effect fn emitNode(p:&Program,index:usize,parent:usize,depth:usize,budget:&mut u
   budget.*=budget.*-1
   match p.nodes.get(index) {
     Flat.Constant{value} => {run code.append(Instruction.Push{value:value})}
+    Flat.Parameter{index:arg} => {
+      run push(&mut code.*,4+32*u32.toUsize(arg))
+      run plain(&mut code.*,Opcode.Calldataload)
+    }
     Flat.CalldataWord{offset} => {
       run push(&mut code.*,u32.toUsize(offset))
       run plain(&mut code.*,Opcode.Calldataload)
@@ -346,6 +255,7 @@ pub effect fn select(program:&Program,code:&mut List<Instruction>) -> ()
   let mut node:usize=0
   while node<n {
     let valid=match program.nodes.get(node) {
+      Flat.Parameter{index:arg} => u32.toUsize(arg)<program.parameters
       Flat.Constant{..} | Flat.CalldataWord{..} | Flat.Local{..} | Flat.Environment{..} => true
       Flat.Load{slot} => u32.toUsize(slot)<node
       Flat.TransientLoad{slot} => u32.toUsize(slot)<node

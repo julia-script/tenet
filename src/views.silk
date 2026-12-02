@@ -1,8 +1,8 @@
 //! Straight-line contracts with word storage, nonpayable entries, and views. The same
 //! expression tree supplies a transparent Bend definition and EVM instructions.
 import initializer as Init { Plan, Source, Store }
-import word_program { Step }
-import pipeline as Pipeline { Flat, Program, Operator, Fact }
+import pipeline as Pipeline
+import flat { Flat, Program, Operator, Fact }
 import silk.num.u32
 import frame_inputs as FrameInputs
 import syntax as Syntax { Diagnostic, Form }
@@ -27,65 +27,77 @@ impl Copy for Expr {}
 
 // Splice a checked helper's straight-line program into the site's expression graph.
 // Index references preserve the caller's evaluation environment across storage writes.
-pub effect fn installHelper(m:&mut Method,index:usize,program:&[Step]) -> bool
+pub effect fn installHelper(m:&mut Method,index:usize,program:&Program) -> bool
   ! OutOfMemoryError ? &mut Allocator {
   let helper=&m.helpers.asSlice()[index]
-  let mut stack=List<usize>.make()
+  if program.parameters!=helper.args.length() || program.nodes.length()==0 {return false}
+  let mut ids=List<usize>.make()
   let mut i:usize=0
-  while i<program.length {
+  while i<program.nodes.length() {
     let mut expr=Expr{op:Op.Zero,address:false,a:0,b:0,witness:Syntax.ROOT}
-    match program[i] {
-      Step.Input{index:arg} => {
-        if arg>=helper.args.length() {return false}
-        run stack.append(helper.args.get(arg))
+    match program.nodes.get(i) {
+      Flat.Parameter{index:arg} => {
+        if u32.toUsize(arg)>=helper.args.length() {return false}
+        run ids.append(helper.args.get(u32.toUsize(arg)))
         i=i+1
         continue
       }
-      Step.Constant{value} => {
+      Flat.Constant{value} => {
         expr.op=Op.Literal
         expr.a=m.literals.length()
         run m.literals.append(value)
       }
-      Step.Zero => {}
-      Step.One => {expr.op=Op.One}
-      Step.PickLess => {expr.op=Op.PickLess}
-      Step.PickEqual => {expr.op=Op.PickEqual}
-      Step.Add => {expr.op=Op.Add}
-      Step.Sub => {expr.op=Op.Sub}
-      Step.Mul => {expr.op=Op.Mul}
-      Step.And => {expr.op=Op.And}
-      Step.Or => {expr.op=Op.Or}
-      Step.Xor => {expr.op=Op.Xor}
-      Step.Not => {expr.op=Op.Not}
-      Step.ShiftLeft => {expr.op=Op.ShiftLeft}
-      Step.ShiftRight => {expr.op=Op.ShiftRight}
+      Flat.Primitive{operator,arguments,count} => {
+        let start=u32.toUsize(arguments)
+        let length=u32.toUsize(count)
+        if length==0 || start>program.operands.length() || length>program.operands.length()-start {return false}
+        let first=u32.toUsize(program.operands.get(start))
+        if first>=i {return false}
+        expr.a=ids.get(first)
+        expr.op=match operator {
+          Operator.Add => Op.Add
+          Operator.Sub => Op.Sub
+          Operator.Mul => Op.Mul
+          Operator.Not => Op.Not
+          Operator.And => Op.And
+          Operator.Or => Op.Or
+          Operator.Xor => Op.Xor
+          Operator.ShiftLeft => Op.ShiftLeft
+          Operator.ShiftRight => Op.ShiftRight
+          Operator.Less | Operator.Equal => Op.Alternatives
+          _ => {return false}
+        }
+        if operator==Operator.Not {
+          if length!=1 {return false}
+        } else {
+          if length!=2 {return false}
+          let second=u32.toUsize(program.operands.get(start+1))
+          if second>=i {return false}
+          expr.b=ids.get(second)
+        }
+      }
+      Flat.Pick{condition,then:yes,otherwise:no} => {
+        let test=u32.toUsize(condition)
+        if test>=i || u32.toUsize(yes)>=i || u32.toUsize(no)>=i {return false}
+        expr.op=match program.nodes.get(test) {
+          Flat.Primitive{operator,arguments:_,count:_} => {
+            if operator==Operator.Less {Op.PickLess} else if operator==Operator.Equal {Op.PickEqual} else {return false}
+          }
+          _ => {return false}
+        }
+        let comparison=m.expr.get(ids.get(test))
+        expr.a=comparison.a
+        expr.b=comparison.b
+        expr.witness=m.expr.length()
+        run m.expr.append(Expr{op:Op.Alternatives,a:ids.get(u32.toUsize(yes)),b:ids.get(u32.toUsize(no)),address:false,witness:Syntax.ROOT})
+      }
+      _ => {return false}
     }
-    if expr.op==Op.Not {
-      if stack.length()==0 {return false}
-      expr.a=stack.get(stack.length()-1)
-      drop stack.pop()
-    } else if expr.op!=Op.Literal && expr.op!=Op.One && expr.op!=Op.Zero {
-      if stack.length()<2 {return false}
-      expr.a=stack.get(stack.length()-1)
-      drop stack.pop()
-      expr.b=stack.get(stack.length()-1)
-      drop stack.pop()
-    }
-    if expr.op==Op.PickLess || expr.op==Op.PickEqual {
-      if stack.length()<2 {return false}
-      let yes=stack.get(stack.length()-1)
-      drop stack.pop()
-      let no=stack.get(stack.length()-1)
-      drop stack.pop()
-      expr.witness=m.expr.length()
-      run m.expr.append(Expr{op:Op.Alternatives,a:yes,b:no,address:false,witness:Syntax.ROOT})
-    }
-    run stack.append(m.expr.length())
+    run ids.append(m.expr.length())
     run m.expr.append(expr)
     i=i+1
   }
-  if stack.length()!=1 {return false}
-  let result=m.expr.get(stack.get(0))
+  let result=m.expr.get(ids.get(ids.length()-1))
   m.expr.set(helper.result,result)
   let mut remaining:usize=24576
   return fitsExpression(&m.*,helper.result,0,&mut remaining)
