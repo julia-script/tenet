@@ -140,7 +140,7 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
   return ((u8.toUsize(digest[0]) * 256 + u8.toUsize(digest[1])) * 256 + u8.toUsize(digest[2])) * 256 + u8.toUsize(digest[3])
 }
 
-enum Kind { PackedSlot, BoolInput, PackedSize, PackedOffset, BlobInput, BlobTemp, ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
+enum Kind { BoolReturned, PackedSlot, BoolInput, PackedSize, PackedOffset, BlobInput, BlobTemp, ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
 struct Value { kind: Kind, n: usize }
 impl Copy for Value {}
 struct Transfer {to:Value,value:Value,logs:usize}
@@ -155,14 +155,14 @@ impl Copy for MapKey {}
 effect fn printBool(out:&mut Bytes,v:Value) -> bool ! OutOfMemoryError ? &mut Allocator {
   if v.kind==Kind.Constant && v.n<=1 {run out.append(if v.n==0 {b"False{}"} else {b"True{}"})
     return true}
-  if v.kind!=Kind.Boolean && v.kind!=Kind.BoolInput {return false}
-  run out.append(if v.kind==Kind.BoolInput {b"x"} else {b"v"})
+  if v.kind!=Kind.Boolean && v.kind!=Kind.BoolInput && v.kind!=Kind.BoolReturned {return false}
+  run out.append(if v.kind==Kind.BoolInput {b"x"} else if v.kind==Kind.BoolReturned {b"back"} else {b"v"})
   run number(&mut out.*,v.n)
   return true
 }
 
 effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mut Allocator {
-  if v.kind==Kind.Boolean || v.kind==Kind.BoolInput {
+  if v.kind==Kind.Boolean || v.kind==Kind.BoolInput || v.kind==Kind.BoolReturned {
     run out.append(b"BABI.word(")
     if !(run printBool(&mut out.*,v)) {return false}
     run out.append(b")")
@@ -207,7 +207,7 @@ effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, contrac
       let selfSlot=envStart+FrameInputs.position(&method.environment,FrameInputs.SELF)
       let address=(arg && method.argAddresses.get(i-fields)) || (method.readsCaller && i==callerSlot) || (method.environment[FrameInputs.SELF] && i==selfSlot)
       run out.append(b": ")
-      run out.append(if i<fields && contract.maps.get(i)==2 {b"V.NestedMap"} else if i<fields && contract.maps.get(i)==1 {b"V.AddressMap"} else if fixed {b"Word(256n)"} else if arg {method.paramType(i-fields)} else {wordType(address)})
+      run out.append(if i<fields && contract.maps.get(i)==2 {b"V.NestedMap"} else if i<fields && contract.maps.get(i)==1 {b"V.AddressMap"} else if i<fields {contract.fieldType(i)} else if fixed {b"Word(256n)"} else if arg {method.paramType(i-fields)} else {wordType(address)})
     }
     if source && fixed {run out.append(b")")}
     i = i + 1
@@ -221,7 +221,10 @@ effect fn returnedParams(out:&mut Bytes,contract:&Contract,m:&Method,typed:bool)
   while i<=contract.fields.length() {
     run out.append(if typed {b",+back"} else {b",back"})
     run number(&mut out.*,i)
-    if typed {run out.append(if i<contract.fields.length() && contract.maps.get(i)==2 {b": V.NestedMap"} else if i<contract.fields.length() && contract.maps.get(i)==1 {b": V.AddressMap"} else {b": Word(256n)"})}
+    if typed {
+      run out.append(b": ")
+      run out.append(if i==contract.fields.length() {b"Word(256n)"} else if contract.maps.get(i)==2 {b"V.NestedMap"} else if contract.maps.get(i)==1 {b"V.AddressMap"} else {contract.fieldType(i)})
+    }
     i=i+1
   }
   if m.raw {run out.append(if typed {b",+rawReply: F.Reply"} else {b",rawReply"})}
@@ -238,7 +241,8 @@ effect fn record(out: &mut Bytes, contract: &Contract, fields: &List<Value>) -> 
   let mut i: usize = 0
   while i < fields.length() {
     if i != 0 { run out.append(b", ") }
-    if !(run printValue(&mut out.*, fields.get(i))) { return false }
+    if contract.packing.get(i).width==1 {if !(run printBool(&mut out.*,fields.get(i))) {return false}}
+    else if !(run printValue(&mut out.*, fields.get(i))) { return false }
     i = i + 1
   }
   run out.append(b"}")
@@ -484,7 +488,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   let mut fields = List<Value>.make()
   let mut i: usize = 0
   while i < fieldCount {
-    let v = Value { kind: Kind.Input, n: i }
+    let v = Value { kind: if contract.packing.get(i).width==1 {Kind.BoolInput} else {Kind.Input}, n: i }
     run fields.append(v)
     run initial.append(v)
     i = i + 1
@@ -524,7 +528,9 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   let mut payment=recipient
   while r.pc < r.code.length && !finished {
     let op = r.code[r.pc]
-    if op >= 0x5f && op <= 0x63 {
+    let mut peek=Reader{code:r.code,pc:r.pc}
+    let flagSelect=op==0x5f && sequence(&mut peek,b"\x5f\x03\x90\x82\x18\x16\x18")
+    if !flagSelect && op >= 0x5f && op <= 0x63 {
       let n = immediate(&mut r.*)
       if n == INVALID || stack.length() >= 1024 { return false }
       run stack.append(Value { kind: Kind.Constant, n: n })
@@ -637,8 +643,9 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         i=i-1}
       finished = true
     } else if ((op==0x10 || op==0x12 || op==0x13 || op==0x14) && sequence(&mut r.*,b"\x5f\x03\x90\x82\x18\x16\x18")) ||
-      (op==0x15 && sequence(&mut r.*,b"\x15\x5f\x03\x90\x82\x18\x16\x18")) {
-      let operands:usize=if op==0x15 {1} else {2}
+      (op==0x15 && sequence(&mut r.*,b"\x15\x5f\x03\x90\x82\x18\x16\x18")) || flagSelect {
+      if flagSelect {r.pc=peek.pc}
+      let operands:usize=if op==0x15 || flagSelect {1} else {2}
       if size<operands+2 {return false}
       run out.append(b"+v")
       run number(&mut out.*,temp)
@@ -646,7 +653,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       let flagResult=method.flagResult() && sequence(&mut after,b"\x5f\x52\x60\x20\x5f\xf3")
       run out.append(if flagResult {b" = Bool.pick(Bool,"} else {b" = Bool.pick(Word(256n),"})
       let lhs=stack.get(size-1)
-      if op==0x15 {
+      if op==0x15 || flagSelect {
         if !(run printBool(&mut out.*,lhs)) {return false}
       } else {
         let rhs=stack.get(size-2)
@@ -847,7 +854,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
           run out.append(b" = V.resumed_field")
           run number(&mut out.*,k)
           run out.append(b"(back)\n  ")
-          fields.set(k,Value{kind:Kind.Temp,n:temp})
+          fields.set(k,Value{kind:if contract.packing.get(k).width==1 {Kind.Boolean} else {Kind.Temp},n:temp})
           temp=temp+1
           k=k+1
         }
@@ -856,7 +863,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         run handoff.appendSlice(fields.asSlice())
         let mut k:usize=0
         while k<fieldCount {
-          let back=Value{kind:Kind.Returned,n:k}
+          let back=Value{kind:if contract.packing.get(k).width==1 {Kind.BoolReturned} else {Kind.Returned},n:k}
           fields.set(k,back)
           run resumed.append(back)
           k=k+1
@@ -1191,6 +1198,8 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
       if field==INVALID {return false}
     }
     if !byte(&mut r,0x55) || r.pc<=at {return false}
+    let width=c.packing.get(field).width
+    if width!=32 && (v.source!=Source.Literal || width!=1 || v.literal.compare(Word.fromU64(1))>0) {return false}
     fields.set(field,v)
   }
   if r.pc>=image.length {return false}
@@ -1202,7 +1211,7 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
   let mut i:usize=0
   while i<fields.length() {
     if i!=0 {run goals.append(b",")}
-    if c.maps.get(i)==2 {run goals.append(b"V.nested_empty()")} else if c.maps.get(i)==1 {run goals.append(b"V.map_empty()")} else {run Init.value(&mut goals.*,fields.get(i))}
+    if c.maps.get(i)==2 {run goals.append(b"V.nested_empty()")} else if c.maps.get(i)==1 {run goals.append(b"V.map_empty()")} else if c.packing.get(i).width==1 {run goals.append(if fields.get(i).literal.byteLength()==0 {b"False{}"} else {b"True{}"})} else if c.packing.get(i).width==20 {run goals.append(c.zeroField(i))} else {run Init.value(&mut goals.*,fields.get(i))}
     i=i+1
   }
   run goals.append(b"} == V.initial_state(")

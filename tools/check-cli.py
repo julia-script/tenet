@@ -1164,6 +1164,51 @@ def main():
         run("build", "--release")
         check_packed_fields(json.loads((project / "tenet-artifact.json").read_bytes()))
 
+        project = work / "packed-constructor"
+        project.mkdir()
+        source = project / "boot.tenet"
+        original = """import Base
+contract Boot:
+  state:
+    owner: Address
+    enabled: Bool
+    adjacent: Bool
+
+  init():
+    do Tx<Boot, Unit>:
+      self.enabled := True{}
+      self.adjacent := False{}
+
+  view flag() -> Bool:
+    self.enabled
+"""
+        source.write_text(original)
+        (project / "LAWS.tenet").write_text("""import Base
+import ./boot.tenet as V
+law initialized:
+  for +payment: Word(256n)
+  {V.initial_state(payment) == V.Boot{Word.zero(160n),True{},False{}} : V.Boot}
+""")
+        (project / "PROOF.tenet").write_text("""import Base
+import ./LAWS.tenet as L
+def L.initialized(payment): {==}
+""")
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        state, account, *_ = deploy_cancun(json.loads(image))
+        assert state.get_storage(account, 0) == 1 << 160
+        for before, after in [
+            ("self.enabled := True{}", "self.enabled := U256.one()"),
+            ("self.enabled := True{}", "self.enabled := False{}"),
+            ("self.adjacent := False{}", "self.owner := U256.zero()"),
+            ("view flag() -> Bool", "view flag() -> U256"),
+            ("    self.enabled\n", "    self.owner\n"),
+        ]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
+
         project = work / "checked-add"
         shutil.copytree(ROOT / "examples/checked-add", project)
         run("build", "--release")
