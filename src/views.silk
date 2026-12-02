@@ -236,7 +236,7 @@ impl Method {
   }
   fn scalarExpr(self:&Self,i:usize) -> ScalarKind {
     let e=self.expr.get(i)
-    if e.op==Op.Field {return self.fieldScalars.get(e.a).kind}
+    if e.op==Op.Field || e.op==Op.MapGet {return self.fieldScalars.get(e.a).kind}
     if e.op==Op.Local {return self.localScalars.get(e.a)}
     if e.op==Op.Argument {return self.argScalars.get(e.a)}
     if e.op==Op.FromWord || e.op==Op.Sha256 || e.op==Op.Keccak {return ScalarKind.Bytes32}
@@ -349,11 +349,7 @@ impl Method {
 
 impl Contract {
   pub fn zeroField(self:&Self,field:usize) -> &'static [u8] {
-    let member=self.packing.get(field)
-    if member.kind==ScalarKind.Bytes32 {return b"B32.from_word(Word.zero(256n))"}
-    if member.kind==ScalarKind.Signed {return b"Signed.from_word(Word.zero(256n))"}
-    let width=member.width
-    return if width==1 {b"False{}"} else if width==20 {b"Word.zero(160n)"} else {b"Word.zero(256n)"}
+    return self.packing.get(field).scalar().zero()
   }
   pub fn fieldType(self:&Self,field:usize) -> &'static [u8] {
     let scalar=self.packing.get(field).scalar()
@@ -426,7 +422,7 @@ impl Contract {
       i=i+1
     }
     i=0
-    while i<self.packing.length() {if self.packing.get(i).kind==kind {return true}
+    while i<self.packing.length() {if self.packing.get(i).kind==kind || (self.maps.asSlice()[i].depth()!=0 && self.maps.asSlice()[i].value.kind==kind) {return true}
       i=i+1}
     i=0
     while i<self.events.length()+self.errors.length() {
@@ -528,6 +524,15 @@ impl Contract {
       i=i+1
     }
     return levels
+  }
+  pub fn typedMapValues(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.maps.length() {
+      let shape=&self.maps.asSlice()[i]
+      if shape.depth()!=0 && !shape.wordValue() {return true}
+      i=i+1
+    }
+    return false
   }
   pub fn hasKey(self:&Self,key:Key) -> bool {
     let mut i:usize=0
@@ -1759,11 +1764,12 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       }
       let levels=shape.depth()
       let scalar=run storageScalar(&mut c)
-      if levels!=0 && (scalar.kind!=ScalarKind.Word || scalar.address) {fail SourceError.UnsupportedContract}
+      shape.value=scalar
       let mut closing=levels
       while closing>0 {run need(&mut c,b">")
         closing=closing-1}
-      let placed=if transient {transientCursor.place(scalar)} else {storageCursor.place(scalar)}
+      let physical=if levels==0 {scalar} else {Scalar{kind:ScalarKind.Word,address:false}}
+      let placed=if transient {transientCursor.place(physical)} else {storageCursor.place(physical)}
       run slots.append(placed.slot)
       run packing.append(placed.member)
       run maps.append(move shape)
@@ -1833,8 +1839,8 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       let mut method = run parseHeader(text,writes,false)
       let mut f:usize=0
       while f<packing.length() {
-        run method.fieldScalars.append(packing.get(f).scalar())
-        run method.fieldMaps.append(run Shape.from(maps.asSlice()[f].keys.asSlice()))
+        run method.fieldScalars.append(if maps.asSlice()[f].depth()==0 {packing.get(f).scalar()} else {maps.asSlice()[f].value})
+        run method.fieldMaps.append(run maps.asSlice()[f].tail(0))
         f=f+1
       }
       method.start = n.start
@@ -1906,8 +1912,8 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             run need(&mut term,b".")
             let dest=run storageName(&mut term)
             field=run fieldIndex(fields.asSlice(),dest.asSlice())
-            address=packing.get(field).width==20
-            expected=packing.get(field).kind
+            address=method.fieldScalars.get(field).address
+            expected=method.fieldScalars.get(field).kind
             if maps.asSlice()[field].depth()!=0 {
               key=run mapKeys(&mut term,&mut method,fields.asSlice(),&maps,&maps.asSlice()[field],0)
             }
@@ -3200,7 +3206,8 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
   }
   if e.op==Op.MapGet {
     run mappingSlot(contract,view,e.b,e.a,&mut code.*)
-    return run op(&mut code.*,Opcode.Sload)
+    run op(&mut code.*,Opcode.Sload)
+    return run PackedCode.read(&mut code.*,contract.maps.asSlice()[e.a].member())
   }
   if e.op == Op.Field {
     run push(&mut code.*, usize.toU64(contract.slots.get(e.a)))
@@ -3833,7 +3840,7 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
         } else {
           if store.key!=Syntax.ROOT {
             run mappingSlot(contract,view,store.key,store.slot,&mut code)
-            run op(&mut code,Opcode.Sstore)
+            run PackedCode.storeMapping(&mut code,contract.maps.asSlice()[store.slot].member())
           } else {
             run PackedCode.store(&mut code,contract.slots.get(store.slot),contract.packing.get(store.slot),contract.transients.get(store.slot))
           }

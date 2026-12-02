@@ -1370,6 +1370,67 @@ def check_word_keys(artifact):
     if reference: assert observe(reference)==actual
 
 
+def check_map_values(artifact):
+    reference = check_solc_layout(artifact, """
+        mapping(address=>bool) active;
+        mapping(bytes32=>address) owners;
+        mapping(uint256=>bytes32) digests;
+        mapping(address=>mapping(bytes32=>int256)) deltas;
+        function save(address a,bytes32 t,uint256 i,bool on,address o,bytes32 d,int256 n) external {
+            active[a]=on; owners[t]=o; digests[i]=d; deltas[a][t]=n;
+        }
+        function enabled(address a) external view returns(bool) { return active[a]; }
+        function owner(bytes32 t) external view returns(address) { return owners[t]; }
+        function digest(uint256 i) external view returns(bytes32) { return digests[i]; }
+        function delta(address a,bytes32 t) external view returns(int256) { return deltas[a][t]; }
+    """, bytecode=True)
+    assert artifact["manifest"]["validationScope"] == "typed-mapping-values-v1"
+    maximum = 2**256 - 1
+    address_mask = 2**160 - 1
+    a, t, i = 2**159 + 51, 2**255 + 71, 2**254 + 91
+    def location(key, slot):
+        return int.from_bytes(keccak(key.to_bytes(32, "big") + slot.to_bytes(32, "big")), "big")
+    def observe(image):
+        state, account, sender, tx, vm, runtime = deploy_cancun(image, reject_trailing=False)
+        def call(signature, args, static=False):
+            data = keccak(signature)[:4] + b"".join(w.to_bytes(32, "big") for w in args)
+            return vm.apply_message(state, Message(1_000_000, account, sender, 0, data, runtime, is_static=static), tx)
+        paths = [(a,t,i), (51,71,91)]
+        entries = [(location(a0,0), location(t0,1), location(i0,2), location(t0,location(a0,3))) for a0,t0,i0 in paths]
+        fields = [(b"enabled(address)",(0,)), (b"owner(bytes32)",(1,)),
+                  (b"digest(uint256)",(2,)), (b"delta(address,bytes32)",(0,1))]
+        expected = [[(maximum ^ 255) | 0x80,(maximum ^ address_mask) | 43,0,0],[0,0,0,0]]
+        for cell, initial in zip(entries[0], expected[0]):
+            state.set_storage(account,cell,initial)
+        def reads():
+            words = []
+            for path,cells,stored in zip(paths,entries,expected):
+                assert [state.get_storage(account,slot) for slot in cells] == stored
+                for (signature,indices), value in zip(fields, [int(bool(stored[0] & 255)),stored[1] & address_mask,*stored[2:]]):
+                    actual = call(signature,[path[k] for k in indices],static=True)
+                    assert not actual.is_error and actual.output == value.to_bytes(32,"big")
+                    words.append(value)
+            return words
+        snapshots = [reads()]
+        for index,on,owner,digest,delta in [(0,1,address_mask,2**255,maximum),(1,1,a,t,2**255),(0,0,0,0,0)]:
+            args = [*paths[index],on,owner,digest,delta]
+            signature = b"save(address,bytes32,uint256,bool,address,bytes32,int256)"
+            assert call(signature,args,static=True).is_error
+            assert not call(signature,args).is_error
+            old = expected[index]
+            expected[index] = [(old[0] & ~255) | on,(old[1] & ~address_mask) | owner,digest,delta]
+            snapshots.append(reads())
+        args = [a,t,i,1,43,0,0]
+        for pos,bad in ((0,2**160),(3,2),(4,2**160)):
+            invalid = args.copy()
+            invalid[pos] = bad
+            assert call(signature,invalid).is_error
+        return snapshots
+    actual = observe(artifact)
+    if reference:
+        assert observe(reference) == actual
+
+
 def check_deep_maps(artifact):
     reference = check_solc_layout(artifact, """
         mapping(address=>mapping(bytes32=>mapping(uint256=>uint256))) ledger;
@@ -1980,6 +2041,19 @@ def main():
             source.write_text(original.replace(before,after))
             run("build",success=False)
             assert artifact.read_bytes()==prior
+        project = work / "map-values"
+        shutil.copytree(ROOT / "examples/map-values", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        prior = artifact.read_bytes()
+        check_map_values(json.loads(prior))
+        source = project / "values.tenet"
+        original = source.read_text()
+        for before,after in [(":= enabled",":= index"), (":= owner",":= index"),
+                             (":= digest",":= delta"), (":= delta",":= digest")]:
+            source.write_text(original.replace(before,after))
+            run("build", success=False)
+            assert artifact.read_bytes() == prior
         project = work / "deep-maps"
         shutil.copytree(ROOT / "examples/deep-maps", project)
         run("build", "--release")

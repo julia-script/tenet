@@ -103,6 +103,24 @@ pub effect fn storeMember(cells:&mut List<Slot>,slot:Word,member:Member,value:Wo
   run store(&mut cells.*,slot,member.write(Word.zero(),value))
 }
 
+effect fn readScalar(book:&Book,c:&mut Core,member:usize,part:Member,unit:usize,fuel:&mut usize) -> Word
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return if part.width==1 {
+    let flag=run unpack(&mut c.*,member,&mut fuel.*)
+    run end(&mut c.*,flag.fields,unit,&mut fuel.*)
+    if flag.tag==Words.nameId(book,b"True") {Word.fromU64(1)}
+    else if flag.tag==Words.nameId(book,b"False") {Word.zero()} else {fail CheckError.InvalidLabel}
+  } else if part.kind.nominal() {
+    let value=run unpack(&mut c.*,member,&mut fuel.*)
+    let tag=if part.kind==ScalarKind.Bytes32 {b"bytes32_3a_Bytes32"} else {b"signed_3a_Signed"}
+    if value.tag!=Words.nameId(book,tag) {fail CheckError.InvalidLabel}
+    let mut tail=value.fields
+    let bits=run field(&mut c.*,&mut tail,&mut fuel.*)
+    run end(&mut c.*,tail,unit,&mut fuel.*)
+    run Words.readWidth(&mut c.*,book,bits,256,&mut fuel.*)
+  } else {run Words.readWidth(&mut c.*,book,member,8*part.width,&mut fuel.*)}
+}
+
 struct Branch { node: usize, depth: usize, key: Word, base:Word, level:usize }
 
 effect fn enqueueMap(book:&Book,c:&mut Core,term:usize,base:Word,level:usize,unit:usize,pending:&mut List<Branch>,fuel:&mut usize) -> ()
@@ -130,7 +148,7 @@ effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: Word, shape:&Sha
       if branch.level+1<shape.depth() {
         run enqueueMap(book,&mut c.*,branch.node,addressed,branch.level+1,unit,&mut pending,&mut fuel.*)
       } else {
-        let value = run Words.readWord(&mut c.*, book, branch.node, &mut fuel.*)
+        let value = run readScalar(book,&mut c.*,branch.node,shape.member(),unit,&mut fuel.*)
         run store(&mut cells.*, addressed, value)
       }
     } else {
@@ -207,20 +225,7 @@ pub effect fn project(book: &Book, c: &mut Core, term: usize, constructor: NameI
     } else {
       let part=layout.packing[i]
       if part.width==0 || part.width>32 || part.offset>32-part.width {fail CheckError.Mismatch}
-      let word=if part.width==1 {
-        let flag=run unpack(&mut c.*,member,&mut fuel)
-        run end(&mut c.*,flag.fields,unit,&mut fuel)
-        if flag.tag==Words.nameId(book,b"True") {Word.fromU64(1)}
-        else if flag.tag==Words.nameId(book,b"False") {Word.zero()} else {fail CheckError.InvalidLabel}
-      } else if part.kind.nominal() {
-        let value=run unpack(&mut c.*,member,&mut fuel)
-        let tag=if part.kind==ScalarKind.Bytes32 {b"bytes32_3a_Bytes32"} else {b"signed_3a_Signed"}
-        if value.tag!=Words.nameId(book,tag) {fail CheckError.InvalidLabel}
-        let mut tail=value.fields
-        let bits=run field(&mut c.*,&mut tail,&mut fuel)
-        run end(&mut c.*,tail,unit,&mut fuel)
-        run Words.readWidth(&mut c.*,book,bits,256,&mut fuel)
-      } else {run Words.readWidth(&mut c.*,book,member,8*part.width,&mut fuel)}
+      let word=run readScalar(book,&mut c.*,member,part,unit,&mut fuel)
       let key = Word.fromU64(usize.toU64(slot))
       if layout.transients[i] {run storeMember(&mut state.transient,key,part,word)}
       else {run storeMember(&mut state.storage,key,part,word)}

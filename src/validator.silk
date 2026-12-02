@@ -146,7 +146,7 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
   return ((u8.toUsize(digest[0]) * 256 + u8.toUsize(digest[1])) * 256 + u8.toUsize(digest[2])) * 256 + u8.toUsize(digest[3])
 }
 
-enum Kind { UnknownMemory, BoolReturned, PackedSlot, BoolInput, PackedSize, PackedOffset, BlobInput, BlobTemp, ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
+enum Kind { UnknownMemory, BoolReturned, PackedSlot, BoolInput, PackedSize, PackedOffset, BlobInput, BlobTemp, ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, NarrowMappingSlot, Topic }
 struct Value { kind: Kind, n: usize }
 impl Copy for Value {}
 struct Transfer {to:Value,value:Value,logs:usize}
@@ -179,7 +179,7 @@ effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mu
     return true}
   if v.kind==Kind.Answer {run out.append(b"answer")
     return true}
-  if v.kind==Kind.MappingSlot {return false}
+  if v.kind==Kind.MappingSlot || v.kind==Kind.NarrowMappingSlot {return false}
   if v.kind==Kind.Topic {run out.append(b"topic")
     run number(&mut out.*,v.n)
     return true}
@@ -296,7 +296,9 @@ effect fn printMapKey(out:&mut Bytes,key:Key,value:Value) -> bool ! OutOfMemoryE
 effect fn mapOperation(out:&mut Bytes,temp:usize,field:Value,key:MapKey,keys:&[MapKey],value:Value,writes:bool,shape:&Shape) -> bool ! OutOfMemoryError ? &mut Allocator {
   run out.append(b"+v")
   run number(&mut out.*,temp)
-  run shape.write(if writes {Name.Put} else {Name.Get},b" = V.",b"(",&mut out.*)
+  run out.append(b" = ")
+  if !writes && shape.value.kind.nominal() {run out.append(shape.value.kind.toWord())}
+  run shape.write(if writes {Name.Put} else {Name.Get},b"V.",b"(",&mut out.*)
   if !(run printValue(&mut out.*,field)) {return false}
   let mut parts=List<Value>.make()
   let mut node=key
@@ -311,8 +313,17 @@ effect fn mapOperation(out:&mut Bytes,temp:usize,field:Value,key:MapKey,keys:&[M
     if !(run printMapKey(&mut out.*,shape.key(i),parts.get(shape.depth()-1-i))) {return false}
     i=i+1
   }
-  if writes {run out.append(b", ")
-    if !(run printValue(&mut out.*,value)) {return false}}
+  if writes {
+    run out.append(b", ")
+    if shape.value.kind==ScalarKind.Flag {
+      if !(run printBool(&mut out.*,value)) {return false}
+    } else {
+      run out.append(shape.value.kind.fromWord())
+      if !(run printValue(&mut out.*,value)) {return false}
+      if shape.value.kind.nominal() {run out.append(b")")}
+    }
+  }
+  if !writes && shape.value.kind.nominal() {run out.append(b")")}
   run out.append(b")\n  ")
   return true
 }
@@ -1262,6 +1273,18 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       if size>=1024 {return false}
       let value=if method.payable {Value {kind:Kind.Input,n:fieldCount+method.args.length()}} else {Value {kind:Kind.Constant,n:0}}
       run stack.append(value)
+    } else if op==0x90 && size>=2 && stack.get(size-1).kind==Kind.MappingSlot {
+      // SWAP1, DUP2 preserves the computed destination while SLOAD obtains
+      // its padding. Require both masks, the merge and the same hash at SSTORE.
+      let index=stack.get(size-1).n
+      let path=keys.get(index)
+      let shape=&contract.maps.asSlice()[path.field]
+      let part=shape.member()
+      if size>1022 || !method.writes || path.depth!=shape.depth() || part.width==32 ||
+         !sequence(&mut r.*,b"\x81\x54") || !pushEquals(&mut r.*,part.mask().bitNot()) || !sequence(&mut r.*,b"\x16\x90") ||
+         !pushEquals(&mut r.*,part.mask()) || !sequence(&mut r.*,b"\x16\x17\x90") ||
+         r.pc>=r.code.length || r.code[r.pc]!=0x55 {return false}
+      stack.set(size-1,Value{kind:Kind.NarrowMappingSlot,n:index})
     } else if op == 0x35 || op == 0x54 || op == 0x5c {
       if op!=0x35 && afterPayment && !method.resumes {return false}
       if size == 0 { return false }
@@ -1269,8 +1292,12 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       if op==0x54 && offset.kind==Kind.MappingSlot {
         let k=keys.get(offset.n)
         if k.depth!=contract.maps.asSlice()[k.field].depth() {return false}
-        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,keys.asSlice(),k.index,false,&contract.maps.asSlice()[k.field])) {return false}
-        stack.set(size-1,Value {kind:Kind.Temp,n:temp})
+        let shape=&contract.maps.asSlice()[k.field]
+        let part=shape.member()
+        if part.width!=32 && (!pushEquals(&mut r.*,part.mask()) || !byte(&mut r.*,0x16) ||
+            (part.width==1 && !sequence(&mut r.*,b"\x15\x15"))) {return false}
+        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,keys.asSlice(),k.index,false,shape)) {return false}
+        stack.set(size-1,Value {kind:if shape.value.kind==ScalarKind.Flag {Kind.Boolean} else {Kind.Temp},n:temp})
         temp=temp+1
         continue
       }
@@ -1349,11 +1376,12 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       if afterPayment {writesAfter=true}
       let slot = stack.get(size - 1)
       let value=stack.get(size-2)
-      if slot.kind==Kind.MappingSlot {
+      if slot.kind==Kind.MappingSlot || slot.kind==Kind.NarrowMappingSlot {
         if op!=0x55 {return false}
         let k=keys.get(slot.n)
-        if k.depth!=contract.maps.asSlice()[k.field].depth() {return false}
-        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,keys.asSlice(),value,true,&contract.maps.asSlice()[k.field])) {return false}
+        let shape=&contract.maps.asSlice()[k.field]
+        if k.depth!=shape.depth() || (slot.kind==Kind.NarrowMappingSlot)!=(shape.member().width!=32) {return false}
+        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,keys.asSlice(),value,true,shape)) {return false}
         paths.wrote(k.field)
         fields.set(k.field,Value {kind:Kind.Temp,n:temp})
         temp=temp+1

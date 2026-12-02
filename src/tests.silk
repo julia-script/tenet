@@ -382,6 +382,33 @@ effect fn corruptPrecompile() -> () ! SourceError | AssertionError<'static> | Ou
   run Testing.expect(false,"find the emitted SHA-256 call")
 }
 
+effect fn corruptMappingMasks() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError ? &mut Allocator {
+  let c=run Views.parse(b"contract Flags:\n  state:\n    active: Map<Address, Bool>\n  entry set(a: Address, flag: Bool):\n    do Tx<Flags, Unit>:\n      self.active[a] := flag\n  view read(a: Address) -> Bool:\n    self.active[a]\n")
+  let mut runtime=run Views.runtime(&c)
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  let mut init=run creationForViews(runtime.asSlice())
+  run Testing.expect(run Validator.verify(&c,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts),"accept masked hashed slot reads and writes")
+  let mut i:usize=0
+  let mut checks:usize=0
+  while i+6<=runtime.length() {
+    let read=same(Slice.view(runtime.asSlice(),i,6),b"\x54\x60\xff\x16\x15\x15")
+    let write=same(Slice.view(runtime.asSlice(),i,6),b"\x60\xff\x16\x17\x90\x55")
+    let padding=same(Slice.view(runtime.asSlice(),i,4),b"\x90\x81\x54\x7f")
+    if read || write || padding {
+      let pos=if read {i+2} else if write {i+1} else {i+4}
+      let original=runtime.get(pos)
+      runtime.set(pos,original-1)
+      init=run creationForViews(runtime.asSlice())
+      run Testing.expect(!(run Validator.verify(&c,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)),"reject altered mapping leaf or padding mask")
+      runtime.set(pos,original)
+      checks=checks+1
+    }
+    i=i+1
+  }
+  run Testing.expect(checks==3,"exercise read, preservation and value masks")
+}
+
 effect fn corruptEntryBranch() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
   let contract=run Views.parse(b"import Base\ncontract Branch:\n  state:\n    value: U256\n  entry set(on: Bool):\n    do Tx<Branch, Unit>:\n      if on:\n        self.value := U256.one()\n      else:\n        self.value := U256.zero()\n")
   let mut runtime=run Views.runtime(&contract)
@@ -460,6 +487,7 @@ test effect fn translationValidation() -> () ! SourceError | AssertionError<'sta
   let mut allocator = Allocator.systemAllocatorProvider()
   run corruptTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptPrecompile() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptMappingMasks() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptEntryBranch() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptConditionalEvent() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptConditionalPayment() |> Effect.provideMut<Allocator>(&mut allocator)

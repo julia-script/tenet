@@ -1,6 +1,7 @@
 //! Differential checks for bootstrap view contracts. Each result obtained by
 //! running bytecode becomes a concrete equality against a checked Bend def.
 import map_keys as Mapping { Shape, Key, Name }
+import storage_layout { Member }
 import records as Records
 import initializer as Init
 import projection as Projection
@@ -179,7 +180,8 @@ effect fn seedPath(field:usize,shape:&Shape,start:usize,keys:&[Word],value:Word,
     slot=digest
     i=i+1
   }
-  run slots.append(Slot{key:slot,value:value})
+  let leaf=if shape.value.kind==ScalarKind.Flag {Word.fromU64(1)} else {shape.member().read(value)}
+  run slots.append(Slot{key:slot,value:leaf})
 }
 
 effect fn keyLiteral(out:&mut Bytes,key:Key,w:Word) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -193,7 +195,8 @@ effect fn mapLiteral(out:&mut Bytes,field:usize,shape:&Shape,hashes:&[MapHash],s
   let mut i:usize=0
   while i<slots.length {
     let mut keys=List<Word>.make()
-    if slots[i].value.byteLength()!=0 && (run mapPath(field,shape,hashes,slots[i].key,&mut keys)) {
+    let value=shape.member().read(slots[i].value)
+    if value.byteLength()!=0 && (run mapPath(field,shape,hashes,slots[i].key,&mut keys)) {
       run shape.write(Name.Put,b"V.",b"(",&mut out.*)
       let mut level:usize=0
       while level<shape.depth() {
@@ -202,7 +205,7 @@ effect fn mapLiteral(out:&mut Bytes,field:usize,shape:&Shape,hashes:&[MapHash],s
         level=level+1
       }
       run args.append(b", ")
-      run literal(&mut args,slots[i].value)
+      run storageLiteral(&mut args,shape.member(),value)
       run args.append(b")")
     }
     i=i+1
@@ -228,6 +231,15 @@ effect fn declaredSlot(contract:&Contract,hashes:&[MapHash],slot:Word,transient:
   return false
 }
 
+effect fn storageLiteral(out:&mut Bytes,member:Member,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  if member.width==1 {run out.append(if value.byteLength()==0 {b"False{}"} else {b"True{}"})}
+  else {
+    run out.append(member.kind.fromWord())
+    run wordLiteral(&mut out.*,value,member.width*8)
+    if member.kind.nominal() {run out.append(b")")}
+  }
+}
+
 effect fn stateLiteral(out: &mut Bytes, contract: &Contract, hashes:&[MapHash],slots: &[Slot],transient:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
   run out.append(b"V.")
   run out.append(contract.name.asSlice())
@@ -241,13 +253,7 @@ effect fn stateLiteral(out: &mut Bytes, contract: &Contract, hashes:&[MapHash],s
     else {
       let member=contract.packing.get(i)
       let slot=VM.load(if contract.transients.get(i) {transient} else {slots},Word.fromU64(usize.toU64(physical)))
-      let value=member.read(slot)
-      if member.width==1 {run out.append(if value.byteLength()==0 {b"False{}"} else {b"True{}"})}
-      else {
-        run out.append(member.kind.fromWord())
-        run wordLiteral(&mut out.*,value,member.width*8)
-        if member.kind.nominal() {run out.append(b")")}
-      }
+      run storageLiteral(&mut out.*,member,member.read(slot))
     }
     run Records.closeMember(contract.groups.asSlice(),i,&mut out.*)
     i = i + 1
@@ -1108,14 +1114,16 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
     run out.append(b"\",\"offset\":")
     run number(&mut out.*,member.offset)
     run out.append(b",\"type\":\"")
-    types.include(member.scalar())
     let shape=&contract.maps.asSlice()[i]
     if shape.depth()!=0 {
+      types.include(shape.value)
+      if shape.uses(Key.U256) {types.include(Scalar{kind:ScalarKind.Word,address:false})}
       if shape.uses(Key.Address) {types.include(Scalar{kind:ScalarKind.Word,address:true})}
       if shape.uses(Key.Bytes32) {types.include(Scalar{kind:ScalarKind.Bytes32,address:false})}
       run shape.solidity(0,true,&mut out.*)
       run Mapping.collect(&mut shapes,shape)
-    } else {run out.append(member.scalar().storageId())}
+    } else {types.include(member.scalar())
+      run out.append(member.scalar().storageId())}
     run out.append(b"\"}")
     i=i+1
   }
@@ -1308,7 +1316,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"kernels\":[")
   run out.append(if verdict {b"\"silk\",\"lean-bendtt\""} else {b"\"silk\""})
   run out.append(b"],\"validationScope\":\"")
-  run out.append(if contract.usesKeccak() {b"keccak-abi-bytes-v1"} else if contract.mapDepth()>2 {b"nested-mapping-storage-v2"} else if contract.hasKey(Key.U256) || contract.hasKey(Key.Bytes32) {b"word-key-mapping-v1"} else if contract.groups.length()!=0 {b"record-storage-v1"} else if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.mapDepth()==2 {b"nested-address-mapping-storage-v1"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
+  run out.append(if contract.usesKeccak() {b"keccak-abi-bytes-v1"} else if contract.typedMapValues() {b"typed-mapping-values-v1"} else if contract.mapDepth()>2 {b"nested-mapping-storage-v2"} else if contract.hasKey(Key.U256) || contract.hasKey(Key.Bytes32) {b"word-key-mapping-v1"} else if contract.groups.length()!=0 {b"record-storage-v1"} else if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.mapDepth()==2 {b"nested-address-mapping-storage-v1"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
   run out.append(if verdict {b"\",\"verifier\":\"BendTT\""} else {b"\",\"verifier\":\"Silk\""})
   run out.append(b",\"unsafe\":")
   run out.append(trust)
