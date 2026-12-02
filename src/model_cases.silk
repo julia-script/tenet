@@ -51,7 +51,12 @@ effect fn calldata(method:&Method) -> Bytes ! OutOfMemoryError ? &mut Allocator 
       run word(&mut tails,Word.fromU64(1))
       run word(&mut tails,Word.fromU64(0x53).shiftLeft(Word.fromU64(248)))
     } else {
-      run word(&mut bytes,Word.fromU64(usize.toU64(if method.argAddresses.get(i) {0x301+i} else {1})))
+      let value=if method.argAddresses.get(i) {Word.fromU64(usize.toU64(0x301+i))}
+        else if method.flagArgument(i) {Word.fromU64(1)}
+        else if equal(method.paramABI(i),b"int256") {Word.fromU64(1).shiftLeft(Word.fromU64(255))}
+        else if equal(method.paramABI(i),b"bytes32") {Word.fromU64(0xba).shiftLeft(Word.fromU64(248)).bitOr(Word.fromU64(3))}
+        else {Word.fromU64(usize.toU64(1+i))}
+      run word(&mut bytes,value)
     }
     i=i+1
   }
@@ -90,7 +95,7 @@ fn logsEqual(left:&[Event],right:&[Event]) -> bool {
   return true
 }
 
-pub struct Account { pub state:usize, pub balance:Word, pub consumed:usize }
+pub struct Account { pub state:usize, pub balance:Word, pub consumed:usize, pub reverted:bool }
 
 pub effect fn compareFrame(book:&Book,c:&mut Core,entry:NameId,state:usize,ctor:NameId,layout:&Layout<'_>,
                            code:&[u8],ctx:&Context,input:&[u8],replies:&[Reply<'_>]) -> Account
@@ -125,7 +130,7 @@ pub effect fn compareScheduled(book:&Book,c:&mut Core,entry:NameId,state:usize,c
   let mut cursor:usize=0
   run compareReceipts(book,&mut c.*,ctor,layout,&model,observed.asSlice(),&mut cursor)
   if cursor!=observed.length() {fail CheckError.Mismatch}
-  return Account{state:model.state,balance:model.balance,consumed:model.consumed}
+  return Account{state:model.state,balance:model.balance,consumed:model.consumed,reverted:model.reverted}
 }
 
 effect fn compareReceipts(book:&Book,c:&mut Core,ctor:NameId,layout:&Layout<'_>,model:&Model.Outcome,frames:&[Pipeline.Outcome],cursor:&mut usize) -> ()
@@ -201,6 +206,21 @@ pub effect fn check(text:&[u8],module:&[u8],contract:&Contract,code:&[u8]) -> ()
       run staticReplies.append(Reply{ok:true,gift:Word.zero(),data:payload})
       run refused.append(Reply{ok:false,gift:Word.zero(),data:b"refused"})
       n=n+1
+    }
+    let mut flag:usize=0
+    while flag<method.args.length() {
+      if method.flagArgument(flag) {
+        let mut changed=run Bytes.copy(bytes.asSlice())
+        let last=4+32*flag+31
+        let data=changed.asMutSlice()
+        data[last]=0
+        drop run compareFrame(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,changed.asSlice(),replies.asSlice())
+        let invalid=changed.asMutSlice()
+        invalid[last]=2
+        let rejected=run compareFrame(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,changed.asSlice(),&[])
+        if !rejected.reverted {fail CheckError.Mismatch}
+      }
+      flag=flag+1
     }
     // Compare both reply paths from the same account. The successful schedule's
     // exit state and balance feed the next ABI entry in this transaction.
