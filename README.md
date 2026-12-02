@@ -39,7 +39,7 @@ The [payment continuation example](examples/continuation) proves that a resumed 
 
 The [transient storage example](examples/transient) writes and restores a scratch word in a payable entry. Its step proof covers arbitrary incoming transient values. The compiler checks restoration even in projects that declare only plain laws. CI compares the persistent, mapping and transient layouts to Solidity 0.8.30.
 
-The [frame-context example](examples/frame-context) reads the credited account balance, current address, caller, timestamp, block number, and chain ID from Cancun. Its release proof checks that a payable entry stores the balance visible during the call.
+The [frame-context example](examples/frame-context) reads the credited account balance, current address, caller, timestamp, block number, and chain ID from Cancun. Its release proof checks that a payable entry stores the balance visible during the call. A `payable receive():` handler accepts empty calldata and records the incoming value. Short or unknown selectors revert. Contracts without a receive handler reject plain transfers.
 
 The [indicator example](examples/indicator) builds from a structured invariant and transition. Its proof covers the constructor, forced ETH, all ABI calls, and the state before and after each successful stretch. Changing the stored word from zero to one makes the release build fail.
 

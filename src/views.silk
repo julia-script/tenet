@@ -24,7 +24,7 @@ impl Copy for Statement {}
 struct Transfer {to:usize,value:usize,logs:usize}
 impl Copy for Transfer {}
 struct Interface {name:Bytes, methods:List<Method>}
-pub struct Method { transfers:List<Transfer>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
+pub struct Method { pub receive:bool,transfers:List<Transfer>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
 struct Witness {name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
 struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
@@ -33,6 +33,7 @@ pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pu
 pub struct Contract { pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 impl Method {
+  pub fn calldataSize(self:&Self) -> usize {return if self.receive {0} else {4+32*self.args.length()}}
   pub fn transferCount(self:&Self) -> usize {return self.transfers.length()}
   pub fn batch(self:&Self) -> bool {return self.transfers.length()>1}
   pub fn needsBalance(self:&Self) -> bool {return self.raw || self.batch() || self.environment[FrameInputs.BALANCE]}
@@ -44,6 +45,14 @@ impl Method {
 }
 
 impl Contract {
+  pub fn receiveIndex(self:&Self) -> usize {
+    let mut i:usize=0
+    while i<self.methods.length() {
+      if self.methods.asSlice()[i].receive {return i}
+      i=i+1
+    }
+    return self.methods.length()
+  }
   pub fn lookupSlot(self:&Self,slot:usize,transient:bool) -> usize {
     let mut i:usize=0
     while i<self.fields.length() {
@@ -345,8 +354,9 @@ pub fn abiType(address:bool) -> &'static [u8] {return if address {b"address"} el
 effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method ! OutOfMemoryError | SourceError ? &mut Allocator {
   let mut c = Cursor { text: header, at: 0 }
   let payable=writes && take(&mut c,b"payable")
-  run need(&mut c, if writes { b"entry" } else { b"view" })
-  let name = run ident(&mut c)
+  let receive=writes && !signatureOnly && take(&mut c,b"receive")
+  if !receive {run need(&mut c, if writes { b"entry" } else { b"view" })}
+  let name=if receive {run Bytes.copy(b"receive")} else {run ident(&mut c)}
   let mut signature = run Bytes.copy(name.asSlice())
   run signature.append(b"(")
   run need(&mut c, b"(")
@@ -354,6 +364,7 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
   let mut copies = List<bool>.make()
   let mut argAddresses=List<bool>.make()
   if !take(&mut c, b")") {
+    if receive {fail SourceError.UnsupportedContract}
     while true {
       run copies.append(take(&mut c, b"+"))
       let argument = run ident(&mut c)
@@ -389,7 +400,7 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
   let mut i: usize = 0
   while i < 4 { selector = selector * 256 + u8.toU64(hash[i])
     i = i + 1 }
-  return Method { transfers:List<Transfer>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
+  return Method { receive:receive,transfers:List<Transfer>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable || receive, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
 }
 
 effect fn txBlock(text: &[u8], contract: &[u8]) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
@@ -658,15 +669,15 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       run end(&mut ret)
       explicitInit=true
       i=i+2
-    } else if (n.form == Form.View || n.form == Form.Entry) && n.parent == root && root != Syntax.ROOT {
-      let writes = n.form == Form.Entry
+    } else if (n.form == Form.View || n.form == Form.Entry || n.form == Form.Receive) && n.parent == root && root != Syntax.ROOT {
+      let writes = n.form != Form.View
       let mut method = run parseHeader(text,writes,false)
       method.start = n.start
       let mut j: usize = 0
       while j < methods.length() {
         let other = &methods.asSlice()[j]
         if Syntax.equal(other.name.asSlice(), method.name.asSlice()) { fail SourceError.DuplicateName }
-        if other.selector == method.selector { fail SourceError.SelectorCollision }
+        if !method.receive && !other.receive && other.selector == method.selector { fail SourceError.SelectorCollision }
         j = j + 1
       }
       let mut parent = i
@@ -1564,8 +1575,16 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
   run op(&mut code, Opcode.Calldataload)
   run push(&mut code, 224)
   run op(&mut code, Opcode.Shr)
+  let receiver=contract.receiveIndex()
+  if receiver<contract.methods.length() {
+    run op(&mut code,Opcode.Calldatasize)
+    run op(&mut code,Opcode.Iszero)
+    run jumpIf(&mut code,receiver)
+  }
   let mut i: usize = 0
   while i < contract.methods.length() {
+    if i==receiver {i=i+1
+      continue}
     run code.append(Instruction.Dup { depth: 1 })
     run push(&mut code, contract.methods.asSlice()[i].selector)
     run op(&mut code, Opcode.Eq)
@@ -1586,7 +1605,7 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
       run jumpIf(&mut code,reject)
     }
     run op(&mut code, Opcode.Calldatasize)
-    run push(&mut code, usize.toU64(4 + view.args.length() * 32))
+    run push(&mut code, usize.toU64(view.calldataSize()))
     run op(&mut code, Opcode.Eq)
     run op(&mut code, Opcode.Iszero)
     run jumpIf(&mut code, reject)

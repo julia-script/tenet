@@ -71,6 +71,18 @@ def check_frame_context(artifact):
     env = state.execution_context
     assert call("environment()", static=True) == 18 + env.timestamp + env.block_number + env.chain_id
 
+    assert [item for item in artifact["abi"] if item["type"] == "receive"] == [
+        {"type": "receive", "stateMutability": "payable"}]
+
+    def raw(payload, payment=0, static=False):
+        return vm.apply_message(state, Message(500_000, account, sender, payment, payload, runtime, is_static=static), tx)
+
+    assert not raw(b"", 5).is_error and call("last()", static=True) == 5
+    for payload in [b"x", b"xx", b"xxx", keccak(b"receive()")[:4], keccak(b"last()")[:4]]:
+        assert raw(payload, 1).is_error and state.get_balance(account) == 23
+    assert raw(b"", static=True).is_error and call("last()", static=True) == 5
+    assert not raw(b"").is_error and call("last()", static=True) == 0
+
 
 def check_continuation(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
