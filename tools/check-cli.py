@@ -1390,6 +1390,27 @@ def main():
         rewrite.write_text(rewrites.replace("%q : {a == _ : Bool}", "%q : {c == _ : Bool}"))
         run("prove", "--check-only", rewrite.name, env=no_tools, success=False)
         rewrite.write_text(rewrites)
+        scalars = project / "nominal-views"
+        scalars.mkdir()
+        (scalars / "views.tenet").write_text(
+            "import Base\ncontract Scalars:\n"
+            "  view flag(x: Bool) -> Bool:\n    x\n"
+            "  view digest(x: Bytes32) -> Bytes32:\n    x\n"
+            "  view signed(x: I256) -> I256:\n    x\n"
+        )
+        (scalars / "LAWS.tenet").write_text(
+            "import Base\nimport ./views.tenet as V\nimport Tenet.I256 as I\nimport Tenet.Bytes32 as B\n"
+            "law flag:\n  for +x: Bool\n  {V.flag(x) == x : Bool}\n"
+            "law digest:\n  for +x: B.Bytes32\n  {V.digest(x) == x : B.Bytes32}\n"
+            "law signed:\n  for +x: I.I256\n  {V.signed(x) == x : I.I256}\n"
+        )
+        proof = scalars / "PROOF.tenet"
+        proof.write_text("import Base\nimport ./LAWS.tenet as L\n"
+                         "def L.flag(x): {==}\ndef L.digest(x): {==}\ndef L.signed(x): {==}\n")
+        scalar_image = scalars / "native.json"
+        run("build", proof, "-o", scalar_image, env=no_tools)
+        native_scalars = json.loads(scalar_image.read_bytes())
+        assert native_scalars["manifest"]["kernels"] == ["silk"]
         flags = project / "native-flags.bend"
         flags.write_text(
             "import Base\nimport Tenet.BoolABI as B\n"
@@ -1476,6 +1497,10 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        run("build", "--release", scalars / "PROOF.tenet", "-o", scalar_image, env=verified_env)
+        release_scalars = json.loads(scalar_image.read_bytes())
+        assert release_scalars["manifest"]["kernels"] == ["silk", "lean-bendtt"]
+        assert release_scalars["deployedBytecode"] == native_scalars["deployedBytecode"]
         run("prove", "--verdict", flags.name, env=verified_env)
         run("prove", "--verdict", signed.name, env=verified_env)
         run("prove", "--verdict", methods.name, env=verified_env)
