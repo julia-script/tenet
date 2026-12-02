@@ -1,0 +1,209 @@
+//! Hand-assembled backend fixture from DESIGN section 7. The source compiler
+//! does not generate this fixture. Memory 0..64 holds the mapping preimage,
+//! 64 holds the resulting slot, and 96 holds the payment.
+import evm { assemble, Instruction, AssemblyError, Opcode, Label }
+import word { Word }
+import keccak { keccak256 }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+
+struct Builder { code: List<Instruction> }
+
+impl Builder {
+  effect fn op(self: &mut Self, opcode: Opcode) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.code.append(Instruction.Plain { opcode: opcode })
+  }
+  effect fn word(self: &mut Self, value: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.code.append(Instruction.Push { value: value })
+  }
+  effect fn push(self: &mut Self, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.word(Word.fromU64(value))
+  }
+  effect fn dup(self: &mut Self) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.code.append(Instruction.Dup { depth: 1 })
+  }
+  effect fn mark(self: &mut Self, id: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.code.append(Instruction.Mark { label: Label { index: id } })
+  }
+  effect fn branch(self: &mut Self, id: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.code.append(Instruction.PushLabel { label: Label { index: id } })
+    run self.op(Opcode.Jumpi)
+  }
+  effect fn dispatch(self: &mut Self, signature: &[u8], target: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.dup()
+    run self.push(selector(signature))
+    run self.op(Opcode.Eq)
+    run self.branch(target)
+  }
+  effect fn header(self: &mut Self, target: u32, length: u64, payable: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.mark(target)
+    run self.op(Opcode.Pop)
+    run self.op(Opcode.Calldatasize)
+    run self.push(length)
+    run self.op(Opcode.Eq)
+    run self.op(Opcode.Iszero)
+    run self.branch(REVERT)
+    if !payable {
+      run self.op(Opcode.Callvalue)
+      run self.branch(REVERT)
+    }
+  }
+  effect fn memory(self: &mut Self, index: u64, op: Opcode) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.push(index)
+    run self.op(op)
+  }
+  // The address is on top of the stack. Slot 1 is the deposits mapping.
+  effect fn accountSlot(self: &mut Self) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.memory(0, Opcode.Mstore)
+    run self.push(1)
+    run self.memory(32, Opcode.Mstore)
+    run self.push(64)
+    run self.push(0)
+    run self.op(Opcode.Keccak256)
+    run self.memory(64, Opcode.Mstore)
+  }
+  effect fn key(self: &mut Self, account: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+    if account { run self.memory(64, Opcode.Mload) } else { run self.push(0) }
+  }
+  effect fn update(self: &mut Self, account: bool, deposit: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.key(account)
+    run self.op(Opcode.Sload)
+    if deposit {
+      run self.memory(96, Opcode.Mload)
+      run self.op(Opcode.Add)
+      run self.dup()
+      run self.memory(96, Opcode.Mload)
+      run self.op(Opcode.Gt)
+      run self.branch(PANIC)
+    } else {
+      run self.dup()
+      run self.memory(96, Opcode.Mload)
+      run self.op(Opcode.Gt)
+      run self.branch(if account { INSUFFICIENT } else { PANIC })
+      run self.memory(96, Opcode.Mload)
+      run self.code.append(Instruction.Swap { depth: 1 })
+      run self.op(Opcode.Sub)
+    }
+    run self.key(account)
+    run self.op(Opcode.Sstore)
+  }
+  effect fn emitPayment(self: &mut Self, signature: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.op(Opcode.Caller)
+    let digest = keccak256(signature)
+    run self.word(Word.fromBytes(&digest))
+    run self.push(32)
+    run self.push(96)
+    run self.op(Opcode.Log2)
+    run self.op(Opcode.Stop)
+  }
+}
+
+const DEPOSIT: u32 = 0
+const WITHDRAW: u32 = 1
+const VIEW: u32 = 2
+const REVERT: u32 = 3
+const PANIC: u32 = 4
+const INSUFFICIENT: u32 = 5
+const PAYMENT_FAILED: u32 = 6
+
+pub fn selector(signature: &[u8]) -> u64 {
+  let hash = keccak256(signature)
+  let mut out: u64 = 0
+  let mut i: usize = 0
+  while i < 4 {
+    out = out * 256 + u8.toU64(hash[i])
+    i = i + 1
+  }
+  return out
+}
+
+pub effect fn runtime() -> List<u8> ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let mut b = Builder { code: List<Instruction>.make() }
+  run b.push(0)
+  run b.op(Opcode.Calldataload)
+  run b.push(224)
+  run b.op(Opcode.Shr)
+  run b.dispatch(b"deposit()", DEPOSIT)
+  run b.dispatch(b"withdraw(uint256)", WITHDRAW)
+  run b.dispatch(b"owedTo(address)", VIEW)
+  run b.mark(REVERT)
+  run b.push(0)
+  run b.push(0)
+  run b.op(Opcode.Revert)
+
+  run b.header(DEPOSIT, 4, true)
+  run b.op(Opcode.Callvalue)
+  run b.memory(96, Opcode.Mstore)
+  run b.op(Opcode.Caller)
+  run b.accountSlot()
+  run b.update(true, true)
+  run b.update(false, true)
+  run b.emitPayment(b"Deposited(address,uint256)")
+
+  run b.header(WITHDRAW, 36, false)
+  run b.push(4)
+  run b.op(Opcode.Calldataload)
+  run b.memory(96, Opcode.Mstore)
+  run b.op(Opcode.Caller)
+  run b.accountSlot()
+  run b.update(true, false)
+  run b.update(false, false)
+  // No input or output buffer. A maximal gas request is capped by the EVM.
+  run b.push(0)
+  run b.push(0)
+  run b.push(0)
+  run b.push(0)
+  run b.memory(96, Opcode.Mload)
+  run b.op(Opcode.Caller)
+  run b.word(Word.zero().bitNot())
+  run b.op(Opcode.Call)
+  run b.op(Opcode.Iszero)
+  run b.branch(PAYMENT_FAILED)
+  run b.emitPayment(b"Withdrawn(address,uint256)")
+
+  run b.header(VIEW, 36, false)
+  run b.push(4)
+  run b.op(Opcode.Calldataload)
+  run b.dup()
+  run b.push(160)
+  run b.op(Opcode.Shr)
+  run b.branch(REVERT)
+  run b.accountSlot()
+  run b.key(true)
+  run b.op(Opcode.Sload)
+  run b.memory(0, Opcode.Mstore)
+  run b.push(32)
+  run b.push(0)
+  run b.op(Opcode.Return)
+
+  run b.mark(PAYMENT_FAILED)
+  run b.op(Opcode.Returndatasize)
+  run b.push(0)
+  run b.push(0)
+  run b.op(Opcode.Returndatacopy)
+  run b.op(Opcode.Returndatasize)
+  run b.push(0)
+  run b.op(Opcode.Revert)
+
+  run b.mark(PANIC)
+  run b.push(selector(b"Panic(uint256)"))
+  run b.memory(0, Opcode.Mstore)
+  run b.push(17)
+  run b.memory(32, Opcode.Mstore)
+  run b.push(36)
+  run b.push(28)
+  run b.op(Opcode.Revert)
+
+  run b.mark(INSUFFICIENT)
+  // The account balance remains on the stack across the guard.
+  run b.memory(32, Opcode.Mstore)
+  run b.push(selector(b"Insufficient(uint256,uint256)"))
+  run b.memory(0, Opcode.Mstore)
+  run b.memory(96, Opcode.Mload)
+  run b.memory(64, Opcode.Mstore)
+  run b.push(68)
+  run b.push(28)
+  run b.op(Opcode.Revert)
+  return run assemble(&b.code)
+}

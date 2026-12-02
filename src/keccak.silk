@@ -1,0 +1,169 @@
+//! Ethereum Keccak-256. Portable Keccak-f adapted from Silk (see THIRD_PARTY_LICENSES).
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+
+struct Sponge {
+  lanes: [u64; 25],
+  offset: usize,
+}
+
+fn emptyLanes() -> [u64; 25] {
+  return [0; 25]
+}
+
+fn makeSponge() -> Sponge {
+  return Sponge {lanes: emptyLanes(), offset: usize.ZERO}
+}
+
+fn roundConstants() -> [u64; 24] {
+  return [
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808a,
+    0x8000000080008000,
+    0x000000000000808b,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008a,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000a,
+    0x000000008000808b,
+    0x800000000000008b,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800a,
+    0x800000008000000a,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+  ]
+}
+
+fn permute(state: &mut Sponge) -> () {
+  let constants = roundConstants()
+  let mut round = usize.ZERO
+  while round < 24 {
+    let mut columns: [u64; 5] = [0; 5]
+    let mut x = usize.ZERO
+    while x < 5 {
+      columns[x] = u64.bitXor(
+        u64.bitXor(
+          u64.bitXor(state.lanes[x], state.lanes[x + 5]),
+          u64.bitXor(state.lanes[x + 10], state.lanes[x + 15]),
+        ),
+        state.lanes[x + 20],
+      )
+      x = x + 1
+    }
+
+    x = usize.ZERO
+    while x < 5 {
+      let previous = (x + 4) % 5
+      let next = (x + 1) % 5
+      let difference = u64.bitXor(columns[previous], u64.rotateLeft(columns[next], 1))
+      let mut y = usize.ZERO
+      while y < 5 {
+        let index = y * 5 + x
+        state.lanes[index] = u64.bitXor(state.lanes[index], difference)
+        y = y + 1
+      }
+      x = x + 1
+    }
+
+    let mut current = state.lanes[1]
+    x = 1
+    let mut y = usize.ZERO
+    let mut step = usize.ZERO
+    while step < 24 {
+      let nextX = y
+      let nextY = (x * 2 + y * 3) % 5
+      let target = nextY * 5 + nextX
+      let displaced = state.lanes[target]
+      let rotation = ((step + 1) * (step + 2) / 2) % 64
+      state.lanes[target] = u64.rotateLeft(current, usize.toU64(rotation))
+      current = displaced
+      x = nextX
+      y = nextY
+      step = step + 1
+    }
+
+    y = usize.ZERO
+    while y < 5 {
+      let base = y * 5
+      let row: [u64; 5] = [
+        state.lanes[base],
+        state.lanes[base + 1],
+        state.lanes[base + 2],
+        state.lanes[base + 3],
+        state.lanes[base + 4],
+      ]
+      x = usize.ZERO
+      while x < 5 {
+        let next = (x + 1) % 5
+        let afterNext = (x + 2) % 5
+        let selected = u64.bitAnd(u64.bitNot(row[next]), row[afterNext])
+        state.lanes[base + x] = u64.bitXor(row[x], selected)
+        x = x + 1
+      }
+      y = y + 1
+    }
+
+    state.lanes[0] = u64.bitXor(state.lanes[0], constants[round])
+    round = round + 1
+  }
+}
+
+fn absorbByte(state: &mut Sponge, value: u8, offset: usize) -> () {
+  let lane = offset / 8
+  let shift = usize.toU64((offset % 8) * 8)
+  let positioned = u64.shiftLeft(u8.toU64(value), shift)
+  state.lanes[lane] = u64.bitXor(state.lanes[lane], positioned)
+}
+
+fn absorb(state: &mut Sponge, bytes: &[u8], rate: usize) -> () {
+  let mut index = usize.ZERO
+  while index < bytes.length {
+    let offset = state.offset
+    absorbByte(&mut state.*, bytes[index], offset)
+    state.offset = state.offset + 1
+    if state.offset == rate {
+      permute(&mut state.*)
+      state.offset = usize.ZERO
+    }
+    index = index + 1
+  }
+}
+
+fn finalize(state: &mut Sponge, rate: usize) -> () {
+  let offset = state.offset
+  absorbByte(&mut state.*, u8.toU8(0x01), offset)
+  absorbByte(&mut state.*, u8.toU8(0x80), rate - 1)
+  permute(&mut state.*)
+  state.offset = usize.ZERO
+}
+
+fn outputByte(state: &Sponge, offset: usize) -> u8 {
+  let lane = offset / 8
+  let shift = usize.toU64((offset % 8) * 8)
+  return u64.toU8(u64.bitAnd(u64.shiftRight(state.lanes[lane], shift), 0xff))
+}
+
+/// The EVM hashes with a 136-byte rate and the original Keccak domain suffix.
+pub fn keccak256(bytes: &[u8]) -> [u8; 32] {
+  let mut state = makeSponge()
+  absorb(&mut state, bytes, 136)
+  finalize(&mut state, 136)
+  let mut out: [u8; 32] = [0; 32]
+  let mut i: usize = 0
+  while i < 32 {
+    out[i] = outputByte(&state, i)
+    i = i + 1
+  }
+  return out
+}

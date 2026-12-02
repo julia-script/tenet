@@ -1,1 +1,103 @@
+# Tenet
 
+Tenet is a proof language for EVM contracts. This bootstrap compiler, written in Silk, builds **contracts with U256 fields, address-keyed storage maps, views, straight-line updates, invariants, and transitions**. It checks the project’s proofs with BendTT and validates the emitted Cancun bytecode for this fragment before publishing an artifact. The original vault builds with its four human-written laws. Both checkers verify those laws against the generated ABI entry and its payment continuations. Independent tests compare 16 executions of the 509-byte runtime to that entry, including the account visible during a payment.
+
+## Try the compiler
+
+The tested Linux toolchain is Silk `0.1.0-dev.109+17bfab96ada9`, Bun `1.4.5`, and Lean `4.34.0`. Put `silk`, `bun`, `lean`, and `leanc` on the path. Point `TENET_BEND` at the pinned Bend checkout. The CI workflow contains the exact download commands and archive digests.
+
+```sh
+git clone https://github.com/bendlang/bend ../tenet-bend
+git -C ../tenet-bend checkout 6180be5b21c4af6895395b27ad3cde026909364e
+export TENET_BEND="$(cd ../tenet-bend && pwd)"
+silk build
+export PATH="$PWD/build/x86_64-unknown-linux-gnu/dev:$PATH"
+
+tenet build --release examples/vault/PROOF.tenet -o /tmp/vault.json
+tenet laws examples/word-views/math.tenet
+tenet prove examples/word-views/PROOF.tenet -o /tmp/math.bendtt
+tenet build examples/word-views/PROOF.tenet -o /tmp/math.json
+```
+
+From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `tenet-artifact.json`. The JSON includes the Solidity ABI, storage layout, creation and runtime bytecode, fork, law-file and bytecode hashes, and verification status.
+
+The [word-views example](examples/word-views) has two methods. Its law relates `double(x)` to the transparent word addition in Bend Base. Changing the body to `x` makes the proof fail. An open proof, omitted law-file import, unsupported contract body, failed backend comparison, or failed release check stops the build before artifact publication.
+
+The [register example](examples/register) stores two words in consecutive Solidity slots. Its entry binds the original value, writes the new value, and then copies the saved value into the previous slot. A payable entry adds the call value to the register. Three universally quantified laws check these updates. Run `tenet build examples/register/PROOF.tenet -o /tmp/register.json` to build it.
+
+The [checked-add example](examples/checked-add) uses `Tx.need(U256.check_fits(a, b), error)` to obtain the evidence for `U256.add(a, b, fits)`. It proves the unbounded sum on success and the overflow condition and error arguments on rejection.
+
+The [deposits example](examples/deposits) accumulates ETH per caller in a Solidity-compatible `Map<Address, U256>`. Its source law quantifies over the entire prior map, caller and payment. The release validator checks the actual 64-byte Keccak preimage and every storage access against the transparent trie operations. As in the Solidity layout, the projection assumes distinct mapping locations and declaration slots do not collide. The law covers `Panic(0x11)` on arithmetic overflow and fixes the order and payload of the emitted events on success. The independent Cancun test funds two callers, interleaves deposits, checks the log topics and data, and reads both balances through the ABI and by storage key.
+
+The [vault release](examples/vault) records the hashes of all four original declarations in its manifest. The CI artifact `tenet-vault-cancun` contains its ABI, layout, creation and runtime bytecode, and source maps.
+
+The [guarded flash loan](examples/flash-loan) uses transient storage to lock before a transfer, then checks the returned balance before unlocking. Both kernels prove that a committed loan covers its starting balance in unbounded arithmetic, a held lock refuses entry, and every successful frame restores the incoming lock value. The Cancun test checks repayment, the custom underpayment error and rollback.
+
+The [raw reply example](examples/raw-replies) uses `Tx.try_call` and `Tx.try_send`. A word-valued match must handle both `Good{data}` and `Bad{reason}`. A successful call with malformed output stays in the good arm. `Bytes.word_or` decodes an exact ABI word or returns a supplied fallback, and `Bytes.length` measures either payload. An unaffordable payment takes the bad arm before any foreign code runs.
+
+The [interface example](examples/interfaces) defines the external contract’s argument and reply types. `Tx.ask` uses a static call and accepts view signatures. `Tx.call` forwards the specified payment. The compiler checks the selector, canonical word and address arguments, exact reply length and address padding. An unsuccessful call propagates its revert bytes. The example proves that the consumer stores the returned quote.
+
+The [payment continuation example](examples/continuation) proves that a resumed entry adds a saved local to the count returned by the recipient. The independent Cancun test calls back into the contract and deposits one wei while the parent is suspended.
+
+The [transient storage example](examples/transient) writes and restores a scratch word in a payable entry. Its step proof covers arbitrary incoming transient values. The compiler checks restoration even in projects that declare only plain laws. CI compares the persistent, mapping and transient layouts to Solidity 0.8.30.
+
+The [frame-context example](examples/frame-context) reads the credited account balance, current address, caller, timestamp, block number, and chain ID from Cancun. Its release proof checks that a payable entry stores the balance visible during the call. A `payable receive():` handler accepts empty calldata and records the incoming value. Short or unknown selectors revert. Contracts without a receive handler reject plain transfers.
+
+The [indicator example](examples/indicator) builds from a structured invariant and transition. Its proof covers the constructor, forced ETH, all ABI calls, and the state before and after each successful stretch. Changing the stored word from zero to one makes the release build fail.
+
+## Current language support
+
+- `tenet laws CONTRACT.tenet` prints the contract’s state, transient fields, and method signatures alongside its sibling `LAWS.tenet`. It also works on the [vault from the handoff](examples/vault).
+- `tenet prove` checks the proof with both the native and Lean-built kernels by default. Use `--check-only` to check the complete exported book in the native kernel without starting Lean. Both modes reject an export that omits a definition, including the handoff’s erased-evidence example. Exporting a `.bendtt` file requires a full verdict. All verdicts and builds parse the exported book into a native Silk term arena, check affinity and descending live calls, and type-check all 19 core forms using native substitution, weak-head reduction, and bidirectional checking. They then replay the native serialization with the official kernel. `tenet kernel FILE.bendtt` checks an existing core book. The compiler stages the local import graph privately and uses the same snapshot for checking and export.
+- `tenet build` supports one contract in the proof graph. A `state:` block declares U256 fields and address-to-U256 mappings. An explicit empty nonpayable constructor accepts a zero-argument call. Entries can read the incoming ETH with `Tx.value()`, bind local U256 values and assign multiple fields in order inside `do Tx<Contract, Unit>:`. Views can read fields and arguments. Before the first storage write or event, entries can bind checked sums and differences with `Tx.fit(a +? b)` and `Tx.fit(a -? b)`. A failed check reverts with the Solidity arithmetic panic. `Tx.need(U256.check_le(lo, hi), Error{...})` produces live evidence for `U256.sub(hi, lo, evidence)`. Its bounds refer to immutable words. The validator checks the comparison, the custom error selector and each encoded argument. Expressions support `U256.zero()`, `U256.one()`, or nested `add_wrap`, `sub_wrap`, and `mul_wrap` calls qualified with `U256`. Copyable binders use `+x`. The reference model exposes transparent definitions. For a stateful contract, the first argument is its state record. An entry returns the updated record. The checked definition receives the incoming call value for payable entries and the 160-bit caller for entries that read `Tx.caller()`, in that order. Address parameters and view results use `Word(160n)`. The dispatcher rejects nonzero address padding.
+- Every build verifies the original proofs, runs the generated creation code, and executes ABI calls in the built-in EVM from several initial storage states. Concrete bytecode results become equality claims about the source definitions and go through the Lean-built kernel. The dispatcher checks calldata lengths and rejects ETH sent to nonpayable methods. A separate [translation validator](src/validator.silk) reads the creation and runtime bytes. It checks the constructor, address padding, mapping preimages, value guards, selectors, calldata lengths, branch destinations and the complete instruction stream. It symbolically executes each method and sends a universally quantified equality about its result or final storage and the checked source definition to BendTT. The manifest records `validated`, the supported fragment, and the comparison book hash. The package embeds the [map library](base/map_words.tenet) and its dependencies so builds use the same checked definitions from any working directory. `--release` uses this same mandatory check.
+- The validator trusts its Cancun instruction decoding, symbolic semantics, ABI and layout conventions, and the pinned Bend checker. Out-of-gas executions may revert. Event declarations support up to three indexed word or address parameters and additional word-aligned data fields. The validator checks the actual LOG instruction, topic order, signature, memory payload, source event sequence, and static-call behavior. An entry can send ETH once and continue with local bindings, persistent and transient storage, map updates, balance reads and events. The continuation receives the state and balance that the recipient returns. The validator checks the target, value, empty calldata, gas forwarding, revert-data propagation and the storage and logs visible at handoff. The validator uses fresh symbolic fields and balance at callback return. Each field can differ from the one visible before the transfer.
+
+The artifact includes `sourceMap` for the executable constructor and `deployedSourceMap` for the runtime. Entries use the Solidity instruction-indexed format. Runtime method instructions map to their declaration and body in `sourceUris`, relative to the directory containing `PROOF.tenet`. Compiler-generated dispatch and construction use file index -1.
+
+### Editor integration
+
+Configure an LSP client for `*.tenet` with the command `tenet lsp` and stdio transport. The server reports syntax diagnostics on unsaved edits and supplies a document outline for contracts, entries, views, types and laws. It uses full-document synchronization and UTF-16 positions. Run `tenet prove FILE` for proof diagnostics.
+
+## Proofs and EVM coverage
+
+| Implementation | Checked behavior |
+| --- | --- |
+| [Binary arithmetic](base/numbers.bend) and [algebra](base/algebra.bend) | Canonical binary naturals, checked U256 addition with live fit evidence, a word-to-number bridge, binary addition commutativity and associativity, and concrete max-word boundaries |
+| [Storage trie](base/storage.bend) and [sum theorem](base/sums.bend) | Sparse depth-indexed lookup, replacement and deletion. For any update, the new sum plus the old value equals the old sum plus the new value |
+| [Binary subtraction and order](base/debits.bend), [cancellation](base/cancel.bend), and [vault accounting](base/accounts.bend) | Live subtraction evidence relates the EVM word result to unbounded binary arithmetic. Exact deposit and withdrawal totals and unchanged balances for other keys follow from the trie update theorem |
+| [ABI word reader](base/abi.bend) | Big-endian decoding of an exact 32-byte value, with truncation and trailing-byte rejection |
+| [Frame proofs](base/trace.bend) | Generic `Keeps` and `Moves` over bounded balances, typed replies, logs, and affine invariant evidence. `Frame.sound` proves the successful return postcondition and `moves_trace` proves the transition at every observed stretch, given admissible callback replies |
+| [Nested-call proofs](base/chain.bend) and [deployment example](base/deployment.bend) | Given local contract proofs, `sound` and `deployed` establish the invariant and transient-state restoration at every reachable committed account. The execution model allows bounded gifts, reverted transactions and nested calls. The example proves a constructor sets a persistent bit that stays set across every valid finite batch |
+| [Whole-trace invariants](base/observations.bend) | After deployment, the invariant holds at every selectable account, return, read-only observation, and debited callback state in any finite nested execution prefix, including a frame that later reverts |
+| [Vault method proofs](base/vault.bend) and [byte ABI](base/vault_abi.bend) | Both checkers verify solvency, total liabilities, protection of other callers’ deposits, and coverage of outgoing payments for the Bend model. Its strict ABI handles selectors, address padding, indexed logs, panic and custom error data, and static calls |
+| [Nested transition theorem](base/segments.bend) and [vault instantiation](base/vault_segments.bend) | For a shareable invariant, both vault transition laws hold at any selected return, foreign call, or read-only call in any nested execution after deployment. Each frame uses its own caller and calldata. A callback that commits starts a new stretch at the returned account. The operational premises contain no transition law |
+| [Guard rule](base/guard.bend) and [flash loan](base/flash.bend) | A caller retains an affine guard across valid nested transactions. The loan model locks before paying, refuses reentry while locked, and proves that a successful continuation unlocks with the same reserves and at least the starting balance. The full one-wei repayment path and an underpayment rejection are checked |
+| [Silk backend](src/evm.silk) and [interpreter](src/machine.silk) | Four-limb words, Ethereum Keccak-256, fixed-point label layout, creation code, stack and memory, persistent and transient storage, logs, nested callbacks and self-calls, and revert restoration. Nested frames share an instruction budget, inherit static restrictions, and preserve call-time observations even when a payment rolls back. The interpreter distinguishes unsupported instructions and host limits from EVM outcomes |
+| [Hand-assembled vault](src/vault.silk) | The native interpreter checks the state visible at a payment. An independent Cancun VM checks deployment, deposits, withdrawals, indexed logs, strict calldata, mapping slots, custom errors, overflow, and rollback |
+
+The [original vault law file](examples/vault/LAWS.tenet) elaborates to five obligations. Its [proof](examples/vault/PROOF.tenet) discharges the constructor, forced-ETH, entry and two transition obligations. The arithmetic lemmas establish the unbounded meaning of the EVM overflow and underflow guards at any bit width. The word-map lemmas cover totals, deletion and preservation of other users’ balances. The [whole-trace theorem](base/affine_segments.bend) applies to affine invariants of kind `Type`. It derives independent proofs from copyable facts about finite executions. The [vault trace proof](examples/vault/TRACE.tenet) applies it to the generated vault entry with the caller and calldata of each nested frame.
+
+CI also replays the 20 published MCOPY state tests from ethereum/tests v14.1. It replaces the recipient storage from an independent transaction replay with the complete output from the Silk frame and compares the resulting Cancun state root to the fixture.
+
+The [revision 7 design](DESIGN.md) describes a broader contract language. An entry can make several ordered `Tx.send` payments with events between them. Batch recipients, amounts, and event arguments may use entry arguments and captured locals. The runtime continues with the balance and storage returned by each recipient. A later refusal rolls back the whole entry. The [distributor example](examples/batch-payments) proves the payment and event order. An entry using a typed or raw operation (`Tx.call`, `Tx.ask`, `Tx.try_call`, or `Tx.try_send`) currently supports a single external call. Interfaces take U256 and address arguments and return U256, address or unit. Raw replies require an immediate word-valued match. The reference guard theorem and source-built flash-loan example cover the single-call lending pattern.
+
+`tenet replay FILE.json` executes the Cancun cases in an Ethereum GeneralStateTests fixture through the pinned Ethereum execution specification. It checks post-state roots, logs hashes and transaction acceptance, and reports gas used. `tenet execute TRANSITION.json` runs a Cancun block transition from an initial account allocation (`alloc`), block environment (`env`), and transactions (`txs`) in the Ethereum `t8n` JSON format. An optional `chainId` defaults to 1. It writes the final allocation, receipts, rejected transaction indexes, roots, gas and encoded body to stdout. Both commands use the full fork instruction set and exact gas accounting. The native frame interpreter retains its instruction budget and supports all ten Cancun precompiles. SHA-256, RIPEMD-160 and identity run in Silk. The other seven use the pinned specification as their cryptographic implementation. Provider or host-resource failures propagate separately from EVM call failure. `tenet frame CODE.bin INPUT.bin --output` runs a zero-context native frame and emits its return bytes.
+
+### Reproduce the checks
+
+```sh
+python3 tools/check-proofs.py --bend "$TENET_BEND"
+silk check
+silk test --root src/tests.silk
+python3 -m pip install py-evm==0.12.1b1 'eth-hash[pycryptodome]'
+python3 -m venv /tmp/tenet-cancun
+/tmp/tenet-cancun/bin/pip install ethereum-execution==2.20.0
+export TENET_PYTHON=/tmp/tenet-cancun/bin/python
+python3 tools/check-precompiles.py
+python3 tools/check-state-tests.py
+python3 tools/check-vault.py --compare-model --release
+python3 tools/check-cli.py
+```
+
+The unmodified chain, transition, and monad spikes pass both proof checkers. The DAO and double-payment negative controls fail at `?at_the_call` and `?second_payment`. The erased-evidence spike passes the frontend check. At the pinned revision, `--verdict` reports `cheat` and `main` outside the exporter’s supported subset. The regression suite verifies that exact difference. Run the original design gate separately with `python3 tools/check-proofs.py --bend "$TENET_BEND" --require-agreement`. It exits with status 1 on the erased-evidence fixture. The pinned kernel remains unchanged.

@@ -1,0 +1,328 @@
+//! A full-document, stdio language server. Parse the unsaved editor buffer
+//! using the compiler's own recovering parser. Positions use UTF-16 units.
+import syntax as Syntax { Diagnostic, Form }
+import decimal { number }
+import console { write }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.standard_input { StandardInput, StreamReadError }
+import silk.io.standard_input_native { OsStandardInput }
+import silk.io.writer { WriterError }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u8
+import silk.num.usize
+import silk.text.string { String }
+
+struct Document { uri: Bytes, text: Bytes }
+struct Session { opened: List<Document>, ready: bool, shutdown: bool }
+enum FrameError { InvalidHeader, Truncated }
+
+effect fn quoted(out: &mut Bytes, text: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"\"")
+  let hex = b"0123456789abcdef"
+  let mut start: usize = 0
+  let mut i: usize = 0
+  while i < text.length {
+    let c = text[i]
+    if c == 34 || c == 92 || c < 32 {
+      run out.append(Slice.view(text, start, i - start))
+      if c < 32 { run out.append(&[92,117,48,48,hex[u8.toUsize(c / 16)],hex[u8.toUsize(c % 16)]]) }
+      else { run out.append(&[92,c]) }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  run out.append(Slice.view(text, start, i - start))
+  run out.append(b"\"")
+}
+
+effect fn send(body: &[u8]) -> () ! WriterError | OutOfMemoryError ? &mut Allocator {
+  let mut header = run Bytes.copy(b"Content-Length: ")
+  run number(&mut header, body.length)
+  run header.append(b"\r\n\r\n")
+  run write(header.asSlice(), false)
+  run write(body, false)
+}
+
+effect fn response(id: &[u8], detail: &[u8]) -> () ! WriterError | OutOfMemoryError ? &mut Allocator {
+  let mut msg = run Bytes.copy(b"{\"jsonrpc\":\"2.0\",\"id\":")
+  run msg.append(id)
+  run msg.append(detail)
+  run msg.append(b"}")
+  run send(msg.asSlice())
+}
+
+effect fn idOf(value: &Value) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut id = Bytes.make()
+  let field = Json.field(value, "id")
+  if let Option<string>.Some { value: str } = Json.asString(field) { run quoted(&mut id, String.utf8Bytes(str)) }
+  else if let Option<i32>.Some {value: n} = Json.asI32(field) {
+    if n < 0 {
+      run id.append(b"-")
+      run number(&mut id, i32.toUsize(-(n+1)) + 1)
+    } else { run number(&mut id, i32.toUsize(n)) }
+  }
+  return move id
+}
+
+effect fn lines(text: &[u8]) -> List<usize> ! OutOfMemoryError ? &mut Allocator {
+  let mut offsets = List<usize>.make()
+  run offsets.append(0)
+  let mut i: usize = 0
+  while i < text.length {
+    let c = text[i]
+    i = i + 1
+    if c == 13 && i < text.length && text[i] == 10 { i = i + 1 }
+    if c == 13 || c == 10 { run offsets.append(i) }
+  }
+  return move offsets
+}
+
+effect fn position(out: &mut Bytes, text: &[u8], offsets: &List<usize>, at: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut lo: usize = 0
+  let mut hi = offsets.length()
+  while lo + 1 < hi {
+    let mid = lo + (hi - lo) / 2
+    if offsets.get(mid) <= at { lo = mid } else { hi = mid }
+  }
+  let mut col: usize = 0
+  let mut i = offsets.get(lo)
+  while i < at {
+    let c = text[i]
+    if c >= 240 { col = col + 2 }
+    else if c < 128 || c >= 192 { col = col + 1 }
+    i = i + 1
+  }
+  run out.append(b"{\"line\":")
+  run number(&mut out.*, lo)
+  run out.append(b",\"character\":")
+  run number(&mut out.*, col)
+  run out.append(b"}")
+}
+
+effect fn range(out: &mut Bytes, text: &[u8], offsets: &List<usize>, start: usize, end: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"{\"start\":")
+  run position(&mut out.*, text, offsets, start)
+  run out.append(b",\"end\":")
+  run position(&mut out.*, text, offsets, end)
+  run out.append(b"}")
+}
+
+effect fn publish(uri: &[u8], text: &[u8]) -> () ! WriterError | OutOfMemoryError ? &mut Allocator {
+  let mut ds = List<Diagnostic>.make()
+  drop run Syntax.parse(text, &mut ds)
+  let offsets = run lines(text)
+  let mut msg = run Bytes.copy(b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+  run quoted(&mut msg, uri)
+  run msg.append(b",\"diagnostics\":[")
+  let mut i: usize = 0
+  while i < ds.length() {
+    if i != 0 { run msg.append(b",") }
+    let d = ds.get(i)
+    run msg.append(b"{\"source\":\"tenet\",\"severity\":1,\"range\":")
+    run range(&mut msg, text, &offsets, d.start, d.end)
+    run msg.append(b",\"message\":")
+    run quoted(&mut msg, Syntax.message(d.code))
+    run msg.append(b"}")
+    i = i + 1
+  }
+  run msg.append(b"]}}")
+  run send(msg.asSlice())
+}
+
+fn kind(f: Form) -> usize {
+  if f == Form.Interface {return 11}
+  if f == Form.Contract || f == Form.Type { return 23 }
+  if f == Form.Event { return 24 }
+  if f == Form.Entry || f == Form.View || f == Form.Receive { return 6 }
+  if f == Form.Init { return 9 }
+  if f == Form.Law || f == Form.Transition || f == Form.Invariant || f == Form.Definition { return 12 }
+  return 0
+}
+
+effect fn symbols(uri: &[u8], text: &[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut ds = List<Diagnostic>.make()
+  let tree = run Syntax.parse(text, &mut ds)
+  let offsets = run lines(text)
+  let mut result = run Bytes.copy(b",\"result\":[")
+  let mut first = true
+  let mut i: usize = 0
+  while i < tree.nodes.length() {
+    let n = tree.nodes.get(i)
+    let symbol = kind(n.form)
+    if symbol != 0 {
+      if !first { run result.append(b",") }
+      first = false
+      run result.append(b"{\"name\":")
+      run quoted(&mut result, Slice.view(text, n.start, n.end - n.start))
+      run result.append(b",\"kind\":")
+      run number(&mut result, symbol)
+      run result.append(b",\"location\":{\"uri\":")
+      run quoted(&mut result, uri)
+      run result.append(b",\"range\":")
+      run range(&mut result, text, &offsets, n.start, n.end)
+      run result.append(b"}}")
+    }
+    i = i + 1
+  }
+  run result.append(b"]")
+  return move result
+}
+
+effect fn dispatch(s: &mut Session, msg: &Value) -> i32 ! WriterError | OutOfMemoryError ? &mut Allocator {
+  let method = String.utf8Bytes(Json.asString(Json.field(msg,"method")).unwrapOr(""))
+  let id = run idOf(msg)
+  let request = id.length() != 0
+  if Syntax.equal(method,b"exit") { return if s.shutdown { 0 } else { 1 } }
+  if request && !s.ready && Syntax.equal(method,b"initialize") {
+    s.ready = true
+    run response(id.asSlice(), b",\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"documentSymbolProvider\":true},\"serverInfo\":{\"name\":\"Tenet\"}}")
+    return -1
+  }
+  if !s.ready || s.shutdown {
+    if request { run response(id.asSlice(), if s.shutdown { b",\"error\":{\"code\":-32600,\"message\":\"Server shut down\"}" } else { b",\"error\":{\"code\":-32002,\"message\":\"Server not initialized\"}" }) }
+    return -1
+  }
+  if request && Syntax.equal(method,b"shutdown") {
+    s.shutdown = true
+    run response(id.asSlice(),b",\"result\":null")
+    return -1
+  }
+  let params = Json.field(msg,"params")
+  let doc = Json.fieldAt(params,"textDocument")
+  let uri = String.utf8Bytes(Json.asString(Json.fieldAt(doc,"uri")).unwrapOr(""))
+  let mut idx: usize = 0
+  while idx < s.opened.length() && !Syntax.equal(uri, s.opened.asSlice()[idx].uri.asSlice()) { idx = idx + 1 }
+  if request {
+    if Syntax.equal(method,b"textDocument/documentSymbol") {
+      if idx < s.opened.length() {
+        let result = run symbols(uri, s.opened.asSlice()[idx].text.asSlice())
+        run response(id.asSlice(), result.asSlice())
+      } else { run response(id.asSlice(), b",\"result\":[]") }
+    } else { run response(id.asSlice(),b",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}") }
+    return -1
+  }
+  if uri.length == 0 { return -1 }
+  if Syntax.equal(method,b"textDocument/didClose") {
+    if idx < s.opened.length() { drop s.opened.remove(idx)
+      run publish(uri,b"") }
+    return -1
+  }
+  let mut value = Json.fieldAt(doc,"text")
+  if Syntax.equal(method,b"textDocument/didChange") {
+    if idx == s.opened.length() { return -1 }
+    if let Option<&Value>.Some {value: container} = Json.fieldAt(params,"contentChanges") {
+      if let Value.Array { values: changes } = &container.* {
+        if changes.length() == 0 { return -1 }
+        value = Json.field(&changes.asSlice()[changes.length()-1],"text")
+      }
+    }
+  } else if !Syntax.equal(method,b"textDocument/didOpen") { return -1 }
+  if let Option<string>.Some {value: source} = Json.asString(value) {
+    let text = String.utf8Bytes(source)
+    run publish(uri,text)
+    let updated = Document {uri: run Bytes.copy(uri), text: run Bytes.copy(text)}
+    if idx < s.opened.length() { s.opened.set(idx, move updated) } else { run s.opened.append(move updated) }
+  }
+  return -1
+}
+
+fn contentLength(header: &[u8]) -> usize {
+  let key = b"content-length:"
+  let mut length = usize.MAX
+  let mut pos: usize = 0
+  while pos < header.length {
+    let start = pos
+    while pos < header.length && header[pos] != 13 { pos = pos + 1 }
+    if pos + 1 >= header.length || header[pos+1] != 10 { return usize.MAX }
+    let end = pos
+    pos = pos + 2
+    if end - start < key.length { continue }
+    let mut i: usize = 0
+    while i < key.length {
+      let c = header[start+i]
+      if (if c >= 65 && c <= 90 { c+32 } else { c }) != key[i] { break }
+      i = i + 1
+    }
+    if i != key.length { continue }
+    if length != usize.MAX { return usize.MAX }
+    i = start + i
+    while i < end && (header[i] == 32 || header[i] == 9) { i = i + 1 }
+    if i == end { return usize.MAX }
+    length = 0
+    while i < end {
+      let c = header[i]
+      if c < 48 || c > 57 || length > 1677721 { return usize.MAX }
+      length = length * 10 + u8.toUsize(c - 48)
+      i = i + 1
+    }
+    if length > 16777216 { return usize.MAX }
+  }
+  return length
+}
+
+effect fn loop() -> i32 ! StreamReadError | FrameError | WriterError | OutOfMemoryError ? &mut StandardInput | &mut Allocator {
+  let mut s = Session {opened: List<Document>.make(), ready: false, shutdown: false}
+  let mut pending = Bytes.make()
+  let mut chunk: [u8; 8192] = [0;8192]
+  let mut header: usize = 0
+  let mut length = usize.MAX
+  while true {
+    let read = run StandardInput.receive(&mut chunk)
+    if StandardInput.isEndOfInput(&read) {
+      if pending.length() != 0 { fail FrameError.Truncated }
+      return if s.shutdown { 0 } else { 1 }
+    }
+    run pending.append(Slice.view(&chunk,0,StandardInput.count(&read)))
+    while true {
+      let bytes = pending.asSlice()
+      if length == usize.MAX {
+        while header + 4 <= bytes.length && !Syntax.equal(Slice.view(bytes,header,4),b"\r\n\r\n") { header = header + 1 }
+        if header > 8192 { fail FrameError.InvalidHeader }
+        if header + 4 > bytes.length { break }
+        header = header + 4
+        length = contentLength(Slice.view(bytes,0,header))
+        if length == usize.MAX { fail FrameError.InvalidHeader }
+      }
+      if bytes.length < header + length { break }
+      let parsed = run Effect.result(Json.parse(Slice.view(bytes,header,length)))
+      match move parsed {
+        Result<Value,JsonError | OutOfMemoryError>.Success {value} => {
+          let code = run dispatch(&mut s,&value)
+          if code >= 0 { return code }
+        }
+        Result<Value,JsonError | OutOfMemoryError>.Failure {error} => {
+          match move error {
+            OutOfMemoryError oom => { fail move oom }
+            JsonError invalid => { drop invalid
+              run response(b"null", b",\"error\":{\"code\":-32700,\"message\":\"Parse error\"}") }
+          }
+        }
+      }
+      pending = run Bytes.copy(Slice.view(bytes, header + length, bytes.length - header - length))
+      header = 0
+      length = usize.MAX
+    }
+  }
+  return 1
+}
+
+pub effect fn serve() -> i32 ! WriterError | OutOfMemoryError ? &mut Allocator {
+  let mut stdin = OsStandardInput.make()
+  let served = run Effect.result(loop() |> Effect.provideMut<StandardInput>(&mut stdin))
+  return match move served {
+    Result<i32,StreamReadError | FrameError | WriterError | OutOfMemoryError>.Success {value} => value
+    Result<i32,StreamReadError | FrameError | WriterError | OutOfMemoryError>.Failure {error} => {
+      drop error
+      run write(b"tenet lsp: input or output stream failed\n",true)
+      return 1
+    }
+  }
+}

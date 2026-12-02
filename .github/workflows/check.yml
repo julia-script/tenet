@@ -1,0 +1,65 @@
+name: Check Tenet
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/checkout@v4
+        with:
+          repository: bendlang/bend
+          ref: 6180be5b21c4af6895395b27ad3cde026909364e
+          path: upstream-bend
+      - name: Install Lean
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --retry 3 -O https://github.com/leanprover/lean4/releases/download/v4.34.0/lean-4.34.0-linux.tar.zst
+          echo 'caaa98356098c85dc0fcbbd28e1ec66f39eb6551829972b752ff20e1286b646b  lean-4.34.0-linux.tar.zst' | sha256sum -c -
+          tar --zstd -xf lean-4.34.0-linux.tar.zst
+          echo "$PWD/lean-4.34.0-linux/bin" >> "$GITHUB_PATH"
+      - run: python3 tools/check-proofs.py --bend upstream-bend
+      - name: Install Silk
+        working-directory: ${{ runner.temp }}
+        run: |
+          version=0.1.0-dev.109+17bfab96ada9
+          release="silk-$version-x86_64-unknown-linux-gnu"
+          curl --fail --location --retry 3 -o silk.tar.gz "https://github.com/silk-lang/silk/releases/download/v$version/$release.tar.gz"
+          echo 'a0a0ab31526a23cd8a8d28bbc9f04b1fc82a5708d71cc8aa0afa9e68212086e5  silk.tar.gz' | sha256sum -c -
+          tar -xzf silk.tar.gz
+          echo "$PWD/$release/bin" >> "$GITHUB_PATH"
+      - run: |
+          silk check
+          silk test --root src/tests.silk
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install py-evm==0.12.1b1 'eth-hash[pycryptodome]'
+          python -m venv "$RUNNER_TEMP/cancun-spec"
+          "$RUNNER_TEMP/cancun-spec/bin/pip" install ethereum-execution==2.20.0
+          export TENET_PYTHON="$RUNNER_TEMP/cancun-spec/bin/python"
+          python tools/check-precompiles.py
+          python tools/check-state-tests.py
+          TENET_BEND="$GITHUB_WORKSPACE/upstream-bend" python tools/check-vault.py --compare-model --release --output "$RUNNER_TEMP/tenet-vault.json"
+      - name: Verify the source vault under arbitrary nested calls
+        env:
+          TENET_BEND: ${{ github.workspace }}/upstream-bend
+        run: build/x86_64-unknown-linux-gnu/dev/tenet prove --verdict examples/vault/TRACE.tenet
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tenet-vault-cancun
+          path: ${{ runner.temp }}/tenet-vault.json
+      - name: Check the source compiler
+        env:
+          TENET_BEND: ${{ github.workspace }}/upstream-bend
+        run: |
+          npm install --prefix "$RUNNER_TEMP/solc" --ignore-scripts --no-audit --no-fund solc@0.8.30
+          TENET_SOLC="$RUNNER_TEMP/solc/node_modules/.bin/solcjs" python tools/check-cli.py

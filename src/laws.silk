@@ -1,0 +1,405 @@
+//! Lower invariant and stretch predicates together with the obligations that
+//! connect them to the compiled contract. Bend elaborates the resulting terms.
+import chain_model { template }
+import syntax as Syntax { Node, Form, Diagnostic, equal }
+import views { Contract, SourceError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+fn space(c: u8) -> bool {
+  return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn ident(c: u8) -> bool {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (c >= 48 && c <= 57)
+}
+
+fn trim(t: &[u8]) -> &[u8] {
+  let mut a: usize = 0
+  let mut b = t.length
+  while a < b && space(t[a]) {
+    a = a + 1
+  }
+  while b > a && space(t[b - 1]) {
+    b = b - 1
+  }
+  return Slice.view(t, a, b - a)
+}
+
+fn starts(t: &[u8], word: &[u8]) -> bool {
+  return t.length >= word.length && equal(Slice.view(t, 0, word.length), word)
+}
+
+fn validName(t: &[u8]) -> bool {
+  if t.length == 0 || (t[0] >= 48 && t[0] <= 57) {
+    return false
+  }
+  let mut i: usize = 0
+  while i < t.length {
+    if !ident(t[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn line(src: &[u8], node: Node) -> &[u8] {
+  return Slice.view(src, node.start, node.end - node.start)
+}
+
+pub fn structured(t: &[u8]) -> bool {
+  return starts(t, b"invariant ") || starts(t, b"transition ")
+}
+
+fn builtin(t: &[u8]) -> &[u8] {
+  if equal(t, b"U256.LE") {
+    return b"TenetSurface.WordLE"
+  }
+  if equal(t, b"U256.num") {
+    return b"TenetNum.U256.num"
+  }
+  if equal(t, b"U256") {
+    return b"Word(256n)"
+  }
+  if equal(t, b"Address") {
+    return b"TenetFrame.Address"
+  }
+  if equal(t, b"Num.LE") {
+    return b"TenetSurface.NumLE"
+  }
+  if equal(t, b"Num.add") {
+    return b"TenetNum.Num.add"
+  }
+  if equal(t, b"Num") {
+    return b"TenetNum.Num"
+  }
+  if equal(t, b"Map.sum") {
+    return b"TenetSurface.sum"
+  }
+  if equal(t, b"Map.at") {
+    return b"TenetMap.get"
+  }
+  if equal(t, b"Out") {
+    return b"TenetFrame.Out"
+  }
+  if equal(t, b"Called") {
+    return b"TenetFrame.Called"
+  }
+  if equal(t, b"Asked") {
+    return b"TenetFrame.Asked"
+  }
+  if equal(t, b"Ended") {
+    return b"TenetFrame.Ended"
+  }
+  if equal(t, b"Request.to") {
+    return b"TenetSurface.target"
+  }
+  if equal(t, b"Request.pay") {
+    return b"TenetFrame.Request.pay"
+  }
+  if equal(t, b"ctx.caller") {
+    return b"tenetCaller"
+  }
+  return t
+}
+
+effect fn token(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let replacement = builtin(t)
+  if !equal(t, replacement) {
+    run out.append(replacement)
+    return
+  }
+  let mut dot: usize = 0
+  while dot < t.length && t[dot] != 46 {
+    dot = dot + 1
+  }
+  if dot != 0 && dot < t.length && !equal(Slice.view(t, 0, dot), alias) {
+    let field = Slice.view(t, dot + 1, t.length - dot - 1)
+    let mut i: usize = 0
+    while i < c.fields.length() {
+      if equal(c.fields.asSlice()[i].asSlice(), field) {
+        run template(&mut out.*, b"$0.field_$1($2)", &[alias, field, Slice.view(t, 0, dot)])
+        return
+      }
+      i = i + 1
+    }
+  }
+  run out.append(t)
+}
+
+effect fn terms(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut i: usize = 0
+  while i < t.length {
+    let start = i
+    if t[i] == 35 {
+      while i < t.length && t[i] != 10 && t[i] != 13 {
+        i = i + 1
+      }
+    } else if ident(t[i]) {
+      while i < t.length && (ident(t[i]) || t[i] == 46) {
+        i = i + 1
+      }
+      run token(&mut out.*, Slice.view(t, start, i - start), c, alias)
+    } else {
+      i = i + 1
+      run out.append(Slice.view(t, start, 1))
+    }
+  }
+}
+
+// The built-in disequality on addresses is checked against all 160 bits.
+effect fn binderType(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> ()
+  ! SourceError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut sep: usize = 0
+  while sep + 1 < t.length && !(t[sep] == 33 && t[sep + 1] == 61) {
+    sep = sep + 1
+  }
+  if sep + 1 >= t.length {
+    run terms(&mut out.*, t, c, alias)
+    return
+  }
+  if t[0] != 123 || t[t.length - 1] != 125 {
+    fail SourceError.ExpectedToken
+  }
+  let mut colon = sep + 2
+  while colon < t.length && t[colon] != 58 {
+    colon = colon + 1
+  }
+  if colon >= t.length - 1
+    || !equal(trim(Slice.view(t, colon + 1, t.length - colon - 2)), b"Address") {
+    fail SourceError.ExpectedToken
+  }
+  run out.append(b"TenetSurface.Different(")
+  run terms(&mut out.*, trim(Slice.view(t, 1, sep - 1)), c, alias)
+  run out.append(b",")
+  run terms(&mut out.*, trim(Slice.view(t, sep + 2, colon - sep - 2)), c, alias)
+  run out.append(b")")
+}
+
+struct Param<'a> {
+  name: &'a [u8],
+  ty: &'a [u8]
+}
+
+effect fn readParam(t: &[u8]) -> Param<'_>
+  ! SourceError {
+  let mut n: usize = 0
+  while n < t.length && t[n] != 58 {
+    n = n + 1
+  }
+  if n == t.length {
+    fail SourceError.ExpectedToken
+  }
+  let raw = trim(Slice.view(t, 0, n))
+  let name = if starts(raw, b"+") {
+    Slice.view(raw, 1, raw.length - 1)
+  } else {
+    raw
+  }
+  if !validName(name) {
+    fail SourceError.ExpectedToken
+  }
+  let ty = trim(Slice.view(t, n + 1, t.length - n - 1))
+  if ty.length == 0 {
+    fail SourceError.ExpectedToken
+  }
+  return Param { name: name, ty: ty }
+}
+
+effect fn clause<'a>(
+  out: &mut Bytes,
+  src: &'a [u8],
+  nodes: &[Node],
+  c: &Contract,
+  alias: &[u8],
+  state: &[u8],
+  name: &[u8],
+  transition: bool,
+) -> ()
+  ! SourceError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut a: &'a [u8] = b""
+  let mut b: &'a [u8] = b""
+  let mut o: &'a [u8] = b"tenetOut"
+  let mut quant = Bytes.make()
+  let mut i: usize = 0
+  while i < nodes.length {
+    let text = line(src, nodes[i])
+    if !starts(text, b"for ") && !starts(text, b"from ") && !starts(text, b"to ")
+      && !starts(text, b"out ") {
+      break
+    }
+    let mut k: usize = 0
+    while k < text.length && !space(text[k]) {
+      k = k + 1
+    }
+    let tag = Slice.view(text, 0, k)
+    let p = run readParam(trim(Slice.view(text, k, text.length - k)))
+    if !transition && equal(tag, b"for") && a.length == 0 && equal(p.ty, state) {
+      a = p.name
+    } else if !transition && equal(tag, b"for") && b.length == 0 && equal(p.ty, b"U256") {
+      b = p.name
+    } else if transition && equal(tag, b"from") && a.length == 0 && equal(p.ty, state) {
+      a = p.name
+    } else if transition && equal(tag, b"to") && b.length == 0 && equal(p.ty, state) {
+      b = p.name
+    } else if transition && equal(tag, b"out") && equal(o, b"tenetOut") && equal(p.ty, b"Out") {
+      o = p.name
+    } else if equal(tag, b"for") {
+      run template(&mut quant, b"@$0: ", &[p.name])
+      run binderType(&mut quant, p.ty, c, alias)
+      run quant.append(b" -> ")
+    } else {
+      fail SourceError.ExpectedToken
+    }
+    i = i + 1
+  }
+  if a.length == 0 || b.length == 0 || i + 1 != nodes.length {
+    fail SourceError.ExpectedToken
+  }
+  if transition {
+    run template(
+      &mut out.*,
+      b"def $0(+tenetCaller: TenetFrame.Address,+$1: $2,+$3: $2,$4: TenetFrame.Out) -> Type:\n  ",
+      &[name, a, state, b, o],
+    )
+  } else {
+    run template(&mut out.*, b"def $0(+$1: $2,+$3: Word(256n)) -> Type:\n  ", &[name, a, state, b])
+  }
+  run out.append(quant.asSlice())
+  run terms(&mut out.*, line(src, nodes[i]), c, alias)
+  run out.append(b"\n")
+}
+
+pub effect fn lower<'a>(src: &'a [u8], c: &Contract, filename: &[u8]) -> Bytes
+  ! SourceError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut ds = List<Diagnostic>.make()
+  let tree = run Syntax.parse(src, &mut ds)
+  if ds.length() != 0 {
+    fail SourceError.ExpectedToken
+  }
+  let mut prefix = run Bytes.copy(b"import ./")
+  run prefix.append(filename)
+  run prefix.append(b" as ")
+  let mut alias: &'a [u8] = b""
+  let mut i: usize = 0
+  while i < tree.nodes.length() {
+    let t = line(src, tree.nodes.get(i))
+    if starts(t, prefix.asSlice()) {
+      alias = trim(Slice.view(t, prefix.length(), t.length - prefix.length()))
+      if !validName(alias) {
+        fail SourceError.ExpectedToken
+      }
+    }
+    i = i + 1
+  }
+  if alias.length == 0 || c.fields.length() == 0 {
+    fail SourceError.UnsupportedContract
+  }
+  let mut state = Bytes.make()
+  run template(&mut state, b"$0.$1", &[alias, c.name.asSlice()])
+  let mut out = run Bytes.copy(
+    b"import ./surface.bend as TenetSurface\nimport ./numbers.bend as TenetNum\nimport ./trace.bend as TenetFrame\nimport ./chain.bend as TenetChain\nimport ./segments.bend as TenetSegments\nimport ./runtime.bend as TenetRuntime\nimport ./map_words.bend as TenetMap\n",
+  )
+  let mut invariants = List<Bytes>.make()
+  let mut transitions = List<Bytes>.make()
+  i = 0
+  while i < tree.nodes.length() {
+    let node = tree.nodes.get(i)
+    let t = line(src, node)
+    let mut j = i + 1
+    while j < tree.nodes.length() && tree.nodes.get(j).parent != Syntax.ROOT {
+      j = j + 1
+    }
+    if node.form == Form.Invariant || node.form == Form.Transition {
+      let trans = node.form == Form.Transition
+      let k: usize = if trans {
+        10
+      } else {
+        9
+      }
+      let name = trim(Slice.view(t, k, t.length - k - 1))
+      if !validName(name) {
+        fail SourceError.ExpectedToken
+      }
+      run clause(
+        &mut out,
+        src,
+        Slice.view(tree.nodes.asSlice(), i + 1, j - i - 1),
+        c,
+        alias,
+        state.asSlice(),
+        name,
+        trans,
+      )
+      if trans {
+        run transitions.append(run Bytes.copy(name))
+      } else {
+        run invariants.append(run Bytes.copy(name))
+      }
+    } else {
+      if node.form != Form.Import && node.form != Form.Law && node.form != Form.Definition
+        && node.form != Form.Type {
+        fail SourceError.ExpectedToken
+      }
+      let span = Slice.view(src, node.start, tree.nodes.get(j - 1).end - node.start)
+      if node.form == Form.Import {
+        run out.append(span)
+      } else {
+        run terms(&mut out, span, c, alias)
+      }
+      run out.append(b"\n")
+    }
+    i = j
+  }
+  let st = state.asSlice()
+  let contractName = c.name.asSlice()
+  run template(&mut out, b"\ndef $0.Inv(+s: $1,+b: Word(256n)) -> Type:\n  ", &[contractName, st])
+  if invariants.length() == 0 {
+    run out.append(b"Unit")
+  }
+  i = 0
+  while i < invariants.length() {
+    if i + 1 < invariants.length() {
+      run out.append(b"(")
+    }
+    run template(&mut out, b"$0(s,b)", &[invariants.asSlice()[i].asSlice()])
+    if i + 1 < invariants.length() {
+      run out.append(b" & ")
+    }
+    i = i + 1
+  }
+  while i > 1 {
+    run out.append(b")")
+    i = i - 1
+  }
+  let transientType=if c.transientCount==0 {b"Unit"} else {b"List<&2,Word(256n)>"}
+  if c.transientCount==0 {run template(&mut out,b"\ndef tenetTr(s: $0) -> Unit: Unit{}\n",&[st])}
+  else {run template(&mut out,b"\ndef tenetTr(s: $0) -> $1: $2.transient(s)\n",&[st,transientType,alias])}
+  let envs = &[contractName, st, alias,transientType]
+  run template(
+    &mut out,
+    b"law $0.init:\n  TenetChain.InitRule($1,$3,s => b => $0.Inv(s,b),tenetTr,tenetTr($2.empty_state()),$2.empty_state(),TenetRuntime.init($1))\nlaw $0.gift:\n  TenetChain.GiftRule($1,s => b => $0.Inv(s,b))\nlaw $0.step:\n  TenetChain.StepRule($1,$3,s => b => $0.Inv(s,b),tenetTr,$2.entry)\n",
+    envs,
+  )
+  i = 0
+  while i < transitions.length() {
+    run template(
+      &mut out,
+      b"law $0.moves.$3:\n  TenetSegments.MoveRule($1,$4,s => b => $0.Inv(s,b),tenetTr,e => d => a => b => o => $3(TenetRuntime.caller(e),a,b,o),$2.entry)\n",
+      &[contractName, st, alias, transitions.asSlice()[i].asSlice(),transientType],
+    )
+    i = i + 1
+  }
+  return move out
+}

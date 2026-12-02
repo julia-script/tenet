@@ -1,0 +1,292 @@
+//! A 256-bit EVM word. Silk's widest integer is `u64`, so the compiler carries its own: constant
+//! folding, the assembler's PUSH sizing and the reference EVM all compute on this type.
+import silk.core.ownership { Copy }
+import silk.num.u32
+import silk.num.usize
+import silk.num.u8
+import silk.num.u64
+
+/// One EVM word, as four little-endian 64-bit limbs.
+pub struct Word {
+  pub limbs: [u64; 4],
+}
+
+impl Copy for Word {}
+
+impl Word {
+  pub fn zero() -> Word {
+    return Word { limbs: [0, 0, 0, 0] }
+  }
+
+  pub fn fromU64(value: u64) -> Word {
+    return Word { limbs: [value, 0, 0, 0] }
+  }
+
+  /// `ADD`: the sum modulo 2^256.
+  pub fn wrappingAdd(self: Self, other: Word) -> Word {
+    let mut out = Word.zero()
+    let mut carry: u64 = 0
+    let mut i: usize = 0
+    while i < 4 {
+      let left = self.limbs[i]
+      let sum = u64.wrappingAdd(left, other.limbs[i])
+      let total = u64.wrappingAdd(sum, carry)
+      carry = if sum < left || total < sum { 1 } else { 0 }
+      out.limbs[i] = total
+      i = i + 1
+    }
+    return out
+  }
+
+  /// How many bytes a `PUSH` of this word needs: 0 for zero (`PUSH0`), up to 32.
+  pub fn byteLength(self: Self) -> u8 {
+    let mut i: usize = 4
+    let mut above: u32 = 24
+    while i > 0 {
+      i = i - 1
+      let limb = self.limbs[i]
+      if limb != 0 {
+        let bits = 64 - u64.leadingZeros(limb)
+        return u32.toU8(above + (bits + 7) / 8)
+      }
+      if above >= 8 {
+        above = above - 8
+      }
+    }
+    return 0
+  }
+
+  pub fn wrappingSub(self: Self, other: Word) -> Word {
+    let mut out = Word.zero()
+    let mut borrow: u64 = 0
+    let mut i: usize = 0
+    while i < 4 {
+      let left = self.limbs[i]
+      let diff = u64.wrappingSubtract(left, other.limbs[i])
+      out.limbs[i] = u64.wrappingSubtract(diff, borrow)
+      borrow = if left < other.limbs[i] || diff < borrow { 1 } else { 0 }
+      i = i + 1
+    }
+    return out
+  }
+
+  pub fn wrappingMul(self: Self, other: Word) -> Word {
+    let mut out = Word.zero()
+    let mut i: usize = 0
+    while i < 4 {
+      let mut carry: u64 = 0
+      let mut j: usize = 0
+      while i + j < 4 {
+        let a = self.limbs[i]
+        let b = other.limbs[j]
+        let low = u64.wrappingMultiply(a, b)
+        let sum = u64.wrappingAdd(low, out.limbs[i + j])
+        let total = u64.wrappingAdd(sum, carry)
+        let high = u64.multiplyHigh(a, b)
+        let carrySum: u64 = if sum < low { 1 } else { 0 }
+        let carryTotal: u64 = if total < sum { 1 } else { 0 }
+        carry = high + carrySum + carryTotal
+        out.limbs[i + j] = total
+        j = j + 1
+      }
+      i = i + 1
+    }
+    return out
+  }
+
+  /// Signed result of an unsigned comparison.
+  pub fn compare(self: Self, other: Word) -> i32 {
+    let mut i: usize = 4
+    while i > 0 {
+      i = i - 1
+      if self.limbs[i] < other.limbs[i] { return -1 }
+      if self.limbs[i] > other.limbs[i] { return 1 }
+    }
+    return 0
+  }
+
+  /// Byte zero is the least significant byte.
+  pub fn lowByte(self: Self, index: usize) -> u8 {
+    if index >= 32 { return 0 }
+    let limb = self.limbs[index / 8]
+    let shift = usize.toU64(index % 8) * 8
+    return u64.toU8(u64.bitAnd(u64.shiftRight(limb, shift), 255))
+  }
+
+  pub fn fromBytes(bytes: &[u8; 32]) -> Word {
+    let mut value = Word.zero()
+    let mut i: usize = 0
+    while i < 32 {
+      let limb = i / 8
+      value.limbs[limb] = u64.bitOr(value.limbs[limb], u64.shiftLeft(u8.toU64(bytes[31-i]), usize.toU64(i % 8) * 8))
+      i = i + 1
+    }
+    return value
+  }
+
+  pub fn bitAnd(self: Self, other: Word) -> Word {
+    let mut out = Word.zero()
+    let mut i: usize = 0
+    while i < 4 {
+      out.limbs[i] = u64.bitAnd(self.limbs[i], other.limbs[i])
+      i = i + 1
+    }
+    return out
+  }
+
+  pub fn bitOr(self: Self, other: Word) -> Word {
+    let mut out = Word.zero()
+    let mut i: usize = 0
+    while i < 4 {
+      out.limbs[i] = u64.bitOr(self.limbs[i], other.limbs[i])
+      i = i + 1
+    }
+    return out
+  }
+
+  pub fn bitXor(self: Self, other: Word) -> Word {
+    let mut out = Word.zero()
+    let mut i: usize = 0
+    while i < 4 {
+      out.limbs[i] = u64.bitXor(self.limbs[i], other.limbs[i])
+      i = i + 1
+    }
+    return out
+  }
+
+  pub fn bitNot(self: Self) -> Word {
+    let mut out = Word.zero()
+    let mut i: usize = 0
+    while i < 4 {
+      out.limbs[i] = u64.bitNot(self.limbs[i])
+      i = i + 1
+    }
+    return out
+  }
+
+  pub fn negative(self: Self) -> bool {
+    return u64.shiftRight(self.limbs[3], 63) != 0
+  }
+
+  pub fn negate(self: Self) -> Word {
+    return Word.zero().wrappingSub(self)
+  }
+
+  pub fn bit(self: Self, at: usize) -> bool {
+    return at < 256 && u64.bitAnd(u64.shiftRight(self.limbs[at / 64], usize.toU64(at % 64)), 1) != 0
+  }
+
+  pub fn shiftLeft(self: Self, by: Word) -> Word {
+    let mut out = Word.zero()
+    if by.compare(Word.fromU64(256)) >= 0 { return out }
+    let whole = u64.toUsize(by.limbs[0] / 64)
+    let bits = by.limbs[0] % 64
+    let mut i = whole
+    while i < 4 {
+      let src = i - whole
+      let mut limb = u64.shiftLeft(self.limbs[src], bits)
+      if bits != 0 && src > 0 {
+        limb = u64.bitOr(limb, u64.shiftRight(self.limbs[src - 1], 64 - bits))
+      }
+      out.limbs[i] = limb
+      i = i + 1
+    }
+    return out
+  }
+
+  pub fn shiftRight(self: Self, by: Word) -> Word {
+    let mut out = Word.zero()
+    if by.compare(Word.fromU64(256)) >= 0 { return out }
+    let whole = u64.toUsize(by.limbs[0] / 64)
+    let bits = by.limbs[0] % 64
+    let mut i = whole
+    while i < 4 {
+      let mut limb = u64.shiftRight(self.limbs[i], bits)
+      if bits != 0 && i < 3 {
+        limb = u64.bitOr(limb, u64.shiftLeft(self.limbs[i + 1], 64 - bits))
+      }
+      out.limbs[i - whole] = limb
+      i = i + 1
+    }
+    return out
+  }
+
+  pub fn arithmeticRight(self: Self, by: Word) -> Word {
+    if self.negative() { return self.bitNot().shiftRight(by).bitNot() }
+    return self.shiftRight(by)
+  }
+
+  /// Bit-at-a-time unsigned division. Before bringing down bit i, the
+  /// remainder is a prefix of the dividend, so the shift fits in 256 bits.
+  pub fn divMod(self: Self, divisor: Word) -> Division {
+    let mut q = Word.zero()
+    let mut r = Word.zero()
+    if divisor.byteLength() != 0 {
+      let one = Word.fromU64(1)
+      let mut i: usize = 256
+      while i > 0 {
+        i = i - 1
+        r = r.shiftLeft(one)
+        if self.bit(i) { r.limbs[0] = u64.bitOr(r.limbs[0], 1) }
+        if r.compare(divisor) >= 0 {
+          r = r.wrappingSub(divisor)
+          q.limbs[i / 64] = u64.bitOr(q.limbs[i / 64], u64.shiftLeft(1, usize.toU64(i % 64)))
+        }
+      }
+    }
+    return Division { quotient: q, remainder: r }
+  }
+
+  pub fn signedDivMod(self: Self, divisor: Word) -> Division {
+    let a = if self.negative() { self.negate() } else { self }
+    let b = if divisor.negative() { divisor.negate() } else { divisor }
+    let div = a.divMod(b)
+    let q = if self.negative() != divisor.negative() { div.quotient.negate() } else { div.quotient }
+    let r = if self.negative() { div.remainder.negate() } else { div.remainder }
+    return Division { quotient: q, remainder: r }
+  }
+
+  pub fn power(self: Self, exponent: Word) -> Word {
+    let mut acc = Word.fromU64(1)
+    let mut base = self
+    let mut i: usize = 0
+    let bits = u8.toUsize(exponent.byteLength()) * 8
+    while i < bits {
+      if exponent.bit(i) { acc = acc.wrappingMul(base) }
+      base = base.wrappingMul(base)
+      i = i + 1
+    }
+    return acc
+  }
+
+  pub fn addMod(self: Self, other: Word, modulus: Word) -> Word {
+    if modulus.byteLength() == 0 { return Word.zero() }
+    let a = self.divMod(modulus).remainder
+    let b = other.divMod(modulus).remainder
+    return reducedAdd(a, b, modulus)
+  }
+
+  pub fn mulMod(self: Self, other: Word, modulus: Word) -> Word {
+    if modulus.byteLength() == 0 { return Word.zero() }
+    let mut a = self.divMod(modulus).remainder
+    let mut acc = Word.zero()
+    let mut i: usize = 0
+    let bits = u8.toUsize(other.byteLength()) * 8
+    while i < bits {
+      if other.bit(i) { acc = reducedAdd(acc, a, modulus) }
+      a = reducedAdd(a, a, modulus)
+      i = i + 1
+    }
+    return acc
+  }
+}
+
+pub struct Division { pub quotient: Word, pub remainder: Word }
+
+/// Both operands are strictly below the nonzero modulus. Compare against
+/// the headroom before adding, so even a 257-bit sum reduces correctly.
+fn reducedAdd(a: Word, b: Word, modulus: Word) -> Word {
+  let headroom = modulus.wrappingSub(b)
+  if a.compare(headroom) >= 0 { return a.wrappingSub(headroom) }
+  return a.wrappingAdd(b)
+}

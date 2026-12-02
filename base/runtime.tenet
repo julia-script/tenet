@@ -1,0 +1,206 @@
+import Base
+import ./numbers.bend as N
+import ./abi.bend as A
+import ./trace.bend as F
+import ./chain.bend as C
+
+def caller(e: C.Env) -> F.Address:
+  match e:
+    case C.Env{who,v,t,n,self,id,ro}: who
+def frozen(e: C.Env) -> Bool:
+  match e:
+    case C.Env{who,v,t,n,self,id,ro}: ro
+def zero(v: Word(256n)) -> Bool: Cmp.is_eq(Word.cmp(256n,v,Word.zero(256n)))
+
+def drop_bits(n: Nat,x: N.Num) -> N.Num:
+  match n:
+    case 0n: x
+    case 1n+p: drop_bits(p,N.Num.high(x))
+def pack(n: Nat,+x: N.Num,tail: F.Bytes) -> F.Bytes:
+  match n:
+    case 0n: tail
+    case 1n+p: pack(p,drop_bits(8n,x),Con{N.Word.low(8n,x),tail})
+def bytes(w: Word(256n),tail: F.Bytes) -> F.Bytes: pack(32n,N.U256.num(w),tail)
+def wide(a: F.Address) -> Word(256n): N.Word.low(256n,N.Word.num(160n,a))
+def bits(v: U32) -> Word(32n):
+  match v:
+    case U32{w}: w
+def prefix(v: U32,tail: F.Bytes) -> F.Bytes: pack(4n,N.Word.num(32n,bits(v)),tail)
+def panic() -> F.Bytes: prefix(1313373041,bytes(N.Word.low(256n,N.Word.num(32n,bits(17))),Nil{}))
+def result(-S: Data,s: S,w: Word(256n)) -> F.Run<S>: F.Over{s,bytes(w,Nil{})}
+
+def addr(w: Word(256n),fits: Maybe<&2,N.FitsIn(160n,N.U256.num(w))>) -> Maybe<&2,F.Address>:
+  match fits:
+    case None{}: None{}
+    case Some{fit}: Some{N.Word.low(160n,N.U256.num(w))}
+def address(+w: Word(256n)) -> Maybe<&2,F.Address>: addr(w,N.FitsIn.check(160n,N.U256.num(w)))
+
+def prepend(w: Word(256n),tail: Maybe<&2,List<&2,Word(256n)>>) -> Maybe<&2,List<&2,Word(256n)>>:
+  match tail:
+    case None{}: None{}
+    case Some{xs}: Some{Con{w,xs}}
+def take_word(w: Maybe<&2,A.Decoded<32n>>,k: F.Bytes -> Maybe<&2,List<&2,Word(256n)>>) -> Maybe<&2,List<&2,Word(256n)>>:
+  match w:
+    case None{}: None{}
+    case Some{A.ReadBytes{x,t}}: prepend(x,k(t))
+
+def words(n: Nat,data: F.Bytes) -> Maybe<&2,List<&2,Word(256n)>>:
+  match n:
+    case 0n:
+      match data:
+        case Nil{}: Some{Nil{}}
+        case Con{x,xs}: None{}
+    case 1n+p:
+      take_word(A.Abi.take(32n,data),tail => words(p,tail))
+
+def gate(-S: Data,ok: Bool,tree: F.Run<S>) -> F.Run<S>:
+  match ok:
+    case True{}: tree
+    case False{}: F.Stop{Nil{}}
+
+def logs(-S: Data,xs: List<&2,F.Log>,tail: F.Run<S>) -> F.Run<S>:
+  match xs:
+    case Nil{}: tail
+    case Con{x,rest}: F.Logged{x,logs(S,rest,tail)}
+
+def resume(-S: Data,back: S,static: Bool,reply: F.Reply,after: List<&2,F.Log>) -> F.Run<S>:
+  match reply after:
+    case F.Bad{bytes} tail: F.Stop{bytes}
+    case F.Good{bytes} Nil{}: F.Over{back,Nil{}}
+    case F.Good{bytes} Con{log,tail}: gate(S,Bool.not(static),F.Logged{log,logs(S,tail,F.Over{back,Nil{}})})
+
+def payment(-S: Data,st: S,to: F.Address,+value: Word(256n),before: List<&2,F.Log>,after: List<&2,F.Log>,+static: Bool,mutated: Bool) -> F.Run<S>:
+  gate(S,Bool.not(Bool.and(static,Bool.or(mutated,Bool.not(zero(value))))),
+    logs(S,before,F.Yield{st,F.Request{to,value,Nil{}},back => b => reply => resume(S,back,static,reply,after)}))
+
+def transfer_reply(-S: Data,reply: F.Reply,success: F.Run<S>) -> F.Run<S>:
+  match reply:
+    case F.Bad{data}: F.Stop{data}
+    case F.Good{data}: success
+
+def construct(-S: Data,d: F.Bytes,free: Bool) -> C.Tx(S,F.Bytes):
+  match d free:
+    case Nil{} True{}: e => s => b => k => k(Nil{},s,b)
+    case Nil{} False{}: e => s => b => k => F.Stop{Nil{}}
+    case Con{h,t} f: e => s => b => k => F.Stop{Nil{}}
+
+def init(-S: Data,d: F.Bytes) -> C.Tx(S,F.Bytes):
+  +e => s => b => k => construct(S,d,zero(C.pay(e)))(e,s,b,k)
+
+def keeps_gate(~S: Data,~I: S -> Word(256n) -> Type,-b: Word(256n),ok: Bool,-tree: F.Run<S>,
+               h: F.Keeps(S,Unit,I,x => Unit{},Unit{},b,tree)) ->
+    F.Keeps(S,Unit,I,x => Unit{},Unit{},b,gate(S,ok,tree)):
+  match ok:
+    case True{}: h
+    case False{}: Unit{}
+
+def moves_gate(~S: Data,~I: S -> Word(256n) -> Type,~R: S -> S -> F.Out -> Type,-a: S,-b: Word(256n),ok: Bool,-tree: F.Run<S>,
+               h: F.Moves(S,Unit,I,x => Unit{},R,a,b,tree)) ->
+    F.Moves(S,Unit,I,x => Unit{},R,a,b,gate(S,ok,tree)):
+  match ok:
+    case True{}: h
+    case False{}: Unit{}
+
+def timestamp(e: C.Env) -> Word(256n):
+  match e:
+    case C.Env{who,v,t,n,addr,id,ro}: t
+def height(e: C.Env) -> Word(256n):
+  match e:
+    case C.Env{who,v,t,n,addr,id,ro}: n
+def address_of(e: C.Env) -> F.Address:
+  match e:
+    case C.Env{who,v,t,n,addr,id,ro}: addr
+def chain(e: C.Env) -> Word(256n):
+  match e:
+    case C.Env{who,v,t,n,addr,id,ro}: id
+
+def construct_clear(~S: Data,~T: Data,~I: S -> Word(256n) -> Type,~tr: S -> T,+s: S,+b: Word(256n),e: C.Env,d: F.Bytes,g: Bool,start: I(s,b)) ->
+    (C.LocalInit(S,C.Tx.run(S,construct(S,d,g),e,s,b)) & F.Keeps(S,T,I,tr,tr(s),b,C.Tx.run(S,construct(S,d,g),e,s,b))):
+  match d g:
+    case Nil{} True{}: (Unit{},start,{==})
+    case Nil{} False{}: (Unit{},Unit{})
+    case Con{x,xs} free: (Unit{},Unit{})
+
+def initial_clear(~S: Data,~T: Data,~I: S -> Word(256n) -> Type,~tr: S -> T,+s: S,start: @b: Word(256n) -> I(s,b)) ->
+    C.InitRule(S,T,I,tr,tr(s),s,init(S)):
+  +pre => +e => d => fit =>
+    +bal = N.U256.add_wrap(pre,C.pay(e))
+    construct_clear(S,T,I,tr,s,bal,e,d,zero(C.pay(e)),start(bal))
+
+def initial(~S: Data,~I: S -> Word(256n) -> Type,+s: S,start: @b: Word(256n) -> I(s,b)) ->
+    C.InitRule(S,Unit,I,x => Unit{},Unit{},s,init(S)):
+  initial_clear(S,Unit,I,x => Unit{},s,start)
+
+def unit_result(data: F.Bytes) -> Maybe<&2,Unit>:
+  match data:
+    case Nil{}: Some{Unit{}}
+    case Con{h,t}: None{}
+
+def narrow_result(value: Maybe<&2,Word(256n)>) -> Maybe<&2,F.Address>:
+  match value:
+    case None{}: None{}
+    case Some{w}: address(w)
+
+def address_result(data: F.Bytes) -> Maybe<&2,F.Address>: narrow_result(A.Abi.word(data))
+
+def apply_result(-S: Data,-T: Data,decoded: Maybe<&2,T>,next: T -> F.Run<S>) -> F.Run<S>:
+  match decoded:
+    case None{}: F.Stop{Nil{}}
+    case Some{x}: next(x)
+
+def decode_reply(-S: Data,-T: Data,decode: F.Bytes -> Maybe<&2,T>,reply: F.Reply,next: T -> F.Run<S>) -> F.Run<S>:
+  match reply:
+    case F.Bad{data}: F.Stop{data}
+    case F.Good{data}: apply_result(S,T,decode(data),next)
+
+def issue(-S: Data,query: Bool,st: S,to: F.Address,v: Word(256n),data: F.Bytes,next: S -> Word(256n) -> F.Reply -> F.Run<S>) -> F.Run<S>:
+  match query:
+    case True{}: F.Ask{st,F.Query{to,data},next}
+    case False{}: F.Yield{st,F.Request{to,v,data},next}
+
+def byte_length(data: F.Bytes) -> Word(256n):
+  match data:
+    case Nil{}: Word.zero(256n)
+    case Con{byte,tail}: Word.inc(256n,byte_length(tail))
+def reply_size(reply: F.Reply) -> Word(256n):
+  match reply:
+    case F.Bad{data}: byte_length(data)
+    case F.Good{data}: byte_length(data)
+def pick_reply(reply: F.Reply,good: Word(256n),bad: Word(256n)) -> Word(256n):
+  match reply:
+    case F.Bad{data}: bad
+    case F.Good{data}: good
+
+def raw_attempt(-S: Data,affords: Bool,+st: S,to: F.Address,v: Word(256n),input: F.Bytes,balance: Word(256n),
+                next: S -> Word(256n) -> F.Reply -> F.Run<S>) -> F.Run<S>:
+  match affords:
+    case True{}: F.Yield{st,F.Request{to,v,input},next}
+    case False{}: next(st,balance,F.Bad{Nil{}})
+
+def raw_call(-S: Data,+st: S,to: F.Address,+v: Word(256n),input: F.Bytes,+balance: Word(256n),
+             next: S -> Word(256n) -> F.Reply -> F.Run<S>) -> F.Run<S>:
+  raw_attempt(S,Bool.not(Cmp.is_lt(Word.cmp(256n,balance,v))),st,to,v,input,balance,next)
+
+def word_or(decoded: Maybe<&2,Word(256n)>,fallback: Word(256n)) -> Word(256n):
+  match decoded:
+    case None{}: fallback
+    case Some{x}: x
+def reply_word_or(reply: F.Reply,fallback: Word(256n)) -> Word(256n):
+  match reply:
+    case F.Bad{data}: word_or(A.Abi.word(data),fallback)
+    case F.Good{data}: word_or(A.Abi.word(data),fallback)
+
+type PaymentStep is Data:
+  Pay{to: F.Address,value: Word(256n),before: List<&2,F.Log>}
+
+def batch_logs(-S: Data,static: Bool,xs: List<&2,F.Log>,tail: F.Run<S>) -> F.Run<S>:
+  match xs:
+    case Nil{}: tail
+    case Con{h,t}: gate(S,Bool.not(static),F.Logged{h,logs(S,t,tail)})
+
+def batch(-S: Data,steps: List<&2,PaymentStep>,+static: Bool,st: S,+balance: Word(256n),after: List<&2,F.Log>) -> F.Run<S>:
+  match steps:
+    case Nil{}: batch_logs(S,static,after,F.Over{st,Nil{}})
+    case Con{Pay{to,+v,before},rest}:
+      batch_logs(S,static,before,gate(S,Bool.not(Bool.or(Bool.and(static,Bool.not(zero(v))),Cmp.is_lt(Word.cmp(256n,balance,v)))),
+        F.Yield{st,F.Request{to,v,Nil{}},back => liquid => reply => transfer_reply(S,reply,batch(S,rest,static,back,liquid,after))}))

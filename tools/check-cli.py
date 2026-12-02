@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+"""Exercise Tenet's user commands and the resulting contract on an independent EVM."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from urllib.parse import unquote
+
+from eth.constants import BLANK_ROOT_HASH
+from eth.db.atomic import AtomicDB
+from eth.vm.execution_context import ExecutionContext
+from eth.vm.forks.cancun import CancunVM
+from eth.vm.message import Message
+from eth.vm.transaction_context import BaseTransactionContext
+from eth_hash.auto import keccak
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def deploy_cancun(artifact):
+    context = ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0)
+    state = CancunVM.get_state_class()(AtomicDB(), context, BLANK_ROOT_HASH)
+    account = (0x1234).to_bytes(20, "big")
+    sender = (0xabcd).to_bytes(20, "big")
+    tx = BaseTransactionContext(0, sender)
+    vm = state.computation_class
+    init = bytes.fromhex(artifact["bytecode"][2:])
+    runtime = bytes.fromhex(artifact["deployedBytecode"][2:])
+    assert not vm.apply_create_message(state, Message(5_000_000, b"", sender, 0, b"", init,
+                                                       create_address=account), tx).is_error
+    assert state.get_code(account) == runtime
+    bad_init = Message(5_000_000, b"", sender, 0, b"", init + b"\0", create_address=(1235).to_bytes(20, "big"))
+    assert vm.apply_create_message(state, bad_init, tx).is_error
+    return state, account, sender, tx, vm, runtime
+
+
+def run_cancun(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    for signature, args, value in [
+        ("double(uint256)", [1 << 255], 0),
+        ("difference(uint256,uint256)", [3, 7], 2**256 - 4),
+    ]:
+        data = keccak(signature.encode())[:4] + b"".join(n.to_bytes(32, "big") for n in args)
+        def frame(payload):
+            msg = Message(500_000, account, sender, 0, payload, runtime, is_static=True)
+            return vm.apply_message(state, msg, tx)
+        result = frame(data)
+        assert not result.is_error and result.output == value.to_bytes(32, "big")
+        assert not result.get_log_entries() and frame(data[:-1]).is_error and frame(data + b"\0").is_error
+
+
+def check_frame_context(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    state.set_balance(account, 7)
+    state.set_balance(sender, 30)
+
+    def call(signature, value=0, static=False):
+        msg = Message(500_000, account, sender, value, keccak(signature.encode())[:4], runtime, is_static=static)
+        result = vm.apply_message(state, msg, tx)
+        assert not result.is_error
+        return int.from_bytes(result.output, "big")
+
+    call("capture()", value=11)
+    assert call("last()", static=True) == 18
+    assert call("addressOf()", static=True) == int.from_bytes(account, "big")
+    assert call("sender()", static=True) == int.from_bytes(sender, "big")
+    env = state.execution_context
+    assert call("environment()", static=True) == 18 + env.timestamp + env.block_number + env.chain_id
+
+    assert [item for item in artifact["abi"] if item["type"] == "receive"] == [
+        {"type": "receive", "stateMutability": "payable"}]
+
+    def raw(payload, payment=0, static=False):
+        return vm.apply_message(state, Message(500_000, account, sender, payment, payload, runtime, is_static=static), tx)
+
+    assert not raw(b"", 5).is_error and call("last()", static=True) == 5
+    for payload in [b"x", b"xx", b"xxx", keccak(b"receive()")[:4], keccak(b"last()")[:4]]:
+        assert raw(payload, 1).is_error and state.get_balance(account) == 23
+    assert raw(b"", static=True).is_error and call("last()", static=True) == 5
+    assert not raw(b"").is_error and call("last()", static=True) == 0
+
+
+def check_continuation(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    recipient = (0xcafe).to_bytes(20, "big")
+    state.set_storage(account, 0, 7)
+    state.set_balance(account, 11)
+    state.set_balance(recipient, 1)
+    # The recipient calls increment() with one wei before returning to notify().
+    child = (b"\x63" + keccak(b"increment()")[:4] + bytes.fromhex("60e01b5f525f5f60045f6001")
+             + b"\x73" + account + bytes.fromhex("5af100"))
+    state.set_code(recipient, child)
+    payload = keccak(b"notify(address)")[:4] + recipient.rjust(32, b"\0")
+
+    def notify(static=False):
+        return vm.apply_message(state, Message(1_000_000, account, sender, 0, payload, runtime, is_static=static), tx)
+
+    assert not notify().is_error
+    assert state.get_storage(account, 0) == 15
+    assert state.get_storage(account, 1) == state.get_balance(account) == 12
+    state.set_code(recipient, bytes.fromhex("60ab5f5360015ffd"))
+    refused = notify()
+    assert refused.is_error and refused.output == b"\xab"
+    state.set_code(recipient, b"\x00")
+    assert notify(static=True).is_error and state.get_storage(account, 0) == 15
+
+
+def check_batch(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    assert artifact["manifest"]["validationScope"] == "ordered-payment-batch-v10"
+    first, second = ((0xcafe + i).to_bytes(20, "big") for i in range(2))
+    amount = (4).to_bytes(32, "big")
+    payload = keccak(b"distribute(address,address,uint256)")[:4] + first.rjust(32, b"\0") + second.rjust(32, b"\0") + amount
+
+    # Each recipient logs one marker. The first also calls touch() on the parent.
+    marker = bytes.fromhex("5f5fa0")
+    state.set_code(first, marker + b"\x63" + keccak(b"touch()")[:4] +
+                   bytes.fromhex("60e01b5f525f5f60045f5f") + b"\x73" + account + bytes.fromhex("5af100"))
+    state.set_code(second, marker + b"\x00")
+
+    def call(static=False):
+        return vm.apply_message(state, Message(1_000_000, account, sender, 0, payload, runtime, is_static=static), tx)
+
+    def balances():
+        return tuple(state.get_balance(who) for who in (account, first, second))
+
+    state.set_balance(account, 10)
+    paid = call()
+    topic = int.from_bytes(keccak(b"Sent(address,uint256)"), "big")
+    assert not paid.is_error and balances() == (2, 4, 4) and state.get_storage(account, 0) == 5
+    assert paid.get_log_entries() == (
+        (first, (), b""), (account, (topic, int.from_bytes(first, "big")), amount),
+        (second, (), b""), (account, (topic, int.from_bytes(second, "big")), amount))
+    # Enough ETH for the first payment alone. Its callback and logs roll back.
+    state.set_balance(account, 7)
+    state.set_storage(account, 0, 91)
+    short = call()
+    assert short.is_error and short.output == b"" and not short.get_log_entries()
+    assert balances() == (7, 4, 4) and state.get_storage(account, 0) == 91
+    state.set_balance(account, 10)
+    state.set_code(second, bytes.fromhex("60ab5f5360015ffd"))
+    refused = call()
+    assert refused.is_error and refused.output == b"\xab" and not refused.get_log_entries()
+    assert call(static=True).is_error and balances() == (10, 4, 4) and state.get_storage(account, 0) == 91
+
+
+def check_interfaces(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    oracle = (0xcafe).to_bytes(20, "big")
+    seen = []
+
+    class Observer(vm):
+        @classmethod
+        def apply_computation(cls, state, message, transaction_context, parent_computation=None):
+            if message.to == oracle:
+                seen.append((message.is_static, message.value, message.data_as_bytes))
+            return super().apply_computation(state, message, transaction_context, parent_computation)
+
+    def call(name, args, response):
+        seen.clear()
+        state.set_code(oracle, response)
+        payload = keccak(name.encode())[:4] + b"".join(n.to_bytes(32, "big") for n in args)
+        msg = Message(1_000_000, account, sender, 0, payload, runtime)
+        return Observer.apply_message(state, msg, tx)
+
+    target = int.from_bytes(oracle, "big")
+    # Return the amount at calldata offset 36. The caller sees the exact ABI request.
+    assert not call("refresh(address,uint256)", [target, 19], bytes.fromhex("6024355f5260205ff3")).is_error
+    assert state.get_storage(account, 0) == 19
+    assert seen == [(True, 0, keccak(b"quote(address,uint256)")[:4] + sender.rjust(32, b"\0") + (19).to_bytes(32, "big"))]
+    for length in [0, 31, 33]:
+        assert call("refresh(address,uint256)", [target, 32], bytes([0x60,length,0x5f,0xf3])).is_error
+    assert state.get_storage(account, 0) == 19
+
+    # A canonical address is accepted, and addresses with nonzero high padding revert.
+    result = call("forward(address,uint256)", [target, 37], bytes.fromhex("60ab5f5260205ff3"))
+    assert not result.is_error
+    assert seen == [(False, 0, keccak(b"route(uint256)")[:4] + (37).to_bytes(32,"big"))]
+    assert result.get_log_entries()[0][1][-1] == 0xab
+    assert call("forward(address,uint256)", [target, 37], bytes.fromhex("600160a01b5f5260205ff3")).is_error
+    assert not call("acknowledge(address)", [target], b"\x00").is_error
+    assert seen == [(False, 0, keccak(b"ack()")[:4])]
+    assert call("acknowledge(address)", [target], bytes.fromhex("60015ff3")).is_error
+    assert call("acknowledge(address)", [target], bytes.fromhex("60ab5f5360015ffd")).output == b"\xab"
+
+
+def check_raw_replies(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    target = (0xcafe).to_bytes(20, "big")
+    state.set_balance(account, 6)
+
+    def run(signature, args, child_code):
+        data = keccak(signature.encode())[:4] + target.rjust(32,b"\0") + args
+        state.set_code(target, child_code)
+        result = vm.apply_message(state, Message(500_000,account,sender,0,data,runtime),tx)
+        assert not result.is_error
+        return state.get_storage(account,0)
+
+    assert run("request(address)", b"", bytes.fromhex("602a5f5260205ff3")) == 42
+    assert run("request(address)", b"", bytes.fromhex("602a5f5360015ff3")) == 1
+    assert run("request(address)", b"", bytes.fromhex("602a5f5360015ffd")) == 0
+    assert run("pay(address,uint256)", (4).to_bytes(32,"big"), bytes.fromhex("60035ffd")) == 3
+    assert state.get_balance(account) == 6
+    assert run("pay(address,uint256)", (9).to_bytes(32,"big"), b"\x00") == 0
+    assert state.get_balance(target) == 0
+    assert run("pay(address,uint256)", (4).to_bytes(32,"big"), b"\x00") == 1
+    assert state.get_balance(target) == 4
+
+
+def check_flash_loan(artifact):
+    state, lender, sender, tx, vm, runtime = deploy_cancun(artifact)
+    borrower = (0xcafe).to_bytes(20, "big")
+    state.set_balance(lender, 50)
+    observations = []
+
+    class Observer(vm):
+        @classmethod
+        def apply_computation(cls, state, message, transaction_context, parent_computation=None):
+            if message.to == borrower:
+                observations.append((state.get_balance(lender), state.get_transient_storage(lender, 0)))
+            return super().apply_computation(state, message, transaction_context, parent_computation)
+
+    def loan(callback):
+        state.set_code(borrower, callback)
+        data = keccak(b"loan(address,uint256)")[:4] + borrower.rjust(32,b"\0") + (7).to_bytes(32,"big")
+        return Observer.apply_message(state, Message(1_000_000,lender,sender,0,data,runtime),tx)
+
+    repay = (b"\x63" + keccak(b"repay()")[:4] + bytes.fromhex("60e01b5f525f5f60045f34")
+             + b"\x73" + lender + bytes.fromhex("5af100"))
+    assert not loan(repay).is_error
+    assert observations == [(43, b"\x01")]
+    assert state.get_balance(lender) == 50 and int.from_bytes(state.get_transient_storage(lender,0),"big") == 0
+    unpaid = loan(b"\x00")
+    assert unpaid.is_error and unpaid.output == (keccak(b"Underpaid(uint256,uint256)")[:4]
+                                                + (50).to_bytes(32,"big") + (43).to_bytes(32,"big"))
+    assert state.get_balance(lender) == 50 and state.get_balance(borrower) == 0
+    assert int.from_bytes(state.get_transient_storage(lender,0),"big") == 0
+    state.set_transient_storage(lender,0,b"\x01")
+    observations.clear()
+    locked = loan(b"\x00")
+    assert locked.is_error and locked.output == keccak(b"Locked()")[:4] and not observations
+
+
+def check_solc_layout(artifact, declarations):
+    compiler = os.environ.get("TENET_SOLC")
+    if not compiler:
+        return
+    name = artifact["contractName"]
+    source = f"// SPDX-License-Identifier: MIT\npragma solidity 0.8.30; contract {name} {{ {declarations} }}"
+    query = {
+        "language": "Solidity",
+        "sources": {"layout.sol": {"content": source}},
+        "settings": {"evmVersion": "cancun", "outputSelection": {"*": {"*": ["storageLayout", "transientStorageLayout"]}}},
+    }
+    output = subprocess.check_output([compiler, "--standard-json"], input=json.dumps(query), text=True)
+    reference = json.loads(output[output.index("{"):])["contracts"]["layout.sol"][name]
+    for key in ("storageLayout", "transientStorageLayout"):
+        if key not in artifact:
+            assert not reference[key]["storage"]
+            continue
+        actual = artifact[key]
+        fields = [{k: f[k] for k in ("label", "slot", "offset", "type")} for f in reference[key]["storage"]]
+        assert actual["storage"] == fields
+        assert actual["types"] == (reference[key]["types"] or {})
+
+
+def check_addition(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    maximum = 2**256 - 1
+
+    def increase(delta):
+        data = keccak(b"increase(uint256)")[:4] + delta.to_bytes(32, "big")
+        return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime), tx)
+
+    for value in (0, maximum):
+        assert not increase(value).is_error and state.get_storage(account, 0) == value
+    for delta in (1, maximum):
+        failed = increase(delta)
+        assert failed.is_error and state.get_storage(account, 0) == maximum
+        assert failed.output == keccak(b"TooLarge(uint256,uint256)")[:4] + maximum.to_bytes(32, "big") + delta.to_bytes(32, "big")
+
+
+def check_transient(artifact):
+    check_solc_layout(artifact, "uint256 transient scratch; uint256 saved;")
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    persistent, = artifact["storageLayout"]["storage"]
+    temporary, = artifact["transientStorageLayout"]["storage"]
+    assert (persistent["label"], temporary["label"]) == ("saved", "scratch")
+    assert persistent["slot"] == temporary["slot"] == "0"
+    state.set_transient_storage(account, 0, b"\x2a")
+    data = keccak(b"remember(uint256)")[:4] + (57).to_bytes(32, "big")
+    success = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime), tx)
+    assert not success.is_error and state.get_storage(account, 0) == 57
+    assert int.from_bytes(state.get_transient_storage(account, 0), "big") == 42
+    static = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
+    assert static.is_error and int.from_bytes(state.get_transient_storage(account, 0), "big") == 42
+
+
+def check_register(artifact):
+    check_solc_layout(artifact, "uint256 value; uint256 previous;")
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    layout = artifact["storageLayout"]["storage"]
+    assert [(item["label"], item["slot"], item["offset"]) for item in layout] == [
+        ("value", "0", 0), ("previous", "1", 0)]
+    constructor, entry, credit, current, previous = artifact["abi"]
+    assert constructor == {"type": "constructor", "inputs": [], "stateMutability": "nonpayable"}
+    assert entry["name"] == "advance" and entry["stateMutability"] == "nonpayable" and not entry["outputs"]
+    assert credit["stateMutability"] == "payable" and credit["inputs"] == []
+    assert artifact["manifest"]["validationScope"] == "payable-word-storage-v2"
+    assert current["stateMutability"] == previous["stateMutability"] == "view"
+
+    def call(signature, args=(), static=False, value=0):
+        data = keccak(signature.encode())[:4] + b"".join(n.to_bytes(32, "big") for n in args)
+        return vm.apply_message(state, Message(500_000, account, sender, value, data, runtime, is_static=static), tx)
+
+    old = 0
+    for delta in [9, 13, (1 << 256) - 5, 42]:
+        assert call("advance(uint256)", [delta], static=True).is_error
+        update = call("advance(uint256)", [delta])
+        assert not update.is_error and update.output == b"" and not update.get_log_entries()
+        new = (old + delta) % (1 << 256)
+        for signature, slot, want in [("current()", 0, new), ("last()", 1, old)]:
+            read = call(signature, static=True)
+            assert not read.is_error and read.output == want.to_bytes(32, "big")
+            assert state.get_storage(account, slot) == want
+        old = new
+    state.set_balance(sender, 100)
+    assert call("advance(uint256)", [1], value=5).is_error
+    assert call("current()", value=5).is_error
+    assert not call("credit()", value=17).is_error
+    assert state.get_balance(account) == 17 and state.get_balance(sender) == 83
+    assert state.get_storage(account, 0) == (old + 17) % 2**256
+
+
+def check_deposits(artifact):
+    check_solc_layout(artifact, "mapping(address => uint256) credits;")
+    state, account, first, tx, vm, runtime = deploy_cancun(artifact)
+    second = (0x123456).to_bytes(20, "big")
+    manifest = artifact["manifest"]
+    assert manifest["validationScope"] == "terminal-payment-storage-v6"
+    field, = artifact["storageLayout"]["storage"]
+    assert field["slot"] == "0"
+    mapping = artifact["storageLayout"]["types"][field["type"]]
+    assert mapping["encoding"] == "mapping" and mapping["key"] == "t_address"
+    expected = {first: 0, second: 0}
+    for caller in expected:
+        state.set_balance(caller, 100)
+    for caller, value in [(first, 9), (second, 20), (first, 12), (second, 0)]:
+        payload = keccak(b"deposit()")[:4]
+        result = vm.apply_message(state, Message(500_000, account, caller, value, payload, runtime), tx)
+        assert not result.is_error and not result.output
+        logs = result.get_log_entries()
+        assert logs == ((account, (int.from_bytes(keccak(b"Deposited(address,uint256)"), "big"),
+                                   int.from_bytes(caller, "big")), value.to_bytes(32, "big")),)
+        expected[caller] += value
+        assert state.get_balance(account) == sum(expected.values())
+        for who, amount in expected.items():
+            padded = who.rjust(32, b"\0")
+            slot = int.from_bytes(keccak(padded + bytes(32)), "big")
+            assert state.get_storage(account, slot) == amount
+            read = keccak(b"credit(address)")[:4] + padded
+            view = vm.apply_message(state, Message(500_000, account, first, 0, read, runtime, is_static=True), tx)
+            assert not view.is_error and int.from_bytes(view.output, "big") == amount
+        assert not state.get_storage(account, 0)
+    slot = int.from_bytes(keccak(first.rjust(32,b"\0") + bytes(32)),"big")
+    selector = keccak(b"debit(uint256)")[:4]
+    state.set_code(first,bytes.fromhex("60ab5f5360015ffd"))
+    paid_before=state.get_balance(first),state.get_balance(account),state.get_storage(account,slot)
+    refused=vm.apply_message(state,Message(500_000,account,first,0,selector+(1).to_bytes(32,"big"),runtime),tx)
+    assert refused.is_error and refused.output==b"\xab" and not refused.get_log_entries()
+    assert paid_before==(state.get_balance(first),state.get_balance(account),state.get_storage(account,slot))
+    state.set_code(first,b"")
+    for amount in [22, 20, 1]:
+        data = selector + amount.to_bytes(32,"big")
+        result = vm.apply_message(state, Message(500_000,account,first,0,data,runtime),tx)
+        old = expected[first]
+        assert result.is_error == (amount > old)
+        if amount > old:
+            assert result.output == keccak(b"Insufficient(uint256,uint256)")[:4] + old.to_bytes(32,"big") + amount.to_bytes(32,"big")
+        else:
+            expected[first] -= amount
+        assert state.get_storage(account,slot) == expected[first]
+    state.set_storage(account,slot,2**256-1)
+    before = state.get_balance(account),state.get_balance(first)
+    overflow = vm.apply_message(state,Message(500_000,account,first,1,keccak(b"deposit()")[:4],runtime),tx)
+    assert overflow.is_error and overflow.output == bytes.fromhex("4e487b71") + (17).to_bytes(32,"big")
+    assert not overflow.get_log_entries() and state.get_storage(account,slot) == 2**256-1
+    assert before == (state.get_balance(account),state.get_balance(first))
+
+
+def check_maps(artifact, project):
+    def instructions(code):
+        pc = 0
+        while pc < len(code):
+            yield pc
+            op = code[pc]
+            pc += 1 + (op - 0x5f if 0x60 <= op <= 0x7f else 0)
+
+    def spans(encoded):
+        current = None
+        for entry in encoded.split(";"):
+            if entry:
+                current = tuple(int(x) for x in entry.split(":"))
+            yield current
+
+    runtime = bytes.fromhex(artifact["deployedBytecode"][2:])
+    creation = bytes.fromhex(artifact["bytecode"][2:])
+    for pc, src in zip(instructions(creation[:-len(runtime)]), spans(artifact["sourceMap"]), strict=True):
+        assert src == (-1, -1, -1)
+    locations = set()
+    for pc, (start, size, idx) in zip(instructions(runtime), spans(artifact["deployedSourceMap"]), strict=True):
+        if idx >= 0:
+            path = project / unquote(artifact["sourceUris"][idx])
+            text = path.read_bytes()[start:start + size].decode()
+            locations.add(text.split("(", 1)[0].split()[-1])
+    assert locations == {m["name"] for m in artifact["abi"] if m["type"] == "function"}
+
+
+def check_lsp(exe):
+    import io
+    uri = 'file:///project/one%20register.tenet'
+    source = 'contract A:\n  view ok() -> U256:\n    U256.zero()\n'
+    requests = [
+        (1, "initialize", {}), (None, "initialized", {}),
+        (None, "textDocument/didOpen", {"textDocument": {"uri": uri, "text": source, "version": 1}}),
+        ('symbols"1', "textDocument/documentSymbol", {"textDocument": {"uri": uri}}),
+        (None, "textDocument/didChange", {"textDocument": {"uri": uri, "version": 2},
+                                         "contentChanges": [{"text": source + '# 🐍\nwrong 🐍)\n'}]}),
+        (None, "textDocument/didClose", {"textDocument": {"uri": uri}}),
+        (-2, "shutdown", {}), (None, "exit", {}),
+    ]
+    frames = bytearray()
+    for request_id, method, params in requests:
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request_id is not None:
+            message["id"] = request_id
+        payload = json.dumps(message, ensure_ascii=False).encode()
+        frames.extend(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+    result = subprocess.run([exe, "lsp"], input=frames, capture_output=True, check=True, timeout=10)
+    stream = io.BytesIO(result.stdout)
+    messages = []
+    while header := stream.readline():
+        assert header.startswith(b"Content-Length: ") and stream.readline() == b"\r\n"
+        messages.append(json.loads(stream.read(int(header.split(b":")[1]))))
+    initialized, opened, symbols, changed, closed, shutdown = messages
+    assert initialized["result"]["capabilities"]["textDocumentSync"]["change"] == 1
+    assert opened["params"]["diagnostics"] == closed["params"]["diagnostics"] == []
+    assert symbols["id"] == 'symbols"1' and len(symbols["result"]) == 2
+    assert symbols["result"][1]["location"]["range"]["start"] == {"line": 1, "character": 2}
+    unbalanced = next(d for d in changed["params"]["diagnostics"] if "delimiter" in d["message"])
+    assert unbalanced["range"]["start"] == {"line": 4, "character": 8}
+    assert shutdown == {"jsonrpc": "2.0", "id": -2, "result": None}
+
+
+def main():
+    if not os.environ.get("TENET_BEND"):
+        raise SystemExit("set TENET_BEND to the pinned Bend checkout")
+    with tempfile.TemporaryDirectory() as scratch:
+        work = Path(scratch)
+        exe = work / "tenet"
+        subprocess.run(["silk", "build"], check=True, cwd=ROOT)
+        shutil.copy2(ROOT / "build/x86_64-unknown-linux-gnu/dev/tenet", exe)
+        check_lsp(exe)
+        project = work / "project with spaces"
+        shutil.copytree(ROOT / "examples/word-views", project)
+
+        def run(*args, success=True):
+            result = subprocess.run([exe, *args], cwd=project, capture_output=True, text=True)
+            if (result.returncode == 0) != success:
+                raise AssertionError(f"tenet {args} returned {result.returncode}\n{result.stdout}{result.stderr}")
+            return result.stdout + result.stderr
+
+        laws = (project / "LAWS.tenet").read_bytes()
+        header = run("laws", "math.tenet")
+        assert "view double(+x: U256)" in header and header.endswith(laws.decode())
+        assert "U256.add_wrap(x, x)" not in header
+        shutil.copy2(ROOT / "spike/erased.bend", project / "erased.bend")
+        assert "cheat" in run("prove", "--check-only", "erased.bend", success=False)
+        run("prove", "--check-only", "PROOF.tenet")
+        assert "cheat" in run("prove", "erased.bend", success=False)
+        run("prove", "--check-only", "PROOF.tenet", "-o", "checked.bendtt", success=False)
+        assert not (project / "checked.bendtt").exists()
+        run("prove", "PROOF.tenet", "-o", "checked.bendtt")
+        assert (project / "checked.bendtt").stat().st_size > 0
+        assert "ALL PROOFS CHECK" in run("kernel", "checked.bendtt")
+        raw = project / "bad.bendtt"
+        for book, reason in [
+            ("dup : ∀x:<a> -> Σa:<a> -> <a> = λx => (x, x)", "native live check rejected dup"),
+            ("again : ∀x:<a> -> <a> = λx => (again x)", "native live check rejected again"),
+            ("f : <a> = g\ng : <a> = .a", "native live check rejected f"),
+            ("f : <a,a> = .a", "invalid native BendTT syntax"),
+            ("f : <a> = .b", "native type check rejected f"),
+            ("bad : {.a == .b : <a,b>} = {==}", "native type check rejected bad"),
+            ("bad : ∀x:<a> -> <a> = λ-x => .a", "native type check rejected bad"),
+            ("bad : ∀x:<a,b> -> <a> = λ{.a: .a; λ{}}", "native type check rejected bad"),
+            ("opaque secret : <a,b> = .a\nbad : {secret == .a : <a,b>} = {==}",
+             "native type check rejected bad"),
+        ]:
+            raw.write_text(book)
+            assert reason in run("kernel", raw.name, success=False)
+        for book in [
+            "f : ∀x:<a,b> -> <a,b> = λx => !v=x; v",
+            "f : ∀p:(Σx:<a> -> <b>) -> <a> = λ{(,): λx => λy => x}",
+            "f : ∀x:<a,b> -> <a,b> = λ{.a: .a; λ{.b: .b; λ{}}}",
+            "opaque secret : <a,b> = .a\nopaque proof : {secret == .a : <a,b>} = {==}",
+        ]:
+            raw.write_text(book)
+            assert "ALL PROOFS CHECK" in run("kernel", raw.name)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        parsed = json.loads(image)
+        manifest = parsed["manifest"]
+        assert manifest["lawsFileSha256"] == hashlib.sha256(laws).hexdigest()
+        law, = manifest["laws"]
+        assert manifest["sourcesSha256"][law["module"]] == hashlib.sha256(laws).hexdigest()
+        assert law["sha256"] == hashlib.sha256(laws[law["start"]:law["end"]]).hexdigest()
+        for field, key in [("bytecode", "creationSha256"), ("deployedBytecode", "runtimeSha256")]:
+            assert manifest[key] == hashlib.sha256(bytes.fromhex(parsed[field][2:])).hexdigest()
+        assert parsed["contractName"] == "Math" and manifest["backend"] == "validated"
+        assert [f["name"] for f in parsed["abi"]] == ["difference", "double"]
+        check_maps(parsed, project)
+        run_cancun(parsed)
+        run("build", "-o", "again.json")
+        assert (project / "again.json").read_bytes() == image
+        run("build", "--release")
+        assert artifact.read_bytes() == image and len(manifest["comparisonBookSha256"]) == 64
+        proof = project / "PROOF.tenet"
+        original_proof = proof.read_bytes()
+        for invalid in [original_proof.replace(b"{==}", b"?missing"),
+                        b"import Base\n",
+                        b"import Base\nimport ./LAWS.tenet as Laws\n"]:
+            proof.write_bytes(invalid)
+            run("build", "-o", "refused.json", success=False)
+            run("build", success=False)
+            assert not (project / "refused.json").exists() and artifact.read_bytes() == image
+        proof.write_bytes(original_proof)
+        source = project / "math.tenet"
+        source.write_text(source.read_text().replace("U256.add_wrap(x, x)", "x"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image and (project / "LAWS.tenet").read_bytes() == laws
+        source.write_text(source.read_text() + "  entry write():\n    unknown\n")
+        run("build", success=False)
+        project = work / "register"
+        shutil.copytree(ROOT / "examples/register", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_maps(json.loads(image), project)
+        check_register(json.loads(image))
+        source = project / "register.tenet"
+        original = source.read_text()
+        for before, after in [("+old:", "old:"), ("return Unit{}", "returnUnit{}"),
+                              ("return Unit{}", "self.value := U256.one()")]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
+        source.write_text(original + """
+  view addressEcho(who: Address) -> Address:
+    who
+
+  entry touch():
+    do Tx<Register, Unit>:
+      who: Address <- Tx.caller()
+      self.value := U256.one()
+""")
+        run("build", "--release")
+        addresses = json.loads(artifact.read_bytes())
+        method = next(m for m in addresses["abi"] if m.get("name") == "addressEcho")
+        assert method["inputs"][0]["type"] == method["outputs"][0]["type"] == "address"
+        state, account, sender, tx, vm, runtime = deploy_cancun(addresses)
+        selector = keccak(b"addressEcho(address)")[:4]
+        for who in [0, 0x2345, 2**160 - 1, 2**160, 2**256 - 1]:
+            data = selector + who.to_bytes(32, "big")
+            result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime), tx)
+            assert result.is_error == (who >= 2**160)
+            if who < 2**160:
+                assert result.output == data[4:]
+        source.write_text(source.read_text().replace("who: Address <-", "who: U256 <-"))
+        run("build", success=False)
+        artifact.write_bytes(image)
+        source.write_text(original.replace("self.previous := old", "self.previous := self.value"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image
+        project=work / "deposits"
+        shutil.copytree(ROOT / "examples/deposits",project)
+        run("build","--release")
+        artifact=project / "tenet-artifact.json"
+        image=artifact.read_bytes()
+        check_deposits(json.loads(image))
+        check_maps(json.loads(image),project)
+        source=project / "deposits.tenet"
+        original=source.read_text()
+        for bad in [original.replace("U256.sub(old, amount, mine)", "U256.sub(amount, old, mine)"),
+                    original.replace("U256.check_le(amount, old)", "U256.check_le(old, amount)"),
+                    original.replace("Insufficient{old, amount}", "Insufficient{amount, old}")]:
+            source.write_text(bad)
+            run("build",success=False)
+            assert artifact.read_bytes()==image
+        source.write_text(original.replace("Tx.emit(Deposited{who, value})", "Tx.emit(Deposited{who, U256.one()})"))
+        run("build",success=False)
+        assert artifact.read_bytes()==image
+        source.write_text(original.replace("Tx.fit(self.credits[who] +? value)", "U256.add_wrap(self.credits[who], value)"))
+        run("build",success=False)
+        assert artifact.read_bytes()==image
+        project = work / "transient"
+        shutil.copytree(ROOT / "examples/transient", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_transient(json.loads(image))
+        # A plain law alone cannot authorize a contract that leaks transient storage.
+        laws = project / "LAWS.tenet"
+        laws.write_text("import Base\nimport ./scratch.tenet as V\n")
+        proof = project / "PROOF.tenet"
+        proof.write_text(proof.read_text().replace("def L.saves_argument(scratch,old,value,payment): {==}\n",""))
+        target = project / "scratch.tenet"
+        target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image
+        project = work / "checked-add"
+        shutil.copytree(ROOT / "examples/checked-add", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        image = checked.read_bytes()
+        check_addition(json.loads(image))
+        source = project / "counter.tenet"
+        original = source.read_text()
+        for change in (("U256.add(old, delta, fits)", "U256.add(delta, delta, fits)"),
+                       ("U256.check_fits(old, delta)", "U256.check_le(old, delta)"),
+                       ("U256.add(old, delta, fits)", "U256.sub(delta, old, fits)")):
+            source.write_text(original.replace(*change))
+            run("build", success=False)
+            assert checked.read_bytes() == image
+        project = work / "batch-payments"
+        shutil.copytree(ROOT / "examples/batch-payments", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        image = checked.read_bytes()
+        check_batch(json.loads(image))
+        source = project / "distributor.tenet"
+        original = source.read_text()
+        for changed in (original.replace("Tx.send(second, value)", "Tx.send(first, value)"),
+                        original.replace("Tx.send(second, value)", "Tx.send(second, self.amount)")):
+            source.write_text(changed)
+            run("build", success=False)
+            assert checked.read_bytes() == image
+        project = work / "raw-replies"
+        shutil.copytree(ROOT / "examples/raw-replies", project)
+        run("build", "--release")
+        source = project / "recorder.tenet"
+        checked = project / "tenet-artifact.json"
+        check_raw_replies(json.loads(checked.read_bytes()))
+        original = source.read_text()
+        source.write_text(original.replace("case Bad{reason}: U256.zero()", "case Good{reason}: U256.zero()"))
+        run("build", success=False)
+        source.write_text(original[:original.index("      marker:")])
+        run("build", success=False)
+        project = work / "flash-loan"
+        shutil.copytree(ROOT / "examples/flash-loan", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        image = checked.read_bytes()
+        check_flash_loan(json.loads(image))
+        source = project / "lender.tenet"
+        source.write_text(source.read_text().replace("U256.LE(before, after)", "U256.LE(before, before)")
+                          .replace("U256.check_le(before, after)", "U256.check_le(before, before)"))
+        run("build", success=False)
+        assert checked.read_bytes() == image
+        project = work / "interfaces"
+        shutil.copytree(ROOT / "examples/interfaces", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        check_interfaces(json.loads(checked.read_bytes()))
+        source = project / "oracle.tenet"
+        original = source.read_text()
+        source.write_text(original.replace("self.last := quote", "self.last := amount"))
+        run("build", success=False)
+        source.write_text(original.replace("Tx.call(Oracle.route(amount), oracle, U256.zero())", "Tx.ask(Oracle.route(amount), oracle)"))
+        run("build", success=False)
+        project = work / "continuation"
+        shutil.copytree(ROOT / "examples/continuation", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        previous = artifact.read_bytes()
+        check_continuation(json.loads(previous))
+        source = project / "counter.tenet"
+        source.write_text(source.read_text().replace("U256.add_wrap(self.count, saved)", "U256.add_wrap(saved, saved)"))
+        run("build", success=False)
+        assert artifact.read_bytes() == previous
+        project = work / "frame-context"
+        shutil.copytree(ROOT / "examples/frame-context", project)
+        run("build", "--release")
+        check_frame_context(json.loads((project / "tenet-artifact.json").read_bytes()))
+        project = work / "indicator"
+        shutil.copytree(ROOT / "examples/indicator", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        recorded = json.loads(image)["manifest"]["laws"]
+        text = (project / "LAWS.tenet").read_bytes()
+        assert len(recorded) == 2
+        for law in recorded:
+            assert hashlib.sha256(text[law["start"]:law["end"]]).hexdigest() == law["sha256"]
+        source = project / "indicator.tenet"
+        source.write_text(source.read_text().replace("U256.zero()", "U256.one()"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image
+    print("CLI passed proof, export, reproducible build, Cancun execution, and refusal checks")
+
+
+if __name__ == "__main__":
+    main()

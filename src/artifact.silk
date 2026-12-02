@@ -1,0 +1,821 @@
+//! Differential checks for bootstrap view contracts. Each result obtained by
+//! running bytecode becomes a concrete equality against a checked Bend def.
+import frame_inputs as FrameInputs
+import keccak { keccak256 }
+import decimal { number }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import validator
+import syntax as Syntax
+import views { abiType, Contract, runtime }
+import machine as VM { Context, Slot, VmError }
+import evm { AssemblyError, creationForViews }
+import word { Word }
+import laws as Laws
+import word_text { wordLiteral }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.crypto.sha2 { Sha256 }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+
+pub enum BackendError { OutcomeMismatch, CodeTooLarge, InvalidTranslation }
+pub struct TestedBuild { pub bundle: Bytes, pub obligations: Bytes }
+
+pub effect fn hex(out: &mut Bytes, bytes: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let digits = b"0123456789abcdef"
+  let mut i: usize = 0
+  while i < bytes.length {
+    let byte = u8.toUsize(bytes[i])
+    run out.append(&[digits[byte / 16], digits[byte % 16]])
+    i = i + 1
+  }
+}
+
+/// Hash a law from its keyword through the newline after its last body
+/// line. CRLF, indentation, and inline comments are preserved verbatim.
+pub effect fn lawHashes(source: &[u8], module: usize, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut line: usize = 0
+  while line < source.length {
+    let mut end = line
+    while end < source.length && source[end] != 10 && source[end] != 13 { end = end + 1 }
+    let mut next = end
+    if next < source.length && source[next] == 13 { next = next + 1 }
+    if next < source.length && source[next] == 10 { next = next + 1 }
+    let width = end - line
+    let law = width > 3 && Syntax.equal(Slice.view(source, line, 3), b"law") && (source[line+3] == 32 || source[line+3] == 9)
+    if !law && !Laws.structured(Slice.view(source,line,width)) { line = next
+      continue }
+    let mut bound = next
+    let mut scan = next
+    while scan < source.length {
+      let start = scan
+      while scan < source.length && source[scan] != 10 && source[scan] != 13 { scan = scan + 1 }
+      let stop = scan
+      if scan < source.length && source[scan] == 13 { scan = scan + 1 }
+      if scan < source.length && source[scan] == 10 { scan = scan + 1 }
+      if start != stop && source[start] != 32 && source[start] != 9 && source[start] != 35 { break }
+      if start != stop && (source[start] == 32 || source[start] == 9) { bound = scan }
+    }
+    let digest = Sha256.hash(Slice.view(source, line, bound - line))
+    if out.length() != 0 { run out.append(b",") }
+    run out.append(b"{\"module\":")
+    run number(&mut out.*, module)
+    run out.append(b",\"start\":")
+    run number(&mut out.*, line)
+    run out.append(b",\"end\":")
+    run number(&mut out.*, bound)
+    run out.append(b",\"sha256\":\"")
+    run hex(&mut out.*, &digest)
+    run out.append(b"\"}")
+    line = bound
+  }
+}
+
+effect fn literal(out: &mut Bytes, w: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  return run wordLiteral(&mut out.*,w,256)
+}
+
+fn mask(width:usize) -> Word {
+  return Word.zero().bitNot().shiftRight(Word.fromU64(usize.toU64(256-width)))
+}
+
+fn sample(which: usize, index: usize) -> Word {
+  let small = Word.fromU64(usize.toU64(index + 1))
+  if which == 0 { return Word.zero() }
+  if which == 1 { return small }
+  if which == 2 && index % 2 == 0 { return Word.zero().bitNot() }
+  if which == 3 && index % 2 == 0 { return small.shiftLeft(Word.fromU64(64)) }
+  return small
+}
+
+effect fn mustRevert(code: &[u8], data: &[u8], ctx: &Context, slots: &[Slot], transient:&[Slot]) -> ()
+  ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
+  let actual = run VM.execute(code, data, slots, transient, ctx, 100000)
+  if !actual.reverted || actual.data.length() != 0 || actual.calls.length() != 0 || actual.logs.length() != 0 || !sameSlots(actual.storage.asSlice(),slots) || !sameSlots(actual.transient.asSlice(),transient) {
+    fail BackendError.OutcomeMismatch
+  }
+}
+
+fn mappingStorage(field:usize,address:Word) -> Word {
+  let base=Word.fromU64(usize.toU64(field))
+  let mut preimage:[u8;64]=[0;64]
+  let mut i:usize=0
+  while i<32 {
+    preimage[31-i]=address.lowByte(i)
+    preimage[63-i]=base.lowByte(i)
+    i=i+1
+  }
+  let hash=keccak256(&preimage)
+  return Word.fromBytes(&hash)
+}
+effect fn includeKey(keys:&mut List<Word>,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<keys.length() {
+    if keys.get(i).compare(value)==0 {return}
+    i=i+1
+  }
+  run keys.append(value)
+}
+effect fn mapLiteral(out:&mut Bytes,field:usize,keys:&[Word],slots:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i=keys.length
+  while i>0 {
+    i=i-1
+    if VM.load(slots,mappingStorage(field,keys[i])).byteLength()!=0 {run out.append(b"V.map_put(")}
+  }
+  run out.append(b"V.map_empty()")
+  while i<keys.length {
+    let value=VM.load(slots,mappingStorage(field,keys[i]))
+    if value.byteLength()!=0 {
+      run out.append(b", ")
+      run wordLiteral(&mut out.*,keys[i],160)
+      run out.append(b", ")
+      run literal(&mut out.*,value)
+      run out.append(b")")
+    }
+    i=i+1
+  }
+}
+fn declaredSlot(contract:&Contract,keys:&[Word],slot:Word,transient:bool) -> bool {
+  let mut i:usize=0
+  while i<contract.fields.length() {
+    if contract.transients.get(i)!=transient {i=i+1
+      continue}
+    let physical=contract.slots.get(i)
+    if contract.maps.get(i) {
+      let mut j:usize=0
+      while j<keys.length {
+        if mappingStorage(physical,keys[j]).compare(slot)==0 {return true}
+        j=j+1
+      }
+    } else if Word.fromU64(usize.toU64(physical)).compare(slot)==0 {return true}
+    i=i+1
+  }
+  return false
+}
+
+effect fn stateLiteral(out: &mut Bytes, contract: &Contract, keys:&[Word],slots: &[Slot],transient:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"V.")
+  run out.append(contract.name.asSlice())
+  run out.append(b"{")
+  let mut i: usize = 0
+  while i < contract.fields.length() {
+    if i != 0 { run out.append(b", ") }
+    let physical=contract.slots.get(i)
+    if contract.maps.get(i) {run mapLiteral(&mut out.*,physical,keys,slots)}
+    else {run literal(&mut out.*,VM.load(if contract.transients.get(i) {transient} else {slots},Word.fromU64(usize.toU64(physical))))}
+    i = i + 1
+  }
+  run out.append(b"}")
+}
+
+effect fn logLiteral(out:&mut Bytes,contract:&Contract,logs:&[VM.Event]) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<logs.length {
+    let log=&logs[i]
+    if log.topics.length()==0 {fail BackendError.OutcomeMismatch}
+    let mut id:usize=0
+    while id<contract.events.length() && log.topics.get(0).compare(contract.events.asSlice()[id].signature)!=0 {id=id+1}
+    if id==contract.events.length() {fail BackendError.OutcomeMismatch}
+    let event=&contract.events.asSlice()[id]
+    if event.topics!=log.topics.length() || (event.fields.length()+1-event.topics)*32!=log.data.length() {fail BackendError.OutcomeMismatch}
+    run out.append(b"Con{V.")
+    run out.append(event.name.asSlice())
+    run out.append(b"{")
+    let mut j:usize=0
+    let mut topic:usize=1
+    let mut pos:usize=0
+    while j<event.fields.length() {
+      let field=&event.fields.asSlice()[j]
+      let value=if field.indexed {
+        let w=log.topics.get(topic)
+        topic=topic+1
+        w
+      } else {
+        let mut bytes:[u8;32]=[0;32]
+        Slice.copyInto(&mut bytes,0,Slice.view(log.data.asSlice(),pos,32))
+        pos=pos+32
+        Word.fromBytes(&bytes)
+      }
+      if field.address && value.byteLength()>20 {fail BackendError.OutcomeMismatch}
+      if j!=0 {run out.append(b", ")}
+      run wordLiteral(&mut out.*,value,if field.address {160} else {256})
+      j=j+1
+    }
+    run out.append(b"}, ")
+    i=i+1
+  }
+  run out.append(b"Nil{}")
+  while i>0 {run out.append(b"}")
+    i=i-1}
+}
+
+effect fn errorLiteral(out:&mut Bytes,contract:&Contract,data:&[u8]) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+  if data.length<4 {fail BackendError.OutcomeMismatch}
+  let mut selector:u64=0
+  let mut i:usize=0
+  while i<4 {selector=selector*256+u8.toU64(data[i])
+    i=i+1}
+  if selector==0x4e487b71 {
+    if data.length!=36 || data[35]!=17 {fail BackendError.OutcomeMismatch}
+    while i<35 {if data[i]!=0 {fail BackendError.OutcomeMismatch}
+      i=i+1}
+    return run out.append(b"V.ArithmeticPanic{}")
+  }
+  let mut id:usize=0
+  while id<contract.errors.length() && contract.errors.asSlice()[id].signature.shiftRight(Word.fromU64(224)).compare(Word.fromU64(selector))!=0 {id=id+1}
+  if id==contract.errors.length() {fail BackendError.OutcomeMismatch}
+  let err=&contract.errors.asSlice()[id]
+  if data.length!=4+32*err.fields.length() {fail BackendError.OutcomeMismatch}
+  run out.append(b"V.Rejected{V.")
+  run out.append(err.name.asSlice())
+  run out.append(b"{")
+  i=0
+  while i<err.fields.length() {
+    let mut bytes:[u8;32]=[0;32]
+    Slice.copyInto(&mut bytes,0,Slice.view(data,4+i*32,32))
+    let w=Word.fromBytes(&bytes)
+    let addr=err.fields.asSlice()[i].address
+    if addr && w.byteLength()>20 {fail BackendError.OutcomeMismatch}
+    if i!=0 {run out.append(b", ")}
+    run wordLiteral(&mut out.*,w,if addr {160} else {256})
+    i=i+1
+  }
+  run out.append(b"}}")
+}
+
+fn sampleAddress(which:usize,i:usize) -> Word {
+  // Sample ordinary externally owned accounts. Reserved precompile
+  // addresses have fixed code and cannot be assigned an arbitrary reply.
+  let address=sample(which,i).bitAnd(mask(160))
+  return if address.byteLength()<=1 {address.bitOr(Word.fromU64(0xab00))} else {address}
+}
+fn sameSlots(a:&[Slot],b:&[Slot]) -> bool {
+  if a.length!=b.length {return false}
+  let mut i:usize=0
+  while i<a.length {
+    if VM.load(b,a[i].key).compare(a[i].value)!=0 {return false}
+    i=i+1
+  }
+  return true
+}
+effect fn failedPayment(code:&[u8],data:&[u8],slots:&[Slot],transient:&[Slot],ctx:&Context) -> () ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
+  let reason=b"payment refused"
+  let reply=VM.Reply {ok:false,data:reason,gift:Word.zero()}
+  let r=run VM.executeWithReplies(code,data,slots,transient,ctx,100000,&[move reply])
+  if !r.reverted || !Syntax.equal(r.data.asSlice(),reason) || r.logs.length()!=0 || r.calls.length()!=1 ||
+    !sameSlots(r.storage.asSlice(),slots) || !sameSlots(r.transient.asSlice(),transient) || r.balance.compare(ctx.balance)!=0 {fail BackendError.OutcomeMismatch}
+}
+effect fn callLiteral(out:&mut Bytes,data:&[u8]) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+  if data.length<4 || (data.length-4)%32!=0 {fail BackendError.OutcomeMismatch}
+  let mut selector:usize=0
+  let mut i:usize=0
+  while i<4 {selector=selector*256+u8.toUsize(data[i])
+    i=i+1}
+  run out.append(b"RT.prefix(")
+  run number(&mut out.*,selector)
+  run out.append(b",")
+  while i<data.length {
+    let mut bytes:[u8;32]=[0;32]
+    Slice.copyInto(&mut bytes,0,Slice.view(data,i,32))
+    run out.append(b"RT.bytes(")
+    run literal(&mut out.*,Word.fromBytes(&bytes))
+    run out.append(b",")
+    i=i+32
+  }
+  run out.append(b"Nil{}")
+  while i>4 {run out.append(b")")
+    i=i-32}
+  run out.append(b")")
+}
+// Observe the amounts from the bytecode and refund each successful payment.
+// This lets a sample exercise the entire sequence even at the U256 boundary.
+effect fn batchExecution(code:&[u8],data:&[u8],slots:&[Slot],transient:&[Slot],ctx:&Context,count:usize) -> VM.FrameResult
+  ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
+  let mut refunds=List<Word>.make()
+  run refunds.appendRepeated(Word.zero(),count)
+  let mut attempt:usize=0
+  while attempt<=count {
+    let mut replies=List<VM.Reply>.make()
+    let mut i:usize=0
+    while i<count {
+      run replies.append(VM.Reply{ok:true,data:b"",gift:refunds.get(i)})
+      i=i+1
+    }
+    let frame=run VM.executeWithReplies(code,data,slots,transient,ctx,100000,replies.asSlice())
+    if frame.calls.length()>count {fail BackendError.OutcomeMismatch}
+    let mut updated=false
+    i=0
+    while i<frame.calls.length() {
+      let value=frame.calls.asSlice()[i].value
+      if value.compare(refunds.get(i))!=0 {refunds.set(i,value)
+        updated=true}
+      i=i+1
+    }
+    if !updated {
+      if frame.reverted {return move frame}
+      if frame.calls.length()!=count {fail BackendError.OutcomeMismatch}
+      // Reject the last payment after every earlier handoff has succeeded.
+      let reason=b"payment refused"
+      let mut refused=List<VM.Reply>.make()
+      i=0
+      while i<count {
+        if i+1==count {run refused.append(VM.Reply{ok:false,data:reason,gift:Word.zero()})}
+        else {run refused.append(VM.Reply{ok:true,data:b"",gift:refunds.get(i)})}
+        i=i+1
+      }
+      let failed=run VM.executeWithReplies(code,data,slots,transient,ctx,100000,refused.asSlice())
+      if !failed.reverted || !Syntax.equal(failed.data.asSlice(),reason) || failed.logs.length()!=0 || failed.calls.length()!=count ||
+         !sameSlots(failed.storage.asSlice(),slots) || !sameSlots(failed.transient.asSlice(),transient) || failed.balance.compare(ctx.balance)!=0 {fail BackendError.OutcomeMismatch}
+      return move frame
+    }
+    attempt=attempt+1
+  }
+  fail BackendError.OutcomeMismatch
+}
+
+effect fn batchEvents(out:&mut Bytes,contract:&Contract,logs:&[VM.Event]) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+  if logs.length==0 {return run out.append(b"Nil{}")}
+  run out.append(b"V.raw_logs(")
+  run logLiteral(&mut out.*,contract,logs)
+  run out.append(b")")
+}
+
+effect fn batchResult(out:&mut Bytes,contract:&Contract,keys:&[Word],frame:&VM.FrameResult,ctx:&Context) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+  if frame.balance.compare(ctx.balance)!=0 || frame.data.length()!=0 {fail BackendError.OutcomeMismatch}
+  run out.append(b"V.Batch{")
+  run stateLiteral(&mut out.*,contract,keys,frame.storage.asSlice(),frame.transient.asSlice())
+  run out.append(b",")
+  let mut previous:usize=0
+  let mut i:usize=0
+  while i<frame.calls.length() {
+    let call=&frame.calls.asSlice()[i]
+    if call.readOnly || call.data.length()!=0 || call.logCount<previous || call.logCount>frame.logs.length() ||
+       call.balance.compare(ctx.balance.wrappingSub(call.value))!=0 || !sameSlots(call.storage.asSlice(),frame.storage.asSlice()) ||
+       !sameSlots(call.transient.asSlice(),frame.transient.asSlice()) {fail BackendError.OutcomeMismatch}
+    run out.append(b"Con{RT.Pay{")
+    run wordLiteral(&mut out.*,call.target,160)
+    run out.append(b",")
+    run literal(&mut out.*,call.value)
+    run out.append(b",")
+    run batchEvents(&mut out.*,contract,Slice.view(frame.logs.asSlice(),previous,call.logCount-previous))
+    run out.append(b"},")
+    previous=call.logCount
+    i=i+1
+  }
+  run out.append(b"Nil{}")
+  while i>0 {run out.append(b"}")
+    i=i-1}
+  run out.append(b",")
+  run batchEvents(&mut out.*,contract,Slice.view(frame.logs.asSlice(),previous,frame.logs.length()-previous))
+  run out.append(b"} : V.Checked")
+}
+
+effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut Bytes) -> ()
+  ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
+  let view = &contract.methods.asSlice()[index]
+  let mut ctx = Context.empty()
+  let mut which: usize = 0
+  while which < 4 {
+    let mut calldata = Bytes.make()
+    let selector = Word.fromU64(view.selector)
+    let mut i: usize = if view.receive {0} else {4}
+    while i > 0 { i = i - 1
+      run calldata.append(&[selector.lowByte(i)]) }
+    run goals.append(b"\ndef sample_")
+    run number(&mut goals.*, index)
+    run goals.append(b"_")
+    run number(&mut goals.*, which)
+    run goals.append(b"() -> {V.")
+    run goals.append(view.name.asSlice())
+    run goals.append(b"(")
+    let mut slots = List<Slot>.make()
+    let mut transient=List<Slot>.make()
+    let mut keys=List<Word>.make()
+    let mut j: usize = 0
+    if view.readsCaller {ctx.caller=sampleAddress(which,view.args.length()+1)}
+    if view.environment[FrameInputs.SELF] {ctx.address=sampleAddress(which,view.args.length()+2)}
+    if contract.hasMaps() {
+      if view.environment[FrameInputs.SELF] {run includeKey(&mut keys,ctx.address)}
+      run includeKey(&mut keys,Word.fromU64(83))
+      run includeKey(&mut keys,ctx.caller)
+      while j<view.args.length() {
+        if view.argAddresses.get(j) {run includeKey(&mut keys,sampleAddress(which,j))}
+        j=j+1
+      }
+      j=0
+    }
+    while j < contract.fields.length() {
+      let value = sample(which, view.args.length() + j)
+      if contract.maps.get(j) {
+        let mut k:usize=0
+        while k<keys.length() {
+          let cell=if which==0 {Word.zero()} else {Word.fromU64(usize.toU64(2+k+j))}
+          if cell.byteLength()!=0 {run slots.append(Slot {key:mappingStorage(contract.slots.get(j),keys.get(k)),value:cell})}
+          k=k+1
+        }
+      } else if value.byteLength()!=0 {
+        let slot=Slot{key:Word.fromU64(usize.toU64(contract.slots.get(j))),value:value}
+        if contract.transients.get(j) {run transient.append(slot)} else {run slots.append(slot)}
+      }
+      j = j + 1
+    }
+    if contract.fields.length() != 0 { run stateLiteral(&mut goals.*,contract,keys.asSlice(),slots.asSlice(),transient.asSlice()) }
+    j = 0
+    while j < view.args.length() {
+      let width:usize=if view.argAddresses.get(j) {160} else {256}
+      let value=if width==160 {sampleAddress(which,j)} else {sample(which,j)}
+      if j != 0 || contract.fields.length() != 0 { run goals.append(b", ") }
+      run wordLiteral(&mut goals.*,value,width)
+      i = 32
+      while i > 0 { i = i - 1
+        run calldata.append(&[value.lowByte(i)]) }
+      j = j + 1
+    }
+    if view.payable {
+      ctx.value=sample(which,j+contract.fields.length())
+      ctx.balance=ctx.value
+      if contract.fields.length()!=0 || j!=0 {run goals.append(b", ")}
+      run literal(&mut goals.*,ctx.value)
+    }
+    if view.readsCaller {
+      if contract.fields.length()!=0 || j!=0 || view.payable {run goals.append(b", ")}
+      run wordLiteral(&mut goals.*,ctx.caller,160)
+    }
+    if view.sends {ctx.balance=Word.zero().bitNot()}
+    else if view.environment[FrameInputs.BALANCE] && ctx.value.compare(Word.zero())==0 {ctx.balance=sample(which,j+2)}
+    ctx.timestamp=sample(which,j+3)
+    ctx.number=sample(which,j+4)
+    ctx.chain=sample(which,j+5)
+    let mut env:usize=0
+    while env<FrameInputs.COUNT {
+      if view.environment[env] {
+        if contract.fields.length()!=0 || j!=0 || view.payable || view.readsCaller || FrameInputs.position(&view.environment,env)!=0 {run goals.append(b", ")}
+        let actual=match env {0 => ctx.balance 1 => ctx.timestamp 2 => ctx.number 3 => ctx.address _ => ctx.chain}
+        run wordLiteral(&mut goals.*,actual,if env==FrameInputs.SELF {160} else {256})
+      }
+      env=env+1
+    }
+    ctx.readOnly = !view.writes && which % 2 == 0
+    let replyWord=Word.fromU64(usize.toU64(which+17))
+    let mut replyData:[u8;32]=[0;32]
+    replyData[31]=replyWord.lowByte(0)
+    let rawSize=which+1
+    let ok= !view.raw || which%2==0
+    let accepted=VM.Reply {ok:ok,data:Slice.view(&replyData,0,if view.raw {rawSize} else if view.typed && !view.unit {32} else {0}),gift:Word.zero()}
+    let actual=if view.batch() {run batchExecution(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,view.transferCount())}
+      else {run VM.executeWithReplies(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,100000,&[move accepted])}
+    if view.resumes {
+      run goals.append(b",")
+      if actual.calls.length()!=0 {
+        let observed=&actual.calls.asSlice()[0]
+        run stateLiteral(&mut goals.*,contract,keys.asSlice(),observed.storage.asSlice(),observed.transient.asSlice())
+        run goals.append(b",")
+        run literal(&mut goals.*,if ok {observed.balance} else {ctx.balance})
+      } else {
+        run stateLiteral(&mut goals.*,contract,keys.asSlice(),slots.asSlice(),transient.asSlice())
+        run goals.append(b",Word.zero(256n)")
+      }
+    }
+    if view.raw {
+      run goals.append(if ok {b",F.Good{"} else {b",F.Bad{"})
+      let mut n:usize=0
+      while n<rawSize {run goals.append(b"Con{Word.zero(8n),")
+        n=n+1}
+      run goals.append(b"Nil{}")
+      while n>0 {run goals.append(b"}")
+        n=n-1}
+      run goals.append(b"}")
+    }
+    if view.typed && !view.unit {run goals.append(b",")
+      run wordLiteral(&mut goals.*,replyWord,if view.replyAddress {160} else {256})}
+    run goals.append(b") == ")
+    if actual.reverted {
+      if !view.fallible || actual.logs.length()!=0 || (actual.calls.length()!=0 && (!view.postCheck || actual.calls.length()!=1)) ||
+         !sameSlots(actual.transient.asSlice(),transient.asSlice()) || actual.storage.length()!=slots.length() {fail BackendError.OutcomeMismatch}
+      if actual.calls.length()!=0 {
+        let call=&actual.calls.asSlice()[0]
+        run goals.append(b"V.defer(")
+        run stateLiteral(&mut goals.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
+        run goals.append(b",")
+        run wordLiteral(&mut goals.*,call.target,160)
+        run goals.append(b",")
+        run literal(&mut goals.*,call.value)
+        run goals.append(b",")
+        if view.typed {run callLiteral(&mut goals.*,call.data.asSlice())} else {run goals.append(b"Nil{}")}
+        run goals.append(b",")
+        if contract.events.length()!=0 {run logLiteral(&mut goals.*,contract,call.priorLogs.asSlice())
+          run goals.append(b",")}
+      }
+      run errorLiteral(&mut goals.*,contract,actual.data.asSlice())
+      if actual.calls.length()!=0 {run goals.append(b")")}
+      j=0
+      while j<slots.length() {
+        let initial=slots.get(j)
+        if VM.load(actual.storage.asSlice(),initial.key).compare(initial.value)!=0 {fail BackendError.OutcomeMismatch}
+        j=j+1
+      }
+      run goals.append(b" : V.Checked}:\n  {==}\n")
+      which=which+1
+      continue
+    }
+    if (!view.emits && actual.logs.length()!=0) ||
+       (!view.sends && (actual.calls.length()!=0 || actual.balance.compare(ctx.balance)!=0)) {fail BackendError.OutcomeMismatch}
+    let mut cut:usize=0
+    if view.sends && !view.batch() {
+      if actual.calls.length()!=1 {fail BackendError.OutcomeMismatch}
+      let call=&actual.calls.asSlice()[0]
+      cut=call.logCount
+      if call.readOnly!=view.query || (!view.typed && call.data.length()!=0) || cut>actual.logs.length() ||
+         (!view.resumes && (!sameSlots(call.storage.asSlice(),actual.storage.asSlice()) || !sameSlots(call.transient.asSlice(),actual.transient.asSlice()))) || call.balance.compare(ctx.balance.wrappingSub(call.value))!=0 ||
+         actual.balance.compare(if ok {call.balance} else {ctx.balance})!=0 {fail BackendError.OutcomeMismatch}
+      if !view.raw {run failedPayment(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx)}
+    }
+    j = 0
+    while j < actual.storage.length() {
+      let slot = actual.storage.get(j)
+      if !declaredSlot(contract,keys.asSlice(),slot.key,false) { fail BackendError.OutcomeMismatch }
+      j = j + 1
+    }
+    j=0
+    while j<actual.transient.length() {
+      if !declaredSlot(contract,keys.asSlice(),actual.transient.get(j).key,true) {fail BackendError.OutcomeMismatch}
+      j=j+1
+    }
+    if view.batch() {run batchResult(&mut goals.*,contract,keys.asSlice(),&actual,&ctx)} else if view.writes {
+      if actual.data.length() != 0 { fail BackendError.OutcomeMismatch }
+      if view.foreignRequest() {run goals.append(b"V.Foreign{")} else if view.resumes {run goals.append(b"V.Continued{")} else if view.sends {run goals.append(b"V.Payment{")} else if view.fallible {run goals.append(b"V.Succeeded{")} else if view.emits {run goals.append(b"V.Emitted{")}
+      if view.resumes {
+        let call=&actual.calls.asSlice()[0]
+        run stateLiteral(&mut goals.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
+      } else {run stateLiteral(&mut goals.*,contract,keys.asSlice(),actual.storage.asSlice(),actual.transient.asSlice())}
+      if view.sends {
+        let call=&actual.calls.asSlice()[0]
+        run goals.append(b", ")
+        run wordLiteral(&mut goals.*,call.target,160)
+        run goals.append(b", ")
+        run literal(&mut goals.*,call.value)
+        if view.typed {run goals.append(b",")
+          run callLiteral(&mut goals.*,call.data.asSlice())} else if view.raw {run goals.append(b",Nil{}")}
+        if view.resumes {
+          run goals.append(b",")
+          run stateLiteral(&mut goals.*,contract,keys.asSlice(),actual.storage.asSlice(),actual.transient.asSlice())
+        }
+      }
+      if view.emits || (view.fallible && contract.events.length()!=0) {
+        run goals.append(b", ")
+        if view.sends {
+          run logLiteral(&mut goals.*,contract,Slice.view(actual.logs.asSlice(),0,cut))
+          run goals.append(b", ")
+          run logLiteral(&mut goals.*,contract,Slice.view(actual.logs.asSlice(),cut,actual.logs.length()-cut))
+        } else {run logLiteral(&mut goals.*,contract,actual.logs.asSlice())}
+        run goals.append(if view.fallible {b"} : V.Checked"} else {b"} : V.Emitted"})
+      } else if view.fallible {run goals.append(b"} : V.Checked")} else {run goals.append(b" : V.")
+        run goals.append(contract.name.asSlice())}
+    } else {
+      if actual.data.length() != 32 || actual.storage.length() != slots.length() || !sameSlots(actual.transient.asSlice(),transient.asSlice()) { fail BackendError.OutcomeMismatch }
+      j = 0
+      while j < slots.length() {
+        let slot = slots.get(j)
+        if VM.load(actual.storage.asSlice(), slot.key).compare(slot.value) != 0 { fail BackendError.OutcomeMismatch }
+        j = j + 1
+      }
+      let mut bytes: [u8; 32] = [0; 32]
+      Slice.copyInto(&mut bytes, 0, actual.data.asSlice())
+      let value=Word.fromBytes(&bytes)
+      let width:usize=if view.returnsAddress {160} else {256}
+      if value.byteLength()>20 && view.returnsAddress {fail BackendError.OutcomeMismatch}
+      run wordLiteral(&mut goals.*,value,width)
+      run goals.append(if view.returnsAddress {b" : Word(160n)"} else {b" : Word(256n)"})
+    }
+    run goals.append(b"}:\n  {==}\n")
+    if which==0 && view.writes && !view.sends {
+      let mut readOnly=Context.empty()
+      readOnly.caller=ctx.caller
+      readOnly.readOnly=true
+      let probe=run Effect.result(VM.execute(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&readOnly,100000))
+      match move probe {
+        Result<VM.FrameResult,VmError | OutOfMemoryError>.Success {value} => {
+          if value.reverted || view.mutates {fail BackendError.OutcomeMismatch}
+        }
+        Result<VM.FrameResult,VmError | OutOfMemoryError>.Failure {error} => match move error {
+          VmError fault => {if fault!=VmError.WriteInStaticFrame || !view.mutates {fail BackendError.OutcomeMismatch}}
+          OutOfMemoryError oom => {fail move oom}
+        }
+      }
+    }
+    if which == 1 {
+      if !view.receive {run mustRevert(code, Slice.view(calldata.asSlice(), 0, calldata.length()-1), &ctx, slots.asSlice(),transient.asSlice())}
+      ctx.value = Word.fromU64(1)
+      ctx.balance = ctx.value
+      if !view.payable {run mustRevert(code, calldata.asSlice(), &ctx, slots.asSlice(),transient.asSlice())}
+      ctx = Context.empty()
+      run calldata.append(b"\x00")
+      run mustRevert(code, calldata.asSlice(), &ctx, slots.asSlice(),transient.asSlice())
+    }
+    which = which + 1
+  }
+}
+
+effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &mut Allocator {
+  if contract.explicitInit {run out.append(b"{\"type\":\"constructor\",\"stateMutability\":\"nonpayable\",\"inputs\":[]}") }
+  let mut err:usize=0
+  while err<contract.errors.length() {
+    if contract.explicitInit || err!=0 {run out.append(b",")}
+    let e=&contract.errors.asSlice()[err]
+    run out.append(b"{\"type\":\"error\",\"name\":\"")
+    run out.append(e.name.asSlice())
+    run out.append(b"\",\"inputs\":[")
+    let mut i:usize=0
+    while i<e.fields.length() {
+      if i!=0 {run out.append(b",")}
+      let f=&e.fields.asSlice()[i]
+      run out.append(b"{\"name\":\"")
+      run out.append(f.name.asSlice())
+      run out.append(b"\",\"type\":\"")
+      run out.append(abiType(f.address))
+      run out.append(b"\"}")
+      i=i+1
+    }
+    run out.append(b"]}")
+    err=err+1
+  }
+  let mut e:usize=0
+  while e<contract.events.length() {
+    if contract.explicitInit || err!=0 || e!=0 {run out.append(b",")}
+    let event=&contract.events.asSlice()[e]
+    run out.append(b"{\"type\":\"event\",\"anonymous\":false,\"name\":\"")
+    run out.append(event.name.asSlice())
+    run out.append(b"\",\"inputs\":[")
+    let mut f:usize=0
+    while f<event.fields.length() {
+      let field=&event.fields.asSlice()[f]
+      if f!=0 {run out.append(b",")}
+      run out.append(b"{\"name\":\"")
+      run out.append(field.name.asSlice())
+      run out.append(b"\",\"type\":\"")
+      run out.append(abiType(field.address))
+      run out.append(if field.indexed {b"\",\"indexed\":true}"} else {b"\",\"indexed\":false}"})
+      f=f+1
+    }
+    run out.append(b"]}")
+    e=e+1
+  }
+  let mut i: usize = 0
+  while i < contract.methods.length() {
+    let view = &contract.methods.asSlice()[i]
+    if i != 0 || contract.explicitInit || err!=0 || contract.events.length()!=0 { run out.append(b",") }
+    if view.receive {
+      run out.append(b"{\"type\":\"receive\",\"stateMutability\":\"payable\"}")
+      i=i+1
+      continue
+    }
+    run out.append(b"{\"type\":\"function\",\"stateMutability\":\"")
+    run out.append(if view.payable {b"payable"} else if view.writes { b"nonpayable" } else { b"view" })
+    run out.append(b"\",\"name\":\"")
+    run out.append(view.name.asSlice())
+    run out.append(b"\",\"inputs\":[")
+    let mut j: usize = 0
+    while j < view.args.length() {
+      if j != 0 { run out.append(b",") }
+      run out.append(b"{\"type\":\"")
+      run out.append(abiType(view.argAddresses.get(j)))
+      run out.append(b"\",\"name\":\"")
+      run out.append(view.args.asSlice()[j].asSlice())
+      run out.append(b"\"}")
+      j = j + 1
+    }
+    run out.append(if view.writes { b"],\"outputs\":[]}" } else if view.returnsAddress { b"],\"outputs\":[{\"type\":\"address\",\"name\":\"\"}]}" } else { b"],\"outputs\":[{\"type\":\"uint256\",\"name\":\"\"}]}" })
+    i = i + 1
+  }
+}
+
+// Solidity source-map entries are indexed by instruction, skipping PUSH data.
+// An empty entry inherits the previous span. Generated code uses file -1.
+effect fn sourceMap(out: &mut Bytes, code: &[u8], contract: &Contract, module: usize, starts: &[usize]) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut pc: usize = 0
+  let mut method: usize = 0
+  while pc < code.length {
+    if pc == 0 { run out.append(b"-1:-1:-1") } else { run out.append(b";") }
+    if method < starts.length && starts[method] == pc {
+      let item = &contract.methods.asSlice()[method]
+      run number(&mut out.*, item.start)
+      run out.append(b":")
+      run number(&mut out.*, item.end - item.start)
+      run out.append(b":")
+      run number(&mut out.*, module)
+      method = method + 1
+    }
+    let op = code[pc]
+    pc = pc + 1
+    if op >= 0x60 && op <= 0x7f { pc = pc + u8.toUsize(op - 0x5f) }
+  }
+}
+
+effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"{\"storage\":[")
+  let mut i:usize=0
+  let mut first=true
+  while i < contract.fields.length() {
+    if contract.transients.get(i)!=transient {i=i+1
+      continue}
+    if !first {run out.append(b",")}
+    first=false
+    run out.append(b"{\"label\":\"")
+    run out.append(contract.fields.asSlice()[i].asSlice())
+    run out.append(b"\",\"slot\":\"")
+    run number(&mut out.*,contract.slots.get(i))
+    run out.append(if contract.maps.get(i) {b"\",\"offset\":0,\"type\":\"t_mapping(t_address,t_uint256)\"}"} else {b"\",\"offset\":0,\"type\":\"t_uint256\"}"})
+    i = i + 1
+  }
+  run out.append(b"],\"types\":{")
+  if !first {
+    run out.append(b"\"t_uint256\":{\"encoding\":\"inplace\",\"label\":\"uint256\",\"numberOfBytes\":\"32\"}")
+  }
+  if !transient && contract.hasMaps() {
+    run out.append(b",\"t_address\":{\"encoding\":\"inplace\",\"label\":\"address\",\"numberOfBytes\":\"20\"},\"t_mapping(t_address,t_uint256)\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_uint256\",\"label\":\"mapping(address => uint256)\",\"numberOfBytes\":\"32\"}")
+  }
+  run out.append(b"}}")
+}
+
+pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sourceUris: &[u8], lawsHash: &[u8; 32], hashes: &List<[u8; 32]>, laws: &[u8]) -> TestedBuild
+  ! BackendError | VmError | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let code = run runtime(contract)
+  if code.length() > 24576 { fail BackendError.CodeTooLarge }
+  let init = run creationForViews(code.asSlice())
+  let slots = List<Slot>.make()
+  let mut ctx = Context.empty()
+  let created = run VM.execute(init.asSlice(), b"", slots.asSlice(), slots.asSlice(), &ctx, 100000)
+  if created.reverted || created.data.length() != code.length() { fail BackendError.OutcomeMismatch }
+  let mut i: usize = 0
+  while i < code.length() {
+    if code.get(i) != created.data.get(i) { fail BackendError.OutcomeMismatch }
+    i = i + 1
+  }
+  ctx.value = Word.fromU64(1)
+  ctx.balance = ctx.value
+  run mustRevert(init.asSlice(), b"", &ctx, slots.asSlice(),slots.asSlice())
+  ctx = Context.empty()
+  if contract.receiveIndex()==contract.methods.length() {run mustRevert(code.asSlice(), b"", &ctx, slots.asSlice(),slots.asSlice())}
+  let mut goals = run Bytes.copy(b"import Base\nimport ./")
+  run goals.append(moduleName)
+  run goals.append(b" as V\n")
+  if contract.hasInterfaces() || contract.hasBatch() {run goals.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\n")}
+  let mut starts = List<usize>.make()
+  if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals, &mut starts)) { fail BackendError.InvalidTranslation }
+  i = 0
+  while i < contract.methods.length() {
+    run testMethod(code.asSlice(),contract,i,&mut goals)
+    i = i + 1
+  }
+  let mut out = run Bytes.copy(b"{\"contractName\":\"")
+  run out.append(contract.name.asSlice())
+  run out.append(b"\",\"abi\":[")
+  run abi(&mut out, contract)
+  run out.append(b"],\"storageLayout\":")
+  run layout(&mut out,contract,false)
+  if contract.transientCount!=0 {
+    run out.append(b",\"transientStorageLayout\":")
+    run layout(&mut out,contract,true)
+  }
+  run out.append(b",\"bytecode\":\"0x")
+  run hex(&mut out, init.asSlice())
+  run out.append(b"\",\"deployedBytecode\":\"0x")
+  run hex(&mut out, code.asSlice())
+  run out.append(b"\",\"sourceUris\":[")
+  run out.append(sourceUris)
+  run out.append(b"],\"sourceMap\":\"")
+  let empty = List<usize>.make()
+  run sourceMap(&mut out, Slice.view(init.asSlice(), 0, init.length() - code.length()), contract, module, empty.asSlice())
+  run out.append(b"\",\"deployedSourceMap\":\"")
+  run sourceMap(&mut out, code.asSlice(), contract, module, starts.asSlice())
+  run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"validationScope\":\"")
+  run out.append(if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
+  run out.append(b"\",\"verifier\":\"BendTT\",\"unsafe\":[],\"lawsFileSha256\":\"")
+  run hex(&mut out, lawsHash)
+  run out.append(b"\",\"runtimeSha256\":\"")
+  let digest = Sha256.hash(code.asSlice())
+  run hex(&mut out, &digest)
+  run out.append(b"\",\"creationSha256\":\"")
+  let creationHash = Sha256.hash(init.asSlice())
+  run hex(&mut out, &creationHash)
+  run out.append(b"\",\"bendRevision\":\"6180be5b21c4af6895395b27ad3cde026909364e\",\"sourcesSha256\":[")
+  i = 0
+  while i < hashes.length() {
+    if i != 0 { run out.append(b",") }
+    run out.append(b"\"")
+    run hex(&mut out, &hashes.asSlice()[i])
+    run out.append(b"\"")
+    i = i + 1
+  }
+  run out.append(b"],\"comparisonBookSha256\":\"")
+  let bookHash = Sha256.hash(goals.asSlice())
+  run hex(&mut out, &bookHash)
+  run out.append(b"\",\"laws\":[")
+  run out.append(laws)
+  run out.append(b"]}}\n")
+  return TestedBuild { bundle: move out, obligations: move goals }
+}

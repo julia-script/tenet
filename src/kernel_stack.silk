@@ -1,0 +1,49 @@
+//! Reserve virtual stack for structural equality and type checking of large
+//! kernel books. The POSIX soft limit is local to this process. The hard
+//! limit is always preserved, and the previous soft limit is restored.
+import silk.mem.pointer { Pointer }
+
+pub struct Budget {
+  prior: [u64; 2],
+  changed: bool
+}
+
+static if (Intrinsic.targetOperatingSystem() == "linux"
+  || Intrinsic.targetOperatingSystem() == "darwin")
+  && (Intrinsic.targetArchitecture() == "x86_64" || Intrinsic.targetArchitecture() == "aarch64") {
+  unsafe extern "C" fn getrlimit(resource: i32, limit: *mut [u64; 2]) -> i32
+  unsafe extern "C" fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32
+
+  pub fn acquire() -> Budget {
+    let mut current: [u64; 2] = [0, 0]
+    if unsafe getrlimit(3, Pointer.fromMutRef(&mut current)) != 0 {
+      return Budget { prior: current, changed: false }
+    }
+    let desired: u64 = 67108864
+    let limit = if current[1] < desired {
+      current[1]
+    } else {
+      desired
+    }
+    if limit <= current[0] {
+      return Budget { prior: current, changed: false }
+    }
+    let raised: [u64; 2] = [limit, current[1]]
+    let ok = unsafe setrlimit(3, Pointer.fromRef(&raised))
+    return Budget { prior: current, changed: ok == 0 }
+  }
+
+  pub fn restore(budget: &Budget) -> () {
+    if budget.changed {
+      drop unsafe setrlimit(3, Pointer.fromRef(&budget.prior))
+    }
+  }
+} else {
+  pub fn acquire() -> Budget {
+    return Budget { prior: [0, 0], changed: false }
+  }
+
+  pub fn restore(budget: &Budget) -> () {
+    drop budget
+  }
+}

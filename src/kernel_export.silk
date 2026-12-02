@@ -1,0 +1,175 @@
+//! Print the native BendTT arena with fresh binder names and exact quantities.
+import kernel { Book, NameId, Quantity, Term, TermId }
+import kernel_text { FormatError }
+import decimal { number }
+import syntax { equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+
+struct Output<'a> { book: &'a Book, bytes: Bytes, prefix: Bytes }
+
+fn marker(q: Quantity) -> &'static [u8] {
+  return if q == Quantity.Erased { b"-" } else if q == Quantity.Copyable { b"+" } else { b"" }
+}
+
+effect fn binder(w: &mut Output<'_>, level: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run w.bytes.append(w.prefix.asSlice())
+  run number(&mut w.bytes, level)
+}
+
+effect fn label(w: &mut Output<'_>, id: NameId, dot: bool) -> () ! FormatError | OutOfMemoryError ? &mut Allocator {
+  if u32.toUsize(id.index) >= w.book.names.length() { fail FormatError.ExpectedName }
+  let text = w.book.names.asSlice()[u32.toUsize(id.index)].asSlice()
+  if dot && !equal(text,b"()") { run w.bytes.append(b".") }
+  run w.bytes.append(text)
+}
+
+effect fn pair(w: &mut Output<'_>, a: TermId, sep: &[u8], b: TermId, level: usize, depth: usize) -> () ! FormatError | OutOfMemoryError ? &mut Allocator {
+  run put(&mut w.*,a,level,depth)
+  run w.bytes.append(sep)
+  run put(&mut w.*,b,level,depth)
+}
+
+effect fn quantified(w: &mut Output<'_>, first: &[u8], q: Quantity, a: TermId, b: TermId, level: usize, depth: usize) -> () ! FormatError | OutOfMemoryError ? &mut Allocator {
+  run w.bytes.append(first)
+  run w.bytes.append(marker(q))
+  run binder(&mut w.*,level)
+  run w.bytes.append(b":")
+  run put(&mut w.*,a,level,depth)
+  run w.bytes.append(b" -> ")
+  run put(&mut w.*,b,level+1,depth)
+}
+
+effect fn put(w: &mut Output<'_>, id: TermId, level: usize, depth: usize) -> () ! FormatError | OutOfMemoryError ? &mut Allocator {
+  if depth > 4096 || u32.toUsize(id.index) >= w.book.terms.length() { fail FormatError.Limit }
+  let d = depth + 1
+  match w.book.terms.get(u32.toUsize(id.index)) {
+    Term.Var {index} => {
+      if u32.toUsize(index) >= level { fail FormatError.ExpectedName }
+      run binder(&mut w.*,level-1-u32.toUsize(index))
+    }
+    Term.Ref {name} => { run label(&mut w.*,name,false) }
+    Term.Ann {term,annotation} => {
+      run w.bytes.append(b"{")
+      run pair(&mut w.*,term,b":",annotation,level,d)
+      run w.bytes.append(b"}")
+    }
+    Term.Let {quantity,value,body} => {
+      run w.bytes.append(b"!")
+      run w.bytes.append(marker(quantity))
+      run binder(&mut w.*,level)
+      run w.bytes.append(b"=")
+      run put(&mut w.*,value,level,d)
+      run w.bytes.append(b"; ")
+      run put(&mut w.*,body,level+1,d)
+    }
+    Term.Kind {quantity} => {
+      run w.bytes.append(b"*(")
+      run put(&mut w.*,quantity,level,d)
+      run w.bytes.append(b")")
+    }
+    Term.Meet {left,right} => {
+      run w.bytes.append(b"(")
+      run pair(&mut w.*,left,b" <&> ",right,level,d)
+      run w.bytes.append(b")")
+    }
+    Term.All {quantity,domain,codomain} => { run quantified(&mut w.*,b"∀",quantity,domain,codomain,level,d) }
+    Term.Sig {quantity,first,second} => { run quantified(&mut w.*,b"Σ",quantity,first,second,level,d) }
+    Term.Lam {quantity,body} => {
+      run w.bytes.append(b"λ")
+      run w.bytes.append(marker(quantity))
+      run binder(&mut w.*,level)
+      run w.bytes.append(b" => ")
+      run put(&mut w.*,body,level+1,d)
+    }
+    Term.App {quantity,function,argument} => {
+      run w.bytes.append(b"(")
+      run put(&mut w.*,function,level,d)
+      run w.bytes.append(b" ")
+      run w.bytes.append(marker(quantity))
+      run put(&mut w.*,argument,level,d)
+      run w.bytes.append(b")")
+    }
+    Term.Tup {quantity,first,second} => {
+      run w.bytes.append(b"(")
+      run w.bytes.append(marker(quantity))
+      run pair(&mut w.*,first,b",",second,level,d)
+      run w.bytes.append(b")")
+    }
+    Term.Prj {handler} => {
+      run w.bytes.append(b"λ{(,):")
+      run put(&mut w.*,handler,level,d)
+      run w.bytes.append(b"}")
+    }
+    Term.Enu {labels,count} => {
+      run w.bytes.append(b"<")
+      let start = u32.toUsize(labels)
+      let end = start + u32.toUsize(count)
+      if end > w.book.labels.length() { fail FormatError.ExpectedName }
+      let mut i = start
+      while i < end {
+        if i != start { run w.bytes.append(b",") }
+        let k = w.book.labels.get(i)
+        run label(&mut w.*,k,false)
+        i = i + 1
+      }
+      run w.bytes.append(b">")
+    }
+    Term.Lab {name} => { run label(&mut w.*,name,true) }
+    Term.Mat {label:k,handler,otherwise} => {
+      run w.bytes.append(b"λ{")
+      run label(&mut w.*,k,true)
+      run w.bytes.append(b":")
+      run pair(&mut w.*,handler,b"; ",otherwise,level,d)
+      run w.bytes.append(b"}")
+    }
+    Term.Efq => { run w.bytes.append(b"λ{}") }
+    Term.Eql {left,right,annotation} => {
+      run w.bytes.append(b"{")
+      run pair(&mut w.*,left,b" == ",right,level,d)
+      run w.bytes.append(b":")
+      run put(&mut w.*,annotation,level,d)
+      run w.bytes.append(b"}")
+    }
+    Term.Rfl => { run w.bytes.append(b"{==}") }
+    Term.Rwt {proof,motive,body} => {
+      run w.bytes.append(b"%")
+      run put(&mut w.*,proof,level,d)
+      run w.bytes.append(b":")
+      run binder(&mut w.*,level)
+      run w.bytes.append(b",")
+      run binder(&mut w.*,level+1)
+      run w.bytes.append(b" => ")
+      run put(&mut w.*,motive,level+2,d)
+      run w.bytes.append(b"; ")
+      run put(&mut w.*,body,level,d)
+    }
+  }
+}
+
+pub effect fn encode(book: &Book) -> Bytes ! FormatError | OutOfMemoryError ? &mut Allocator {
+  let mut w = Output {book:book,bytes:Bytes.make(),prefix:run Bytes.copy(b"_v")}
+  let mut i: usize = 0
+  while i < book.names.length() {
+    let name = book.names.asSlice()[i].asSlice()
+    while name.length >= w.prefix.length() && equal(Slice.view(name,0,w.prefix.length()),w.prefix.asSlice()) {
+      run w.prefix.append(b"_")
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < book.defs.length() {
+    let def = &book.defs.asSlice()[i]
+    if def.opaque { run w.bytes.append(b"opaque ") }
+    run label(&mut w,def.name,false)
+    run w.bytes.append(b" : ")
+    run put(&mut w,def.annotation,0,0)
+    run w.bytes.append(b" =\n  ")
+    run put(&mut w,def.body,0,0)
+    run w.bytes.append(b"\n\n")
+    i = i + 1
+  }
+  return move w.bytes
+}

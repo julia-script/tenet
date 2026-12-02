@@ -1,0 +1,459 @@
+//! BendTT's textual format. Terms are stored postorder in the native arena.
+//! Binder hints disappear after resolving each variable to a de Bruijn index.
+import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
+import syntax { equal }
+import silk.core.ownership { Copy }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import silk.collections.bytes { Bytes }
+import silk.collections.hash { HashSeed }
+import silk.collections.hash_map { HashMap }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+import silk.text.string { String }
+
+pub enum FormatError {
+  ExpectedToken,
+  ExpectedName,
+  DuplicateLabel,
+  DuplicateDef,
+  Limit
+}
+
+struct Parser<'src> {
+  src: &'src [u8],
+  pc: usize,
+  book: Book,
+  binders: List<NameId>,
+  names: HashMap<string<'src>, u32>,
+  defs: HashMap<u32, bool>,
+}
+
+fn space(p: &mut Parser<'_>) -> () {
+  while p.pc < p.src.length {
+    let c = p.src[p.pc]
+    if c == 35 {
+      while p.pc < p.src.length && p.src[p.pc] != 10 {
+        p.pc = p.pc + 1
+      }
+    } else if c == 32 || (c >= 9 && c <= 13) {
+      p.pc = p.pc + 1
+    } else {
+      break
+    }
+  }
+}
+
+fn take(p: &mut Parser<'_>, token: &[u8]) -> bool {
+  space(&mut p.*)
+  if token.length > p.src.length - p.pc || !equal(Slice.view(p.src, p.pc, token.length), token) {
+    return false
+  }
+  p.pc = p.pc + token.length
+  return true
+}
+
+effect fn expect(p: &mut Parser<'_>, token: &[u8]) -> ()
+  ! FormatError {
+  if !take(&mut p.*, token) {
+    fail FormatError.ExpectedToken
+  }
+}
+
+fn quantity(p: &mut Parser<'_>) -> Quantity {
+  if take(&mut p.*, b"-") {
+    return Quantity.Erased
+  }
+  if take(&mut p.*, b"+") {
+    return Quantity.Copyable
+  }
+  return Quantity.Affine
+}
+
+fn nameChar(c: u8) -> bool {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46
+}
+
+effect fn intern<'a>(p: &mut Parser<'a>, bytes: &'a [u8]) -> NameId
+  ! FormatError | OutOfMemoryError
+  ? &mut Allocator {
+  // Name tokens and the literal labels supplied below are all ASCII.
+  let key = unsafe String.fromUtf8Unchecked(bytes)
+  if let Option<u32>.Some { value: id } = p.names.get(key) {
+    return NameId { index: id }
+  }
+  if p.book.names.length() >= 4294967295 {
+    fail FormatError.Limit
+  }
+  let n = usize.toU32(p.book.names.length())
+  drop run p.names.insert(key, n)
+  run p.book.names.append(run Bytes.copy(bytes))
+  return NameId { index: n }
+}
+
+effect fn name(p: &mut Parser<'_>) -> NameId
+  ! FormatError | OutOfMemoryError
+  ? &mut Allocator {
+  space(&mut p.*)
+  let start = p.pc
+  while p.pc < p.src.length && nameChar(p.src[p.pc]) {
+    p.pc = p.pc + 1
+  }
+  if start == p.pc {
+    fail FormatError.ExpectedName
+  }
+  let text = Slice.view(p.src, start, p.pc - start)
+  return run intern(&mut p.*, text)
+}
+
+effect fn label(p: &mut Parser<'_>, key: bool) -> NameId
+  ! FormatError | OutOfMemoryError
+  ? &mut Allocator {
+  if take(&mut p.*, b"()") {
+    return run intern(&mut p.*, b"()")
+  }
+  if key {
+    run expect(&mut p.*, b".")
+  }
+  return run name(&mut p.*)
+}
+
+effect fn node(p: &mut Parser<'_>, t: Term) -> TermId
+  ! FormatError | OutOfMemoryError
+  ? &mut Allocator {
+  if p.book.terms.length() >= 4294967295 {
+    fail FormatError.Limit
+  }
+  let index = usize.toU32(p.book.terms.length())
+  run p.book.terms.append(t)
+  return TermId { index: index }
+}
+
+// Each frame remembers the punctuation and binder scope that follows its
+// child. Deeply nested kernel exports use heap space proportional to nesting.
+union Frame {
+  Braces,
+  EqualityRight { left: TermId },
+  EqualityType { left: TermId, right: TermId },
+  Annotation { value: TermId },
+  Kind,
+  LetValue { q: Quantity, k: NameId },
+  LetBody { q: Quantity, value: TermId },
+  Domain { all: bool, q: Quantity, k: NameId },
+  Codomain { all: bool, q: Quantity, domain: TermId },
+  Lambda { q: Quantity },
+  Projection,
+  Handler { k: NameId },
+  Otherwise { k: NameId, handler: TermId },
+  First { q: Quantity, top: bool },
+  PairTail { q: Quantity, left: TermId },
+  MeetRight { left: TermId },
+  Argument { q: Quantity, function: TermId },
+  Proof,
+  Motive { proof: TermId },
+  RewriteBody { proof: TermId, motive: TermId },
+}
+
+impl Copy for Frame {}
+
+const pending: TermId = TermId { index: u32.MAX }
+
+effect fn startTerm(p: &mut Parser<'_>, stack: &mut List<Frame>) -> TermId
+  ! FormatError | OutOfMemoryError
+  ? &mut Allocator {
+  if take(&mut p.*, b"{") {
+    if take(&mut p.*, b"==") {
+      run expect(&mut p.*, b"}")
+      return run node(&mut p.*, Term.Rfl)
+    }
+    run stack.append(Frame.Braces)
+  } else if take(&mut p.*, b"*") {
+    if take(&mut p.*, b"(") {
+      run stack.append(Frame.Kind)
+    } else {
+      let q = if take(&mut p.*, b"2") {
+        b"Q2"
+      } else {
+        run expect(&mut p.*, b"1")
+        b"Q1"
+      }
+      let k = run intern(&mut p.*, q)
+      let tag = run node(&mut p.*, Term.Lab { name: k })
+      return run node(&mut p.*, Term.Kind { quantity: tag })
+    }
+  } else if take(&mut p.*, b"!") {
+    let q = quantity(&mut p.*)
+    let k = run name(&mut p.*)
+    run expect(&mut p.*, b"=")
+    run stack.append(Frame.LetValue { q: q, k: k })
+  } else if take(&mut p.*, b"λ") {
+    if take(&mut p.*, b"{") {
+      if take(&mut p.*, b"}") {
+        return run node(&mut p.*, Term.Efq)
+      }
+      if take(&mut p.*, b"(,)") {
+        run stack.append(Frame.Projection)
+      } else {
+        run stack.append(Frame.Handler { k: run label(&mut p.*, true) })
+      }
+      run expect(&mut p.*, b":")
+    } else {
+      let q = quantity(&mut p.*)
+      let k = run name(&mut p.*)
+      run expect(&mut p.*, b"=>")
+      run p.binders.append(k)
+      run stack.append(Frame.Lambda { q: q })
+    }
+  } else if take(&mut p.*, b"(") {
+    if take(&mut p.*, b")") {
+      let k = run intern(&mut p.*, b"()")
+      return run node(&mut p.*, Term.Lab { name: k })
+    }
+    run stack.append(Frame.First { q: quantity(&mut p.*), top: true })
+  } else if take(&mut p.*, b"<") {
+    let start = p.book.labels.length()
+    while !take(&mut p.*, b">") {
+      let k = run label(&mut p.*, false)
+      let mut i = start
+      while i < p.book.labels.length() {
+        if p.book.labels.get(i).index == k.index {
+          fail FormatError.DuplicateLabel
+        }
+        i = i + 1
+      }
+      run p.book.labels.append(k)
+      drop take(&mut p.*, b",")
+    }
+    let length = usize.toU32(p.book.labels.length() - start)
+    return run node(&mut p.*, Term.Enu { labels: usize.toU32(start), count: length })
+  } else if take(&mut p.*, b".") {
+    let k = run name(&mut p.*)
+    return run node(&mut p.*, Term.Lab { name: k })
+  } else if take(&mut p.*, b"%") {
+    run stack.append(Frame.Proof)
+  } else {
+    let all = take(&mut p.*, b"∀")
+    if all || take(&mut p.*, b"Σ") {
+      let q = quantity(&mut p.*)
+      let k = run name(&mut p.*)
+      run expect(&mut p.*, b":")
+      run stack.append(Frame.Domain { all: all, q: q, k: k })
+    } else {
+      let k = run name(&mut p.*)
+      let mut i = p.binders.length()
+      while i > 0 {
+        i = i - 1
+        if p.binders.get(i).index == k.index {
+          let offset = usize.toU32(p.binders.length() - i - 1)
+          return run node(&mut p.*, Term.Var { index: offset })
+        }
+      }
+      return run node(&mut p.*, Term.Ref { name: k })
+    }
+  }
+  return pending
+}
+
+effect fn application(p: &mut Parser<'_>, stack: &mut List<Frame>, f: TermId) -> TermId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if take(&mut p.*, b")") {
+    return f
+  }
+  run stack.append(Frame.Argument { q: quantity(&mut p.*), function: f })
+  return pending
+}
+
+effect fn finishTerm(p: &mut Parser<'_>, stack: &mut List<Frame>, frame: Frame, v: TermId) -> TermId
+  ! FormatError | OutOfMemoryError
+  ? &mut Allocator {
+  match frame {
+    Frame.Braces => {
+      if take(&mut p.*, b"==") {
+        run stack.append(Frame.EqualityRight { left: v })
+      } else {
+        run expect(&mut p.*, b":")
+        run stack.append(Frame.Annotation { value: v })
+      }
+    }
+    Frame.EqualityRight { left } => {
+      run expect(&mut p.*, b":")
+      run stack.append(Frame.EqualityType { left: left, right: v })
+    }
+    Frame.EqualityType { left, right } => {
+      run expect(&mut p.*, b"}")
+      return run node(&mut p.*, Term.Eql { left: left, right: right, annotation: v })
+    }
+    Frame.Annotation { value } => {
+      run expect(&mut p.*, b"}")
+      return run node(&mut p.*, Term.Ann { term: value, annotation: v })
+    }
+    Frame.Kind => {
+      run expect(&mut p.*, b")")
+      return run node(&mut p.*, Term.Kind { quantity: v })
+    }
+    Frame.LetValue { q, k } => {
+      run expect(&mut p.*, b";")
+      run p.binders.append(k)
+      run stack.append(Frame.LetBody { q: q, value: v })
+    }
+    Frame.LetBody { q, value } => {
+      drop p.binders.pop()
+      return run node(&mut p.*, Term.Let { quantity: q, value: value, body: v })
+    }
+    Frame.Domain { all, q, k } => {
+      run expect(&mut p.*, b"->")
+      run p.binders.append(k)
+      run stack.append(Frame.Codomain { all: all, q: q, domain: v })
+    }
+    Frame.Codomain { all, q, domain } => {
+      drop p.binders.pop()
+      return run node(
+        &mut p.*,
+        if all {
+          Term.All { quantity: q, domain: domain, codomain: v }
+        } else {
+          Term.Sig { quantity: q, first: domain, second: v }
+        },
+      )
+    }
+    Frame.Lambda { q } => {
+      drop p.binders.pop()
+      return run node(&mut p.*, Term.Lam { quantity: q, body: v })
+    }
+    Frame.Projection => {
+      run expect(&mut p.*, b"}")
+      return run node(&mut p.*, Term.Prj { handler: v })
+    }
+    Frame.Handler { k } => {
+      run expect(&mut p.*, b";")
+      run stack.append(Frame.Otherwise { k: k, handler: v })
+    }
+    Frame.Otherwise { k, handler } => {
+      run expect(&mut p.*, b"}")
+      return run node(&mut p.*, Term.Mat { label: k, handler: handler, otherwise: v })
+    }
+    Frame.First { q, top } => {
+      if take(&mut p.*, b",") {
+        run stack.append(Frame.PairTail { q: q, left: v })
+        run stack.append(Frame.First { q: quantity(&mut p.*), top: false })
+      } else {
+        if q != Quantity.Affine {
+          fail FormatError.ExpectedToken
+        }
+        if top && take(&mut p.*, b"<&>") {
+          run stack.append(Frame.MeetRight { left: v })
+        } else if top {
+          return run application(&mut p.*, &mut stack.*, v)
+        } else {
+          run expect(&mut p.*, b")")
+          return v
+        }
+      }
+    }
+    Frame.PairTail { q, left } => {
+      return run node(&mut p.*, Term.Tup { quantity: q, first: left, second: v })
+    }
+    Frame.MeetRight { left } => {
+      run expect(&mut p.*, b")")
+      return run node(&mut p.*, Term.Meet { left: left, right: v })
+    }
+    Frame.Argument { q, function } => {
+      let applied = run node(&mut p.*, Term.App { quantity: q, function: function, argument: v })
+      return run application(&mut p.*, &mut stack.*, applied)
+    }
+    Frame.Proof => {
+      run expect(&mut p.*, b":")
+      let x = run name(&mut p.*)
+      run expect(&mut p.*, b",")
+      let h = run name(&mut p.*)
+      run expect(&mut p.*, b"=>")
+      run p.binders.append(x)
+      run p.binders.append(h)
+      run stack.append(Frame.Motive { proof: v })
+    }
+    Frame.Motive { proof } => {
+      drop p.binders.pop()
+      drop p.binders.pop()
+      run expect(&mut p.*, b";")
+      run stack.append(Frame.RewriteBody { proof: proof, motive: v })
+    }
+    Frame.RewriteBody { proof, motive } => {
+      return run node(&mut p.*, Term.Rwt { proof: proof, motive: motive, body: v })
+    }
+  }
+  return pending
+}
+
+effect fn term(p: &mut Parser<'_>) -> TermId
+  ! FormatError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut stack = List<Frame>.make()
+  let mut value = pending
+  while true {
+    if stack.length() > 8192 {
+      fail FormatError.Limit
+    }
+    if value.index == pending.index {
+      value = run startTerm(&mut p.*, &mut stack)
+    } else if stack.length() == 0 {
+      return value
+    } else {
+      let frame = stack.get(stack.length() - 1)
+      drop stack.pop()
+      value = run finishTerm(&mut p.*, &mut stack, frame, value)
+    }
+  }
+}
+
+pub effect fn parse(bytes: &[u8], offset: &mut usize) -> Book
+  ! FormatError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut p = Parser {
+    src: bytes,
+    pc: 0,
+    book: Book.make(),
+    binders: List<NameId>.make(),
+    names: HashMap<string, u32>.make(HashSeed { value: 0 }),
+    defs: HashMap<u32, bool>.make(HashSeed { value: 0 }),
+  }
+  let result = run Effect.result(definitions(&mut p))
+  offset.* = p.pc
+  if let Result<(), FormatError | OutOfMemoryError>.Failure { error } = move result {
+    fail move error
+  }
+  return move p.book
+}
+
+effect fn definitions(p: &mut Parser<'_>) -> ()
+  ! FormatError | OutOfMemoryError
+  ? &mut Allocator {
+  while true {
+    space(&mut p.*)
+    if p.pc == p.src.length {
+      break
+    }
+    let mut k = run name(&mut p.*)
+    space(&mut p.*)
+    let opaque = equal(p.book.names.asSlice()[u32.toUsize(k.index)].asSlice(), b"opaque")
+      && (p.pc >= p.src.length || p.src[p.pc] != 58)
+    if opaque {
+      k = run name(&mut p.*)
+    }
+    if p.defs.get(k.index).isSome() {
+      fail FormatError.DuplicateDef
+    }
+    drop run p.defs.insert(k.index, true)
+    run expect(&mut p.*, b":")
+    let ty = run term(&mut p.*)
+    run expect(&mut p.*, b"=")
+    let body = run term(&mut p.*)
+    run p.book.defs.append(
+      Def { name: k, annotation: ty, body: body, opaque: opaque, emission: Emission.None },
+    )
+  }
+}

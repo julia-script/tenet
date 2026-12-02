@@ -1,0 +1,227 @@
+//! The compiler, as its stages. Each stage is one function between two small representations;
+//! the bootstrap compiler implements its supported fragment in views, artifact and prover.
+import syntax as Frontend { Diagnostic, Syntax }
+import evm { Instruction }
+import kernel { Book, NameId, TermId }
+import kernel_check as Types
+import kernel_core { CheckError }
+import kernel_live as Live { LiveError }
+import kernel_export { encode }
+import kernel_text { FormatError }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import word { Word }
+
+/// The operations of a word that read nothing and change nothing. `select` maps each to one
+/// opcode.
+pub enum Operator {
+  Add,
+  Sub,
+  Mul,
+  Div,
+  Mod,
+  SignedDiv,
+  SignedMod,
+  AddMod,
+  MulMod,
+  Exp,
+  SignExtend,
+  Less,
+  Greater,
+  SignedLess,
+  SignedGreater,
+  Equal,
+  IsZero,
+  And,
+  Or,
+  Xor,
+  Not,
+  Byte,
+  ShiftLeft,
+  ShiftRight,
+  ShiftRightSigned,
+  Keccak,
+}
+
+/// What a frame can read of itself and of the chain. Whether the frame was entered by a
+/// read-only call is not one of them: the EVM has no instruction that says so.
+pub enum Fact {
+  Caller,
+  Value,
+  Balance,
+  SelfAddress,
+  Timestamp,
+  Number,
+  ChainId,
+  CalldataSize,
+}
+
+/// What is left of a checked book once proofs, types and unused arguments are gone: first-order
+/// code over words. Every operand is the index of an earlier node. `Yield` and `Ask` are the only
+/// nodes at which foreign code runs; storage is read and written in place, so there is nothing
+/// to flush before them.
+pub union Flat {
+  Local { pub slot: u32 },
+  Constant { pub value: Word },
+  /// One fact of the frame: who called, with what, on what balance, at what time.
+  Environment { pub fact: Fact },
+  /// One pure operator applied to `count` operands starting at `arguments`. An `Operator` has
+  /// no effect, so no storage write or call can hide in a `Primitive`.
+  Primitive { pub operator: Operator, pub arguments: u32, pub count: u32 },
+  Call { pub function: u32, pub arguments: u32, pub count: u32 },
+  Branch { pub condition: u32, pub then: u32, pub otherwise: u32 },
+  /// A storage read. `slot` is a node: a constant for a field, a hash for `m[k]`.
+  Load { pub slot: u32 },
+  Store { pub slot: u32, pub value: u32 },
+  TransientLoad { pub slot: u32 },
+  TransientStore { pub slot: u32, pub value: u32 },
+  /// A log with `count` topics starting at `topics`.
+  Log { pub topics: u32, pub count: u32, pub data: u32 },
+  /// A call that may change things, then `resume` on the reply.
+  Yield { pub request: u32, pub resume: u32 },
+  /// A read-only call, then `resume` on the reply.
+  Ask { pub request: u32, pub resume: u32 },
+  Return { pub value: u32 },
+  Revert { pub error: u32 },
+}
+
+pub struct Program {
+  pub nodes: List<Flat>,
+}
+
+/// One storage or transient slot and its value.
+pub struct Cell {
+  pub slot: Word,
+  pub value: Word,
+}
+
+impl Copy for Cell {}
+
+/// The answer to one call out, as the adversary of the chain model gives it.
+pub struct Answer {
+  /// False: the call failed and was rolled back; `gift` and `inner` are then unused.
+  pub ok: bool,
+  /// The bytes returned, or the bytes of the revert.
+  pub data: List<u8>,
+  /// ETH forced in while the call ran. Zero for the answer to a read-only call.
+  pub gift: Word,
+  /// How many of the frames that follow in the case run inside this call, before it returns.
+  /// Inside a read-only call they are read-only too.
+  pub inner: u32,
+}
+
+/// One call into the contract: what the frame is told, and the answers to its calls out.
+pub struct Frame {
+  pub caller: Word,
+  pub value: Word,
+  /// True for a frame entered by a read-only call: a write, a log or a call that pays reverts
+  /// it, and a call that pays nothing runs read-only. Such a frame is sent no value.
+  pub readOnly: bool,
+  pub timestamp: Word,
+  pub number: Word,
+  pub calldata: List<u8>,
+  pub answers: List<Answer>,
+}
+
+/// One test: a contract state, as a closed term of the book, a balance, and the frames run on
+/// it in order. The state is a term and not a list of slots because a map's slot is a hash of
+/// its key: the slots can be computed from the state, the state cannot be recovered from them.
+pub struct Case {
+  pub address: Word,
+  pub chain: Word,
+  pub state: TermId,
+  pub balance: Word,
+  pub frames: List<Frame>,
+}
+
+/// Everything the chain can see of one frame. `trace` lists its logs and its calls out in
+/// order; each call out is recorded with its target, value and data, with whether the callee
+/// ran read-only, and with the storage, transient storage and balance foreign code could read
+/// at that moment.
+pub struct Outcome {
+  pub reverted: bool,
+  pub output: List<u8>,
+  pub storage: List<Cell>,
+  pub transient: List<Cell>,
+  pub balance: Word,
+  pub trace: List<u8>,
+}
+
+/// What a build hands back, besides the bytes.
+pub struct Artifact {
+  pub runtime: List<u8>,
+  pub creation: List<u8>,
+}
+
+/// An unimplemented stage is an explicit failure, even for an empty input.
+pub enum StageUnavailable { Elaborate, Lower, Select, Project, Evaluate, Execute }
+
+/// Source text to a concrete block tree, with recoverable syntax diagnostics.
+pub effect fn parse(source: &[u8], diagnostics: &mut List<Diagnostic>) -> Syntax
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Frontend.parse(source, &mut diagnostics.*)
+}
+
+/// Syntax to kernel terms: every sugar gone, every annotation written, every template
+/// instantiated, so the book is closed BendTT before it is checked or exported.
+pub effect fn elaborate(syntax: &Syntax, diagnostics: &mut List<Diagnostic>) -> Book
+  ! StageUnavailable | OutOfMemoryError
+  ? &mut Allocator {
+  fail StageUnavailable.Elaborate
+}
+
+/// Check both affinity and types. The first rejected definition is returned by index.
+pub effect fn check(book: &Book, definition: &mut usize) -> bool
+  ! CheckError | LiveError | OutOfMemoryError
+  ? &mut Allocator {
+  run Live.check(book,&mut definition.*)
+  run Types.book(book,&mut definition.*)
+  return true
+}
+
+/// The book as BendTT text, for `--verdict`.
+pub effect fn exportKernel(book: &Book, out: &mut List<u8>) -> ()
+  ! FormatError | OutOfMemoryError
+  ? &mut Allocator {
+  let bytes = run encode(book)
+  run out.appendBytes(bytes.asSlice())
+}
+
+/// Drops what running code never computes with, converts closures, plans storage.
+pub effect fn lower(book: &Book) -> Program ! StageUnavailable | OutOfMemoryError ? &mut Allocator {
+  fail StageUnavailable.Lower
+}
+
+/// Stack scheduling and selection: one function at a time, no global optimizer.
+pub effect fn select(program: &Program, code: &mut List<Instruction>) -> ()
+  ! StageUnavailable | OutOfMemoryError
+  ? &mut Allocator {
+  fail StageUnavailable.Select
+}
+
+/// The slots of a state, by the contract's layout: its storage in `storage`, its transient
+/// fields in `transient`. Both runs are compared in slots.
+pub effect fn project(book: &Book, contract: NameId, state: TermId, storage: &mut List<Cell>, transient: &mut List<Cell>) -> ()
+  ! StageUnavailable | OutOfMemoryError
+  ? &mut Allocator {
+  fail StageUnavailable.Project
+}
+
+/// The reference meaning of a case: for each frame the kernel term
+/// `Tx.run(Contract.entry(calldata), env, s, bal)` of the checked book, evaluated by the
+/// checker's own evaluator and driven by the frame's answers. It never sees `lower`, `select`
+/// or `assemble`, so it can show any of them wrong. One outcome per frame.
+pub effect fn evaluate(book: &Book, contract: NameId, case: &Case, out: &mut List<Outcome>) -> ()
+  ! StageUnavailable | OutOfMemoryError
+  ? &mut Allocator {
+  fail StageUnavailable.Evaluate
+}
+
+/// The same case, run as bytecode on the built-in EVM from the projected slots.
+pub effect fn execute(runtime: &[u8], storage: &[Cell], transient: &[Cell], case: &Case, out: &mut List<Outcome>) -> ()
+  ! StageUnavailable | OutOfMemoryError
+  ? &mut Allocator {
+  fail StageUnavailable.Execute
+}

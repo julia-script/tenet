@@ -1,0 +1,1746 @@
+//! Straight-line contracts with word storage, nonpayable entries, and views. The same
+//! expression tree supplies a transparent Bend definition and EVM instructions.
+import frame_inputs as FrameInputs
+import syntax as Syntax { Diagnostic, Form }
+import evm { Instruction, Label, Opcode, AssemblyError, assemble }
+import word { Word }
+import decimal { number }
+import keccak { keccak256 }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+
+pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
+enum Op { ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
+struct Expr { witness:usize, address:bool, op: Op, a: usize, b: usize }
+impl Copy for Expr {}
+struct Statement { send:bool,witness:usize, guarded:bool, emission:usize, key:usize, local: bool, copyable: bool, slot: usize, expr: usize }
+impl Copy for Statement {}
+struct Transfer {to:usize,value:usize,logs:usize}
+impl Copy for Transfer {}
+struct Interface {name:Bytes, methods:List<Method>}
+pub struct Method { pub receive:bool,transfers:List<Transfer>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
+struct Witness {sum:bool,name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
+struct Emission {event:usize,start:usize}
+impl Copy for Emission {}
+pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
+pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pub signature:Word}
+pub struct Contract { pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
+
+impl Method {
+  pub fn calldataSize(self:&Self) -> usize {return if self.receive {0} else {4+32*self.args.length()}}
+  pub fn transferCount(self:&Self) -> usize {return self.transfers.length()}
+  pub fn batch(self:&Self) -> bool {return self.transfers.length()>1}
+  pub fn needsBalance(self:&Self) -> bool {return self.raw || self.batch() || self.environment[FrameInputs.BALANCE]}
+  pub fn foreignRequest(self:&Self) -> bool {return self.typed || self.raw}
+  pub fn foreignArgCount(self:&Self) -> usize {return self.foreignArgs.length()}
+  pub fn foreignAddress(self:&Self,i:usize) -> bool {return self.expr.get(self.foreignArgs.get(i)).address}
+  pub fn calldataBuffer(self:&Self) -> usize {return 64+32*self.locals.length()}
+  pub fn hasTrailingLogs(self:&Self) -> bool {return self.emissions.length()>self.cut}
+}
+
+impl Contract {
+  pub fn receiveIndex(self:&Self) -> usize {
+    let mut i:usize=0
+    while i<self.methods.length() {
+      if self.methods.asSlice()[i].receive {return i}
+      i=i+1
+    }
+    return self.methods.length()
+  }
+  pub fn lookupSlot(self:&Self,slot:usize,transient:bool) -> usize {
+    let mut i:usize=0
+    while i<self.fields.length() {
+      if self.transients.get(i)==transient && self.slots.get(i)==slot {return i}
+      i=i+1
+    }
+    return usize.MAX
+  }
+  pub fn usesBalance(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {
+      if self.methods.asSlice()[i].needsBalance() {return true}
+      i=i+1
+    }
+    return false
+  }
+  pub fn hasPostChecks(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {if self.methods.asSlice()[i].postCheck {return true}
+      i=i+1}
+    return false
+  }
+  pub fn hasBatch(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {if self.methods.asSlice()[i].batch() {return true}
+      i=i+1}
+    return false
+  }
+  pub fn hasRaw(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {if self.methods.asSlice()[i].raw {return true}
+      i=i+1}
+    return false
+  }
+  pub fn hasInterfaces(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {if self.methods.asSlice()[i].foreignRequest() {return true}
+      i=i+1}
+    return false
+  }
+  pub fn hasContinuations(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {
+      if self.methods.asSlice()[i].resumes {return true}
+      i=i+1
+    }
+    return false
+  }
+  pub fn hasPayments(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {if self.methods.asSlice()[i].sends {return true}
+      i=i+1}
+    return false
+  }
+  pub fn hasChecks(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {if self.methods.asSlice()[i].fallible {return true}
+      i=i+1}
+    return false
+  }
+  pub fn hasMaps(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.maps.length() {if self.maps.get(i) {return true}
+      i=i+1}
+    return false
+  }
+  pub fn acceptsValue(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {
+      if self.methods.asSlice()[i].payable {return true}
+      i=i+1
+    }
+    return false
+  }
+}
+
+struct Cursor<'a> { text: &'a [u8], at: usize }
+
+fn ws(c: &mut Cursor<'_>) -> () {
+  while c.at < c.text.length {
+    let b = c.text[c.at]
+    if b == 35 {
+      while c.at < c.text.length && c.text[c.at] != 10 && c.text[c.at] != 13 { c.at = c.at + 1 }
+    } else if b == 32 || b == 9 || b == 10 || b == 13 { c.at = c.at + 1 }
+    else { break }
+  }
+}
+
+fn take(c: &mut Cursor<'_>, token: &[u8]) -> bool {
+  ws(&mut c.*)
+  if c.text.length - c.at < token.length || !Syntax.equal(Slice.view(c.text, c.at, token.length), token) { return false }
+  c.at = c.at + token.length
+  return true
+}
+
+effect fn need(c: &mut Cursor<'_>, token: &[u8]) -> () ! SourceError {
+  if !take(&mut c.*, token) { fail SourceError.ExpectedToken }
+  if alpha(token[token.length-1]) && c.at<c.text.length {
+    let next=c.text[c.at]
+    if alpha(next) || (next>=48 && next<=57) {fail SourceError.ExpectedToken}
+  }
+}
+
+fn alpha(c: u8) -> bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+
+effect fn ident(c: &mut Cursor<'_>) -> Bytes ! OutOfMemoryError | SourceError ? &mut Allocator {
+  ws(&mut c.*)
+  let start = c.at
+  if start >= c.text.length || !alpha(c.text[start]) { fail SourceError.ExpectedIdentifier }
+  c.at = c.at + 1
+  while c.at < c.text.length && (alpha(c.text[c.at]) || (c.text[c.at] >= 48 && c.text[c.at] <= 57)) { c.at = c.at + 1 }
+  return run Bytes.copy(Slice.view(c.text, start, c.at - start))
+}
+
+effect fn end(c: &mut Cursor<'_>) -> () ! SourceError {
+  ws(&mut c.*)
+  if c.at != c.text.length { fail SourceError.ExpectedToken }
+}
+
+effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&List<bool>, depth: usize) -> usize
+  ! OutOfMemoryError | SourceError ? &mut Allocator {
+  if depth > 128 { fail SourceError.UnsupportedExpression }
+  let id = run ident(&mut c.*)
+  let mut node = Expr { witness:Syntax.ROOT,address:false, op: Op.Argument, a: 0, b: 0 }
+  if Syntax.equal(id.asSlice(),b"Bytes") && m.armName.length()!=0 {
+    run need(&mut c.*,b".")
+    let decode=take(&mut c.*,b"word_or")
+    if !decode {run need(&mut c.*,b"length")}
+    run need(&mut c.*,b"(")
+    let name=run ident(&mut c.*)
+    if !Syntax.equal(name.asSlice(),m.armName.asSlice()) {fail SourceError.UnsupportedExpression}
+    if decode {
+      run need(&mut c.*,b",")
+      node.a=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
+      if m.expr.get(node.a).address {fail SourceError.UnsupportedExpression}
+    }
+    run need(&mut c.*,b")")
+    node.op=if decode {Op.ReplyWord} else {Op.ReplySize}
+  } else if Syntax.equal(id.asSlice(), b"U256") && take(&mut c.*, b".") {
+    let op = run ident(&mut c.*)
+    let name = op.asSlice()
+    node.op = if Syntax.equal(name, b"zero") { Op.Zero } else if Syntax.equal(name, b"one") { Op.One }
+      else if Syntax.equal(name, b"add_wrap") { Op.Add } else if Syntax.equal(name, b"sub_wrap") { Op.Sub }
+      else if Syntax.equal(name,b"add") {Op.ProvenAdd} else if Syntax.equal(name,b"sub") {Op.ProvenSub} else if Syntax.equal(name, b"mul_wrap") { Op.Mul } else { fail SourceError.UnsupportedExpression }
+    run need(&mut c.*, b"(")
+    if node.op != Op.One && node.op != Op.Zero {
+      node.a = run expression(&mut c.*, &mut m.*, fields, maps, depth + 1)
+      run need(&mut c.*, b",")
+      node.b = run expression(&mut c.*, &mut m.*, fields, maps, depth + 1)
+      if m.expr.get(node.a).address || m.expr.get(node.b).address {fail SourceError.UnsupportedExpression}
+      if node.op==Op.ProvenSub || node.op==Op.ProvenAdd {
+        run need(&mut c.*,b",")
+        let cap=run ident(&mut c.*)
+        let mut i:usize=0
+        while i<m.witnesses.length() && !Syntax.equal(m.witnesses.asSlice()[i].name.asSlice(),cap.asSlice()) {i=i+1}
+        if i==m.witnesses.length() {fail SourceError.UnsupportedExpression}
+        let w=&m.witnesses.asSlice()[i]
+        if w.sum!=(node.op==Op.ProvenAdd) {fail SourceError.UnsupportedExpression}
+        let left=if w.sum {w.lo} else {w.hi}
+        let right=if w.sum {m.expr.get(w.hi).b} else {w.lo}
+        if !sameAtom(m.expr.get(node.a),m.expr.get(left)) || !sameAtom(m.expr.get(node.b),m.expr.get(right)) {fail SourceError.UnsupportedExpression}
+        node.witness=i
+      }
+    }
+    run need(&mut c.*, b")")
+  } else if Syntax.equal(id.asSlice(),b"Tx") && take(&mut c.*,b".") {
+    let fact=run ident(&mut c.*)
+    if Syntax.equal(fact.asSlice(),b"value") {node.op=Op.CallValue}
+    else if Syntax.equal(fact.asSlice(),b"caller") {
+      node.op=Op.Caller
+      node.address=true
+      m.readsCaller=true
+    } else {
+      let mut i:usize=0
+      while i<FrameInputs.COUNT && !Syntax.equal(fact.asSlice(),FrameInputs.input(i).name) {i=i+1}
+      if i==FrameInputs.COUNT {fail SourceError.UnsupportedExpression}
+      if i==FrameInputs.BALANCE && m.sends {
+        m.resumes=true
+        node.op=Op.ReturnedBalance
+      } else {
+        m.environment[i]=true
+        node.op=Op.Environment
+      }
+      node.a=i
+      node.address=i==FrameInputs.SELF
+    }
+    run need(&mut c.*,b"(")
+    run need(&mut c.*,b")")
+  } else if Syntax.equal(id.asSlice(), b"self") && take(&mut c.*, b".") {
+    if m.sends {m.resumes=true}
+    let name = run ident(&mut c.*)
+    node.op = Op.Field
+    node.a = run fieldIndex(fields, name.asSlice())
+    if maps.get(node.a) {
+      run need(&mut c.*,b"[")
+      node.b=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
+      if !m.expr.get(node.b).address {fail SourceError.UnsupportedExpression}
+      run need(&mut c.*,b"]")
+      node.op=Op.MapGet
+    }
+  } else {
+    if m.armName.length()!=0 && Syntax.equal(id.asSlice(),m.armName.asSlice()) {fail SourceError.UnsupportedExpression}
+    let mut i: usize = 0
+    while i < m.args.length() && !Syntax.equal(m.args.asSlice()[i].asSlice(), id.asSlice()) { i = i + 1 }
+    if i == m.args.length() {
+      i = run fieldIndex(m.locals.asSlice(),id.asSlice())
+      if m.raw && m.sends && i==m.replySlot {fail SourceError.UnsupportedExpression}
+      node.op = Op.Local
+      node.address=m.localAddresses.get(i)
+    } else {node.address=m.argAddresses.get(i)}
+    node.a = i
+  }
+  let index = m.expr.length()
+  run m.expr.append(node)
+  return index
+}
+
+// Only immutable bindings can index a live inequality across a storage write.
+fn sameAtom(a:Expr,b:Expr) -> bool {
+  return (a.op==Op.Argument || a.op==Op.Local) && a.op==b.op && a.a==b.a
+}
+effect fn inequality(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<bool>) -> [usize;2] ! SourceError | OutOfMemoryError ? &mut Allocator {
+  run need(&mut c.*,b"(")
+  let lo=run expression(&mut c.*,&mut m.*,fields,maps,0)
+  run need(&mut c.*,b",")
+  let hi=run expression(&mut c.*,&mut m.*,fields,maps,0)
+  run need(&mut c.*,b")")
+  if m.expr.get(lo).address || m.expr.get(hi).address {fail SourceError.UnsupportedExpression}
+  return [lo,hi]
+}
+effect fn needStatement(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<bool>,errors:&List<Event>,name:Bytes,copyable:bool,sum:bool) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+  if (!m.sends && m.mutates) || (m.sends && (m.writesAfter || m.hasTrailingLogs())) {fail SourceError.UnsupportedContract}
+  if m.sends {m.postCheck=true}
+  let annotation=run inequality(&mut c.*,&mut m.*,fields,maps)
+  run need(&mut c.*,b"<-")
+  run need(&mut c.*,b"Tx")
+  run need(&mut c.*,b".")
+  run need(&mut c.*,b"need")
+  run need(&mut c.*,b"(")
+  run need(&mut c.*,b"U256")
+  run need(&mut c.*,b".")
+  run need(&mut c.*,if sum {b"check_fits"} else {b"check_le"})
+  let tested=run inequality(&mut c.*,&mut m.*,fields,maps)
+  if !sameAtom(m.expr.get(annotation[0]),m.expr.get(tested[0])) || !sameAtom(m.expr.get(annotation[1]),m.expr.get(tested[1])) {fail SourceError.UnsupportedExpression}
+  run need(&mut c.*,b",")
+  let error=run ident(&mut c.*)
+  let mut id:usize=0
+  while id<errors.length() && !Syntax.equal(error.asSlice(),errors.asSlice()[id].name.asSlice()) {id=id+1}
+  if id==errors.length() {fail SourceError.UnsupportedContract}
+  run need(&mut c.*,b"{")
+  let decl=&errors.asSlice()[id]
+  let first=m.errorArgs.length()
+  let mut i:usize=0
+  while i<decl.fields.length() {
+    if i!=0 {run need(&mut c.*,b",")}
+    let arg=run expression(&mut c.*,&mut m.*,fields,maps,0)
+    let atom=m.expr.get(arg)
+    if !sameAtom(atom,atom) || atom.address!=decl.fields.asSlice()[i].address {fail SourceError.UnsupportedExpression}
+    run m.errorArgs.append(arg)
+    i=i+1
+  }
+  run need(&mut c.*,b"}")
+  run need(&mut c.*,b")")
+  run end(&mut c.*)
+  let index=m.witnesses.length()
+  // An unsigned addition fits precisely when its wrapped sum is at least the left operand.
+  let upper=if sum {m.expr.length()} else {tested[1]}
+  if sum {run m.expr.append(Expr{op:Op.Add,a:tested[0],b:tested[1],address:false,witness:Syntax.ROOT})}
+  run m.witnesses.append(Witness {sum:sum,name:move name,lo:tested[0],hi:upper,copyable:copyable,error:id,arguments:first})
+  run m.statements.append(Statement {send:false,witness:index,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:false,slot:0,expr:0})
+  m.fallible=true
+}
+
+effect fn guardedWord(c:&mut Cursor<'_>,method:&mut Method,fields:&[Bytes],maps:&List<bool>) -> usize ! SourceError | OutOfMemoryError ? &mut Allocator {
+  run need(&mut c.*,b"(")
+  let left=run expression(&mut c.*,&mut method.*,fields,maps,0)
+  let op=if take(&mut c.*,b"+?") {Op.Add} else if take(&mut c.*,b"-?") {Op.Sub} else {fail SourceError.UnsupportedExpression}
+  let right=run expression(&mut c.*,&mut method.*,fields,maps,0)
+  run need(&mut c.*,b")")
+  if method.expr.get(left).address || method.expr.get(right).address {fail SourceError.UnsupportedExpression}
+  let result=method.expr.length()
+  run method.expr.append(Expr {witness:Syntax.ROOT,op:op,a:left,b:right,address:false})
+  method.fallible=true
+  return result
+}
+
+effect fn fieldIndex(fields: &[Bytes], name: &[u8]) -> usize ! SourceError {
+  let mut i: usize = 0
+  while i < fields.length {
+    if Syntax.equal(fields[i].asSlice(), name) { return i }
+    i = i + 1
+  }
+  fail SourceError.UnsupportedExpression
+}
+
+effect fn addressType(c:&mut Cursor<'_>) -> bool ! SourceError | OutOfMemoryError ? &mut Allocator {
+  let ty=run ident(&mut c.*)
+  if Syntax.equal(ty.asSlice(),b"Address") {return true}
+  if Syntax.equal(ty.asSlice(),b"U256") {return false}
+  fail SourceError.UnsupportedContract
+}
+pub fn wordType(address:bool) -> &'static [u8] {return if address {b"Word(160n)"} else {b"Word(256n)"}}
+pub fn abiType(address:bool) -> &'static [u8] {return if address {b"address"} else {b"uint256"}}
+
+effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method ! OutOfMemoryError | SourceError ? &mut Allocator {
+  let mut c = Cursor { text: header, at: 0 }
+  let payable=writes && take(&mut c,b"payable")
+  let receive=writes && !signatureOnly && take(&mut c,b"receive")
+  if !receive {run need(&mut c, if writes { b"entry" } else { b"view" })}
+  let name=if receive {run Bytes.copy(b"receive")} else {run ident(&mut c)}
+  let mut signature = run Bytes.copy(name.asSlice())
+  run signature.append(b"(")
+  run need(&mut c, b"(")
+  let mut args = List<Bytes>.make()
+  let mut copies = List<bool>.make()
+  let mut argAddresses=List<bool>.make()
+  if !take(&mut c, b")") {
+    if receive {fail SourceError.UnsupportedContract}
+    while true {
+      run copies.append(take(&mut c, b"+"))
+      let argument = run ident(&mut c)
+      let mut i: usize = 0
+      while i < args.length() {
+        if Syntax.equal(args.asSlice()[i].asSlice(), argument.asSlice()) { fail SourceError.DuplicateName }
+        i = i + 1
+      }
+      run need(&mut c, b":")
+      let address=run addressType(&mut c)
+      run argAddresses.append(address)
+      if args.length() != 0 { run signature.append(b",") }
+      run signature.append(abiType(address))
+      run args.append(move argument)
+      if take(&mut c, b")") { break }
+      run need(&mut c, b",")
+    }
+  }
+  run signature.append(b")")
+  let mut returnsAddress=false
+  let mut unit=writes
+  if signatureOnly && take(&mut c,b"->") {
+    unit=take(&mut c,b"Unit")
+    if !unit {returnsAddress=run addressType(&mut c)}
+  } else if !writes {
+    run need(&mut c,b"->")
+    returnsAddress=run addressType(&mut c)
+  }
+  if !signatureOnly {run need(&mut c,b":")}
+  run end(&mut c)
+  let hash = keccak256(signature.asSlice())
+  let mut selector: u64 = 0
+  let mut i: usize = 0
+  while i < 4 { selector = selector * 256 + u8.toU64(hash[i])
+    i = i + 1 }
+  return Method { receive:receive,transfers:List<Transfer>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable || receive, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
+}
+
+effect fn txBlock(text: &[u8], contract: &[u8]) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
+  let mut tx = Cursor {text:text,at:0}
+  run need(&mut tx,b"do")
+  run need(&mut tx,b"Tx")
+  run need(&mut tx,b"<")
+  let owner=run ident(&mut tx)
+  if !Syntax.equal(owner.asSlice(),contract) {fail SourceError.UnsupportedContract}
+  run need(&mut tx,b",")
+  run need(&mut tx,b"Unit")
+  run need(&mut tx,b">")
+  run need(&mut tx,b":")
+  run end(&mut tx)
+}
+
+effect fn eventHeader(text:&[u8],isError:bool) -> Event ! SourceError | OutOfMemoryError ? &mut Allocator {
+  let mut c=Cursor {text:text,at:0}
+  run need(&mut c,if isError {b"error"} else {b"event"})
+  let name=run ident(&mut c)
+  let mut sig=run Bytes.copy(name.asSlice())
+  run sig.append(b"(")
+  run need(&mut c,b"{")
+  let mut fields=List<EventField>.make()
+  let mut topics:usize=1
+  if !take(&mut c,b"}") {
+    while true {
+      let label=run ident(&mut c)
+      let mut i:usize=0
+      while i<fields.length() {
+        if Syntax.equal(label.asSlice(),fields.asSlice()[i].name.asSlice()) {fail SourceError.DuplicateName}
+        i=i+1
+      }
+      run need(&mut c,b":")
+      let indexed=!isError && take(&mut c,b"indexed")
+      let address=run addressType(&mut c)
+      if indexed {topics=topics+1}
+      if topics>4 {fail SourceError.UnsupportedContract}
+      if fields.length()!=0 {run sig.append(b",")}
+      run sig.append(abiType(address))
+      run fields.append(EventField {name:move label,indexed:indexed,address:address})
+      if take(&mut c,b"}") {break}
+      run need(&mut c,b",")
+    }
+  }
+  run end(&mut c)
+  run sig.append(b")")
+  let digest=keccak256(sig.asSlice())
+  return Event {name:move name,fields:move fields,topics:topics,signature:Word.fromBytes(&digest)}
+}
+effect fn emitStatement(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<bool>,events:&List<Event>) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+  run need(&mut c.*,b".")
+  run need(&mut c.*,b"emit")
+  run need(&mut c.*,b"(")
+  let name=run ident(&mut c.*)
+  let mut id:usize=0
+  while id<events.length() && !Syntax.equal(name.asSlice(),events.asSlice()[id].name.asSlice()) {id=id+1}
+  if id==events.length() {fail SourceError.UnsupportedContract}
+  let event=&events.asSlice()[id]
+  run need(&mut c.*,b"{")
+  let first=m.eventArgs.length()
+  let mut i:usize=0
+  while i<event.fields.length() {
+    if i!=0 {run need(&mut c.*,b",")}
+    let expr=run expression(&mut c.*,&mut m.*,fields,maps,0)
+    if m.expr.get(expr).address!=event.fields.asSlice()[i].address {fail SourceError.UnsupportedExpression}
+    run m.eventArgs.append(expr)
+    i=i+1
+  }
+  run need(&mut c.*,b"}")
+  run need(&mut c.*,b")")
+  run end(&mut c.*)
+  let index=m.emissions.length()
+  run m.emissions.append(Emission {event:id,start:first})
+  run m.statements.append(Statement {send:false,witness:Syntax.ROOT,guarded:false,emission:index,key:Syntax.ROOT,local:false,copyable:false,slot:0,expr:0})
+  m.emits=true
+  m.mutates=true
+}
+
+fn callName(c:&mut Cursor<'_>,name:&[u8]) -> bool {
+  let start=c.at
+  if take(&mut c.*,name) {
+    let end=c.at
+    if take(&mut c.*,b"(") {c.at=end
+      return true}
+  }
+  c.at=start
+  return false
+}
+
+effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fields:&[Bytes],maps:&List<bool>,query:bool,unit:bool,address:bool,copyable:bool) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+  if m.sends {fail SourceError.UnsupportedContract}
+  run need(&mut c.*,b"(")
+  let interfaceName=run ident(&mut c.*)
+  run need(&mut c.*,b".")
+  let name=run ident(&mut c.*)
+  let mut i:usize=0
+  while i<interfaces.length() && !Syntax.equal(interfaces.asSlice()[i].name.asSlice(),interfaceName.asSlice()) {i=i+1}
+  if i==interfaces.length() {fail SourceError.UnsupportedExpression}
+  let signatures=&interfaces.asSlice()[i].methods
+  i=0
+  while i<signatures.length() && !Syntax.equal(signatures.asSlice()[i].name.asSlice(),name.asSlice()) {i=i+1}
+  if i==signatures.length() {fail SourceError.UnsupportedExpression}
+  let sig=&signatures.asSlice()[i]
+  if (query && sig.writes) || (!m.raw && (unit!=sig.returnsUnit || address!=sig.returnsAddress)) {fail SourceError.UnsupportedExpression}
+  run need(&mut c.*,b"(")
+  i=0
+  while i<sig.args.length() {
+    if i!=0 {run need(&mut c.*,b",")}
+    let arg=run expression(&mut c.*,&mut m.*,fields,maps,0)
+    if m.expr.get(arg).address!=sig.argAddresses.get(i) {fail SourceError.UnsupportedExpression}
+    run m.foreignArgs.append(arg)
+    i=i+1
+  }
+  run need(&mut c.*,b")")
+  run need(&mut c.*,b",")
+  m.recipient=run expression(&mut c.*,&mut m.*,fields,maps,0)
+  if !m.expr.get(m.recipient).address {fail SourceError.UnsupportedExpression}
+  if query {
+    m.payment=m.expr.length()
+    run m.expr.append(Expr{op:Op.Zero,witness:Syntax.ROOT,address:false,a:0,b:0})
+  } else {
+    run need(&mut c.*,b",")
+    m.payment=run expression(&mut c.*,&mut m.*,fields,maps,0)
+    if m.expr.get(m.payment).address {fail SourceError.UnsupportedExpression}
+  }
+  run need(&mut c.*,b")")
+  run end(&mut c.*)
+  m.replySlot=m.locals.length()
+  m.foreignSelector=sig.selector
+  m.typed=true
+  m.query=query
+  m.unit=unit
+  m.replyAddress=address
+  m.changedBeforeSend=m.mutates
+  m.sends=true
+  m.resumes=true
+  m.fallible=true
+  m.cut=m.emissions.length()
+  run m.statements.append(Statement{send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:copyable,slot:0,expr:0})
+}
+
+pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError ? &mut Allocator {
+  let mut diagnostics = List<Diagnostic>.make()
+  let tree = run Syntax.parse(source, &mut diagnostics)
+  if diagnostics.length() != 0 { fail SourceError.UnsupportedContract }
+  let mut name = Bytes.make()
+  let mut interfaces=List<Interface>.make()
+  let mut root = Syntax.ROOT
+  let mut methods = List<Method>.make()
+  let mut fields = List<Bytes>.make()
+  let mut maps=List<bool>.make()
+  let mut transients=List<bool>.make()
+  let mut slots=List<usize>.make()
+  let mut transientCount:usize=0
+  let mut transientBlock=Syntax.ROOT
+  let mut events=List<Event>.make()
+  let mut errors=List<Event>.make()
+  let mut explicitInit = false
+  let mut state = Syntax.ROOT
+  let mut i: usize = 0
+  while i < tree.nodes.length() {
+    let n = tree.nodes.get(i)
+    let text = Slice.view(source, n.start, n.end - n.start)
+    let mut c = Cursor { text: text, at: 0 }
+    if n.form == Form.Import && n.parent == Syntax.ROOT && Syntax.equal(text, b"import Base") {}
+    else if n.form==Form.Interface && n.parent==Syntax.ROOT && root==Syntax.ROOT {
+      run need(&mut c,b"interface")
+      let interfaceName=run ident(&mut c)
+      run need(&mut c,b":")
+      run end(&mut c)
+      let mut k:usize=0
+      while k<interfaces.length() {if Syntax.equal(interfaces.asSlice()[k].name.asSlice(),interfaceName.asSlice()) {fail SourceError.DuplicateName}
+        k=k+1}
+      let mut signatures=List<Method>.make()
+      let owner=i
+      while i+1<tree.nodes.length() && tree.nodes.get(i+1).parent==owner {
+        i=i+1
+        let member=tree.nodes.get(i)
+        if member.block || (member.form!=Form.View && member.form!=Form.Entry) {fail SourceError.UnsupportedContract}
+        let sig=run parseHeader(Slice.view(source,member.start,member.end-member.start),member.form==Form.Entry,true)
+        k=0
+        while k<signatures.length() {if Syntax.equal(signatures.asSlice()[k].name.asSlice(),sig.name.asSlice()) {fail SourceError.DuplicateName}
+          k=k+1}
+        run signatures.append(move sig)
+      }
+      run interfaces.append(Interface{name:move interfaceName,methods:move signatures})
+    }
+    else if n.form==Form.Error && root==Syntax.ROOT && n.parent==Syntax.ROOT {
+      let decl=run eventHeader(text,true)
+      let id=decl.signature.shiftRight(Word.fromU64(224))
+      if id.compare(Word.fromU64(0x4e487b71))==0 {fail SourceError.SelectorCollision}
+      let mut j:usize=0
+      while j<errors.length() {
+        if Syntax.equal(errors.asSlice()[j].name.asSlice(),decl.name.asSlice()) || errors.asSlice()[j].signature.shiftRight(Word.fromU64(224)).compare(id)==0 {fail SourceError.DuplicateName}
+        j=j+1
+      }
+      run errors.append(move decl)
+    }
+    else if n.form==Form.Event && root==Syntax.ROOT && n.parent==Syntax.ROOT {
+      let event=run eventHeader(text,false)
+      let mut j:usize=0
+      while j<events.length() {
+        if Syntax.equal(events.asSlice()[j].name.asSlice(),event.name.asSlice()) || events.asSlice()[j].signature.compare(event.signature)==0 {fail SourceError.DuplicateName}
+        j=j+1
+      }
+      run events.append(move event)
+    }
+    else if n.form == Form.Contract && root == Syntax.ROOT && n.parent == Syntax.ROOT {
+      run need(&mut c, b"contract")
+      name = run ident(&mut c)
+      run need(&mut c, b":")
+      run end(&mut c)
+      root = i
+    } else if n.form == Form.State && n.parent == root && root != Syntax.ROOT && state == Syntax.ROOT && methods.length() == 0 {
+      run need(&mut c, b"state")
+      run need(&mut c, b":")
+      run end(&mut c)
+      state = i
+    } else if n.form==Form.Transient && root!=Syntax.ROOT && n.parent==root && transientBlock==Syntax.ROOT && methods.length()==0 {
+      run need(&mut c,b"transient")
+      run need(&mut c,b":")
+      run end(&mut c)
+      transientBlock=i
+    } else if n.parent!=Syntax.ROOT && (n.parent==state || n.parent==transientBlock) && n.form==Form.Statement {
+      let transient=n.parent==transientBlock
+      run transients.append(transient)
+      run slots.append(if transient {transientCount} else {fields.length()-transientCount})
+      if transient {transientCount=transientCount+1}
+      let field = run ident(&mut c)
+      run need(&mut c, b":")
+      let mapping=take(&mut c,b"Map")
+      if mapping {
+        if transient {fail SourceError.UnsupportedContract}
+        run need(&mut c,b"<")
+        run need(&mut c,b"Address")
+        run need(&mut c,b",")
+      }
+      run need(&mut c,b"U256")
+      if mapping {run need(&mut c,b">")}
+      run maps.append(mapping)
+      run end(&mut c)
+      let mut j: usize = 0
+      while j < fields.length() {
+        if Syntax.equal(fields.asSlice()[j].asSlice(), field.asSlice()) { fail SourceError.DuplicateName }
+        j = j + 1
+      }
+      run fields.append(move field)
+    } else if n.form == Form.Init && n.parent == root && root != Syntax.ROOT && !explicitInit {
+      run need(&mut c,b"init")
+      run need(&mut c,b"(")
+      run need(&mut c,b")")
+      run need(&mut c,b":")
+      run end(&mut c)
+      if i+2 >= tree.nodes.length() {fail SourceError.UnsupportedContract}
+      let block=tree.nodes.get(i+1)
+      let body=tree.nodes.get(i+2)
+      if block.parent!=i || body.parent!=i+1 {fail SourceError.UnsupportedContract}
+      run txBlock(Slice.view(source,block.start,block.end-block.start),name.asSlice())
+      let mut ret=Cursor {text:Slice.view(source,body.start,body.end-body.start),at:0}
+      run need(&mut ret,b"return")
+      let unit=run ident(&mut ret)
+      if !Syntax.equal(unit.asSlice(),b"Unit") {fail SourceError.UnsupportedContract}
+      run need(&mut ret,b"{")
+      run need(&mut ret,b"}")
+      run end(&mut ret)
+      explicitInit=true
+      i=i+2
+    } else if (n.form == Form.View || n.form == Form.Entry || n.form == Form.Receive) && n.parent == root && root != Syntax.ROOT {
+      let writes = n.form != Form.View
+      let mut method = run parseHeader(text,writes,false)
+      method.start = n.start
+      let mut j: usize = 0
+      while j < methods.length() {
+        let other = &methods.asSlice()[j]
+        if Syntax.equal(other.name.asSlice(), method.name.asSlice()) { fail SourceError.DuplicateName }
+        if !method.receive && !other.receive && other.selector == method.selector { fail SourceError.SelectorCollision }
+        j = j + 1
+      }
+      let mut parent = i
+      if writes {
+        if i + 1 >= tree.nodes.length() { fail SourceError.UnsupportedContract }
+        let block = tree.nodes.get(i + 1)
+        if block.parent != i || block.form != Form.Statement { fail SourceError.UnsupportedContract }
+        run txBlock(Slice.view(source,block.start,block.end-block.start),name.asSlice())
+        i = i + 1
+        parent = i
+      }
+      while i + 1 < tree.nodes.length() && tree.nodes.get(i + 1).parent == parent {
+        i = i + 1
+        let body = tree.nodes.get(i)
+        if body.form != Form.Statement || (body.block && (!method.raw || method.matched)) { fail SourceError.UnsupportedContract }
+        let mut term = Cursor { text: Slice.view(source, body.start, body.end - body.start), at: 0 }
+        if method.raw && !method.matched && !body.block {fail SourceError.UnsupportedContract}
+        let mut key=Syntax.ROOT
+        let mut field: usize = 0
+        let mut address=method.returnsAddress
+        let mut local = false
+        let mut copyable = false
+        let mut binding = Bytes.make()
+        if writes {
+          if fields.length()==0 {fail SourceError.UnsupportedContract}
+          copyable=take(&mut term,b"+")
+          let target=run ident(&mut term)
+          if Syntax.equal(target.asSlice(),b"Tx") && !copyable {
+            let action=term.at
+            if take(&mut term,b".") && take(&mut term,b"send") {
+              if method.sends && (method.foreignRequest() || method.resumes) {fail SourceError.UnsupportedContract}
+              run need(&mut term,b"(")
+              let to=run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
+              run need(&mut term,b",")
+              let value=run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
+              run need(&mut term,b")")
+              run end(&mut term)
+              if !method.expr.get(to).address || method.expr.get(value).address {fail SourceError.UnsupportedExpression}
+              if !method.sends {method.changedBeforeSend=method.mutates
+                method.cut=method.emissions.length()}
+              let transfer=method.transfers.length()
+              run method.transfers.append(Transfer{to:to,value:value,logs:method.emissions.length()})
+              method.sends=true
+              method.fallible=true
+              method.recipient=to
+              method.payment=value
+              run method.statements.append(Statement {send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:false,slot:transfer,expr:0})
+              continue
+            }
+            term.at=action
+            if take(&mut term,b".") {
+              let query=callName(&mut term,b"ask")
+              if query || callName(&mut term,b"call") {
+                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,true,false,false)
+                continue
+              }
+            }
+            term.at=action
+            run emitStatement(&mut term,&mut method,fields.asSlice(),&maps,&events)
+            continue
+          }
+          if method.sends {method.resumes=true}
+          if Syntax.equal(target.asSlice(),b"self") {
+            method.mutates=true
+            if method.sends {method.writesAfter=true}
+            if copyable {fail SourceError.ExpectedToken}
+            run need(&mut term,b".")
+            let dest=run ident(&mut term)
+            field=run fieldIndex(fields.asSlice(),dest.asSlice())
+            if maps.get(field) {
+              run need(&mut term,b"[")
+              key=run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
+              if !method.expr.get(key).address {fail SourceError.UnsupportedExpression}
+              run need(&mut term,b"]")
+            }
+            run need(&mut term,b":=")
+          } else {
+            local=true
+            let mut k:usize=0
+            while k<method.args.length() {
+              if Syntax.equal(method.args.asSlice()[k].asSlice(),target.asSlice()) {fail SourceError.DuplicateName}
+              k=k+1
+            }
+            k=0
+            while k<method.locals.length() {
+              if Syntax.equal(method.locals.asSlice()[k].asSlice(),target.asSlice()) {fail SourceError.DuplicateName}
+              k=k+1
+            }
+            k=0
+            while k<method.witnesses.length() {
+              if Syntax.equal(method.witnesses.asSlice()[k].name.asSlice(),target.asSlice()) {fail SourceError.DuplicateName}
+              k=k+1
+            }
+            binding=move target
+            field=method.locals.length()
+            run need(&mut term,b":")
+            let ty=term.at
+            if take(&mut term,b"Reply") {
+              if method.sends || copyable {fail SourceError.UnsupportedContract}
+              run need(&mut term,b"<-")
+              run need(&mut term,b"Tx")
+              run need(&mut term,b".")
+              method.raw=true
+              if callName(&mut term,b"try_call") {
+                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,false,true,false,false)
+              } else {
+                run need(&mut term,b"try_send")
+                run need(&mut term,b"(")
+                method.recipient=run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
+                run need(&mut term,b",")
+                method.payment=run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
+                run need(&mut term,b")")
+                run end(&mut term)
+                if !method.expr.get(method.recipient).address || method.expr.get(method.payment).address {fail SourceError.UnsupportedExpression}
+                method.replySlot=method.locals.length()
+                method.unit=true
+                method.resumes=true
+                method.changedBeforeSend=method.mutates
+                method.sends=true
+                method.fallible=true
+                method.cut=method.emissions.length()
+                run method.statements.append(Statement{send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:false,slot:0,expr:0})
+              }
+              run method.locals.append(move binding)
+              run method.localAddresses.append(false)
+              continue
+            }
+            term.at=ty
+            if take(&mut term,b"U256") && take(&mut term,b".") {
+              let sum=take(&mut term,b"Fits")
+              if !sum {run need(&mut term,b"LE")}
+              run needStatement(&mut term,&mut method,fields.asSlice(),&maps,&errors,move binding,copyable,sum)
+              continue
+            }
+            term.at=ty
+            address=run addressType(&mut term)
+            run need(&mut term,b"<-")
+          }
+        } else if method.expr.length() != 0 { fail SourceError.UnsupportedContract }
+        if body.block {
+          if !local || address || !method.raw || method.matched {fail SourceError.UnsupportedContract}
+          run need(&mut term,b"match")
+          let reply=run ident(&mut term)
+          if !Syntax.equal(reply.asSlice(),method.locals.asSlice()[method.replySlot].asSlice()) {fail SourceError.UnsupportedExpression}
+          run need(&mut term,b":")
+          run end(&mut term)
+          let owner=i
+          let mut arms:[usize;2]=[Syntax.ROOT;2]
+          while i+1<tree.nodes.length() && tree.nodes.get(i+1).parent==owner {
+            i=i+1
+            let branch=tree.nodes.get(i)
+            let mut arm=Cursor{text:Slice.view(source,branch.start,branch.end-branch.start),at:0}
+            run need(&mut arm,b"case")
+            let side:usize=if take(&mut arm,b"Good") {0} else {run need(&mut arm,b"Bad")
+              1}
+            if arms[side]!=Syntax.ROOT {fail SourceError.UnsupportedContract}
+            run need(&mut arm,b"{")
+            method.armName=run ident(&mut arm)
+            run need(&mut arm,b"}")
+            run need(&mut arm,b":")
+            arms[side]=run expression(&mut arm,&mut method,fields.asSlice(),&maps,0)
+            if method.expr.get(arms[side]).address {fail SourceError.UnsupportedExpression}
+            run end(&mut arm)
+            method.armName=Bytes.make()
+          }
+          if arms[0]==Syntax.ROOT || arms[1]==Syntax.ROOT {fail SourceError.UnsupportedContract}
+          let expr=method.expr.length()
+          run method.expr.append(Expr{op:Op.ReplyChoice,a:arms[0],b:arms[1],address:false,witness:Syntax.ROOT})
+          run method.locals.append(move binding)
+          run method.localAddresses.append(false)
+          run method.statements.append(Statement{send:false,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:true,copyable:copyable,slot:field,expr:expr})
+          method.matched=true
+          continue
+        }
+        let start=term.at
+        if local && take(&mut term,b"Tx") && take(&mut term,b".") {
+          let query=callName(&mut term,b"ask")
+          if query || callName(&mut term,b"call") {
+            run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,false,address,copyable)
+            run method.locals.append(move binding)
+            run method.localAddresses.append(address)
+            continue
+          }
+        }
+        term.at=start
+        let guarded=local && take(&mut term,b"Tx") && take(&mut term,b".") && take(&mut term,b"fit")
+        let expr=if guarded {
+          if method.mutates || method.sends {fail SourceError.UnsupportedContract}
+          run guardedWord(&mut term,&mut method,fields.asSlice(),&maps)
+        } else {
+          term.at=start
+          run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
+        }
+        if address!=method.expr.get(expr).address {fail SourceError.UnsupportedExpression}
+        if local {run method.locals.append(move binding)
+          run method.localAddresses.append(address)}
+        if writes {run method.statements.append(Statement {send:false,witness:Syntax.ROOT,guarded:guarded,emission:Syntax.ROOT,key:key,local:local,copyable:copyable,slot:field,expr:expr})}
+        run end(&mut term)
+      }
+      if method.batch() && method.resumes {fail SourceError.UnsupportedContract}
+      if method.raw && !method.matched {fail SourceError.UnsupportedContract}
+      method.end = tree.nodes.get(i).end
+      if method.expr.length() == 0 && !method.emits { fail SourceError.UnsupportedContract }
+      run methods.append(move method)
+    } else { fail SourceError.UnsupportedContract }
+    i = i + 1
+  }
+  if root == Syntax.ROOT || methods.length() == 0 { fail SourceError.UnsupportedContract }
+  return Contract {transientCount:transientCount,transients:move transients,slots:move slots,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
+}
+
+effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(prefix)
+  let mut digits: [u8; 20] = [0; 20]
+  let mut i: usize = 20
+  let mut value = index
+  while true {
+    i = i - 1
+    digits[i] = 48 + usize.toU8(value % 10)
+    value = value / 10
+    if value == 0 { break }
+  }
+  run out.append(Slice.view(&digits, i, 20 - i))
+}
+
+effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  let e = view.expr.get(index)
+  if e.op==Op.ProvenSub || e.op==Op.ProvenAdd {
+    run out.append(if e.op==Op.ProvenAdd {b"CheckedWords.sum("} else {b"CheckedWords.subtract("})
+    run term(view,e.a,bindings,&mut out.*)
+    run out.append(b", ")
+    run term(view,e.b,bindings,&mut out.*)
+    run out.append(b", ")
+    run indexed(&mut out.*,b"bound",e.witness)
+    return run out.append(b")")
+  }
+  if e.op==Op.ReplyWord {
+    run out.append(b"RT.reply_word_or(rawReply,")
+    run term(view,e.a,bindings,&mut out.*)
+    return run out.append(b")")
+  }
+  if e.op==Op.ReplySize {return run out.append(b"RT.reply_size(rawReply)")}
+  if e.op==Op.ReplyChoice {
+    run out.append(b"RT.pick_reply(rawReply,")
+    run term(view,e.a,bindings,&mut out.*)
+    run out.append(b",")
+    run term(view,e.b,bindings,&mut out.*)
+    return run out.append(b")")
+  }
+  if e.op == Op.ReturnedBalance {return run out.append(b"returnedBalance")}
+  if e.op == Op.Argument { return run indexed(&mut out.*, b"arg", e.a) }
+  if e.op==Op.Environment {return run out.append(FrameInputs.input(e.a).parameter)}
+  if e.op == Op.Caller {return run out.append(b"frameCaller")}
+  if e.op == Op.CallValue {return run out.append(if view.payable {b"callValue"} else {b"Word.zero(256n)"})}
+  if e.op == Op.Local { return run indexed(&mut out.*, b"local", e.a) }
+  if e.op==Op.MapGet {
+    run out.append(b"map_get(")
+    run indexed(&mut out.*,b"field",bindings.get(e.a))
+    run out.append(b", ")
+    run term(view,e.b,bindings,&mut out.*)
+    return run out.append(b")")
+  }
+  if e.op == Op.Field { return run indexed(&mut out.*, b"field", bindings.get(e.a)) }
+  if e.op == Op.Zero { return run out.append(b"Word.zero(256n)") }
+  if e.op == Op.One { return run out.append(b"Word.inc(256n, Word.zero(256n))") }
+  run out.append(if e.op == Op.Add { b"Word.add(256n, " } else if e.op == Op.Sub { b"Word.sub(256n, " } else { b"Word.mul(256n, " })
+  run term(view, e.a, bindings, &mut out.*)
+  run out.append(b", ")
+  run term(view, e.b, bindings, &mut out.*)
+  run out.append(b")")
+}
+
+effect fn newLine(out:&mut Bytes,nesting:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"\n      ")
+  let mut n:usize=0
+  while n<nesting {run out.append(b"  ")
+    n=n+1}
+}
+
+effect fn sourceEvents(out:&mut Bytes,start:usize,end:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i=start
+  while i<end {
+    run indexed(&mut out.*,b"Con{event",i)
+    run out.append(b", ")
+    i=i+1
+  }
+  run out.append(b"Nil{}")
+  while i>start {run out.append(b"}")
+    i=i-1}
+}
+
+pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out = run Bytes.copy(b"import Base\n")
+  if contract.fields.length()!=0 {run out.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\nimport ./chain.bend as C\nimport ./abi.bend as A\n")}
+  if contract.hasChecks() {run out.append(b"import ./checked_words.bend as CheckedWords\n")}
+  if contract.hasMaps() {
+    run out.append(b"import ./map_words.bend as Maps\n")
+    run out.append(b"def AddressMap() -> Data: Maps.Table\n")
+    run out.append(b"def map_empty() -> AddressMap: Maps.empty()\n")
+    run out.append(b"def map_get(m: AddressMap,k: Word(160n)) -> Word(256n): Maps.get(m,k)\n")
+    run out.append(b"def map_put(m: AddressMap,k: Word(160n),v: Word(256n)) -> AddressMap: Maps.put(m,k,v)\n")
+  }
+  let count = contract.fields.length()
+  if count != 0 {
+    run out.append(b"\ntype ")
+    run out.append(contract.name.asSlice())
+    run out.append(b" is Data:\n  ")
+    run out.append(contract.name.asSlice())
+    run out.append(b"{")
+    let mut k: usize = 0
+    while k < count {
+      if k != 0 { run out.append(b", ") }
+      run out.append(contract.fields.asSlice()[k].asSlice())
+      run out.append(if contract.maps.get(k) {b": AddressMap"} else {b": Word(256n)"})
+      k = k + 1
+    }
+    run out.append(b"}\n")
+  }
+  if contract.events.length()!=0 {
+    run out.append(b"\ntype TenetEvent is Data:\n")
+    let mut k:usize=0
+    while k<contract.events.length() {
+      let e=&contract.events.asSlice()[k]
+      run out.append(b"  ")
+      run out.append(e.name.asSlice())
+      run out.append(b"{")
+      let mut j:usize=0
+      while j<e.fields.length() {
+        let f=&e.fields.asSlice()[j]
+        if j!=0 {run out.append(b", ")}
+        run out.append(f.name.asSlice())
+        run out.append(b": ")
+        run out.append(wordType(f.address))
+        j=j+1
+      }
+      run out.append(b"}\n")
+      k=k+1
+    }
+    if count!=0 {
+      run out.append(b"\ntype Emitted is Data:\n  Emitted{state: ")
+      run out.append(contract.name.asSlice())
+      run out.append(b", logs: List<&2,TenetEvent>}\n")
+    }
+  }
+  if contract.errors.length()!=0 {
+    run out.append(b"\ntype TenetFailure is Data:\n")
+    let mut i:usize=0
+    while i<contract.errors.length() {
+      let err=&contract.errors.asSlice()[i]
+      run out.append(b"  ")
+      run out.append(err.name.asSlice())
+      run out.append(b"{")
+      let mut j:usize=0
+      while j<err.fields.length() {
+        if j!=0 {run out.append(b", ")}
+        let f=&err.fields.asSlice()[j]
+        run out.append(f.name.asSlice())
+        run out.append(b": ")
+        run out.append(wordType(f.address))
+        j=j+1
+      }
+      run out.append(b"}\n")
+      i=i+1
+    }
+  }
+  if contract.hasChecks() {
+    run out.append(b"\ntype Checked is Data:\n  ArithmeticPanic{}\n")
+    if contract.errors.length()!=0 {run out.append(b"  Rejected{error: TenetFailure}\n")}
+    if contract.hasBatch() {
+      run out.append(b"  Batch{state: ")
+      run out.append(contract.name.asSlice())
+      run out.append(b", transfers: List<&2,RT.PaymentStep>, after: List<&2,F.Log>}\n")
+    }
+    if contract.hasPayments() {
+      run out.append(b"  Payment{state: ")
+      run out.append(contract.name.asSlice())
+      run out.append(b", target: Word(160n), amount: Word(256n)")
+      if contract.events.length()!=0 {run out.append(b", before: List<&2,TenetEvent>, after: List<&2,TenetEvent>")}
+      run out.append(b"}\n")
+    }
+    if contract.hasContinuations() {
+      run out.append(b"  Continued{handoff: ")
+      run out.append(contract.name.asSlice())
+      run out.append(b", target: Word(160n), amount: Word(256n), final: ")
+      run out.append(contract.name.asSlice())
+      if contract.events.length()!=0 {run out.append(b", before: List<&2,TenetEvent>, after: List<&2,TenetEvent>")}
+      run out.append(b"}\n")
+    }
+    if contract.hasInterfaces() {
+      run out.append(b"  Foreign{handoff: ")
+      run out.append(contract.name.asSlice())
+      run out.append(b", target: Word(160n), amount: Word(256n), input: F.Bytes, final: ")
+      run out.append(contract.name.asSlice())
+      if contract.events.length()!=0 {run out.append(b", before: List<&2,TenetEvent>, after: List<&2,TenetEvent>")}
+      run out.append(b"}\n")
+    }
+    if contract.hasPostChecks() {
+      run out.append(b"  Deferred{state: ")
+      run out.append(contract.name.asSlice())
+      run out.append(b",target: Word(160n),amount: Word(256n),input: F.Bytes,")
+      if contract.events.length()!=0 {run out.append(b"before: List<&2,TenetEvent>,")}
+      run out.append(b"error: TenetFailure}\n")
+    }
+    run out.append(b"  Succeeded{state: ")
+    run out.append(contract.name.asSlice())
+    if contract.events.length()!=0 {run out.append(b", logs: List<&2,TenetEvent>")}
+    run out.append(b"}\n\ndef accept(ok: Bool,result: Checked) -> Checked:\n  match ok:\n    case True{}: result\n    case False{}: ArithmeticPanic{}\n")
+    if contract.hasPostChecks() {
+      run out.append(b"def defer(st: ")
+      run out.append(contract.name.asSlice())
+      run out.append(b",to: Word(160n),v: Word(256n),data: F.Bytes,")
+      if contract.events.length()!=0 {run out.append(b"before: List<&2,TenetEvent>,")}
+      run out.append(b"bad: Checked) -> Checked:\n  match bad:\n    case Rejected{err}: Deferred{st,to,v,data,")
+      if contract.events.length()!=0 {run out.append(b"before,")}
+      run out.append(b"err}\n    case other: other\n")
+    }
+    run out.append(b"def after_check(ok: Bool,k: Unit -> Checked) -> Checked: accept(ok,k(Unit{}))\n")
+    if contract.errors.length()!=0 {
+      run out.append(b"def require_bound(+lo: Word(256n),+hi: Word(256n),bad: Checked,k: CheckedWords.Bound(lo,hi) -> Checked) -> Checked: CheckedWords.need(Checked,lo,hi,bad,k)\n")
+    }
+  }
+  run out.append(encoders)
+  let mut i: usize = 0
+  while i < contract.methods.length() {
+    let view = &contract.methods.asSlice()[i]
+    run out.append(b"\ndef ")
+    run out.append(view.name.asSlice())
+    run out.append(b"(")
+    if count != 0 {
+      run out.append(b"self: ")
+      run out.append(contract.name.asSlice())
+    }
+    let mut j: usize = 0
+    while j < view.args.length() {
+      if j != 0 || count != 0 { run out.append(b", ") }
+      if view.copyable.get(j) { run out.append(b"+") }
+      run indexed(&mut out, b"arg", j)
+      run out.append(b": ")
+      run out.append(wordType(view.argAddresses.get(j)))
+      j = j + 1
+    }
+    if view.payable {
+      if j!=0 || count!=0 {run out.append(b", ")}
+      run out.append(b"+callValue: Word(256n)")
+    }
+    if view.readsCaller {
+      if view.payable || j!=0 || count!=0 {run out.append(b", ")}
+      run out.append(b"+frameCaller: Word(160n)")
+    }
+    let mut env:usize=0
+    while env<FrameInputs.COUNT {
+      if view.environment[env] {
+        if view.payable || view.readsCaller || count!=0 || j!=0 || FrameInputs.position(&view.environment,env)!=0 {run out.append(b", ")}
+        run out.append(b"+")
+        run out.append(FrameInputs.input(env).parameter)
+        run out.append(b": ")
+        run out.append(wordType(env==FrameInputs.SELF))
+      }
+      env=env+1
+    }
+    if view.resumes {
+      run out.append(b", returned: ")
+      run out.append(contract.name.asSlice())
+      run out.append(b", +returnedBalance: Word(256n)")
+      if view.raw {run out.append(b", +rawReply: F.Reply")}
+      if view.typed && !view.unit {
+        run out.append(b", replyValue: ")
+        run out.append(wordType(view.replyAddress))
+      }
+    }
+    run out.append(b") -> ")
+    if view.fallible {run out.append(b"Checked")} else if view.emits {run out.append(b"Emitted")} else if view.writes {run out.append(contract.name.asSlice())} else {run out.append(wordType(view.returnsAddress))}
+    run out.append(b":\n  ")
+    let mut bindings = List<usize>.make()
+    if count != 0 {
+      run out.append(if view.resumes {b"match self returned:\n    case "} else {b"match self:\n    case "})
+      run out.append(contract.name.asSlice())
+      run out.append(b"{")
+      j = 0
+      while j < count {
+        if j != 0 { run out.append(b", ") }
+        run indexed(&mut out, b"+field", j)
+        run bindings.append(j)
+        j = j + 1
+      }
+      if view.resumes {
+        run out.append(b"} ")
+        run out.append(contract.name.asSlice())
+        run out.append(b"{")
+        j=0
+        while j<count {
+          if j!=0 {run out.append(b",")}
+          run indexed(&mut out,b"+field",count+view.statements.length()+j)
+          j=j+1
+        }
+      }
+      run out.append(b"}:\n      ")
+    }
+    if view.writes {
+      j = 0
+      let mut returned=false
+      let mut guards:usize=0
+      while j < view.statements.length() {
+        let store = view.statements.get(j)
+        if store.send && view.batch() {
+          let t=view.transfers.get(store.slot)
+          run indexed(&mut out,b"+to",store.slot)
+          run out.append(b" = ")
+          run term(view,t.to,&bindings,&mut out)
+          run newLine(&mut out,guards)
+          run indexed(&mut out,b"+pay",store.slot)
+          run out.append(b" = ")
+          run term(view,t.value,&bindings,&mut out)
+          run newLine(&mut out,guards)
+          j=j+1
+          continue
+        }
+        if store.send {
+          returned=true
+          run out.append(b"+target = ")
+          run term(view,view.recipient,&bindings,&mut out)
+          run newLine(&mut out,guards)
+          run out.append(b"+amount = ")
+          run term(view,view.payment,&bindings,&mut out)
+          run newLine(&mut out,guards)
+          if view.typed {
+            run out.append(b"+payload: F.Bytes = RT.prefix(")
+            run number(&mut out,u64.toUsize(view.foreignSelector))
+            run out.append(b",")
+            let mut n:usize=0
+            while n<view.foreignArgs.length() {
+              let arg=view.foreignArgs.get(n)
+              run out.append(b"RT.bytes(")
+              if view.expr.get(arg).address {run out.append(b"RT.wide(")}
+              run term(view,arg,&bindings,&mut out)
+              if view.expr.get(arg).address {run out.append(b")")}
+              run out.append(b",")
+              n=n+1
+            }
+            run out.append(b"Nil{}")
+            while n>0 {run out.append(b")")
+              n=n-1}
+            run out.append(b")")
+            run newLine(&mut out,guards)
+            if !view.unit {
+              run indexed(&mut out,if store.copyable {b"+local"} else {b"local"},view.replySlot)
+              run out.append(b" = replyValue")
+              run newLine(&mut out,guards)
+            }
+          }
+          if view.resumes {
+            run newLine(&mut out,guards)
+            run out.append(b"+handoff: ")
+            run out.append(contract.name.asSlice())
+            run out.append(b" = ")
+            run out.append(contract.name.asSlice())
+            run out.append(b"{")
+            let mut k:usize=0
+            while k<count {
+              if k!=0 {run out.append(b",")}
+              run indexed(&mut out,b"field",bindings.get(k))
+              k=k+1
+            }
+            run out.append(b"}")
+            run newLine(&mut out,guards)
+            k=0
+            while k<count {
+              bindings.set(k,count+view.statements.length()+k)
+              k=k+1
+            }
+          }
+          j=j+1
+          continue
+        }
+        if store.witness!=Syntax.ROOT {
+          let w=&view.witnesses.asSlice()[store.witness]
+          let err=&contract.errors.asSlice()[w.error]
+          run out.append(b"require_bound(")
+          run term(view,w.lo,&bindings,&mut out)
+          run out.append(b", ")
+          run term(view,w.hi,&bindings,&mut out)
+          run out.append(b", ")
+          if returned {
+            run out.append(b"defer(handoff,target,amount,")
+            run out.append(if view.typed {b"payload,"} else {b"Nil{},"})
+            if contract.events.length()!=0 {
+              run sourceEvents(&mut out,0,view.cut)
+              run out.append(b",")
+            }
+          }
+          run out.append(b"Rejected{")
+          run out.append(err.name.asSlice())
+          run out.append(b"{")
+          let mut k:usize=0
+          while k<err.fields.length() {
+            if k!=0 {run out.append(b", ")}
+            run term(view,view.errorArgs.get(w.arguments+k),&bindings,&mut out)
+            k=k+1
+          }
+          run out.append(if returned {b"}}), "} else {b"}}, "})
+          run indexed(&mut out,if w.copyable {b"+bound"} else {b"bound"},store.witness)
+          run out.append(b" =>")
+          guards=guards+1
+          run newLine(&mut out,guards)
+          j=j+1
+          continue
+        }
+        if store.emission!=Syntax.ROOT {
+          let emission=view.emissions.get(store.emission)
+          let event=&contract.events.asSlice()[emission.event]
+          run indexed(&mut out,b"+event",store.emission)
+          run out.append(b" : TenetEvent = ")
+          run out.append(event.name.asSlice())
+          run out.append(b"{")
+          let mut k:usize=0
+          while k<event.fields.length() {
+            if k!=0 {run out.append(b", ")}
+            run term(view,view.eventArgs.get(emission.start+k),&bindings,&mut out)
+            k=k+1
+          }
+          run out.append(b"}")
+          run newLine(&mut out,guards)
+          j=j+1
+          continue
+        }
+        if store.guarded {
+          let binary=view.expr.get(store.expr)
+          run indexed(&mut out,b"+guard",j)
+          run out.append(if binary.op==Op.Add {b" = CheckedWords.add("} else {b" = CheckedWords.sub("})
+          run term(view,binary.a,&bindings,&mut out)
+          run out.append(b", ")
+          run term(view,binary.b,&bindings,&mut out)
+          run out.append(b")")
+          run newLine(&mut out,guards)
+          run out.append(b"after_check(CheckedWords.fits(")
+          run indexed(&mut out,b"guard",j)
+          run out.append(b"), token =>")
+          guards=guards+1
+          run newLine(&mut out,guards)
+        }
+        if store.local {
+          run indexed(&mut out,if store.copyable {b"+local"} else {b"local"},store.slot)
+        } else {run indexed(&mut out,b"+field",count+j)}
+        run out.append(b" = ")
+        if store.key!=Syntax.ROOT {
+          run out.append(b"map_put(")
+          run indexed(&mut out,b"field",bindings.get(store.slot))
+          run out.append(b", ")
+          run term(view,store.key,&bindings,&mut out)
+          run out.append(b", ")
+        }
+        if store.guarded {
+          run out.append(b"CheckedWords.value(")
+          run indexed(&mut out,b"guard",j)
+          run out.append(b")")
+        } else {run term(view,store.expr,&bindings,&mut out)}
+        if store.key!=Syntax.ROOT {run out.append(b")")}
+        if !store.local {bindings.set(store.slot,count+j)}
+        run newLine(&mut out,guards)
+        j = j + 1
+      }
+      if view.fallible {
+        run out.append(if view.batch() {b"Batch{"} else if view.raw && !view.typed {b"Foreign{handoff, target, amount, Nil{}, "} else if view.typed {b"Foreign{handoff, target, amount, payload, "} else if view.resumes {b"Continued{handoff, target, amount, "} else if view.sends {b"Payment{"} else {b"Succeeded{"})
+      } else if view.emits {run out.append(b"Emitted{")}
+      run out.append(contract.name.asSlice())
+      run out.append(b"{")
+      j = 0
+      while j < count {
+        if j != 0 { run out.append(b", ") }
+        run indexed(&mut out, b"field", bindings.get(j))
+        j = j + 1
+      }
+      run out.append(b"}")
+      if view.sends && !view.resumes && !view.batch() {run out.append(b", target, amount")}
+      if view.batch() {
+        let mut k:usize=0
+        let mut previous:usize=0
+        run out.append(b",")
+        while k<view.transfers.length() {
+          let cut=view.transfers.get(k).logs
+          run indexed(&mut out,b"Con{RT.Pay{to",k)
+          run indexed(&mut out,b",pay",k)
+          run out.append(b",")
+          if cut==previous {run out.append(b"Nil{}")} else {
+            run out.append(b"raw_logs(")
+            run sourceEvents(&mut out,previous,cut)
+            run out.append(b")")
+          }
+          run out.append(b"},")
+          previous=cut
+          k=k+1
+        }
+        run out.append(b"Nil{}")
+        while k>0 {run out.append(b"}")
+          k=k-1}
+        run out.append(b",")
+        if previous==view.emissions.length() {run out.append(b"Nil{}")} else {
+          run out.append(b"raw_logs(")
+          run sourceEvents(&mut out,previous,view.emissions.length())
+          run out.append(b")")
+        }
+        run out.append(b"}")
+      } else if view.emits || (view.fallible && contract.events.length()!=0) {
+        run out.append(b", ")
+        if view.sends {
+          run sourceEvents(&mut out,0,view.cut)
+          run out.append(b", ")
+          run sourceEvents(&mut out,view.cut,view.emissions.length())
+        } else {run sourceEvents(&mut out,0,view.emissions.length())}
+        run out.append(b"}")
+      } else if view.fallible {run out.append(b"}")}
+      while guards>0 {run out.append(b")")
+        guards=guards-1}
+    } else { run term(view, view.expr.length() - 1, &bindings, &mut out) }
+    run out.append(b"\n")
+    i = i + 1
+  }
+  return move out
+}
+
+effect fn op(code: &mut List<Instruction>, opcode: Opcode) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Plain { opcode: opcode })
+}
+effect fn push(code: &mut List<Instruction>, n: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Push { value: Word.fromU64(n) })
+}
+effect fn jumpIf(code: &mut List<Instruction>, index: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.PushLabel { label: Label { index: usize.toU32(index) } })
+  run op(&mut code.*, Opcode.Jumpi)
+}
+effect fn mark(code: &mut List<Instruction>, index: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Mark { label: Label { index: usize.toU32(index) } })
+}
+
+// The 64-byte ABI preimage is an address word followed by the declaration slot.
+effect fn mappingSlot(contract:&Contract,view:&Method,key:usize,field:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  run emit(contract,view,key,&mut code.*)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mstore)
+  run push(&mut code.*,usize.toU64(contract.slots.get(field)))
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Mstore)
+  run push(&mut code.*,64)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Keccak256)
+}
+
+effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let e = view.expr.get(index)
+  if e.op==Op.ReplyWord {
+    run emit(contract,view,e.a,&mut code.*)
+    run op(&mut code.*,Opcode.Returndatasize)
+    run push(&mut code.*,32)
+    run op(&mut code.*,Opcode.Eq)
+    run code.append(Instruction.Dup{depth:1})
+    run push(&mut code.*,32)
+    run op(&mut code.*,Opcode.Mul)
+    run push(&mut code.*,0)
+    run push(&mut code.*,0)
+    run op(&mut code.*,Opcode.Returndatacopy)
+    run push(&mut code.*,0)
+    run op(&mut code.*,Opcode.Mload)
+    run code.append(Instruction.Swap{depth:1})
+    run push(&mut code.*,0)
+    run op(&mut code.*,Opcode.Sub)
+    run code.append(Instruction.Swap{depth:1})
+    run code.append(Instruction.Dup{depth:3})
+    run op(&mut code.*,Opcode.Xor)
+    run op(&mut code.*,Opcode.And)
+    return run op(&mut code.*,Opcode.Xor)
+  }
+  if e.op==Op.ReplySize {return run op(&mut code.*,Opcode.Returndatasize)}
+  if e.op==Op.ReplyChoice {
+    run emit(contract,view,e.a,&mut code.*)
+    run emit(contract,view,e.b,&mut code.*)
+    run code.append(Instruction.Dup{depth:1})
+    run code.append(Instruction.Swap{depth:2})
+    run op(&mut code.*,Opcode.Xor)
+    run push(&mut code.*,usize.toU64(64+32*view.replySlot))
+    run op(&mut code.*,Opcode.Mload)
+    run push(&mut code.*,0)
+    run op(&mut code.*,Opcode.Sub)
+    run op(&mut code.*,Opcode.And)
+    return run op(&mut code.*,Opcode.Xor)
+  }
+  if e.op==Op.ReturnedBalance {return run op(&mut code.*,Opcode.Selfbalance)}
+  if e.op==Op.Environment {return run op(&mut code.*,FrameInputs.input(e.a).opcode)}
+  if e.op == Op.Caller {return run op(&mut code.*,Opcode.Caller)}
+  if e.op == Op.CallValue {return run op(&mut code.*,Opcode.Callvalue)}
+  if e.op == Op.Local {
+    run push(&mut code.*,usize.toU64(64+32*e.a))
+    return run op(&mut code.*,Opcode.Mload)
+  }
+  if e.op==Op.MapGet {
+    run mappingSlot(contract,view,e.b,e.a,&mut code.*)
+    return run op(&mut code.*,Opcode.Sload)
+  }
+  if e.op == Op.Field {
+    run push(&mut code.*, usize.toU64(contract.slots.get(e.a)))
+    return run op(&mut code.*, if contract.transients.get(e.a) {Opcode.Tload} else {Opcode.Sload})
+  }
+  if e.op == Op.Argument {
+    run push(&mut code.*, usize.toU64(4 + e.a * 32))
+    return run op(&mut code.*, Opcode.Calldataload)
+  }
+  if e.op == Op.Zero || e.op == Op.One { return run push(&mut code.*, if e.op == Op.One { 1 } else { 0 }) }
+  run emit(contract,view, e.b, &mut code.*)
+  run emit(contract,view, e.a, &mut code.*)
+  run op(&mut code.*, if e.op == Op.Add || e.op==Op.ProvenAdd { Opcode.Add } else if e.op == Op.Sub || e.op==Op.ProvenSub { Opcode.Sub } else { Opcode.Mul })
+}
+
+effect fn emitLog(contract:&Contract,m:&Method,emission:Emission,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let event=&contract.events.asSlice()[emission.event]
+  let buffer=64+m.locals.length()*32
+  let mut size:usize=0
+  let mut i:usize=0
+  while i<event.fields.length() {
+    if !event.fields.asSlice()[i].indexed {
+      run emit(contract,m,m.eventArgs.get(emission.start+i),&mut code.*)
+      run push(&mut code.*,usize.toU64(buffer+size))
+      run op(&mut code.*,Opcode.Mstore)
+      size=size+32
+    }
+    i=i+1
+  }
+  while i>0 {
+    i=i-1
+    if event.fields.asSlice()[i].indexed {run emit(contract,m,m.eventArgs.get(emission.start+i),&mut code.*)}
+  }
+  run code.append(Instruction.Push {value:event.signature})
+  run push(&mut code.*,usize.toU64(size))
+  run push(&mut code.*,usize.toU64(buffer))
+  run op(&mut code.*,if event.topics==1 {Opcode.Log1} else if event.topics==2 {Opcode.Log2} else if event.topics==3 {Opcode.Log3} else {Opcode.Log4})
+}
+
+effect fn guardWord(contract:&Contract,m:&Method,expr:usize,target:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let binary=m.expr.get(expr)
+  if binary.op==Op.Add {
+    run emit(contract,m,binary.a,&mut code.*)
+    run emit(contract,m,expr,&mut code.*)
+  } else {
+    run emit(contract,m,binary.b,&mut code.*)
+    run emit(contract,m,binary.a,&mut code.*)
+  }
+  run op(&mut code.*,Opcode.Lt)
+  run op(&mut code.*,Opcode.Iszero)
+  run jumpIf(&mut code.*,target)
+  run push(&mut code.*,0x4e487b71)
+  run push(&mut code.*,224)
+  run op(&mut code.*,Opcode.Shl)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mstore)
+  run push(&mut code.*,17)
+  run push(&mut code.*,4)
+  run op(&mut code.*,Opcode.Mstore)
+  run push(&mut code.*,36)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Revert)
+  run mark(&mut code.*,target)
+}
+
+effect fn guardBound(contract:&Contract,m:&Method,w:&Witness,err:&Event,target:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  run emit(contract,m,w.lo,&mut code.*)
+  run emit(contract,m,w.hi,&mut code.*)
+  run op(&mut code.*,Opcode.Lt)
+  run op(&mut code.*,Opcode.Iszero)
+  run jumpIf(&mut code.*,target)
+  let mut i=err.fields.length()
+  while i>0 {i=i-1
+    run emit(contract,m,m.errorArgs.get(w.arguments+i),&mut code.*)}
+  run code.append(Instruction.Push {value:err.signature.shiftRight(Word.fromU64(224))})
+  run push(&mut code.*,224)
+  run op(&mut code.*,Opcode.Shl)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mstore)
+  while i<err.fields.length() {
+    run push(&mut code.*,usize.toU64(4+32*i))
+    run op(&mut code.*,Opcode.Mstore)
+    i=i+1
+  }
+  run push(&mut code.*,usize.toU64(4+32*i))
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Revert)
+  run mark(&mut code.*,target)
+}
+
+pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let mut code = List<Instruction>.make()
+  let reject = contract.methods.length()
+  let mut nextLabel=reject+1
+  let mixed=contract.acceptsValue()
+  if !mixed {
+    run op(&mut code,Opcode.Callvalue)
+    run jumpIf(&mut code,reject)
+  }
+  run push(&mut code, 0)
+  run op(&mut code, Opcode.Calldataload)
+  run push(&mut code, 224)
+  run op(&mut code, Opcode.Shr)
+  let receiver=contract.receiveIndex()
+  if receiver<contract.methods.length() {
+    run op(&mut code,Opcode.Calldatasize)
+    run op(&mut code,Opcode.Iszero)
+    run jumpIf(&mut code,receiver)
+  }
+  let mut i: usize = 0
+  while i < contract.methods.length() {
+    if i==receiver {i=i+1
+      continue}
+    run code.append(Instruction.Dup { depth: 1 })
+    run push(&mut code, contract.methods.asSlice()[i].selector)
+    run op(&mut code, Opcode.Eq)
+    run jumpIf(&mut code, i)
+    i = i + 1
+  }
+  run mark(&mut code, reject)
+  run push(&mut code, 0)
+  run push(&mut code, 0)
+  run op(&mut code, Opcode.Revert)
+  i = 0
+  while i < contract.methods.length() {
+    let view = &contract.methods.asSlice()[i]
+    run mark(&mut code, i)
+    run op(&mut code, Opcode.Pop)
+    if mixed && !view.payable {
+      run op(&mut code,Opcode.Callvalue)
+      run jumpIf(&mut code,reject)
+    }
+    run op(&mut code, Opcode.Calldatasize)
+    run push(&mut code, usize.toU64(view.calldataSize()))
+    run op(&mut code, Opcode.Eq)
+    run op(&mut code, Opcode.Iszero)
+    run jumpIf(&mut code, reject)
+    let mut arg:usize=0
+    while arg<view.args.length() {
+      if view.argAddresses.get(arg) {
+        run push(&mut code,usize.toU64(4+32*arg))
+        run op(&mut code,Opcode.Calldataload)
+        run push(&mut code,160)
+        run op(&mut code,Opcode.Shr)
+        run jumpIf(&mut code,reject)
+      }
+      arg=arg+1
+    }
+    if view.writes {
+      let mut j: usize = 0
+      while j < view.statements.length() {
+        let store = view.statements.get(j)
+        if store.send {
+          let buffer=view.calldataBuffer()
+          if view.typed {
+            run push(&mut code,view.foreignSelector)
+            run push(&mut code,usize.toU64(buffer))
+            run op(&mut code,Opcode.Mstore)
+            let mut k:usize=0
+            while k<view.foreignArgs.length() {
+              run emit(contract,view,view.foreignArgs.get(k),&mut code)
+              run push(&mut code,usize.toU64(buffer+32+32*k))
+              run op(&mut code,Opcode.Mstore)
+              k=k+1
+            }
+          }
+          run push(&mut code,0)
+          run push(&mut code,0)
+          run push(&mut code,if view.typed {usize.toU64(4+32*view.foreignArgs.length())} else {0})
+          run push(&mut code,if view.typed {usize.toU64(buffer+28)} else {0})
+          if !view.query {run emit(contract,view,if view.batch() {view.transfers.get(store.slot).value} else {view.payment},&mut code)}
+          run emit(contract,view,if view.batch() {view.transfers.get(store.slot).to} else {view.recipient},&mut code)
+          run op(&mut code,Opcode.Gas)
+          run op(&mut code,if view.query {Opcode.Staticcall} else {Opcode.Call})
+          if view.raw {
+            run push(&mut code,usize.toU64(64+32*view.replySlot))
+            run op(&mut code,Opcode.Mstore)
+            j=j+1
+            continue
+          }
+          run jumpIf(&mut code,nextLabel)
+          run op(&mut code,Opcode.Returndatasize)
+          run push(&mut code,0)
+          run push(&mut code,0)
+          run op(&mut code,Opcode.Returndatacopy)
+          run op(&mut code,Opcode.Returndatasize)
+          run push(&mut code,0)
+          run op(&mut code,Opcode.Revert)
+          run mark(&mut code,nextLabel)
+          nextLabel=nextLabel+1
+          if view.typed {
+            run op(&mut code,Opcode.Returndatasize)
+            run push(&mut code,if view.unit {0} else {32})
+            run op(&mut code,Opcode.Eq)
+            run jumpIf(&mut code,nextLabel)
+            run push(&mut code,0)
+            run push(&mut code,0)
+            run op(&mut code,Opcode.Revert)
+            run mark(&mut code,nextLabel)
+            nextLabel=nextLabel+1
+            if !view.unit {
+              let dest=usize.toU64(64+32*view.replySlot)
+              run push(&mut code,32)
+              run push(&mut code,0)
+              run push(&mut code,dest)
+              run op(&mut code,Opcode.Returndatacopy)
+              if view.replyAddress {
+                run push(&mut code,dest)
+                run op(&mut code,Opcode.Mload)
+                run push(&mut code,160)
+                run op(&mut code,Opcode.Shr)
+                run op(&mut code,Opcode.Iszero)
+                run jumpIf(&mut code,nextLabel)
+                run push(&mut code,0)
+                run push(&mut code,0)
+                run op(&mut code,Opcode.Revert)
+                run mark(&mut code,nextLabel)
+                nextLabel=nextLabel+1
+              }
+            }
+          }
+          j=j+1
+          continue
+        }
+        if store.witness!=Syntax.ROOT {
+          let w=&view.witnesses.asSlice()[store.witness]
+          run guardBound(contract,view,w,&contract.errors.asSlice()[w.error],nextLabel,&mut code)
+          nextLabel=nextLabel+1
+          j=j+1
+          continue
+        }
+        if store.emission!=Syntax.ROOT {
+          run emitLog(contract,view,view.emissions.get(store.emission),&mut code)
+          j=j+1
+          continue
+        }
+        if store.guarded {
+          run guardWord(contract,view,store.expr,nextLabel,&mut code)
+          nextLabel=nextLabel+1
+        }
+        run emit(contract,view, store.expr, &mut code)
+        if store.local {
+          run push(&mut code,usize.toU64(64+32*store.slot))
+          run op(&mut code,Opcode.Mstore)
+        } else {
+          if store.key!=Syntax.ROOT {run mappingSlot(contract,view,store.key,store.slot,&mut code)}
+          else {run push(&mut code,usize.toU64(contract.slots.get(store.slot)))}
+          run op(&mut code,if contract.transients.get(store.slot) {Opcode.Tstore} else {Opcode.Sstore})
+        }
+        j = j + 1
+      }
+      run op(&mut code, Opcode.Stop)
+    } else {
+      run emit(contract,view, view.expr.length() - 1, &mut code)
+      run push(&mut code, 0)
+      run op(&mut code, Opcode.Mstore)
+      run push(&mut code, 32)
+      run push(&mut code, 0)
+      run op(&mut code, Opcode.Return)
+    }
+    i = i + 1
+  }
+  return run assemble(&code)
+}

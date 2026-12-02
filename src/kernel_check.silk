@@ -1,0 +1,324 @@
+//! Bidirectional type checking over native BendTT terms. Each definition's
+//! annotation and body are checked against the complete book; the separate
+//! live pass enforces which references can execute.
+import kernel { Book }
+import kernel_core as K { Core, Node, CheckError }
+import kernel_eval as E { Mode, Relation }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+const FUEL: usize = 400000000
+
+struct Scope {
+  types: List<usize>,
+  values: List<usize>,
+  lets: usize,
+  transparent: bool
+}
+
+impl Scope {
+  fn mode(self: &Self, rigid: bool) -> Mode {
+    return Mode { rigid: rigid, transparent: self.transparent, closed: self.types.length() == 0 }
+  }
+
+  effect fn zeta(self: &Self, c: &mut Core, t: usize) -> usize
+    ! CheckError | OutOfMemoryError
+    ? &mut Allocator {
+    if self.lets == 0 {
+      return t
+    }
+    return run E.sub(&mut c.*, t, self.values.asSlice(), self.values.length(), K.NONE, 0)
+  }
+
+  effect fn push(self: &mut Self, c: &mut Core, ty: usize, value: usize) -> ()
+    ! CheckError | OutOfMemoryError
+    ? &mut Allocator {
+    let mut i: usize = 0
+    while self.lets > 0 && i < self.values.length() {
+      let old = self.values.get(i)
+      if old != K.NONE {
+        let v = run E.shift(&mut c.*, old, 1)
+        self.values.set(i, v)
+      }
+      i = i + 1
+    }
+    run self.types.append(ty)
+    if value != K.NONE {
+      self.lets = self.lets + 1
+    }
+    run self.values.append(value)
+  }
+
+  effect fn pop(self: &mut Self, c: &mut Core) -> ()
+    ! CheckError | OutOfMemoryError
+    ? &mut Allocator {
+    if self.values.get(self.values.length() - 1) != K.NONE {
+      self.lets = self.lets - 1
+    }
+    drop self.values.pop()
+    drop self.types.pop()
+
+    // Values previously lifted across the popped binder cannot mention it.
+    let mut i: usize = 0
+    while self.lets > 0 && i < self.values.length() {
+      let old = self.values.get(i)
+      if old != K.NONE {
+        let refl = c.reflexive
+        let v = run E.inst(&mut c.*, old, refl)
+        self.values.set(i, v)
+      }
+      i = i + 1
+    }
+  }
+
+  effect fn head(self: &Self, c: &mut Core, t: usize) -> usize
+    ! CheckError | OutOfMemoryError
+    ? &mut Allocator {
+    let z = run self.zeta(&mut c.*, t)
+    let mut fuel = FUEL
+    return run E.head(&mut c.*, self.mode(false), &mut fuel, z)
+  }
+
+  effect fn fit(self: &Self, c: &mut Core, a: usize, b: usize, rel: Relation) -> ()
+    ! CheckError | OutOfMemoryError
+    ? &mut Allocator {
+    let left = run self.zeta(&mut c.*, a)
+    let right = run self.zeta(&mut c.*, b)
+    let mut fuel = FUEL
+    if run E.compare(&mut c.*, self.mode(true), &mut fuel, left, right, rel) {
+      return
+    }
+    fuel = FUEL
+    if !(run E.compare(&mut c.*, self.mode(false), &mut fuel, left, right, rel)) {
+      fail CheckError.Mismatch
+    }
+  }
+}
+
+fn kind(c: &Core, q: u8, expected: usize) -> usize {
+  return if q == 2 {
+    c.type2
+  } else if q == 0 {
+    c.type1
+  } else {
+    expected
+  }
+}
+
+effect fn form(c: &mut Core, s: &Scope, t: usize, op: u8) -> Node
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let id = run s.head(&mut c.*, t)
+  let n = c.nodes.get(id)
+  if n.op != op {
+    fail CheckError.ExpectedType
+  }
+  return n
+}
+
+effect fn infer(c: &mut Core, s: &mut Scope, t: usize) -> usize
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let type1 = c.type1
+  let quantities = c.quantities
+  let n = c.nodes.get(t)
+  if n.op == K.VAR {
+    if n.a >= s.types.length() {
+      fail CheckError.UnknownName
+    }
+    return run E.shift(&mut c.*, s.types.get(s.types.length() - 1 - n.a), n.a + 1)
+  }
+  if n.op == K.REF {
+    let i = c.indices.get(n.a)
+    if i == K.NONE {
+      fail CheckError.UnknownName
+    }
+    return c.defs.get(i).ty
+  }
+  if n.op == K.ANN {
+    run check(&mut c.*, &mut s.*, n.b, type1)
+    run check(&mut c.*, &mut s.*, n.a, n.b)
+    return n.b
+  }
+  if n.op == K.KIND || n.op == K.MEET {
+    run check(&mut c.*, &mut s.*, n.a, quantities)
+    if n.op == K.KIND {
+      return type1
+    }
+    run check(&mut c.*, &mut s.*, n.b, quantities)
+    return quantities
+  }
+  if n.op == K.ALL {
+    let domain = kind(&c.*, n.q, type1)
+    run check(&mut c.*, &mut s.*, n.a, domain)
+    run s.push(&mut c.*, n.a, K.NONE)
+    run check(&mut c.*, &mut s.*, n.b, type1)
+    run s.pop(&mut c.*)
+    return type1
+  }
+  if n.op == K.APP {
+    let ty = run infer(&mut c.*, &mut s.*, n.a)
+    let f = run form(&mut c.*, &s.*, ty, K.ALL)
+    if n.q != f.q {
+      fail CheckError.InvalidQuantity
+    }
+    run check(&mut c.*, &mut s.*, n.b, f.a)
+    let x = if E.takes(c.nodes.get(n.b).op) {
+      run c.put(K.ANN, 1, n.b, f.a, 0)
+    } else {
+      n.b
+    }
+    return run E.inst(&mut c.*, f.b, x)
+  }
+  if n.op == K.ENU {
+    return c.type2
+  }
+  if n.op == K.EQL {
+    run check(&mut c.*, &mut s.*, n.c, type1)
+    run check(&mut c.*, &mut s.*, n.a, n.c)
+    run check(&mut c.*, &mut s.*, n.b, n.c)
+    return c.type2
+  }
+  fail CheckError.ExpectedType
+}
+
+effect fn check(c: &mut Core, s: &mut Scope, t: usize, ty: usize) -> ()
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let type2 = c.type2
+  let type1 = c.type1
+  let refl = c.reflexive
+  let n = c.nodes.get(t)
+  if n.op == K.LET {
+    let inf = run infer(&mut c.*, &mut s.*, n.a)
+    let v = run s.head(&mut c.*, inf)
+    if n.q == 2 {
+      run check(&mut c.*, &mut s.*, v, type2)
+    }
+    let expected = run E.shift(&mut c.*, ty, 1)
+    let value = run s.zeta(&mut c.*, n.a)
+    let lifted = run E.shift(&mut c.*, value, 1)
+    run s.push(&mut c.*, v, lifted)
+    run check(&mut c.*, &mut s.*, n.b, expected)
+    run s.pop(&mut c.*)
+  } else if n.op == K.LAM {
+    let f = run form(&mut c.*, &s.*, ty, K.ALL)
+    if (n.q == 0) != (f.q == 0) {
+      fail CheckError.InvalidQuantity
+    }
+    let domain = run s.head(&mut c.*, f.a)
+    if n.q == 2 {
+      run check(&mut c.*, &mut s.*, domain, type2)
+    }
+    run s.push(&mut c.*, domain, K.NONE)
+    run check(&mut c.*, &mut s.*, n.a, f.b)
+    run s.pop(&mut c.*)
+  } else if n.op == K.SIG {
+    let f = run form(&mut c.*, &s.*, ty, K.KIND)
+    let g = run c.makeNode(f)
+    let domain = kind(&c.*, n.q, g)
+    run check(&mut c.*, &mut s.*, n.a, domain)
+    let target = run E.shift(&mut c.*, g, 1)
+    run s.push(&mut c.*, n.a, K.NONE)
+    run check(&mut c.*, &mut s.*, n.b, target)
+    run s.pop(&mut c.*)
+  } else if n.op == K.TUP {
+    let f = run form(&mut c.*, &s.*, ty, K.SIG)
+    if f.q != n.q {
+      fail CheckError.InvalidQuantity
+    }
+    run check(&mut c.*, &mut s.*, n.a, f.a)
+    let rest = run E.inst(&mut c.*, f.b, n.a)
+    run check(&mut c.*, &mut s.*, n.b, rest)
+  } else if n.op == K.LAB {
+    let f = run form(&mut c.*, &s.*, ty, K.ENU)
+    if !c.has(f.a, n.a) {
+      fail CheckError.InvalidLabel
+    }
+  } else if n.op == K.PRJ {
+    let f = run form(&mut c.*, &s.*, ty, K.ALL)
+    let d = run form(&mut c.*, &s.*, f.a, K.SIG)
+    if f.q == 0 {
+      fail CheckError.InvalidQuantity
+    }
+    let x = run c.put(K.VAR, 1, 1, 0, 0)
+    let y = run c.put(K.VAR, 1, 0, 0, 0)
+    let pair = run c.put(K.TUP, d.q, x, y, 0)
+    let p = run E.sub(&mut c.*, f.b, &[pair], 2, K.NONE, 0)
+    let inner = run c.put(K.ALL, f.q, d.b, p, 0)
+    let handler = run c.put(K.ALL, E.field(d.q, f.q), d.a, inner, 0)
+    run check(&mut c.*, &mut s.*, n.a, handler)
+  } else if n.op == K.MAT || n.op == K.EFQ {
+    let f = run form(&mut c.*, &s.*, ty, K.ALL)
+    let d = run form(&mut c.*, &s.*, f.a, K.ENU)
+    if f.q == 0 {
+      fail CheckError.InvalidQuantity
+    }
+    if n.op == K.EFQ {
+      if d.a != 0 {
+        fail CheckError.InvalidLabel
+      }
+      return
+    }
+    if !c.has(d.a, n.c) {
+      fail CheckError.InvalidLabel
+    }
+    let tag = run c.put(K.LAB, 1, n.c, 0, 0)
+    let hit = run E.inst(&mut c.*, f.b, tag)
+    run check(&mut c.*, &mut s.*, n.a, hit)
+    let labels = run c.omit(d.a, n.c)
+    let remaining = run c.put(K.ENU, 1, labels, 0, 0)
+    let miss = run c.put(K.ALL, f.q, remaining, f.b, 0)
+    run check(&mut c.*, &mut s.*, n.b, miss)
+  } else if n.op == K.RFL {
+    let eq = run form(&mut c.*, &s.*, ty, K.EQL)
+    run s.fit(&mut c.*, eq.a, eq.b, Relation.Equal)
+  } else if n.op == K.RWT {
+    let inf = run infer(&mut c.*, &mut s.*, n.a)
+    let eq = run form(&mut c.*, &s.*, inf, K.EQL)
+    let x = run c.put(K.VAR, 1, 0, 0, 0)
+    let a = run E.shift(&mut c.*, eq.a, 1)
+    let domain = run E.shift(&mut c.*, eq.c, 1)
+    let motiveEq = run c.put(K.EQL, 1, a, x, domain)
+    run s.push(&mut c.*, eq.c, K.NONE)
+    run s.push(&mut c.*, motiveEq, K.NONE)
+    run check(&mut c.*, &mut s.*, n.b, type1)
+    run s.pop(&mut c.*)
+    run s.pop(&mut c.*)
+    let into = run E.sub(&mut c.*, n.b, &[eq.b, n.a], 0, K.NONE, 0)
+    run s.fit(&mut c.*, into, ty, Relation.Fits)
+    let from = run E.sub(&mut c.*, n.b, &[eq.a, refl], 0, K.NONE, 0)
+    run check(&mut c.*, &mut s.*, n.c, from)
+  } else if E.elim(&c.*, n) {
+    let domain = run infer(&mut c.*, &mut s.*, n.b)
+    let i = c.nodes.get(n.b).a
+    let env = List<usize>.make()
+    let motive = run E.sub(&mut c.*, ty, env.asSlice(), 0, i, 0)
+    let target = run c.put(K.ALL, n.q, domain, motive, 0)
+    run check(&mut c.*, &mut s.*, n.a, target)
+  } else {
+    let inf = run infer(&mut c.*, &mut s.*, t)
+    run s.fit(&mut c.*, inf, ty, Relation.Fits)
+  }
+}
+
+pub effect fn book(b: &Book, index: &mut usize) -> ()
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut c = run K.read(b)
+  let mut s = Scope {
+    types: List<usize>.make(),
+    values: List<usize>.make(),
+    lets: 0,
+    transparent: false,
+  }
+  index.* = 0
+  while index.* < c.defs.length() {
+    let d = c.defs.get(index.*)
+    s.transparent = d.opaque
+    let type1 = c.type1
+    run check(&mut c, &mut s, d.ty, type1)
+    run check(&mut c, &mut s, d.body, d.ty)
+    index.* = index.* + 1
+  }
+}

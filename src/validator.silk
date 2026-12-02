@@ -1,0 +1,841 @@
+//! Translation validation for the straight-line word fragment. The input is
+//! the final creation and runtime image. Only the ABI and field layout come
+//! from the contract. Each decoded method generates a universally quantified
+//! Bend equality against the definition used by the project's original laws.
+import frame_inputs as FrameInputs
+import word { Word }
+import views { Contract, Event, Method, wordType, abiType }
+import decimal { number }
+import syntax { equal }
+import keccak { keccak256 }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+
+struct Reader<'a> { code: &'a [u8], pc: usize }
+const INVALID: usize = usize.MAX
+
+fn byte(r: &mut Reader<'_>, expected: u8) -> bool {
+  if r.pc >= r.code.length || r.code[r.pc] != expected { return false }
+  r.pc = r.pc + 1
+  return true
+}
+
+// Only small immediates occur in the supported ABI, expressions and layout.
+// Larger PUSHes, malformed immediates and truncated instructions fail closed.
+fn immediate(r: &mut Reader<'_>) -> usize {
+  if r.pc >= r.code.length { return INVALID }
+  let op = r.code[r.pc]
+  if op < 0x5f || op > 0x63 { return INVALID }
+  r.pc = r.pc + 1
+  let count = u8.toUsize(op - 0x5f)
+  if count > r.code.length - r.pc { return INVALID }
+  let mut n: usize = 0
+  let end = r.pc + count
+  while r.pc < end {
+    n = n * 256 + u8.toUsize(r.code[r.pc])
+    r.pc = r.pc + 1
+  }
+  return n
+}
+
+fn reject(r: &mut Reader<'_>) -> bool {
+  return immediate(&mut r.*) == 0 && immediate(&mut r.*) == 0 && byte(&mut r.*, 0xfd)
+}
+
+fn guardSuccess(r:&mut Reader<'_>) -> bool {
+  let target=immediate(&mut r.*)
+  return byte(&mut r.*,0x57) && reject(&mut r.*) && target==r.pc && byte(&mut r.*,0x5b)
+}
+
+fn constructor(image: &[u8], runtime: &[u8]) -> bool {
+  let mut r = Reader { code: image, pc: 0 }
+  if !byte(&mut r, 0x34) || !byte(&mut r, 0x15) { return false }
+  let noValue = immediate(&mut r)
+  if !byte(&mut r, 0x57) || !reject(&mut r) || noValue != r.pc || !byte(&mut r, 0x5b) { return false }
+  if !byte(&mut r, 0x38) || immediate(&mut r) != image.length || !byte(&mut r, 0x14) { return false }
+  let noArguments = immediate(&mut r)
+  if !byte(&mut r, 0x57) || !reject(&mut r) || noArguments != r.pc || !byte(&mut r, 0x5b) { return false }
+  if immediate(&mut r) != runtime.length || !byte(&mut r, 0x80) { return false }
+  let source = immediate(&mut r)
+  if immediate(&mut r) != 0 || !byte(&mut r, 0x39) || immediate(&mut r) != 0 || !byte(&mut r, 0xf3) { return false }
+  return source == r.pc && equal(Slice.view(image, r.pc, image.length - r.pc), runtime)
+}
+
+effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let mut signature = run Bytes.copy(method.name.asSlice())
+  run signature.append(b"(")
+  let mut i: usize = 0
+  while i < method.args.length() {
+    if i != 0 { run signature.append(b",") }
+    run signature.append(abiType(method.argAddresses.get(i)))
+    i = i + 1
+  }
+  run signature.append(b")")
+  let digest = keccak256(signature.asSlice())
+  return ((u8.toUsize(digest[0]) * 256 + u8.toUsize(digest[1])) * 256 + u8.toUsize(digest[2])) * 256 + u8.toUsize(digest[3])
+}
+
+enum Kind { ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
+struct Value { kind: Kind, n: usize }
+impl Copy for Value {}
+struct Transfer {to:Value,value:Value,logs:usize}
+impl Copy for Transfer {}
+struct Comparison {name:usize,lo:Value,hi:Value,complement:bool}
+impl Copy for Comparison {}
+struct Branch {returned:bool,ok:Value,lo:Value,hi:Value,custom:bool}
+impl Copy for Branch {}
+struct MapKey {field:usize,index:Value}
+impl Copy for MapKey {}
+
+effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if v.kind==Kind.Status {return false}
+  if v.kind==Kind.ReplySize {run out.append(b"RT.reply_size(rawReply)")
+    return true}
+  if v.kind==Kind.Answer {run out.append(b"answer")
+    return true}
+  if v.kind==Kind.MappingSlot || v.kind==Kind.Topic {return false}
+  if v.kind == Kind.Constant {
+    if v.n > 1 { return false }
+    run out.append(if v.n == 0 { b"Word.zero(256n)" } else { b"Word.inc(256n, Word.zero(256n))" })
+  } else {
+    run out.append(if v.kind == Kind.Input { b"x" } else if v.kind==Kind.Returned {b"back"} else { b"v" })
+    run number(&mut out.*, v.n)
+  }
+  return true
+}
+
+effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, contract:&Contract,method:&Method) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i = start
+  while i < end {
+    if i != start { run out.append(b", ") }
+    run out.append(if typed { b"+x" } else { b"x" })
+    run number(&mut out.*, i)
+    if typed {
+      let fields=contract.fields.length()
+      let arg=i>=fields && i-fields<method.argAddresses.length()
+      let valueCount:usize=if method.payable {1} else {0}
+      let callerSlot=fields+method.argAddresses.length()+valueCount
+      let envStart=end-FrameInputs.position(&method.environment,FrameInputs.COUNT)
+      let selfSlot=envStart+FrameInputs.position(&method.environment,FrameInputs.SELF)
+      let address=(arg && method.argAddresses.get(i-fields)) || (method.readsCaller && i==callerSlot) || (method.environment[FrameInputs.SELF] && i==selfSlot)
+      run out.append(b": ")
+      run out.append(if i<fields && contract.maps.get(i) {b"V.AddressMap"} else {wordType(address)})
+    }
+    i = i + 1
+  }
+}
+
+effect fn returnedParams(out:&mut Bytes,contract:&Contract,m:&Method,typed:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  if !m.resumes {return}
+  let mut i:usize=0
+  while i<=contract.fields.length() {
+    run out.append(if typed {b",+back"} else {b",back"})
+    run number(&mut out.*,i)
+    if typed {run out.append(if i<contract.fields.length() && contract.maps.get(i) {b": V.AddressMap"} else {b": Word(256n)"})}
+    i=i+1
+  }
+  if m.raw {run out.append(if typed {b",+rawReply: F.Reply"} else {b",rawReply"})}
+  if m.typed && !m.unit {
+    run out.append(if typed {b",+answer: "} else {b",answer"})
+    if typed {run out.append(wordType(m.replyAddress))}
+  }
+}
+
+effect fn record(out: &mut Bytes, contract: &Contract, fields: &List<Value>) -> bool ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"V.")
+  run out.append(contract.name.asSlice())
+  run out.append(b"{")
+  let mut i: usize = 0
+  while i < fields.length() {
+    if i != 0 { run out.append(b", ") }
+    if !(run printValue(&mut out.*, fields.get(i))) { return false }
+    i = i + 1
+  }
+  run out.append(b"}")
+  return true
+}
+
+// The guard falls through to Solidity Panic(0x11). Both writes and the
+// exact reverted byte range are checked before following its success jump.
+fn arithmeticFailure(r:&mut Reader<'_>,target:usize) -> bool {
+  return immediate(&mut r.*)==0x4e487b71 && immediate(&mut r.*)==224 && byte(&mut r.*,0x1b) &&
+    immediate(&mut r.*)==0 && byte(&mut r.*,0x52) && immediate(&mut r.*)==17 &&
+    immediate(&mut r.*)==4 && byte(&mut r.*,0x52) && immediate(&mut r.*)==36 &&
+    immediate(&mut r.*)==0 && byte(&mut r.*,0xfd) && r.pc==target && byte(&mut r.*,0x5b)
+}
+
+fn returnsWord(code:&[u8],pc:usize) -> bool {
+  let mut r=Reader {code:code,pc:pc}
+  return immediate(&mut r)==32 && immediate(&mut r)==0 && byte(&mut r,0xf3)
+}
+
+effect fn mapOperation(out:&mut Bytes,temp:usize,field:Value,key:Value,value:Value,writes:bool) -> bool ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"+v")
+  run number(&mut out.*,temp)
+  run out.append(if writes {b" = V.map_put("} else {b" = V.map_get("})
+  if !(run printValue(&mut out.*,field)) {return false}
+  run out.append(b", ")
+  if !(run printValue(&mut out.*,key)) {return false}
+  if writes {run out.append(b", ")
+    if !(run printValue(&mut out.*,value)) {return false}}
+  run out.append(b")\n  ")
+  return true
+}
+
+effect fn digest(e:&Event) -> Word ! OutOfMemoryError ? &mut Allocator {
+  let mut sig=run Bytes.copy(e.name.asSlice())
+  run sig.append(b"(")
+  let mut i:usize=0
+  while i<e.fields.length() {
+    if i!=0 {run sig.append(b",")}
+    run sig.append(abiType(e.fields.asSlice()[i].address))
+    i=i+1
+  }
+  run sig.append(b")")
+  let hash=keccak256(sig.asSlice())
+  return Word.fromBytes(&hash)
+}
+// Decode a revert block independently. Captured arguments are loaded onto
+// the stack before the selector and ABI words are written to scratch memory.
+effect fn customFailure(r:&mut Reader<'_>,contract:&Contract,m:&Method,locals:&List<Value>,target:usize,out:&mut Bytes,branch:usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut args=List<Value>.make()
+  let mut selector:usize=0
+  while r.pc<target {
+    selector=immediate(&mut r.*)
+    if selector==INVALID {return false}
+    if byte(&mut r.*,0x35) {
+      if selector<4 || (selector-4)%32!=0 || (selector-4)/32>=m.args.length() {return false}
+      run args.append(Value {kind:Kind.Input,n:contract.fields.length()+(selector-4)/32})
+    } else if byte(&mut r.*,0x51) {
+      if selector<64 || selector%32!=0 || selector/32-2>=locals.length() {return false}
+      run args.append(locals.get(selector/32-2))
+    } else {break}
+  }
+  if immediate(&mut r.*)!=224 || !byte(&mut r.*,0x1b) || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x52) {return false}
+  let mut id:usize=0
+  while id<contract.errors.length() {
+    let signature=run digest(&contract.errors.asSlice()[id])
+    if signature.shiftRight(Word.fromU64(224)).compare(Word.fromU64(usize.toU64(selector)))==0 {break}
+    id=id+1
+  }
+  if id==contract.errors.length() {return false}
+  let err=&contract.errors.asSlice()[id]
+  if args.length()!=err.fields.length() {return false}
+  run out.append(b"+error")
+  run number(&mut out.*,branch)
+  run out.append(b" : V.Checked = V.Rejected{V.")
+  run out.append(err.name.asSlice())
+  run out.append(b"{")
+  let mut i:usize=0
+  while i<args.length() {
+    if immediate(&mut r.*)!=4+32*i || !byte(&mut r.*,0x52) {return false}
+    if i!=0 {run out.append(b", ")}
+    if !(run printValue(&mut out.*,args.get(args.length()-1-i))) {return false}
+    i=i+1
+  }
+  run out.append(b"}}\n  ")
+  return immediate(&mut r.*)==4+32*i && immediate(&mut r.*)==0 && byte(&mut r.*,0xfd) && r.pc==target && byte(&mut r.*,0x5b)
+}
+
+effect fn pushTopic(r:&mut Reader<'_>,contract:&Contract) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let width=u8.toUsize(r.code[r.pc]-0x5f)
+  r.pc=r.pc+1
+  if width>r.code.length-r.pc {return INVALID}
+  let mut bytes:[u8;32]=[0;32]
+  Slice.copyInto(&mut bytes,32-width,Slice.view(r.code,r.pc,width))
+  r.pc=r.pc+width
+  let value=Word.fromBytes(&bytes)
+  let mut i:usize=0
+  while i<contract.events.length() {
+    if value.compare(run digest(&contract.events.asSlice()[i]))==0 {return i}
+    i=i+1
+  }
+  return INVALID
+}
+effect fn readLog(out:&mut Bytes,contract:&Contract,stack:&mut List<Value>,memory:&List<Value>,topics:usize,index:usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let n=stack.length()
+  if n<topics+2 || topics==0 {return false}
+  let offset=stack.get(n-1)
+  let size=stack.get(n-2)
+  let signature=stack.get(n-3)
+  if size.kind!=Kind.Constant || offset.kind!=Kind.Constant || offset.n<64 || offset.n%32!=0 {return false}
+  let mut event=signature.n
+  if signature.kind==Kind.Constant {
+    let word=Word.fromU64(usize.toU64(signature.n))
+    event=0
+    while event<contract.events.length() && word.compare(run digest(&contract.events.asSlice()[event]))!=0 {event=event+1}
+  } else if signature.kind!=Kind.Topic {return false}
+  if event>=contract.events.length() {return false}
+  let e=&contract.events.asSlice()[event]
+  if e.topics!=topics || size.n!=32*(e.fields.length()+1-topics) {return false}
+  run out.append(b"+log")
+  run number(&mut out.*,index)
+  run out.append(b" : V.TenetEvent = V.")
+  run out.append(e.name.asSlice())
+  run out.append(b"{")
+  let mut i:usize=0
+  let mut topic:usize=1
+  let mut pos=offset.n/32-2
+  while i<e.fields.length() {
+    if i!=0 {run out.append(b", ")}
+    let v=if e.fields.asSlice()[i].indexed {
+      let x=stack.get(n-3-topic)
+      topic=topic+1
+      x
+    } else {
+      if pos>=memory.length() {return false}
+      let x=memory.get(pos)
+      pos=pos+1
+      x
+    }
+    if !(run printValue(&mut out.*,v)) {return false}
+    i=i+1
+  }
+  run out.append(b"}\n  ")
+  stack.truncate(n-topics-2)
+  return true
+}
+effect fn logList(out:&mut Bytes,start:usize,count:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i=start
+  while i<count {
+    run out.append(b"Con{log")
+    run number(&mut out.*,i)
+    run out.append(b", ")
+    i=i+1
+  }
+  run out.append(b"Nil{}")
+  while i>start {run out.append(b"}")
+    i=i-1}
+}
+
+effect fn batchLogs(out:&mut Bytes,start:usize,end:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  if start==end {return run out.append(b"Nil{}")}
+  run out.append(b"V.raw_logs(")
+  run logList(&mut out.*,start,end)
+  run out.append(b")")
+}
+
+effect fn batchSteps(out:&mut Bytes,transfers:&List<Transfer>,logs:usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  let mut previous:usize=0
+  run out.append(b",")
+  while i<transfers.length() {
+    let t=transfers.get(i)
+    run out.append(b"Con{RT.Pay{")
+    if !(run printValue(&mut out.*,t.to)) {return false}
+    run out.append(b",")
+    if !(run printValue(&mut out.*,t.value)) {return false}
+    run out.append(b",")
+    run batchLogs(&mut out.*,previous,t.logs)
+    run out.append(b"},")
+    previous=t.logs
+    i=i+1
+  }
+  run out.append(b"Nil{}")
+  while i>0 {run out.append(b"}")
+    i=i-1}
+  run out.append(b",")
+  run batchLogs(&mut out.*,previous,logs)
+  run out.append(b"}")
+  return true
+}
+
+// The symbolic stack holds references to shared Bend bindings, so repeated
+// storage updates never expand an expression tree exponentially.
+effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, index: usize, out: &mut Bytes) -> bool
+  ! OutOfMemoryError ? &mut Allocator {
+  let fieldCount = contract.fields.length()
+  let valueInputs:usize=if method.payable {1} else {0}
+  let callerInputs:usize=if method.readsCaller {1} else {0}
+  let envStart = fieldCount + method.args.length() + valueInputs + callerInputs
+  let count=envStart+FrameInputs.position(&method.environment,FrameInputs.COUNT)
+  let mut initial = List<Value>.make()
+  let mut fields = List<Value>.make()
+  let mut i: usize = 0
+  while i < fieldCount {
+    let v = Value { kind: Kind.Input, n: i }
+    run fields.append(v)
+    run initial.append(v)
+    i = i + 1
+  }
+  run out.append(b"\ndef decoded")
+  run number(&mut out.*, index)
+  run out.append(b"(")
+  run params(&mut out.*, 0, count, true,contract,method)
+  run returnedParams(&mut out.*,contract,method,true)
+  run out.append(b") -> ")
+  if method.fallible {run out.append(b"V.Checked")} else if method.emits {run out.append(b"V.Emitted")} else if method.writes { run out.append(b"V.")
+    run out.append(contract.name.asSlice()) }
+  else { run out.append(wordType(method.returnsAddress)) }
+  run out.append(b":\n  ")
+  let mut stack = List<Value>.make()
+  let mut temp: usize = 0
+  let mut finished = false
+  let mut locals = List<Value>.make()
+  let mut keys=List<MapKey>.make()
+  let mut checks=List<Branch>.make()
+  let mut comparisons=List<Comparison>.make()
+  let mut logs:usize=0
+  let mut mutates=false
+  let mut transfers=List<Transfer>.make()
+  let mut paid=false
+  let mut handoff=List<Value>.make()
+  let mut resumed=List<Value>.make()
+  let mut writesAfter=false
+  let mut cut:usize=0
+  let mut recipient=Value {kind:Kind.Constant,n:0}
+  let mut payment=recipient
+  while r.pc < r.code.length && !finished {
+    let op = r.code[r.pc]
+    if op >= 0x5f && op <= 0x63 {
+      let n = immediate(&mut r.*)
+      if n == INVALID || stack.length() >= 1024 { return false }
+      run stack.append(Value { kind: Kind.Constant, n: n })
+      continue
+    }
+    if op>0x63 && op<=0x7f {
+      let topic=run pushTopic(&mut r.*,contract)
+      if topic==INVALID || stack.length()>=1024 {return false}
+      run stack.append(Value {kind:Kind.Topic,n:topic})
+      continue
+    }
+    r.pc = r.pc + 1
+    let size = stack.length()
+    if op == 0x00 {
+      if !method.writes || size!=0 {return false}
+      if method.fallible {
+        let mut i:usize=0
+        while i<checks.length() {
+          let branch=checks.get(i)
+          if branch.custom {
+            run out.append(b"V.require_bound(")
+            if !(run printValue(&mut out.*,branch.lo)) {return false}
+            run out.append(b", ")
+            if !(run printValue(&mut out.*,branch.hi)) {return false}
+            run out.append(b", ")
+            if branch.returned {
+              run out.append(b"V.defer(")
+              if !(run record(&mut out.*,contract,&handoff)) {return false}
+              run out.append(b",")
+              if !(run printValue(&mut out.*,recipient)) {return false}
+              run out.append(b",")
+              if !(run printValue(&mut out.*,payment)) {return false}
+              run out.append(if method.typed {b",payload,"} else {b",Nil{},"})
+              if contract.events.length()!=0 {
+                run logList(&mut out.*,0,cut)
+                run out.append(b",")
+              }
+            }
+            run out.append(b"error")
+            run number(&mut out.*,i)
+            if branch.returned {run out.append(b")")}
+            run out.append(b", proof")
+            run number(&mut out.*,i)
+            run out.append(b" => ")
+          } else {
+            run out.append(b"V.accept(")
+            if !(run printValue(&mut out.*,branch.ok)) {return false}
+            run out.append(b", ")
+          }
+          i=i+1
+        }
+        run out.append(if method.batch() {b"V.Batch{"} else if method.foreignRequest() {b"V.Foreign{"} else if method.resumes {b"V.Continued{"} else if paid {b"V.Payment{"} else {b"V.Succeeded{"})
+      } else if method.emits {run out.append(b"V.Emitted{")}
+      if method.resumes {if !(run record(&mut out.*,contract,&handoff)) {return false}}
+      else if !(run record(&mut out.*,contract,&fields)) {return false}
+      if paid && !method.batch() {
+        run out.append(b", ")
+        if !(run printValue(&mut out.*,recipient)) {return false}
+        run out.append(b", ")
+        if !(run printValue(&mut out.*,payment)) {return false}
+        if method.typed {run out.append(b",payload")} else if method.raw {run out.append(b",Nil{}")}
+        if method.resumes {
+          run out.append(b",")
+          if !(run record(&mut out.*,contract,&fields)) {return false}
+        }
+      }
+      if method.batch() {
+        if !(run batchSteps(&mut out.*,&transfers,logs)) {return false}
+      } else if method.emits || (method.fallible && contract.events.length()!=0) {
+        run out.append(b", ")
+        if paid {run logList(&mut out.*,0,cut)
+          run out.append(b", ")
+          run logList(&mut out.*,cut,logs)
+        } else {run logList(&mut out.*,0,logs)}
+        run out.append(b"}")
+      } else if method.fallible {run out.append(b"}")}
+      let mut i=checks.length()
+      while i>0 {run out.append(b")")
+        i=i-1}
+      finished = true
+    } else if op==0x10 || op==0x15 {
+      if size==0 {return false}
+      run out.append(b"+v")
+      run number(&mut out.*,temp)
+      if op==0x10 {
+        if size<2 {return false}
+        run comparisons.append(Comparison {name:temp,lo:stack.get(size-2),hi:stack.get(size-1),complement:false})
+        run out.append(b" = Cmp.is_lt(Word.cmp(256n, ")
+        if !(run printValue(&mut out.*,stack.get(size-1))) {return false}
+        run out.append(b", ")
+        if !(run printValue(&mut out.*,stack.get(size-2))) {return false}
+        run out.append(b"))\n  ")
+        drop stack.pop()
+      } else {
+        if stack.get(size-1).kind!=Kind.Boolean {return false}
+        let arg=stack.get(size-1)
+        if comparisons.length()>0 {
+          let prev=comparisons.get(comparisons.length()-1)
+          if prev.name==arg.n && !prev.complement {run comparisons.append(Comparison {name:temp,lo:prev.lo,hi:prev.hi,complement:true})}
+        }
+        run out.append(b" = Bool.not(")
+        if !(run printValue(&mut out.*,stack.get(size-1))) {return false}
+        run out.append(b")\n  ")
+      }
+      let top=stack.length()-1
+      stack.set(top,Value {kind:Kind.Boolean,n:temp})
+      temp=temp+1
+    } else if op==0x57 {
+      if !method.fallible || (!paid && mutates) || (paid && (!method.postCheck || writesAfter || logs!=cut)) || size!=2 {return false}
+      let target=stack.get(1)
+      let ok=stack.get(0)
+      if target.kind!=Kind.Constant || ok.kind!=Kind.Boolean {return false}
+      let start=r.pc
+      if arithmeticFailure(&mut r.*,target.n) {
+        if paid {return false}
+        run checks.append(Branch {returned:paid,ok:ok,lo:ok,hi:ok,custom:false})
+      } else {
+        r.pc=start
+        if comparisons.length()==0 {return false}
+        let cmp=comparisons.get(comparisons.length()-1)
+        if !cmp.complement || cmp.name!=ok.n || !(run customFailure(&mut r.*,contract,method,&locals,target.n,&mut out.*,checks.length())) {return false}
+        run checks.append(Branch {returned:paid,ok:ok,lo:cmp.lo,hi:cmp.hi,custom:true})
+      }
+      stack.clear()
+    } else if op==0x5a {
+      let expected:usize=if method.query {5} else {6}
+      if !method.sends || (paid && !method.batch()) || size!=expected || !byte(&mut r.*,if method.query {0xfa} else {0xf1}) {return false}
+      let mut i:usize=0
+      let argCount=method.foreignArgCount()
+      let buffer=method.calldataBuffer()
+      while i<4 {
+        let v=stack.get(i)
+        let n=if method.typed && i==2 {4+32*argCount} else if method.typed && i==3 {buffer+28} else {0}
+        if v.kind!=Kind.Constant || v.n!=n {return false}
+        i=i+1
+      }
+      if method.typed {
+        let start=buffer/32-2
+        if start+argCount>=locals.length() {return false}
+        let tag=locals.get(start)
+        if tag.kind!=Kind.Constant {return false}
+        run out.append(b"+payload: F.Bytes = RT.prefix(")
+        run number(&mut out.*,tag.n)
+        run out.append(b",")
+        i=0
+        while i<argCount {
+          run out.append(b"RT.bytes(")
+          if method.foreignAddress(i) {run out.append(b"RT.wide(")}
+          if !(run printValue(&mut out.*,locals.get(start+1+i))) {return false}
+          if method.foreignAddress(i) {run out.append(b")")}
+          run out.append(b",")
+          i=i+1
+        }
+        run out.append(b"Nil{}")
+        while i>0 {run out.append(b")")
+          i=i-1}
+        run out.append(b")\n  ")
+      }
+      payment=if method.query {Value{kind:Kind.Constant,n:0}} else {stack.get(4)}
+      recipient=stack.get(expected-1)
+      if method.raw {
+        let slot=method.replySlot
+        if immediate(&mut r.*)!=64+32*slot || !byte(&mut r.*,0x52) {return false}
+        let count=locals.length()
+        if slot>=count {run locals.appendRepeated(Value{kind:Kind.Constant,n:0},slot+1-count)}
+        locals.set(slot,Value{kind:Kind.Status,n:0})
+      } else {
+        let success=immediate(&mut r.*)
+        if !byte(&mut r.*,0x57) || !byte(&mut r.*,0x3d) || immediate(&mut r.*)!=0 || immediate(&mut r.*)!=0 ||
+           !byte(&mut r.*,0x3e) || !byte(&mut r.*,0x3d) || immediate(&mut r.*)!=0 || !byte(&mut r.*,0xfd) ||
+           r.pc!=success || !byte(&mut r.*,0x5b) {return false}
+        if method.typed {
+          let resultSize:usize=if method.unit {0} else {32}
+          if !byte(&mut r.*,0x3d) || immediate(&mut r.*)!=resultSize || !byte(&mut r.*,0x14) || !guardSuccess(&mut r.*) {return false}
+          if !method.unit {
+            if immediate(&mut r.*)!=32 || immediate(&mut r.*)!=0 {return false}
+            let local=immediate(&mut r.*)
+            if local!=64+32*method.replySlot || !byte(&mut r.*,0x3e) || method.replySlot>=locals.length() {return false}
+            if method.replyAddress && (immediate(&mut r.*)!=local || !byte(&mut r.*,0x51) || immediate(&mut r.*)!=160 || !byte(&mut r.*,0x1c) || !byte(&mut r.*,0x15) || !guardSuccess(&mut r.*)) {return false}
+            locals.set(method.replySlot,Value{kind:Kind.Answer,n:0})
+          }
+        }
+      }
+      cut=logs
+      if !paid && mutates!=method.changedBeforeSend {return false}
+      if method.batch() {run transfers.append(Transfer{to:recipient,value:payment,logs:logs})}
+      if method.resumes {
+        run handoff.appendSlice(fields.asSlice())
+        let mut k:usize=0
+        while k<fieldCount {
+          let back=Value{kind:Kind.Returned,n:k}
+          fields.set(k,back)
+          run resumed.append(back)
+          k=k+1
+        }
+      }
+      paid=true
+      stack.clear()
+    } else if op==0x3d && method.raw && paid {
+      let start=r.pc
+      if immediate(&mut r.*)==32 && byte(&mut r.*,0x14) {
+        // A canonical 32-byte reply is copied. All other lengths copy zero bytes.
+        if size<1 || size>1020 || !byte(&mut r.*,0x80) || immediate(&mut r.*)!=32 || !byte(&mut r.*,0x02) ||
+           immediate(&mut r.*)!=0 || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x3e) ||
+           immediate(&mut r.*)!=0 || !byte(&mut r.*,0x51) || !byte(&mut r.*,0x90) || immediate(&mut r.*)!=0 ||
+           !byte(&mut r.*,0x03) || !byte(&mut r.*,0x90) || !byte(&mut r.*,0x82) || !byte(&mut r.*,0x18) ||
+           !byte(&mut r.*,0x16) || !byte(&mut r.*,0x18) {return false}
+        run out.append(b"+v")
+        run number(&mut out.*,temp)
+        run out.append(b" = RT.reply_word_or(rawReply,")
+        if !(run printValue(&mut out.*,stack.get(size-1))) {return false}
+        run out.append(b")\n  ")
+        stack.set(size-1,Value{kind:Kind.Temp,n:temp})
+        temp=temp+1
+      } else {
+        r.pc=start
+        if size>=1024 {return false}
+        run stack.append(Value{kind:Kind.ReplySize,n:0})
+      }
+    } else if op==0x80 && method.raw && paid {
+      // bad XOR ((good XOR bad) AND -success) selects the matching word.
+      if size<2 || size>=1024 || !byte(&mut r.*,0x91) || !byte(&mut r.*,0x18) {return false}
+      let addr=immediate(&mut r.*)
+      if addr!=64+32*method.replySlot || locals.get(method.replySlot).kind!=Kind.Status || !byte(&mut r.*,0x51) ||
+         immediate(&mut r.*)!=0 || !byte(&mut r.*,0x03) || !byte(&mut r.*,0x16) || !byte(&mut r.*,0x18) {return false}
+      run out.append(b"+v")
+      run number(&mut out.*,temp)
+      run out.append(b" = RT.pick_reply(rawReply,")
+      if !(run printValue(&mut out.*,stack.get(size-2))) {return false}
+      run out.append(b",")
+      if !(run printValue(&mut out.*,stack.get(size-1))) {return false}
+      run out.append(b")\n  ")
+      drop stack.pop()
+      stack.set(size-2,Value{kind:Kind.Temp,n:temp})
+      temp=temp+1
+    } else if op>=0xa1 && op<=0xa4 {
+      if !method.emits || !(run readLog(&mut out.*,contract,&mut stack,&locals,u8.toUsize(op-0xa0),logs)) {return false}
+      mutates=true
+      logs=logs+1
+    } else if op==0x30 || op==0x42 || op==0x43 || op==0x46 || op==0x47 {
+      let mut env:usize=0
+      while env<FrameInputs.COUNT && FrameInputs.input(env).byte!=op {env=env+1}
+      if env==FrameInputs.COUNT || size>=1024 {return false}
+      if paid && env==FrameInputs.BALANCE {
+        if !method.resumes {return false}
+        run stack.append(Value{kind:Kind.Returned,n:fieldCount})
+        continue
+      }
+      if !method.environment[env] {return false}
+      run stack.append(Value{kind:Kind.Input,n:envStart+FrameInputs.position(&method.environment,env)})
+    } else if op==0x33 {
+      if size>=1024 || !method.readsCaller {return false}
+      run stack.append(Value {kind:Kind.Input,n:envStart-1})
+    } else if op==0x34 {
+      if size>=1024 {return false}
+      let value=if method.payable {Value {kind:Kind.Input,n:fieldCount+method.args.length()}} else {Value {kind:Kind.Constant,n:0}}
+      run stack.append(value)
+    } else if op == 0x35 || op == 0x54 || op == 0x5c {
+      if op!=0x35 && paid && !method.resumes {return false}
+      if size == 0 { return false }
+      let offset = stack.get(size - 1)
+      if op==0x54 && offset.kind==Kind.MappingSlot {
+        let k=keys.get(offset.n)
+        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k.index,k.index,false)) {return false}
+        stack.set(size-1,Value {kind:Kind.Temp,n:temp})
+        temp=temp+1
+        continue
+      }
+      if offset.kind != Kind.Constant { return false }
+      if op == 0x35 {
+        if offset.n < 4 || (offset.n - 4) % 32 != 0 || (offset.n - 4) / 32 >= method.args.length() { return false }
+        stack.set(size - 1, Value { kind: Kind.Input, n: fieldCount + (offset.n - 4) / 32 })
+      } else {
+        let field=contract.lookupSlot(offset.n,op==0x5c)
+        if field>=fieldCount || contract.maps.get(field) {return false}
+        stack.set(size-1,fields.get(field))
+      }
+    } else if op == 0x55 || op==0x5d {
+      mutates=true
+      if (paid && !method.resumes) || !method.writes || size < 2 { return false }
+      if paid {writesAfter=true}
+      let slot = stack.get(size - 1)
+      let value=stack.get(size-2)
+      if slot.kind==Kind.MappingSlot {
+        if op!=0x55 {return false}
+        let k=keys.get(slot.n)
+        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k.index,value,true)) {return false}
+        fields.set(k.field,Value {kind:Kind.Temp,n:temp})
+        temp=temp+1
+      } else {
+        let field=contract.lookupSlot(slot.n,op==0x5d)
+        if slot.kind!=Kind.Constant || field>=fieldCount || contract.maps.get(field) {return false}
+        fields.set(field,value)
+      }
+      drop stack.pop()
+      drop stack.pop()
+    } else if op >= 1 && op <= 3 {
+      if size < 2 { return false }
+      run out.append(b"+v")
+      run number(&mut out.*, temp)
+      run out.append(if op == 1 { b" = Word.add(256n, " } else if op == 2 { b" = Word.mul(256n, " } else { b" = Word.sub(256n, " })
+      if !(run printValue(&mut out.*, stack.get(size - 1))) { return false }
+      run out.append(b", ")
+      if !(run printValue(&mut out.*, stack.get(size - 2))) { return false }
+      run out.append(b")\n  ")
+      drop stack.pop()
+      stack.set(size - 2, Value { kind: Kind.Temp, n: temp })
+      temp = temp + 1
+    } else if op==0x52 && size>=2 && stack.get(size-1).kind==Kind.Constant && stack.get(size-1).n==0 &&
+        contract.hasMaps() && !returnsWord(r.code,r.pc) {
+      // keccak256(abi.encode(key, field)) uses both halves of scratch memory.
+      // All temporaries live above this area. Check the entire preimage and hash.
+      let field=contract.lookupSlot(immediate(&mut r.*),false)
+      if field>=fieldCount || !contract.maps.get(field) || immediate(&mut r.*)!=32 || !byte(&mut r.*,0x52) ||
+         immediate(&mut r.*)!=64 || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x20) {return false}
+      let index=keys.length()
+      run keys.append(MapKey {field:field,index:stack.get(size-2)})
+      drop stack.pop()
+      stack.set(size-2,Value {kind:Kind.MappingSlot,n:index})
+    } else if op == 0x51 || (op == 0x52 && method.writes) {
+      if size == 0 {return false}
+      let address=stack.get(size-1)
+      if address.kind!=Kind.Constant || address.n<64 || address.n%32!=0 {return false}
+      let slot=address.n/32-2
+      if op==0x51 {
+        if slot>=locals.length() {return false}
+        stack.set(size-1,locals.get(slot))
+      } else {
+        if size<2 || slot>r.code.length {return false}
+        let length=locals.length()
+        if slot>=length {run locals.appendRepeated(Value {kind:Kind.Constant,n:0},slot+1-length)}
+        locals.set(slot,stack.get(size-2))
+        drop stack.pop()
+        drop stack.pop()
+      }
+    } else if op == 0x52 {
+      if method.writes || size != 2 { return false }
+      let offset = stack.get(1)
+      if offset.kind != Kind.Constant || offset.n != 0 { return false }
+      if immediate(&mut r.*) != 32 || immediate(&mut r.*) != 0 || !byte(&mut r.*, 0xf3) { return false }
+      if !(run printValue(&mut out.*, stack.get(0))) { return false }
+      finished = true
+    } else { return false }
+  }
+  if method.batch() && method.transferCount()!=transfers.length() {return false}
+  if !finished || method.sends!=paid || method.mutates!=mutates || method.writesAfter!=writesAfter || (paid && !method.batch() && method.hasTrailingLogs()!=(logs>cut)) { return false }
+  run out.append(b"\n\ndef refinement")
+  run number(&mut out.*, index)
+  run out.append(b"(")
+  run params(&mut out.*, 0, count, true,contract,method)
+  run returnedParams(&mut out.*,contract,method,true)
+  run out.append(b") -> {decoded")
+  run number(&mut out.*, index)
+  run out.append(b"(")
+  run params(&mut out.*, 0, count, false,contract,method)
+  run returnedParams(&mut out.*,contract,method,false)
+  run out.append(b") == V.")
+  run out.append(method.name.asSlice())
+  run out.append(b"(")
+  if fieldCount != 0 {
+    if !(run record(&mut out.*, contract, &initial)) { return false }
+    if count>fieldCount { run out.append(b", ") }
+  }
+  run params(&mut out.*, fieldCount, count, false,contract,method)
+  if method.resumes {
+    run out.append(b",")
+    if !(run record(&mut out.*,contract,&resumed)) {return false}
+    run out.append(b",back")
+    run number(&mut out.*,fieldCount)
+    if method.raw {run out.append(b",rawReply")}
+    if method.typed && !method.unit {run out.append(b",answer")}
+  }
+  run out.append(b") : ")
+  if method.fallible {run out.append(b"V.Checked")} else if method.emits {run out.append(b"V.Emitted")} else if method.writes { run out.append(b"V.")
+    run out.append(contract.name.asSlice()) }
+  else { run out.append(wordType(method.returnsAddress)) }
+  run out.append(b"}:\n  {==}\n")
+  return true
+}
+
+pub effect fn verify(contract: &Contract, init: &[u8], runtime: &[u8], out: &mut Bytes, starts: &mut List<usize>) -> bool
+  ! OutOfMemoryError ? &mut Allocator {
+  if !constructor(init, runtime) { return false }
+  let mut r = Reader { code: runtime, pc: 0 }
+  let mixed=contract.acceptsValue()
+  let mut bad=INVALID
+  if !mixed {
+    if !byte(&mut r,0x34) {return false}
+    bad=immediate(&mut r)
+    if !byte(&mut r,0x57) {return false}
+  }
+  if immediate(&mut r) != 0 || !byte(&mut r, 0x35) ||
+     immediate(&mut r) != 224 || !byte(&mut r, 0x1c) { return false }
+  let mut receiver=INVALID
+  if contract.receiveIndex()<contract.methods.length() {
+    if !byte(&mut r,0x36) || !byte(&mut r,0x15) {return false}
+    receiver=immediate(&mut r)
+    if !byte(&mut r,0x57) {return false}
+  }
+  let mut targets = List<usize>.make()
+  let mut selectors = List<usize>.make()
+  let mut i: usize = 0
+  while i < contract.methods.length() {
+    if contract.methods.asSlice()[i].receive {
+      run targets.append(receiver)
+      i=i+1
+      continue
+    }
+    let expected = run selector(&contract.methods.asSlice()[i])
+    let mut j: usize = 0
+    while j < selectors.length() {
+      if selectors.get(j) == expected { return false }
+      j = j + 1
+    }
+    run selectors.append(expected)
+    if !byte(&mut r, 0x80) || immediate(&mut r) != expected || !byte(&mut r, 0x14) { return false }
+    run targets.append(immediate(&mut r))
+    if !byte(&mut r, 0x57) { return false }
+    i = i + 1
+  }
+  if mixed {bad=r.pc}
+  if bad != r.pc || !byte(&mut r, 0x5b) || !reject(&mut r) { return false }
+  i = 0
+  while i < targets.length() {
+    let method = &contract.methods.asSlice()[i]
+    run starts.append(r.pc)
+    if targets.get(i) != r.pc || !byte(&mut r, 0x5b) || !byte(&mut r, 0x50) {return false}
+    if mixed && !method.payable {
+      if !byte(&mut r,0x34) || immediate(&mut r)!=bad || !byte(&mut r,0x57) {return false}
+    }
+    if !byte(&mut r,0x36) {return false}
+    if immediate(&mut r) != method.calldataSize() || !byte(&mut r, 0x14) ||
+       !byte(&mut r, 0x15) || immediate(&mut r) != bad || !byte(&mut r, 0x57) { return false }
+    let mut arg:usize=0
+    while arg<method.args.length() {
+      if method.argAddresses.get(arg) {
+        if immediate(&mut r)!=4+arg*32 || !byte(&mut r,0x35) || immediate(&mut r)!=160 ||
+          !byte(&mut r,0x1c) || immediate(&mut r)!=bad || !byte(&mut r,0x57) {return false}
+      }
+      arg=arg+1
+    }
+    if !(run methodBody(&mut r, contract, method, i, &mut out.*)) { return false }
+    i = i + 1
+  }
+  return r.pc == runtime.length
+}
