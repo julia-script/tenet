@@ -161,6 +161,22 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
     run FileSystem.writeFile(&destination, copy.asSlice())
     index = index + 1
   }
+  if inputs.contracts.length()==1 && inputs.contracts.asSlice()[0].transientCount!=0 {
+    let parent=match move run files.asSlice()[0].parent() {
+      Option<Path>.Some{value} => move value
+      Option<Path>.None => {return false}
+    }
+    let sibling=run Path.join(&parent,"LAWS.tenet")
+    let mut f:usize=0
+    while f<files.length() {
+      if equal(files.asSlice()[f].rawBytes(),sibling.rawBytes()) {
+        let mut n:usize=0
+        while n<structured.length() && structured.get(n)!=f {n=n+1}
+        if n==structured.length() {run structured.append(f)}
+      }
+      f=f+1
+    }
+  }
   let mut j:usize=0
   while j<structured.length() {
     if inputs.contracts.length()!=1 {
@@ -445,14 +461,16 @@ pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
   ! FileError | OutOfMemoryError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut source = Option<Path>.none()
   let mut output = Option<Path>.none()
-  let mut verdict = false
+  let mut explicitVerdict = false
+  let mut checkOnly = false
   let mut i: usize = 0
   while i < args.length {
     let arg = args[i].asSlice()
     // Every supported build now requires translation validation.
     if build && equal(arg, b"--release") { i = i + 1
       continue }
-    if equal(arg, b"--verdict") { verdict = true }
+    if equal(arg, b"--verdict") { explicitVerdict = true }
+    else if equal(arg, b"--check-only") { checkOnly = true }
     else if equal(arg, b"-o") && i + 1 < args.length && !output.isSome() {
       i = i + 1
       let out = args[i].asSlice()
@@ -460,10 +478,14 @@ pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
         return 2 }
       output = Option<Path>.some(run local(dir, out))
     } else if !(ends(arg, b".tenet") || ends(arg, b".bend")) || source.isSome() || (build && !(equal(arg, b"PROOF.tenet") || ends(arg, b"/PROOF.tenet"))) {
-      run write(b"usage: tenet prove [--verdict] FILE [-o FILE.bendtt]\n", true)
+      run write(b"usage: tenet prove [--check-only | --verdict] FILE [-o FILE.bendtt]\n", true)
       return 2
     } else { source = Option<Path>.some(run local(dir, arg)) }
     i = i + 1
+  }
+  if checkOnly && (explicitVerdict || build || output.isSome()) {
+    run write(b"--check-only requires prove without --verdict or an output file\n", true)
+    return 2
   }
   if build && !source.isSome() { source = Option<Path>.some(run Path.join(dir, "PROOF.tenet")) }
   if build && !output.isSome() { output = Option<Path>.some(run Path.join(dir, "tenet-artifact.json")) }
@@ -487,7 +509,7 @@ pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
     Option<Bytes>.None => run Path.fromBytes(b"/tmp")
   }
   let scratch = run FileSystem.temporaryDirectory(&tmpRoot, "tenet-proof-")
-  let result = run Effect.result(verify(&scratch.path, &checker, &input, &output, verdict, build))
+  let result = run Effect.result(verify(&scratch.path, &checker, &input, &output, !checkOnly, build))
   run FileSystem.releaseIgnored(move scratch)
   return match move result {
     Result<i32, AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError>.Success { value } => value

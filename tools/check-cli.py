@@ -72,7 +72,47 @@ def check_frame_context(artifact):
     assert call("environment()", static=True) == 18 + env.timestamp + env.block_number + env.chain_id
 
 
+def check_solc_layout(artifact, declarations):
+    compiler = os.environ.get("TENET_SOLC")
+    if not compiler:
+        return
+    name = artifact["contractName"]
+    source = f"// SPDX-License-Identifier: MIT\npragma solidity 0.8.30; contract {name} {{ {declarations} }}"
+    query = {
+        "language": "Solidity",
+        "sources": {"layout.sol": {"content": source}},
+        "settings": {"evmVersion": "cancun", "outputSelection": {"*": {"*": ["storageLayout", "transientStorageLayout"]}}},
+    }
+    output = subprocess.check_output([compiler, "--standard-json"], input=json.dumps(query), text=True)
+    reference = json.loads(output[output.index("{"):])["contracts"]["layout.sol"][name]
+    for key in ("storageLayout", "transientStorageLayout"):
+        if key not in artifact:
+            assert not reference[key]["storage"]
+            continue
+        actual = artifact[key]
+        fields = [{k: f[k] for k in ("label", "slot", "offset", "type")} for f in reference[key]["storage"]]
+        assert actual["storage"] == fields
+        assert actual["types"] == (reference[key]["types"] or {})
+
+
+def check_transient(artifact):
+    check_solc_layout(artifact, "uint256 transient scratch; uint256 saved;")
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    persistent, = artifact["storageLayout"]["storage"]
+    temporary, = artifact["transientStorageLayout"]["storage"]
+    assert (persistent["label"], temporary["label"]) == ("saved", "scratch")
+    assert persistent["slot"] == temporary["slot"] == "0"
+    state.set_transient_storage(account, 0, b"\x2a")
+    data = keccak(b"remember(uint256)")[:4] + (57).to_bytes(32, "big")
+    success = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime), tx)
+    assert not success.is_error and state.get_storage(account, 0) == 57
+    assert int.from_bytes(state.get_transient_storage(account, 0), "big") == 42
+    static = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
+    assert static.is_error and int.from_bytes(state.get_transient_storage(account, 0), "big") == 42
+
+
 def check_register(artifact):
+    check_solc_layout(artifact, "uint256 value; uint256 previous;")
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     layout = artifact["storageLayout"]["storage"]
     assert [(item["label"], item["slot"], item["offset"]) for item in layout] == [
@@ -108,6 +148,7 @@ def check_register(artifact):
 
 
 def check_deposits(artifact):
+    check_solc_layout(artifact, "mapping(address => uint256) credits;")
     state, account, first, tx, vm, runtime = deploy_cancun(artifact)
     second = (0x123456).to_bytes(20, "big")
     manifest = artifact["manifest"]
@@ -248,7 +289,12 @@ def main():
         header = run("laws", "math.tenet")
         assert "view double(+x: U256)" in header and header.endswith(laws.decode())
         assert "U256.add_wrap(x, x)" not in header
-        run("prove", "PROOF.tenet", "--verdict", "-o", "checked.bendtt")
+        shutil.copy2(ROOT / "spike/erased.bend", project / "erased.bend")
+        run("prove", "--check-only", "erased.bend")
+        assert "cheat" in run("prove", "erased.bend", success=False)
+        run("prove", "--check-only", "PROOF.tenet", "-o", "checked.bendtt", success=False)
+        assert not (project / "checked.bendtt").exists()
+        run("prove", "PROOF.tenet", "-o", "checked.bendtt")
         assert (project / "checked.bendtt").stat().st_size > 0
         assert "ALL PROOFS CHECK" in run("kernel", "checked.bendtt")
         raw = project / "bad.bendtt"
@@ -371,6 +417,21 @@ def main():
         source.write_text(original.replace("Tx.fit(self.credits[who] +? value)", "U256.add_wrap(self.credits[who], value)"))
         run("build",success=False)
         assert artifact.read_bytes()==image
+        project = work / "transient"
+        shutil.copytree(ROOT / "examples/transient", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_transient(json.loads(image))
+        # A plain law alone cannot authorize a contract that leaks transient storage.
+        laws = project / "LAWS.tenet"
+        laws.write_text("import Base\nimport ./scratch.tenet as V\n")
+        proof = project / "PROOF.tenet"
+        proof.write_text(proof.read_text().replace("def L.saves_argument(scratch,old,value,payment): {==}\n",""))
+        target = project / "scratch.tenet"
+        target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image
         project = work / "frame-context"
         shutil.copytree(ROOT / "examples/frame-context", project)
         run("build", "--release")

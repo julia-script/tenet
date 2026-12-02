@@ -25,9 +25,17 @@ struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
 pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
 pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pub signature:Word}
-pub struct Contract { pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
+pub struct Contract { pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 impl Contract {
+  pub fn lookupSlot(self:&Self,slot:usize,transient:bool) -> usize {
+    let mut i:usize=0
+    while i<self.fields.length() {
+      if self.transients.get(i)==transient && self.slots.get(i)==slot {return i}
+      i=i+1
+    }
+    return usize.MAX
+  }
   pub fn usesBalance(self:&Self) -> bool {
     let mut i:usize=0
     while i<self.methods.length() {
@@ -396,6 +404,10 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
   let mut methods = List<Method>.make()
   let mut fields = List<Bytes>.make()
   let mut maps=List<bool>.make()
+  let mut transients=List<bool>.make()
+  let mut slots=List<usize>.make()
+  let mut transientCount:usize=0
+  let mut transientBlock=Syntax.ROOT
   let mut events=List<Event>.make()
   let mut errors=List<Event>.make()
   let mut explicitInit = false
@@ -437,11 +449,21 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       run need(&mut c, b":")
       run end(&mut c)
       state = i
-    } else if state != Syntax.ROOT && n.parent == state && n.form == Form.Statement {
+    } else if n.form==Form.Transient && root!=Syntax.ROOT && n.parent==root && transientBlock==Syntax.ROOT && methods.length()==0 {
+      run need(&mut c,b"transient")
+      run need(&mut c,b":")
+      run end(&mut c)
+      transientBlock=i
+    } else if n.parent!=Syntax.ROOT && (n.parent==state || n.parent==transientBlock) && n.form==Form.Statement {
+      let transient=n.parent==transientBlock
+      run transients.append(transient)
+      run slots.append(if transient {transientCount} else {fields.length()-transientCount})
+      if transient {transientCount=transientCount+1}
       let field = run ident(&mut c)
       run need(&mut c, b":")
       let mapping=take(&mut c,b"Map")
       if mapping {
+        if transient {fail SourceError.UnsupportedContract}
         run need(&mut c,b"<")
         run need(&mut c,b"Address")
         run need(&mut c,b",")
@@ -601,7 +623,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     i = i + 1
   }
   if root == Syntax.ROOT || methods.length() == 0 { fail SourceError.UnsupportedContract }
-  return Contract { errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
+  return Contract {transientCount:transientCount,transients:move transients,slots:move slots,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
 }
 
 effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -957,11 +979,11 @@ effect fn mark(code: &mut List<Instruction>, index: usize) -> () ! OutOfMemoryEr
 }
 
 // The 64-byte ABI preimage is an address word followed by the declaration slot.
-effect fn mappingSlot(view:&Method,key:usize,field:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
-  run emit(view,key,&mut code.*)
+effect fn mappingSlot(contract:&Contract,view:&Method,key:usize,field:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  run emit(contract,view,key,&mut code.*)
   run push(&mut code.*,0)
   run op(&mut code.*,Opcode.Mstore)
-  run push(&mut code.*,usize.toU64(field))
+  run push(&mut code.*,usize.toU64(contract.slots.get(field)))
   run push(&mut code.*,32)
   run op(&mut code.*,Opcode.Mstore)
   run push(&mut code.*,64)
@@ -969,7 +991,7 @@ effect fn mappingSlot(view:&Method,key:usize,field:usize,code:&mut List<Instruct
   run op(&mut code.*,Opcode.Keccak256)
 }
 
-effect fn emit(view: &Method, index: usize, code: &mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
   let e = view.expr.get(index)
   if e.op==Op.Environment {return run op(&mut code.*,FrameInputs.input(e.a).opcode)}
   if e.op == Op.Caller {return run op(&mut code.*,Opcode.Caller)}
@@ -979,20 +1001,20 @@ effect fn emit(view: &Method, index: usize, code: &mut List<Instruction>) -> () 
     return run op(&mut code.*,Opcode.Mload)
   }
   if e.op==Op.MapGet {
-    run mappingSlot(view,e.b,e.a,&mut code.*)
+    run mappingSlot(contract,view,e.b,e.a,&mut code.*)
     return run op(&mut code.*,Opcode.Sload)
   }
   if e.op == Op.Field {
-    run push(&mut code.*, usize.toU64(e.a))
-    return run op(&mut code.*, Opcode.Sload)
+    run push(&mut code.*, usize.toU64(contract.slots.get(e.a)))
+    return run op(&mut code.*, if contract.transients.get(e.a) {Opcode.Tload} else {Opcode.Sload})
   }
   if e.op == Op.Argument {
     run push(&mut code.*, usize.toU64(4 + e.a * 32))
     return run op(&mut code.*, Opcode.Calldataload)
   }
   if e.op == Op.Zero || e.op == Op.One { return run push(&mut code.*, if e.op == Op.One { 1 } else { 0 }) }
-  run emit(view, e.b, &mut code.*)
-  run emit(view, e.a, &mut code.*)
+  run emit(contract,view, e.b, &mut code.*)
+  run emit(contract,view, e.a, &mut code.*)
   run op(&mut code.*, if e.op == Op.Add { Opcode.Add } else if e.op == Op.Sub || e.op==Op.ProvenSub { Opcode.Sub } else { Opcode.Mul })
 }
 
@@ -1003,7 +1025,7 @@ effect fn emitLog(contract:&Contract,m:&Method,emission:Emission,code:&mut List<
   let mut i:usize=0
   while i<event.fields.length() {
     if !event.fields.asSlice()[i].indexed {
-      run emit(m,m.eventArgs.get(emission.start+i),&mut code.*)
+      run emit(contract,m,m.eventArgs.get(emission.start+i),&mut code.*)
       run push(&mut code.*,usize.toU64(buffer+size))
       run op(&mut code.*,Opcode.Mstore)
       size=size+32
@@ -1012,7 +1034,7 @@ effect fn emitLog(contract:&Contract,m:&Method,emission:Emission,code:&mut List<
   }
   while i>0 {
     i=i-1
-    if event.fields.asSlice()[i].indexed {run emit(m,m.eventArgs.get(emission.start+i),&mut code.*)}
+    if event.fields.asSlice()[i].indexed {run emit(contract,m,m.eventArgs.get(emission.start+i),&mut code.*)}
   }
   run code.append(Instruction.Push {value:event.signature})
   run push(&mut code.*,usize.toU64(size))
@@ -1020,14 +1042,14 @@ effect fn emitLog(contract:&Contract,m:&Method,emission:Emission,code:&mut List<
   run op(&mut code.*,if event.topics==1 {Opcode.Log1} else if event.topics==2 {Opcode.Log2} else if event.topics==3 {Opcode.Log3} else {Opcode.Log4})
 }
 
-effect fn guardWord(m:&Method,expr:usize,target:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+effect fn guardWord(contract:&Contract,m:&Method,expr:usize,target:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
   let binary=m.expr.get(expr)
   if binary.op==Op.Add {
-    run emit(m,binary.a,&mut code.*)
-    run emit(m,expr,&mut code.*)
+    run emit(contract,m,binary.a,&mut code.*)
+    run emit(contract,m,expr,&mut code.*)
   } else {
-    run emit(m,binary.b,&mut code.*)
-    run emit(m,binary.a,&mut code.*)
+    run emit(contract,m,binary.b,&mut code.*)
+    run emit(contract,m,binary.a,&mut code.*)
   }
   run op(&mut code.*,Opcode.Lt)
   run op(&mut code.*,Opcode.Iszero)
@@ -1046,15 +1068,15 @@ effect fn guardWord(m:&Method,expr:usize,target:usize,code:&mut List<Instruction
   run mark(&mut code.*,target)
 }
 
-effect fn guardBound(m:&Method,w:&Witness,err:&Event,target:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
-  run emit(m,w.lo,&mut code.*)
-  run emit(m,w.hi,&mut code.*)
+effect fn guardBound(contract:&Contract,m:&Method,w:&Witness,err:&Event,target:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  run emit(contract,m,w.lo,&mut code.*)
+  run emit(contract,m,w.hi,&mut code.*)
   run op(&mut code.*,Opcode.Lt)
   run op(&mut code.*,Opcode.Iszero)
   run jumpIf(&mut code.*,target)
   let mut i=err.fields.length()
   while i>0 {i=i-1
-    run emit(m,m.errorArgs.get(w.arguments+i),&mut code.*)}
+    run emit(contract,m,m.errorArgs.get(w.arguments+i),&mut code.*)}
   run code.append(Instruction.Push {value:err.signature.shiftRight(Word.fromU64(224))})
   run push(&mut code.*,224)
   run op(&mut code.*,Opcode.Shl)
@@ -1130,8 +1152,8 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
           run push(&mut code,0)
           run push(&mut code,0)
           run push(&mut code,0)
-          run emit(view,view.payment,&mut code)
-          run emit(view,view.recipient,&mut code)
+          run emit(contract,view,view.payment,&mut code)
+          run emit(contract,view,view.recipient,&mut code)
           run op(&mut code,Opcode.Gas)
           run op(&mut code,Opcode.Call)
           run jumpIf(&mut code,nextLabel)
@@ -1149,7 +1171,7 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
         }
         if store.witness!=Syntax.ROOT {
           let w=&view.witnesses.asSlice()[store.witness]
-          run guardBound(view,w,&contract.errors.asSlice()[w.error],nextLabel,&mut code)
+          run guardBound(contract,view,w,&contract.errors.asSlice()[w.error],nextLabel,&mut code)
           nextLabel=nextLabel+1
           j=j+1
           continue
@@ -1160,23 +1182,23 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
           continue
         }
         if store.guarded {
-          run guardWord(view,store.expr,nextLabel,&mut code)
+          run guardWord(contract,view,store.expr,nextLabel,&mut code)
           nextLabel=nextLabel+1
         }
-        run emit(view, store.expr, &mut code)
+        run emit(contract,view, store.expr, &mut code)
         if store.local {
           run push(&mut code,usize.toU64(64+32*store.slot))
           run op(&mut code,Opcode.Mstore)
         } else {
-          if store.key!=Syntax.ROOT {run mappingSlot(view,store.key,store.slot,&mut code)}
-          else {run push(&mut code,usize.toU64(store.slot))}
-          run op(&mut code,Opcode.Sstore)
+          if store.key!=Syntax.ROOT {run mappingSlot(contract,view,store.key,store.slot,&mut code)}
+          else {run push(&mut code,usize.toU64(contract.slots.get(store.slot)))}
+          run op(&mut code,if contract.transients.get(store.slot) {Opcode.Tstore} else {Opcode.Sstore})
         }
         j = j + 1
       }
       run op(&mut code, Opcode.Stop)
     } else {
-      run emit(view, view.expr.length() - 1, &mut code)
+      run emit(contract,view, view.expr.length() - 1, &mut code)
       run push(&mut code, 0)
       run op(&mut code, Opcode.Mstore)
       run push(&mut code, 32)
