@@ -50,7 +50,7 @@ effect fn calldata(method:&Method) -> Bytes ! OutOfMemoryError ? &mut Allocator 
       run word(&mut tails,Word.fromU64(1))
       run word(&mut tails,Word.fromU64(0x53).shiftLeft(Word.fromU64(248)))
     } else {
-      run word(&mut bytes,Word.fromU64(usize.toU64(if method.argAddresses.get(i) {0x301+i} else {i+1})))
+      run word(&mut bytes,Word.fromU64(usize.toU64(if method.argAddresses.get(i) {0x301+i} else {1})))
     }
     i=i+1
   }
@@ -89,8 +89,10 @@ fn logsEqual(left:&[Event],right:&[Event]) -> bool {
   return true
 }
 
+pub struct Account { pub state:usize, pub balance:Word }
+
 pub effect fn compareFrame(book:&Book,c:&mut Core,entry:NameId,state:usize,ctor:NameId,layout:&Layout<'_>,
-                           code:&[u8],ctx:&Context,input:&[u8],replies:&[Reply<'_>]) -> ()
+                           code:&[u8],ctx:&Context,input:&[u8],replies:&[Reply<'_>]) -> Account
   ! CheckError | VmError | OutOfMemoryError ? &mut Allocator {
   let original=run Pipeline.project(book,&mut c.*,state,ctor,layout)
   let model=run Pipeline.evaluate(book,&mut c.*,entry,state,ctx,input,replies)
@@ -125,6 +127,7 @@ pub effect fn compareFrame(book:&Book,c:&mut Core,entry:NameId,state:usize,ctor:
       !slotsEqual(back.storage.asSlice(),b.storage.asSlice()) || !slotsEqual(back.transient.asSlice(),b.transient.asSlice()) {fail CheckError.Mismatch}
     i=i+1
   }
+  return Account{state:model.state,balance:finalBalance}
 }
 
 pub effect fn check(text:&[u8],module:&[u8],contract:&Contract,code:&[u8]) -> ()
@@ -148,25 +151,38 @@ pub effect fn check(text:&[u8],module:&[u8],contract:&Contract,code:&[u8]) -> ()
   ctx.timestamp=Word.fromU64(11)
   ctx.balance=Word.fromU64(19)
   // A partial selector cannot identify a method, including the receive entry.
-  run compareFrame(&book,&mut c,entry,state,ctor,&layout,code,&ctx,b"\x55",&[])
+  let mut account=run compareFrame(&book,&mut c,entry,state,ctor,&layout,code,&ctx,b"\x55",&[])
   let mut i:usize=0
   while i<contract.methods.length() {
     let method=&contract.methods.asSlice()[i]
     ctx.value=if method.payable {Word.fromU64(1)} else {Word.zero()}
+    ctx.balance=account.balance.wrappingAdd(ctx.value)
     let bytes=run calldata(method)
     let mut scalar:[u8;32]=[0;32]
     scalar[31]=1
     let mut blob:[u8;64]=[0;64]
     blob[31]=32
     let mut replies=List<Reply>.make()
+    let mut refused=List<Reply>.make()
+    let mut staticReplies=List<Reply>.make()
     let mut n:usize=0
     while n<method.transferCount() {
       let site=method.site(n)
       let payload:&[u8]=if site.bytesResult {Slice.view(&blob,0,64)} else if site.typed && !site.unit {Slice.view(&scalar,0,32)} else {b""}
-      run replies.append(Reply{ok:true,gift:Word.zero(),data:payload})
+      run replies.append(Reply{ok:true,gift:if site.query {Word.zero()} else {Word.fromU64(2)},data:payload})
+      run staticReplies.append(Reply{ok:true,gift:Word.zero(),data:payload})
+      run refused.append(Reply{ok:false,gift:Word.zero(),data:b"refused"})
       n=n+1
     }
-    run compareFrame(&book,&mut c,entry,state,ctor,&layout,code,&ctx,bytes.asSlice(),replies.asSlice())
+    // Compare both reply paths from the same account. The successful schedule's
+    // exit state and balance feed the next ABI entry in this transaction.
+    if refused.length()!=0 {
+      drop run compareFrame(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),refused.asSlice())
+    }
+    let readonly=Context{address:ctx.address,caller:ctx.caller,value:Word.zero(),balance:account.balance,
+      timestamp:ctx.timestamp,number:ctx.number,chain:ctx.chain,readOnly:true}
+    drop run compareFrame(&book,&mut c,entry,account.state,ctor,&layout,code,&readonly,bytes.asSlice(),staticReplies.asSlice())
+    account=run compareFrame(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),replies.asSlice())
     i=i+1
   }
 }
