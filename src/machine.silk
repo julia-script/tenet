@@ -378,7 +378,7 @@ effect fn install(result:&mut FrameResult,index:usize) -> bool ! OutOfMemoryErro
   return true
 }
 
-effect fn create(m:&mut Machine,deterministic:bool,ctx:&Context,fuel:&mut usize,depth:usize,accounts:&[Account]) -> ()
+effect fn create(m:&mut Machine,deterministic:bool,ctx:&Context,depth:usize,accounts:&[Account],pending:&mut List<WorldFrame>) -> ()
   ! VmError | OutOfMemoryError ? &mut Allocator {
   if ctx.readOnly {fail VmError.WriteInStaticFrame}
   let value=run pop(&mut m.*)
@@ -411,7 +411,11 @@ effect fn create(m:&mut Machine,deterministic:bool,ctx:&Context,fuel:&mut usize,
   run snapshot.created.append(NewContract{address:address,runtime:List<u8>.make(),destroyed:false})
   let child=Context{address:address,caller:ctx.address,value:value,balance:balance,timestamp:ctx.timestamp,
     number:ctx.number,chain:ctx.chain,readOnly:false}
-  let mut receipt=run frame(init,b"",&[],&[],&child,&mut fuel.*,&[],&[],false,depth+1,move snapshot,&[],accounts,false)
+  run pending.append(run worldFrame(init,b"",&[],&[],child,move snapshot,Resume.Creation{index:index,address:address}))
+}
+
+effect fn created(m:&mut Machine,ctx:&Context,accounts:&[Account],index:usize,address:Word,mut receipt:FrameResult) -> ()
+  ! VmError | OutOfMemoryError ? &mut Allocator {
   if !receipt.reverted {drop run install(&mut receipt,index)}
   run m.mapHashes.appendList(move receipt.mapHashes)
   run m.calls.appendList(move receipt.calls)
@@ -431,7 +435,7 @@ effect fn create(m:&mut Machine,deterministic:bool,ctx:&Context,fuel:&mut usize,
 
 // Capture the state at handoff before executing any nested callbacks.
 effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel: &mut usize,
-                   replies: &[Reply<'_>], foreign: &[CallPlan<'_>], scripted: bool, depth: usize,accounts:&[Account]) -> ()
+                   replies: &[Reply<'_>], foreign: &[CallPlan<'_>], scripted: bool, depth: usize,accounts:&[Account],pending:&mut List<WorldFrame>) -> ()
   ! VmError | OutOfMemoryError ? &mut Allocator {
   let mut requestedGas = run pop(&mut m.*)
   let rawTarget = run pop(&mut m.*)
@@ -504,21 +508,9 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
         balance:snapshot.balance(owner),timestamp:ctx.timestamp,number:ctx.number,chain:ctx.chain,readOnly:staticContext}
       let storage=run currentSlots(accounts,&snapshot,owner,false)
       let transient=run currentSlots(accounts,&snapshot,owner,true)
-      let receipt=run frame(program,Slice.view(m.memory.asSlice(),args.start,args.size),storage.asSlice(),transient.asSlice(),
-        &child,&mut fuel.*,replies,foreign,false,depth+1,move snapshot,initialSlots(accounts,owner),accounts,false)
-      childGas=receipt.meter.left
-      succeeded=!receipt.reverted
-      if succeeded {
-        let parentGas=m.meter.left
-        m.meter=move receipt.meter
-        m.meter.left=parentGas
-        m.storage=run currentSlots(accounts,&m.meter,ctx.address,false)
-        m.transient=run currentSlots(accounts,&m.meter,ctx.address,true)
-        run m.logs.appendList(move receipt.logs)
-      }
-      run m.mapHashes.appendList(move receipt.mapHashes)
-      run m.calls.appendList(move receipt.calls)
-      m.returnData=move receipt.data
+      let after=Resume.Call{index:callIndex,start:result.start,size:result.size,opcode:opcode,afterPayment:afterPayment}
+      return run pending.append(run worldFrame(program,Slice.view(m.memory.asSlice(),args.start,args.size),
+        storage.asSlice(),transient.asSlice(),child,move snapshot,after))
     }
   } else if scripted {
     if m.replyIndex >= foreign.length { fail VmError.MissingReply }
@@ -570,19 +562,28 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
     if (!succeeded || staticContext) && gift.byteLength() != 0 { fail VmError.InvalidSchedule }
     run m.returnData.appendBytes(answer.data)
   }
-  if metered {
-    m.meter.left=m.meter.left+childGas
-    if succeeded && opcode==0xf1 && target.compare(ctx.address)!=0 && (isPrecompile || codeAt(accounts,&m.meter,target).length==0) {
-      run m.meter.setBalance(ctx.address,afterPayment)
-      run m.meter.deposit(target,value)
-    }
-    m.balance=m.meter.balance(ctx.address)
-  }
+  if metered {run settleCall(&mut m.*,ctx,accounts,callIndex,opcode,afterPayment,childGas,succeeded,isPrecompile)}
   if succeeded && !metered {
     let base = if scripted && !isPrecompile { m.balance } else { afterPayment }
     m.balance = base.wrappingAdd(gift)
     if m.balance.compare(base) < 0 { fail VmError.InvalidSchedule }
   }
+  return run finishCall(&mut m.*,callIndex,move result,succeeded)
+}
+
+effect fn settleCall(m:&mut Machine,ctx:&Context,accounts:&[Account],index:usize,opcode:u8,afterPayment:Word,
+                     childGas:u64,accepted:bool,precompile:bool) -> () ! VmError | OutOfMemoryError ? &mut Allocator {
+  m.meter.left=m.meter.left+childGas
+  let target=m.calls.asSlice()[index].target
+  if accepted && opcode==0xf1 && target.compare(ctx.address)!=0 && (precompile || codeAt(accounts,&m.meter,target).length==0) {
+    run m.meter.setBalance(ctx.address,afterPayment)
+    run m.meter.deposit(target,m.calls.asSlice()[index].value)
+  }
+  m.balance=m.meter.balance(ctx.address)
+}
+
+effect fn finishCall(m:&mut Machine,callIndex:usize,result:Region,succeeded:bool) -> ()
+  ! VmError | OutOfMemoryError ? &mut Allocator {
   let completed=&mut m.calls.asMutSlice()[callIndex]
   completed.accepted=succeeded
   completed.returnedBalance=m.balance
@@ -785,7 +786,8 @@ pub effect fn allocated<'a>(accounts:&'a [Account],calldata:&'a [u8],ctx:&Contex
   }
   let code:&[u8]=if creating && !occupied {calldata} else if occupied {b"\xfe"} else if builtin {b""} else {originalCode(accounts,ctx.address)}
   let input=if !creating {calldata} else {b""}
-  let mut result=run frame(code,input,original,&[],&entered,&mut fuel,&[],&[],false,0,move meter,original,accounts,false)
+  let root=run worldFrame(code,input,original,&[],entered,move meter,Resume.Top)
+  let mut result=run worldFrames(move root,&mut fuel,accounts)
   if creating && !result.reverted {drop run install(&mut result,0)}
   if builtin {
     let mut spent=Word.zero()
@@ -805,37 +807,64 @@ pub effect fn allocated<'a>(accounts:&'a [Account],calldata:&'a [u8],ctx:&Contex
   return move result
 }
 
-effect fn frame(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slot], ctx: &Context, fuel: &mut usize,
-                replies: &[Reply<'_>], plan: &[CallPlan<'_>], scripted: bool, depth: usize, meter:Meter,original:&[Slot],accounts:&[Account],observeFault:bool) -> FrameResult
-  ! VmError | OutOfMemoryError ? &mut Allocator {
-  if depth > 1024 { fail VmError.ResourceLimit }
-  // Static CALLCODE can supply a call value without transferring funds.
-  if !meter.enabled && ctx.readOnly && ctx.value.byteLength() != 0 { fail VmError.InvalidSchedule }
-  let metered=meter.enabled
-  let mut exceptional=false
-  let mut m = Machine { mapHashes:List<MapHash>.make(),meter:move meter, pc: 0, balance: ctx.balance, returnData: List<u8>.make(), replyIndex: 0,
+// Native child messages suspend their caller in this heap-backed stack. The
+// return action carries only the information needed after CALL or CREATE.
+union Resume { Top, Call {index:usize,start:usize,size:usize,opcode:u8,afterPayment:Word}, Creation {index:usize,address:Word} }
+impl Copy for Resume {}
+struct WorldFrame {
+  machine:Machine, ctx:Context, code:List<u8>, input:List<u8>, initial:List<Slot>, transient:List<Slot>, after:Resume,
+}
+struct Returned {after:Resume,receipt:FrameResult}
+struct Status {reverted:bool,exceptional:bool}
+impl Copy for Status {}
+
+effect fn startMachine(code:&[u8],initial:&[Slot],transient:&[Slot],balance:Word,meter:Meter) -> Machine
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut m = Machine { mapHashes:List<MapHash>.make(),meter:move meter, pc: 0, balance: balance, returnData: List<u8>.make(), replyIndex: 0,
     logs: List<Event>.make(), calls: List<ExternalCall>.make(), callbacks: List<Receipt>.make(), stack: List<Word>.make(), memory: List<u8>.make(),
     jumps: run destinations(code), storage: List<Slot>.make(), transient: List<Slot>.make() }
   run m.storage.appendSlice(initial)
   run m.transient.appendSlice(transient)
-  let mut output = List<u8>.make()
-  let outcome = run Effect.result(instructions(&mut m,code,calldata,original,ctx,&mut fuel.*,replies,plan,scripted,depth,&mut output,accounts))
+  return move m
+}
+
+effect fn worldFrame(code:&[u8],input:&[u8],initial:&[Slot],transient:&[Slot],ctx:Context,meter:Meter,after:Resume) -> WorldFrame
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut f=WorldFrame{machine:run startMachine(code,initial,transient,ctx.balance,move meter),ctx:ctx,
+    code:List<u8>.make(),input:List<u8>.make(),initial:List<Slot>.make(),transient:List<Slot>.make(),after:after}
+  run f.code.appendBytes(code)
+  run f.input.appendBytes(input)
+  run f.initial.appendSlice(initial)
+  run f.transient.appendSlice(transient)
+  return move f
+}
+
+effect fn status(outcome:Result<bool,VmError | OutOfMemoryError>,catchesFault:bool) -> Status ! VmError | OutOfMemoryError {
+  let mut exceptional=false
   let reverted = match move outcome {
     Result<bool, VmError | OutOfMemoryError>.Success {value} => value
     Result<bool, VmError | OutOfMemoryError>.Failure {error} => match move error {
       OutOfMemoryError oom => { fail move oom }
       VmError fault => {
-        if (!metered && !observeFault && (!scripted || depth==0)) || !(fault==VmError.OutOfGas || fault == VmError.StackUnderflow || fault == VmError.StackOverflow ||
+        if !catchesFault || !(fault==VmError.OutOfGas || fault == VmError.StackUnderflow || fault == VmError.StackOverflow ||
            fault == VmError.BadJump || fault == VmError.WriteInStaticFrame || fault == VmError.InvalidInstruction ||
            fault == VmError.ReturnDataBounds) { fail fault }
         exceptional=true
-        m.meter.left=0
-        output.clear()
         true
       }
     }
   }
-  if scripted && m.replyIndex != plan.length { fail VmError.InvalidSchedule }
+  return Status{reverted:reverted,exceptional:exceptional}
+}
+
+effect fn finishFrame(mut m:Machine,mut output:List<u8>,ctx:&Context,initial:&[Slot],transient:&[Slot],status:Status) -> FrameResult
+  ! OutOfMemoryError ? &mut Allocator {
+  let reverted=status.reverted
+  let exceptional=status.exceptional
+  if exceptional {
+    m.meter.left=0
+    output.clear()
+  }
   if reverted {
     m.meter.refund=0
     m.balance = ctx.balance
@@ -848,9 +877,85 @@ effect fn frame(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slo
   return FrameResult { mapHashes:move m.mapHashes,meter:move m.meter,exceptional:exceptional,callbacks: move m.callbacks, balance: m.balance, logs: move m.logs, calls: move m.calls, reverted: reverted, data: move output, storage: move m.storage, transient: move m.transient }
 }
 
+effect fn resumeWorld(m:&mut Machine,ctx:&Context,accounts:&[Account],returned:Returned) -> ()
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let receipt=move returned.receipt
+  match returned.after {
+    Resume.Top => {fail VmError.InvalidSchedule}
+    Resume.Creation{index,address} => {return run created(&mut m.*,ctx,accounts,index,address,move receipt)}
+    Resume.Call{index,start,size,opcode,afterPayment} => {
+      let childGas=receipt.meter.left
+      let accepted=!receipt.reverted
+      if accepted {
+        let parentGas=m.meter.left
+        m.meter=move receipt.meter
+        m.meter.left=parentGas
+        m.storage=run currentSlots(accounts,&m.meter,ctx.address,false)
+        m.transient=run currentSlots(accounts,&m.meter,ctx.address,true)
+        run m.logs.appendList(move receipt.logs)
+      }
+      run m.mapHashes.appendList(move receipt.mapHashes)
+      run m.calls.appendList(move receipt.calls)
+      m.returnData=move receipt.data
+      run settleCall(&mut m.*,ctx,accounts,index,opcode,afterPayment,childGas,accepted,false)
+      return run finishCall(&mut m.*,index,Region{start:start,size:size},accepted)
+    }
+  }
+}
+
+effect fn worldTurn(active:&mut WorldFrame,returned:&mut List<Returned>,pending:&mut List<WorldFrame>,depth:usize,
+                    fuel:&mut usize,output:&mut List<u8>,accounts:&[Account]) -> bool
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  if returned.length()!=0 {run resumeWorld(&mut active.machine,&active.ctx,accounts,returned.remove(0))}
+  let empty=Slice.view(active.initial.asSlice(),0,0)
+  let original=match active.after {
+    Resume.Creation{index:_,address:_} => empty
+    _ => initialSlots(accounts,active.ctx.address)
+  }
+  return run instructions(&mut active.machine,active.code.asSlice(),active.input.asSlice(),original,&active.ctx,&mut fuel.*,&[],&[],
+    false,depth,&mut output.*,accounts,&mut pending.*)
+}
+
+effect fn worldFrames(mut active:WorldFrame,fuel:&mut usize,accounts:&[Account]) -> FrameResult
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut parents=List<WorldFrame>.make()
+  let mut pending=List<WorldFrame>.make()
+  let mut returned=List<Returned>.make()
+  while true {
+    let mut output=List<u8>.make()
+    let outcome=run Effect.result(worldTurn(&mut active,&mut returned,&mut pending,parents.length(),&mut fuel.*,&mut output,accounts))
+    let result=run status(move outcome,true)
+    if pending.length()!=0 {
+      run parents.append(move active)
+      active=pending.remove(0)
+    } else {
+      let after=active.after
+      let receipt=run finishFrame(move active.machine,move output,&active.ctx,active.initial.asSlice(),active.transient.asSlice(),result)
+      if parents.length()==0 {return move receipt}
+      run returned.append(Returned{after:after,receipt:move receipt})
+      let last=parents.length()-1
+      active=parents.remove(last)
+    }
+  }
+}
+
+// Gas-abstracted frames can receive independently scripted replies.
+effect fn frame(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slot], ctx: &Context, fuel: &mut usize,
+                replies: &[Reply<'_>], plan: &[CallPlan<'_>], scripted: bool, depth: usize, meter:Meter,original:&[Slot],accounts:&[Account],observeFault:bool) -> FrameResult
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  if depth > 1024 { fail VmError.ResourceLimit }
+  if ctx.readOnly && ctx.value.byteLength()!=0 {fail VmError.InvalidSchedule}
+  let mut m=run startMachine(code,initial,transient,ctx.balance,move meter)
+  let mut output=List<u8>.make()
+  let mut pending=List<WorldFrame>.make()
+  let outcome=run Effect.result(instructions(&mut m,code,calldata,original,ctx,&mut fuel.*,replies,plan,scripted,depth,&mut output,accounts,&mut pending))
+  let result=run status(move outcome,observeFault || (scripted && depth!=0))
+  if scripted && m.replyIndex!=plan.length {fail VmError.InvalidSchedule}
+  return run finishFrame(move m,move output,ctx,initial,transient,result)
+}
 
 effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[Slot], ctx: &Context, fuel: &mut usize,
-                       replies: &[Reply<'_>], plan: &[CallPlan<'_>], scripted: bool, depth: usize, output: &mut List<u8>,accounts:&[Account]) -> bool
+                       replies: &[Reply<'_>], plan: &[CallPlan<'_>], scripted: bool, depth: usize, output: &mut List<u8>,accounts:&[Account],pending:&mut List<WorldFrame>) -> bool
   ! VmError | OutOfMemoryError ? &mut Allocator {
   let mut reverted = false
   while m.pc < code.length {
@@ -910,9 +1015,11 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
       if ctx.readOnly { fail VmError.WriteInStaticFrame }
       run event(&mut m.*,op,ctx.address)
     } else if m.meter.enabled && (op==0xf0 || op==0xf5) {
-      run create(&mut m.*,op==0xf5,ctx,&mut fuel.*,depth,accounts)
+      run create(&mut m.*,op==0xf5,ctx,depth,accounts,&mut pending.*)
+      if pending.length()!=0 {return false}
     } else if op==0xf1 || op==0xfa || (m.meter.enabled && (op==0xf2 || op==0xf4)) {
-      run external(&mut m.*,op,ctx,code,&mut fuel.*,replies,plan,scripted,depth,accounts)
+      run external(&mut m.*,op,ctx,code,&mut fuel.*,replies,plan,scripted,depth,accounts,&mut pending.*)
+      if pending.length()!=0 {return false}
     } else if op == 0x37 || op == 0x39 || op == 0x3e || op == 0x5e {
       let dest = run pop(&mut m.*)
       let src = run pop(&mut m.*)
