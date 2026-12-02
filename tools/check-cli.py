@@ -1819,6 +1819,14 @@ def main():
         run("build", proof, "-o", scalar_image, env=no_tools)
         native_scalars = json.loads(scalar_image.read_bytes())
         assert native_scalars["manifest"]["kernels"] == ["silk"]
+        quantities = project / "quantity-families.bend"
+        quantities.write_text(
+            "import Base\ntype Parcel<q,-A: Kind(q)> is Kind(q):\n  Wrapped{item: A}\n"
+            "def pack(q,-A: Kind(q),x: A) -> Parcel<q,A>: Wrapped{x}\n"
+            "def extract(q,-A: Kind(q),p: Parcel<q,A>) -> A:\n  match p:\n    case Wrapped{v}: v\n"
+            "def same() -> {extract(&2,Bool,pack(&2,Bool,True{})) == True{} : Bool}: {==}\n"
+        )
+        run("prove", "--check-only", quantities.name, env=no_tools)
         closures = project / "local-functions.bend"
         closures.write_text(
             "import Base\ndef twice(+x: Bool) -> Bool: Bool.and(x,x)\n"
@@ -1950,6 +1958,7 @@ def main():
         release_scalars = json.loads(scalar_image.read_bytes())
         assert release_scalars["manifest"]["kernels"] == ["silk", "lean-bendtt"]
         assert release_scalars["deployedBytecode"] == native_scalars["deployedBytecode"]
+        run("prove", "--verdict", quantities.name, env=verified_env)
         run("prove", "--verdict", closures.name, env=verified_env)
         run("prove", "--verdict", continuation.name, env=verified_env)
         run("prove", "--verdict", matrix.name, env=verified_env)

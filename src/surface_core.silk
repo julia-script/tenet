@@ -253,10 +253,21 @@ effect fn continueStep(book:&mut Book,step:Local,body:TermId) -> TermId ! OutOfM
     Local.Rewrite{proof,motive} => run add(&mut book.*,Term.Rwt{proof:proof,motive:motive,body:body})
   }
 }
+effect fn quantType(b:&mut Book) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let at=b.labels.length()
+  let erased=run intern(&mut b.*,b"Q0")
+  let affine=run intern(&mut b.*,b"Q1")
+  let copy=run intern(&mut b.*,b"Q2")
+  run b.labels.appendSlice(&[erased,affine,copy])
+  return run add(&mut b.*,Term.Enu{labels:usize.toU32(at),count:3})
+}
 effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>512 {fail ElabError.Unsupported}
   ws(&mut c.*)
+  if take(&mut c.*,b"&0") {return run label(&mut st.book,b"Q0")}
+  if take(&mut c.*,b"&1") {return run label(&mut st.book,b"Q1")}
+  if take(&mut c.*,b"&2") {return run label(&mut st.book,b"Q2")}
   if take(&mut c.*,b"%") {
     let step=run rewritePrefix(&mut st.*,m,&mut c.*,&mut scope.*,depth)
     let rest=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
@@ -319,6 +330,13 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
     return run add(&mut st.book,Term.Lam{quantity:mult,body:inner})
   }
   if mult!=Quantity.Affine {fail ElabError.Unsupported}
+  if equal(name.asSlice(),b"Quant") {return run quantType(&mut st.book)}
+  if equal(name.asSlice(),b"Kind") {
+    run need(&mut c.*,b"(")
+    let rank=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    run need(&mut c.*,b")")
+    return run add(&mut st.book,Term.Kind{quantity:rank})
+  }
   if equal(name.asSlice(),b"Type") || equal(name.asSlice(),b"Data") {
     let q=run label(&mut st.book,if equal(name.asSlice(),b"Type") {b"Q1"} else {b"Q2"})
     return run add(&mut st.book,Term.Kind{quantity:q})
@@ -479,7 +497,11 @@ effect fn bind(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding
   let quantity=q(&mut c.*)
   let name=run symbolName(&mut c.*)
   run fresh(&scope.*,name.asSlice())
-  run need(&mut c.*,b":")
+  if !take(&mut c.*,b":") {
+    if quantity!=Quantity.Affine || c.at>=c.text.length || (c.text[c.at]!=44 && c.text[c.at]!=41 && c.text[c.at]!=62) {fail ElabError.Unsupported}
+    run scope.append(Binding{name:move name,typeId:run quantType(&mut st.book),q:Quantity.Erased})
+    return
+  }
   let ty=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,0)
   run scope.append(Binding{name:move name,typeId:ty,q:quantity})
 }
@@ -829,8 +851,13 @@ effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabE
     }
   }
   run keyword(&mut header,b"is")
-  let k=run ident(&mut header)
-  let quantity=if equal(k.asSlice(),b"Data") {b"Q2"} else if equal(k.asSlice(),b"Type") {b"Q1"} else {fail ElabError.Unsupported}
+  let mut underTag=Cursor{text:header.text,at:header.at}
+  let kind=run typeExpr(&mut st.*,m,&mut header,&mut params,0)
+  if let Term.Kind{quantity:_}=get(&st.book,kind) {} else {fail ElabError.Unsupported}
+  // The arms family returns this kind underneath one additional tag binder.
+  run params.append(Binding{name:Bytes.make(),typeId:TermId{index:u32.MAX},q:Quantity.Affine})
+  let armKind=run typeExpr(&mut st.*,m,&mut underTag,&mut params,0)
+  drop params.pop()
   run need(&mut header,b":")
   run end(&mut header)
   if start+1>=last {fail ElabError.Unsupported}
@@ -885,9 +912,7 @@ effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabE
   let at=st.book.labels.length()
   run st.book.labels.appendSlice(tags.asSlice())
   let choices=run add(&mut st.book,Term.Enu{labels:usize.toU32(at),count:usize.toU32(tags.length())})
-  let qLabel=run label(&mut st.book,quantity)
-  let kind=run add(&mut st.book,Term.Kind{quantity:qLabel})
-  let signature=run add(&mut st.book,Term.All{quantity:Quantity.Affine,domain:choices,codomain:kind})
+  let signature=run add(&mut st.book,Term.All{quantity:Quantity.Affine,domain:choices,codomain:armKind})
   let mut cases=run add(&mut st.book,Term.Efq)
   i=tags.length()
   while i>0 {i=i-1
