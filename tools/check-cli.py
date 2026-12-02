@@ -68,10 +68,12 @@ def check_precompile_views(artifact):
     for data in inputs:
         words = (len(data) + 31) // 32
         digest = hashlib.sha256(data).digest()
+        ripemd = bytes(12) + hashlib.new("ripemd160", data).digest()
         for selector, params, target, raw, expected, cost in [
             (b"echo(bytes,bytes)", encode(["bytes", "bytes"], [b"skip this argument", data]),
              4, data, encode(["bytes"], [data]), 15 + 3 * words),
             (b"digest(bytes)", encode(["bytes"], [data]), 2, digest, digest, 60 + 12 * words),
+            (b"ripemd(bytes)", encode(["bytes"], [data]), 3, ripemd, ripemd, 600 + 120 * words),
         ]:
             payload = keccak(selector)[:4] + params
             result = vm.apply_message(state, Message(500_000, account, sender, 0, payload, runtime, is_static=True), tx)

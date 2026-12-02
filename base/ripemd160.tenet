@@ -1,0 +1,372 @@
+import Base
+import ./sha256.bend as W
+import ./runtime.bend as R
+import ./numbers.bend as N
+import ./trace.bend as F
+import ./abi.bend as A
+import ./bytes32.bend as B32
+
+# Dobbertin, Bosselaers and Preneel, RIPEMD-160, Appendix A.
+# The parallel lines are kept as five 32-bit little-endian working words.
+type State is Data:
+  Line{a: W.Lane,b: W.Lane,c: W.Lane,d: W.Lane,e: W.Lane}
+
+def swap_bytes(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{a,b,c,d}: W.Lane{d,c,b,a}
+
+def carry4(x: W.Octet,y: W.Octet) -> W.Octet:
+  match x y:
+    case W.Octet{a0,a1,a2,a3,a4,a5,a6,a7} W.Octet{b0,b1,b2,b3,b4,b5,b6,b7}:
+      W.Octet{a4,a5,a6,a7,b0,b1,b2,b3}
+
+def rol5(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{+b0,+b1,+b2,+b3}: W.Lane{W.carry5(b3,b0),W.carry5(b0,b1),W.carry5(b1,b2),W.carry5(b2,b3)}
+
+def rol6(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{+b0,+b1,+b2,+b3}: W.Lane{W.carry6(b3,b0),W.carry6(b0,b1),W.carry6(b1,b2),W.carry6(b2,b3)}
+
+def rol7(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{+b0,+b1,+b2,+b3}: W.Lane{W.carry7(b3,b0),W.carry7(b0,b1),W.carry7(b1,b2),W.carry7(b2,b3)}
+
+def rol8(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{b0,b1,b2,b3}: W.Lane{b3,b0,b1,b2}
+
+def rol9(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{+b0,+b1,+b2,+b3}: W.Lane{W.carry1(b2,b3),W.carry1(b3,b0),W.carry1(b0,b1),W.carry1(b1,b2)}
+
+def rol10(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{+b0,+b1,+b2,+b3}: W.Lane{W.carry2(b2,b3),W.carry2(b3,b0),W.carry2(b0,b1),W.carry2(b1,b2)}
+
+def rol11(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{+b0,+b1,+b2,+b3}: W.Lane{W.carry3(b2,b3),W.carry3(b3,b0),W.carry3(b0,b1),W.carry3(b1,b2)}
+
+def rol12(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{+b0,+b1,+b2,+b3}: W.Lane{carry4(b2,b3),carry4(b3,b0),carry4(b0,b1),carry4(b1,b2)}
+
+def rol13(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{+b0,+b1,+b2,+b3}: W.Lane{W.carry5(b2,b3),W.carry5(b3,b0),W.carry5(b0,b1),W.carry5(b1,b2)}
+
+def rol14(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{+b0,+b1,+b2,+b3}: W.Lane{W.carry6(b2,b3),W.carry6(b3,b0),W.carry6(b0,b1),W.carry6(b1,b2)}
+
+def rol15(x: W.Lane) -> W.Lane:
+  match x:
+    case W.Lane{+b0,+b1,+b2,+b3}: W.Lane{W.carry7(b2,b3),W.carry7(b3,b0),W.carry7(b0,b1),W.carry7(b1,b2)}
+
+# The third RIPEMD function computes (x | ~y) ^ z; the fifth permutes its inputs.
+def blend_byte(x: W.Octet,y: W.Octet,z: W.Octet) -> W.Octet:
+  match x y z:
+    case W.Octet{x0,x1,x2,x3,x4,x5,x6,x7} W.Octet{y0,y1,y2,y3,y4,y5,y6,y7} W.Octet{z0,z1,z2,z3,z4,z5,z6,z7}:
+      W.Octet{Bool.xor(Bool.or(x0,Bool.not(y0)),z0),
+        Bool.xor(Bool.or(x1,Bool.not(y1)),z1),
+        Bool.xor(Bool.or(x2,Bool.not(y2)),z2),
+        Bool.xor(Bool.or(x3,Bool.not(y3)),z3),
+        Bool.xor(Bool.or(x4,Bool.not(y4)),z4),
+        Bool.xor(Bool.or(x5,Bool.not(y5)),z5),
+        Bool.xor(Bool.or(x6,Bool.not(y6)),z6),
+        Bool.xor(Bool.or(x7,Bool.not(y7)),z7)}
+
+def blend(x: W.Lane,y: W.Lane,z: W.Lane) -> W.Lane:
+  match x y z:
+    case W.Lane{x0,x1,x2,x3} W.Lane{y0,y1,y2,y3} W.Lane{z0,z1,z2,z3}: W.Lane{blend_byte(x0,y0,z0),blend_byte(x1,y1,z1),blend_byte(x2,y2,z2),blend_byte(x3,y3,z3)}
+
+def step(rotate: W.Lane -> W.Lane,mix: W.Lane -> W.Lane -> W.Lane -> W.Lane,
+         k: W.Lane,w: W.Lane,state: State) -> State:
+  match state:
+    case Line{a,+b,+c,+d,+e}:
+      v = W.add(W.add(a,mix(b,c,d)),W.add(k,w))
+      Line{e,W.add(rotate(v),e),b,rol10(c),d}
+
+def select_z(x: W.Lane,y: W.Lane,z: W.Lane) -> W.Lane: W.choose(z,x,y)
+def blend_y(x: W.Lane,y: W.Lane,z: W.Lane) -> W.Lane: blend(y,z,x)
+
+def left0(block: W.Schedule,state: State) -> State:
+  match block:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      +k = W.octets(0)
+      s1 = step(rol11,W.mix,k,w0,state)
+      s2 = step(rol14,W.mix,k,w1,s1)
+      s3 = step(rol15,W.mix,k,w2,s2)
+      s4 = step(rol12,W.mix,k,w3,s3)
+      s5 = step(rol5,W.mix,k,w4,s4)
+      s6 = step(rol8,W.mix,k,w5,s5)
+      s7 = step(rol7,W.mix,k,w6,s6)
+      s8 = step(rol9,W.mix,k,w7,s7)
+      s9 = step(rol11,W.mix,k,w8,s8)
+      s10 = step(rol13,W.mix,k,w9,s9)
+      s11 = step(rol14,W.mix,k,w10,s10)
+      s12 = step(rol15,W.mix,k,w11,s11)
+      s13 = step(rol6,W.mix,k,w12,s12)
+      s14 = step(rol7,W.mix,k,w13,s13)
+      s15 = step(rol9,W.mix,k,w14,s14)
+      step(rol8,W.mix,k,w15,s15)
+
+def left1(block: W.Schedule,state: State) -> State:
+  match block:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      +k = W.octets(1518500249)
+      s1 = step(rol7,W.choose,k,w7,state)
+      s2 = step(rol6,W.choose,k,w4,s1)
+      s3 = step(rol8,W.choose,k,w13,s2)
+      s4 = step(rol13,W.choose,k,w1,s3)
+      s5 = step(rol11,W.choose,k,w10,s4)
+      s6 = step(rol9,W.choose,k,w6,s5)
+      s7 = step(rol7,W.choose,k,w15,s6)
+      s8 = step(rol15,W.choose,k,w3,s7)
+      s9 = step(rol7,W.choose,k,w12,s8)
+      s10 = step(rol12,W.choose,k,w0,s9)
+      s11 = step(rol15,W.choose,k,w9,s10)
+      s12 = step(rol9,W.choose,k,w5,s11)
+      s13 = step(rol11,W.choose,k,w2,s12)
+      s14 = step(rol7,W.choose,k,w14,s13)
+      s15 = step(rol13,W.choose,k,w11,s14)
+      step(rol12,W.choose,k,w8,s15)
+
+def left2(block: W.Schedule,state: State) -> State:
+  match block:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      +k = W.octets(1859775393)
+      s1 = step(rol11,blend,k,w3,state)
+      s2 = step(rol13,blend,k,w10,s1)
+      s3 = step(rol6,blend,k,w14,s2)
+      s4 = step(rol7,blend,k,w4,s3)
+      s5 = step(rol14,blend,k,w9,s4)
+      s6 = step(rol9,blend,k,w15,s5)
+      s7 = step(rol13,blend,k,w8,s6)
+      s8 = step(rol15,blend,k,w1,s7)
+      s9 = step(rol14,blend,k,w2,s8)
+      s10 = step(rol8,blend,k,w7,s9)
+      s11 = step(rol13,blend,k,w0,s10)
+      s12 = step(rol6,blend,k,w6,s11)
+      s13 = step(rol5,blend,k,w13,s12)
+      s14 = step(rol12,blend,k,w11,s13)
+      s15 = step(rol7,blend,k,w5,s14)
+      step(rol5,blend,k,w12,s15)
+
+def left3(block: W.Schedule,state: State) -> State:
+  match block:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      +k = W.octets(2400959708)
+      s1 = step(rol11,select_z,k,w1,state)
+      s2 = step(rol12,select_z,k,w9,s1)
+      s3 = step(rol14,select_z,k,w11,s2)
+      s4 = step(rol15,select_z,k,w10,s3)
+      s5 = step(rol14,select_z,k,w0,s4)
+      s6 = step(rol15,select_z,k,w8,s5)
+      s7 = step(rol9,select_z,k,w12,s6)
+      s8 = step(rol8,select_z,k,w4,s7)
+      s9 = step(rol9,select_z,k,w13,s8)
+      s10 = step(rol14,select_z,k,w3,s9)
+      s11 = step(rol5,select_z,k,w7,s10)
+      s12 = step(rol6,select_z,k,w15,s11)
+      s13 = step(rol8,select_z,k,w14,s12)
+      s14 = step(rol6,select_z,k,w5,s13)
+      s15 = step(rol5,select_z,k,w6,s14)
+      step(rol12,select_z,k,w2,s15)
+
+def left4(block: W.Schedule,state: State) -> State:
+  match block:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      +k = W.octets(2840853838)
+      s1 = step(rol9,blend_y,k,w4,state)
+      s2 = step(rol15,blend_y,k,w0,s1)
+      s3 = step(rol5,blend_y,k,w5,s2)
+      s4 = step(rol11,blend_y,k,w9,s3)
+      s5 = step(rol6,blend_y,k,w7,s4)
+      s6 = step(rol8,blend_y,k,w12,s5)
+      s7 = step(rol13,blend_y,k,w2,s6)
+      s8 = step(rol12,blend_y,k,w10,s7)
+      s9 = step(rol5,blend_y,k,w14,s8)
+      s10 = step(rol12,blend_y,k,w1,s9)
+      s11 = step(rol13,blend_y,k,w3,s10)
+      s12 = step(rol14,blend_y,k,w8,s11)
+      s13 = step(rol11,blend_y,k,w11,s12)
+      s14 = step(rol8,blend_y,k,w6,s13)
+      s15 = step(rol5,blend_y,k,w15,s14)
+      step(rol6,blend_y,k,w13,s15)
+
+def left(+block: W.Schedule,state: State) -> State:
+  left4(block,left3(block,left2(block,left1(block,left0(block,state)))))
+
+def right0(block: W.Schedule,state: State) -> State:
+  match block:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      +k = W.octets(1352829926)
+      s1 = step(rol8,blend_y,k,w5,state)
+      s2 = step(rol9,blend_y,k,w14,s1)
+      s3 = step(rol9,blend_y,k,w7,s2)
+      s4 = step(rol11,blend_y,k,w0,s3)
+      s5 = step(rol13,blend_y,k,w9,s4)
+      s6 = step(rol15,blend_y,k,w2,s5)
+      s7 = step(rol15,blend_y,k,w11,s6)
+      s8 = step(rol5,blend_y,k,w4,s7)
+      s9 = step(rol7,blend_y,k,w13,s8)
+      s10 = step(rol7,blend_y,k,w6,s9)
+      s11 = step(rol8,blend_y,k,w15,s10)
+      s12 = step(rol11,blend_y,k,w8,s11)
+      s13 = step(rol14,blend_y,k,w1,s12)
+      s14 = step(rol14,blend_y,k,w10,s13)
+      s15 = step(rol12,blend_y,k,w3,s14)
+      step(rol6,blend_y,k,w12,s15)
+
+def right1(block: W.Schedule,state: State) -> State:
+  match block:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      +k = W.octets(1548603684)
+      s1 = step(rol9,select_z,k,w6,state)
+      s2 = step(rol13,select_z,k,w11,s1)
+      s3 = step(rol15,select_z,k,w3,s2)
+      s4 = step(rol7,select_z,k,w7,s3)
+      s5 = step(rol12,select_z,k,w0,s4)
+      s6 = step(rol8,select_z,k,w13,s5)
+      s7 = step(rol9,select_z,k,w5,s6)
+      s8 = step(rol11,select_z,k,w10,s7)
+      s9 = step(rol7,select_z,k,w14,s8)
+      s10 = step(rol7,select_z,k,w15,s9)
+      s11 = step(rol12,select_z,k,w8,s10)
+      s12 = step(rol7,select_z,k,w12,s11)
+      s13 = step(rol6,select_z,k,w4,s12)
+      s14 = step(rol15,select_z,k,w9,s13)
+      s15 = step(rol13,select_z,k,w1,s14)
+      step(rol11,select_z,k,w2,s15)
+
+def right2(block: W.Schedule,state: State) -> State:
+  match block:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      +k = W.octets(1836072691)
+      s1 = step(rol9,blend,k,w15,state)
+      s2 = step(rol7,blend,k,w5,s1)
+      s3 = step(rol15,blend,k,w1,s2)
+      s4 = step(rol11,blend,k,w3,s3)
+      s5 = step(rol8,blend,k,w7,s4)
+      s6 = step(rol6,blend,k,w14,s5)
+      s7 = step(rol6,blend,k,w6,s6)
+      s8 = step(rol14,blend,k,w9,s7)
+      s9 = step(rol12,blend,k,w11,s8)
+      s10 = step(rol13,blend,k,w8,s9)
+      s11 = step(rol5,blend,k,w12,s10)
+      s12 = step(rol14,blend,k,w2,s11)
+      s13 = step(rol13,blend,k,w10,s12)
+      s14 = step(rol13,blend,k,w0,s13)
+      s15 = step(rol7,blend,k,w4,s14)
+      step(rol5,blend,k,w13,s15)
+
+def right3(block: W.Schedule,state: State) -> State:
+  match block:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      +k = W.octets(2053994217)
+      s1 = step(rol15,W.choose,k,w8,state)
+      s2 = step(rol5,W.choose,k,w6,s1)
+      s3 = step(rol8,W.choose,k,w4,s2)
+      s4 = step(rol11,W.choose,k,w1,s3)
+      s5 = step(rol14,W.choose,k,w3,s4)
+      s6 = step(rol14,W.choose,k,w11,s5)
+      s7 = step(rol6,W.choose,k,w15,s6)
+      s8 = step(rol14,W.choose,k,w0,s7)
+      s9 = step(rol6,W.choose,k,w5,s8)
+      s10 = step(rol9,W.choose,k,w12,s9)
+      s11 = step(rol12,W.choose,k,w2,s10)
+      s12 = step(rol9,W.choose,k,w13,s11)
+      s13 = step(rol12,W.choose,k,w9,s12)
+      s14 = step(rol5,W.choose,k,w7,s13)
+      s15 = step(rol15,W.choose,k,w10,s14)
+      step(rol8,W.choose,k,w14,s15)
+
+def right4(block: W.Schedule,state: State) -> State:
+  match block:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      +k = W.octets(0)
+      s1 = step(rol8,W.mix,k,w12,state)
+      s2 = step(rol5,W.mix,k,w15,s1)
+      s3 = step(rol12,W.mix,k,w10,s2)
+      s4 = step(rol9,W.mix,k,w4,s3)
+      s5 = step(rol12,W.mix,k,w1,s4)
+      s6 = step(rol5,W.mix,k,w5,s5)
+      s7 = step(rol14,W.mix,k,w8,s6)
+      s8 = step(rol6,W.mix,k,w7,s7)
+      s9 = step(rol8,W.mix,k,w6,s8)
+      s10 = step(rol13,W.mix,k,w2,s9)
+      s11 = step(rol6,W.mix,k,w13,s10)
+      s12 = step(rol5,W.mix,k,w14,s11)
+      s13 = step(rol15,W.mix,k,w0,s12)
+      s14 = step(rol13,W.mix,k,w3,s13)
+      s15 = step(rol11,W.mix,k,w9,s14)
+      step(rol11,W.mix,k,w11,s15)
+
+def right(+block: W.Schedule,state: State) -> State:
+  right4(block,right3(block,right2(block,right1(block,right0(block,state)))))
+
+def combine(old: State,left: State,right: State) -> State:
+  match old left right:
+    case Line{a,b,c,d,e} Line{la,lb,lc,ld,le} Line{ra,rb,rc,rd,re}:
+      Line{W.add(W.add(b,lc),rd),W.add(W.add(c,ld),re),W.add(W.add(d,le),ra),
+           W.add(W.add(e,la),rb),W.add(W.add(a,lb),rc)}
+
+def little_endian(input: W.Schedule) -> W.Schedule:
+  match input:
+    case W.Words{w0,w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15}:
+      W.Words{swap_bytes(w0),
+        swap_bytes(w1),
+        swap_bytes(w2),
+        swap_bytes(w3),
+        swap_bytes(w4),
+        swap_bytes(w5),
+        swap_bytes(w6),
+        swap_bytes(w7),
+        swap_bytes(w8),
+        swap_bytes(w9),
+        swap_bytes(w10),
+        swap_bytes(w11),
+        swap_bytes(w12),
+        swap_bytes(w13),
+        swap_bytes(w14),
+        swap_bytes(w15)}
+
+def blocks(count: Nat,+data: F.Bytes,+state: State) -> State:
+  match count:
+    case 0n: state
+    case 1n+p:
+      +block = little_endian(W.input_window(data))
+      next = combine(state,left(block,state),right(block,state))
+      blocks(p,List.drop(&2,Word(8n),data,64n),next)
+
+def initial() -> State:
+  Line{W.octets(1732584193),W.octets(4023233417),W.octets(2562383102),W.octets(271733878),W.octets(3285377520)}
+
+# Encode the bit length modulo 2^64 in little-endian form after the zero padding.
+def little_bytes(n: Nat,+v: N.Num) -> F.Bytes:
+  match n:
+    case 0n: Nil{}
+    case 1n+p: Con{N.Word.low(8n,v),little_bytes(p,R.drop_bits(8n,v))}
+
+def padding(+data: F.Bytes) -> F.Bytes:
+  bytes = List.length(&2,Word(8n),data)
+  zeros = Nat.mod(Nat.sub(119n,Nat.mod(bytes,64n)),64n)
+  bits = Word.shl(256n,Word.shl(256n,Word.shl(256n,R.byte_length(data))))
+  Con{N.Word.low(8n,N.Word.num(32n,R.bits(128))),
+      List.append(&2,Word(8n),A.Abi.zeros(zeros),little_bytes(8n,N.U256.num(bits)))}
+
+def prefix(lane: W.Lane,tail: F.Bytes) -> F.Bytes: R.prefix(W.as_u32(swap_bytes(lane)),tail)
+
+# EVM address 3 returns twelve zero bytes followed by the twenty RIPEMD-160 bytes.
+def output(state: State) -> B32.Bytes32:
+  match state:
+    case Line{a,b,c,d,e}:
+      body = prefix(a,prefix(b,prefix(c,prefix(d,prefix(e,Nil{})))))
+      W.as_digest(A.Abi.word(List.append(&2,Word(8n),A.Abi.zeros(12n),body)))
+
+def digest(+data: F.Bytes) -> B32.Bytes32:
+  +padded = List.append(&2,Word(8n),data,padding(data))
+  count = Nat.div(List.length(&2,Word(8n),padded),64n)
+  output(blocks(count,padded,initial()))
