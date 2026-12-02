@@ -1632,6 +1632,21 @@ def main():
         run("build", proof, "-o", scalar_image, env=no_tools)
         native_scalars = json.loads(scalar_image.read_bytes())
         assert native_scalars["manifest"]["kernels"] == ["silk"]
+        continuation = project / "native-continuation.bend"
+        positive = (
+            "import Base\ntype Run<-A: Data> is Type:\n"
+            "  HaltWith{value: A}\n  Next{step: Bool -> Run<A>}\n"
+            "def advance(-A: Data,r: Run<A>,flag: Bool) -> Run<A>:\n  match r:\n"
+            "    case HaltWith{v}: HaltWith{v}\n    case Next{k}: k(flag)\n"
+            "def applies() -> {advance(Bool,Next{x => HaltWith{x}},True{}) == HaltWith{True{}} : Run<Bool>}: {==}\n"
+        )
+        continuation.write_text(positive)
+        run("prove", "--check-only", continuation.name, env=no_tools)
+        for bad in (positive.replace("HaltWith{", "Done{"),
+                    positive.replace("Bool -> Run<A>", "Run<A> -> Bool")):
+            continuation.write_text(bad)
+            run("prove", "--check-only", continuation.name, env=no_tools, success=False)
+        continuation.write_text(positive)
         matrix = project / "case-table.bend"
         cases = (
             "import Base\ntype Choice is Data:\n  Blank{}\n  Mark{flag: Bool}\n"
@@ -1738,6 +1753,7 @@ def main():
         release_scalars = json.loads(scalar_image.read_bytes())
         assert release_scalars["manifest"]["kernels"] == ["silk", "lean-bendtt"]
         assert release_scalars["deployedBytecode"] == native_scalars["deployedBytecode"]
+        run("prove", "--verdict", continuation.name, env=verified_env)
         run("prove", "--verdict", matrix.name, env=verified_env)
         run("prove", "--verdict", flags.name, env=verified_env)
         run("prove", "--verdict", signed.name, env=verified_env)

@@ -49,12 +49,24 @@ def main():
     result = "\n\n".join(blocks) + "\n"
     if "tenetProbe" in result or "Word.add :" not in result:
         raise SystemExit("unexpected BendTT export")
-    target = ROOT / "base/kernel/words.bendtt"
-    if args.check:
-        if target.read_text() != result:
-            raise SystemExit("the embedded word prelude differs from the pinned frontend")
-    else:
-        target.write_text(result)
+    # The core dependency slice omits unused Base declarations. The surface
+    # parser still reserves their names, with separate tables for constructors
+    # and top-level functions, laws and datatypes.
+    symbols = subprocess.check_output([
+        "bun", "-e",
+        "const B=await import(process.argv[1]); const book=B.book_nil(); "
+        "await B.book_load(book,process.argv[2],'',new Map()); "
+        "for(const [tag,table] of [['c',book.ctrs],['t',book.tlds]]) "
+        "for(const name of Object.keys(table).sort()) console.log(tag+' '+name);",
+        str(frontend / "bend.ts"), str(frontend / "base.bend"),
+    ], text=True)
+    for filename, content in (("words.bendtt", result), ("base-names.txt", symbols)):
+        target = ROOT / "base/kernel" / filename
+        if args.check:
+            if target.read_text() != content:
+                raise SystemExit(f"{filename} differs from the pinned frontend")
+        else:
+            target.write_text(content)
 
 
 if __name__ == "__main__":
