@@ -15,6 +15,7 @@ import validator
 import syntax as Syntax
 import views { abiType, Contract, Method, runtime }
 import machine as VM { Context, Slot, VmError }
+import pipeline as Pipeline { Outcome }
 import evm { AssemblyError }
 import word { Word }
 import laws as Laws
@@ -370,16 +371,16 @@ effect fn batchEvents(out:&mut Bytes,contract:&Contract,logs:&[VM.Event]) -> () 
   run out.append(b")")
 }
 
-effect fn batchResult(out:&mut Bytes,contract:&Contract,keys:&[Word],frame:&VM.FrameResult,ctx:&Context) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
-  if frame.balance.compare(ctx.balance)!=0 || frame.data.length()!=0 {fail BackendError.OutcomeMismatch}
+effect fn batchResult(out:&mut Bytes,contract:&Contract,keys:&[Word],frame:&Outcome,ctx:&Context) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+  if frame.balance.compare(ctx.balance)!=0 || frame.output.length()!=0 {fail BackendError.OutcomeMismatch}
   run out.append(b"V.Batch{")
   run stateLiteral(&mut out.*,contract,keys,frame.storage.asSlice(),frame.transient.asSlice())
   run out.append(b",")
   let mut previous:usize=0
   let mut i:usize=0
-  while i<frame.calls.length() {
-    let call=&frame.calls.asSlice()[i]
-    if call.readOnly || call.data.length()!=0 || call.logCount<previous || call.logCount>frame.logs.length() ||
+  while i<frame.trace.calls.length() {
+    let call=&frame.trace.calls.asSlice()[i]
+    if call.readOnly || call.data.length()!=0 || call.logCount<previous || call.logCount>frame.trace.logs.length() ||
        call.balance.compare(ctx.balance.wrappingSub(call.value))!=0 || !sameSlots(call.storage.asSlice(),frame.storage.asSlice()) ||
        !sameSlots(call.transient.asSlice(),frame.transient.asSlice()) {fail BackendError.OutcomeMismatch}
     run out.append(b"Con{RT.Pay{")
@@ -387,7 +388,7 @@ effect fn batchResult(out:&mut Bytes,contract:&Contract,keys:&[Word],frame:&VM.F
     run out.append(b",")
     run literal(&mut out.*,call.value)
     run out.append(b",")
-    run batchEvents(&mut out.*,contract,Slice.view(frame.logs.asSlice(),previous,call.logCount-previous))
+    run batchEvents(&mut out.*,contract,Slice.view(frame.trace.logs.asSlice(),previous,call.logCount-previous))
     run out.append(b"},")
     previous=call.logCount
     i=i+1
@@ -396,7 +397,7 @@ effect fn batchResult(out:&mut Bytes,contract:&Contract,keys:&[Word],frame:&VM.F
   while i>0 {run out.append(b"}")
     i=i-1}
   run out.append(b",")
-  run batchEvents(&mut out.*,contract,Slice.view(frame.logs.asSlice(),previous,frame.logs.length()-previous))
+  run batchEvents(&mut out.*,contract,Slice.view(frame.trace.logs.asSlice(),previous,frame.trace.logs.length()-previous))
   run out.append(b"} : V.Checked")
 }
 
@@ -642,12 +643,22 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     let rawSize=which+1
     let ok= !view.raw || which%2==0
     let accepted=VM.Reply {ok:ok,data:Slice.view(&replyData,0,if view.raw {rawSize} else if view.typed && !view.unit {32} else {0}),gift:Word.zero()}
-    let actual=if view.batch() {run batchExecution(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,view.transferCount())}
-      else {run VM.executeWithReplies(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,100000,&[move accepted])}
+    let before=if ctx.caller.compare(ctx.address)==0 {ctx.balance} else {ctx.balance.wrappingSub(ctx.value)}
+    let actual=if !view.sends {
+      let mut payload=List<u8>.make()
+      run payload.appendBytes(calldata.asSlice())
+      let frame=Pipeline.Frame{newTransaction:false,caller:ctx.caller,value:ctx.value,readOnly:ctx.readOnly,
+        timestamp:ctx.timestamp,number:ctx.number,calldata:move payload,answers:List<Pipeline.Answer>.make()}
+      run Pipeline.executeFrame(code,slots.asSlice(),transient.asSlice(),ctx.address,ctx.chain,before,&frame)
+    } else if view.batch() {
+      Pipeline.observe(run batchExecution(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,view.transferCount()),before)
+    } else {
+      Pipeline.observe(run VM.executeWithReplies(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,100000,&[move accepted]),before)
+    }
     if view.resumes {
       run goals.append(b",")
-      if actual.calls.length()!=0 {
-        let observed=&actual.calls.asSlice()[0]
+      if actual.trace.calls.length()!=0 {
+        let observed=&actual.trace.calls.asSlice()[0]
         run stateLiteral(&mut goals.*,contract,keys.asSlice(),observed.storage.asSlice(),observed.transient.asSlice())
         run goals.append(b",")
         run literal(&mut goals.*,if ok {observed.balance} else {ctx.balance})
@@ -670,10 +681,10 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       run wordLiteral(&mut goals.*,replyWord,if view.replyAddress {160} else {256})}
     run goals.append(b") == ")
     if actual.reverted {
-      if !view.fallible || actual.logs.length()!=0 || (actual.calls.length()!=0 && (!view.postCheck || actual.calls.length()!=1)) ||
+      if !view.fallible || actual.trace.logs.length()!=0 || (actual.trace.calls.length()!=0 && (!view.postCheck || actual.trace.calls.length()!=1)) ||
          !sameSlots(actual.transient.asSlice(),transient.asSlice()) || actual.storage.length()!=slots.length() {fail BackendError.OutcomeMismatch}
-      if actual.calls.length()!=0 {
-        let call=&actual.calls.asSlice()[0]
+      if actual.trace.calls.length()!=0 {
+        let call=&actual.trace.calls.asSlice()[0]
         run goals.append(b"V.defer(")
         run stateLiteral(&mut goals.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
         run goals.append(b",")
@@ -686,8 +697,8 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
         if contract.events.length()!=0 {run logLiteral(&mut goals.*,contract,call.priorLogs.asSlice())
           run goals.append(b",")}
       }
-      run errorLiteral(&mut goals.*,contract,actual.data.asSlice())
-      if actual.calls.length()!=0 {run goals.append(b")")}
+      run errorLiteral(&mut goals.*,contract,actual.output.asSlice())
+      if actual.trace.calls.length()!=0 {run goals.append(b")")}
       j=0
       while j<slots.length() {
         let initial=slots.get(j)
@@ -698,14 +709,14 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       which=which+1
       continue
     }
-    if (!view.emits && actual.logs.length()!=0) ||
-       (!view.sends && (actual.calls.length()!=0 || actual.balance.compare(ctx.balance)!=0)) {fail BackendError.OutcomeMismatch}
+    if (!view.emits && actual.trace.logs.length()!=0) ||
+       (!view.sends && (actual.trace.calls.length()!=0 || actual.balance.compare(ctx.balance)!=0)) {fail BackendError.OutcomeMismatch}
     let mut cut:usize=0
     if view.sends && !view.batch() {
-      if actual.calls.length()!=1 {fail BackendError.OutcomeMismatch}
-      let call=&actual.calls.asSlice()[0]
+      if actual.trace.calls.length()!=1 {fail BackendError.OutcomeMismatch}
+      let call=&actual.trace.calls.asSlice()[0]
       cut=call.logCount
-      if call.readOnly!=view.query || (!view.typed && call.data.length()!=0) || cut>actual.logs.length() ||
+      if call.readOnly!=view.query || (!view.typed && call.data.length()!=0) || cut>actual.trace.logs.length() ||
          (!view.resumes && (!sameSlots(call.storage.asSlice(),actual.storage.asSlice()) || !sameSlots(call.transient.asSlice(),actual.transient.asSlice()))) || call.balance.compare(ctx.balance.wrappingSub(call.value))!=0 ||
          actual.balance.compare(if ok {call.balance} else {ctx.balance})!=0 {fail BackendError.OutcomeMismatch}
       if !view.raw {run failedPayment(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx)}
@@ -722,14 +733,14 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       j=j+1
     }
     if view.batch() {run batchResult(&mut goals.*,contract,keys.asSlice(),&actual,&ctx)} else if view.writes {
-      if actual.data.length() != 0 { fail BackendError.OutcomeMismatch }
+      if actual.output.length() != 0 { fail BackendError.OutcomeMismatch }
       if view.foreignRequest() {run goals.append(b"V.Foreign{")} else if view.resumes {run goals.append(b"V.Continued{")} else if view.sends {run goals.append(b"V.Payment{")} else if view.fallible {run goals.append(b"V.Succeeded{")} else if view.emits {run goals.append(b"V.Emitted{")}
       if view.resumes {
-        let call=&actual.calls.asSlice()[0]
+        let call=&actual.trace.calls.asSlice()[0]
         run stateLiteral(&mut goals.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
       } else {run stateLiteral(&mut goals.*,contract,keys.asSlice(),actual.storage.asSlice(),actual.transient.asSlice())}
       if view.sends {
-        let call=&actual.calls.asSlice()[0]
+        let call=&actual.trace.calls.asSlice()[0]
         run goals.append(b", ")
         run wordLiteral(&mut goals.*,call.target,160)
         run goals.append(b", ")
@@ -744,15 +755,15 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       if view.emits || (view.fallible && contract.events.length()!=0) {
         run goals.append(b", ")
         if view.sends {
-          run logLiteral(&mut goals.*,contract,Slice.view(actual.logs.asSlice(),0,cut))
+          run logLiteral(&mut goals.*,contract,Slice.view(actual.trace.logs.asSlice(),0,cut))
           run goals.append(b", ")
-          run logLiteral(&mut goals.*,contract,Slice.view(actual.logs.asSlice(),cut,actual.logs.length()-cut))
-        } else {run logLiteral(&mut goals.*,contract,actual.logs.asSlice())}
+          run logLiteral(&mut goals.*,contract,Slice.view(actual.trace.logs.asSlice(),cut,actual.trace.logs.length()-cut))
+        } else {run logLiteral(&mut goals.*,contract,actual.trace.logs.asSlice())}
         run goals.append(if view.fallible {b"} : V.Checked"} else {b"} : V.Emitted"})
       } else if view.fallible {run goals.append(b"} : V.Checked")} else {run goals.append(b" : V.")
         run goals.append(contract.name.asSlice())}
     } else {
-      if (!view.returnsBytes && actual.data.length() != 32) || actual.storage.length() != slots.length() || !sameSlots(actual.transient.asSlice(),transient.asSlice()) { fail BackendError.OutcomeMismatch }
+      if (!view.returnsBytes && actual.output.length() != 32) || actual.storage.length() != slots.length() || !sameSlots(actual.transient.asSlice(),transient.asSlice()) { fail BackendError.OutcomeMismatch }
       j = 0
       while j < slots.length() {
         let slot = slots.get(j)
@@ -760,11 +771,11 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
         j = j + 1
       }
       if view.returnsBytes {
-        run blobLiteral(&mut goals.*,actual.data.asSlice())
+        run blobLiteral(&mut goals.*,actual.output.asSlice())
         run goals.append(b" : F.Bytes")
       } else {
         let mut bytes: [u8; 32] = [0; 32]
-        Slice.copyInto(&mut bytes, 0, actual.data.asSlice())
+        Slice.copyInto(&mut bytes, 0, actual.output.asSlice())
         let value=Word.fromBytes(&bytes)
         let width:usize=if view.returnsAddress {160} else {256}
         if value.byteLength()>20 && view.returnsAddress {fail BackendError.OutcomeMismatch}

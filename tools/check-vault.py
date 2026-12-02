@@ -46,7 +46,15 @@ def main():
         parser.error("--compare-model needs TENET_BEND")
     with tempfile.TemporaryDirectory() as directory:
         generator = Path(directory) / "vault-image"
-        subprocess.run(["silk", "build", "src/vault_image.silk", "-o", generator], cwd=ROOT, check=True)
+        # A standalone Silk build resolves imports and embedded files from the
+        # entry module's directory. Give the fixture both package sources.
+        source = Path(directory) / "source"
+        source.mkdir()
+        for module in (ROOT / "src").glob("*.silk"):
+            (source / module.name).symlink_to(module)
+        for assets in ("runtime", "base"):
+            (source / assets).symlink_to(ROOT / assets, target_is_directory=True)
+        subprocess.run(["silk", "build", source / "vault_image.silk", "-o", generator], cwd=ROOT, check=True)
         artifact = None
         if args.release:
             subprocess.run(["silk", "build"], cwd=ROOT, check=True)
