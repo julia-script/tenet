@@ -1,0 +1,52 @@
+import storage_layout { StorageCursor }
+import storage_codegen as Access
+import machine as VM { Context, Slot, VmError }
+import evm { assemble, AssemblyError, Instruction, Opcode }
+import word { Word }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.testing.testing { Testing, AssertionError }
+
+effect fn exercise() -> () ! VmError | AssemblyError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut layout=StorageCursor.make()
+  let owner=layout.place(20)
+  let active=layout.place(1)
+  let next=layout.place(20)
+  let word=layout.place(32)
+  run Testing.expect(owner.slot==0 && owner.member.offset==0 && active.slot==0 && active.member.offset==20 &&
+    next.slot==1 && next.member.offset==0 && word.slot==2 && word.member.offset==0,"small fields pack from the least significant byte without crossing slots")
+  // Start with dirty bytes in the owner, the flag, and padding beyond both.
+  let dirty=Word.zero().bitNot()
+  let initial=[Slot{key:Word.zero(),value:dirty}]
+  let mut ops=List<Instruction>.make()
+  run ops.append(Instruction.Push{value:Word.fromU64(7)})
+  run Access.store(&mut ops,owner.slot,owner.member,false)
+  run ops.append(Instruction.Push{value:Word.zero()})
+  run Access.store(&mut ops,active.slot,active.member,true)
+  run ops.append(Instruction.Push{value:Word.zero()})
+  run ops.append(Instruction.Plain{opcode:Opcode.Sload})
+  run Access.read(&mut ops,active.member)
+  run ops.append(Instruction.Push{value:Word.zero()})
+  run ops.append(Instruction.Plain{opcode:Opcode.Mstore})
+  run ops.append(Instruction.Push{value:Word.fromU64(32)})
+  run ops.append(Instruction.Push{value:Word.zero()})
+  run ops.append(Instruction.Plain{opcode:Opcode.Return})
+  let code=run assemble(&ops)
+  let ctx=Context.empty()
+  let result=run VM.execute(code.asSlice(),b"",&initial,&initial,&ctx,100)
+  let persistent=VM.load(result.storage.asSlice(),Word.zero())
+  let transient=VM.load(result.transient.asSlice(),Word.zero())
+  // The independent expected words clear exactly 160 low bits or the 21st byte.
+  let bit=Word.fromU64(160)
+  let keepHigh=dirty.shiftLeft(bit)
+  let clearFlag=Word.fromU64(255).shiftLeft(bit).bitNot()
+  run Testing.expect(!result.reverted && persistent.compare(keepHigh.bitOr(Word.fromU64(7)))==0 &&
+    transient.compare(clearFlag)==0,"SSTORE and TSTORE preserve neighboring fields and unallocated padding")
+  run Testing.expect(result.data.length()==32 && result.data.get(31)==1,"a dirty nonzero boolean byte is returned as one")
+}
+
+pub effect fn packedFields() -> () ! VmError | AssemblyError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run exercise() |> Effect.provideMut<Allocator>(&mut allocator)
+}
