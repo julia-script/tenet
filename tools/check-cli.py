@@ -190,6 +190,8 @@ def check_helpers(artifact):
     for x, y in [(7, 3), (0, 1), (modulus - 1, modulus - 1), (19, 1 << 255)]:
         result = invoke("adjusted_value(uint256,uint256)", [x, y], True)
         assert int.from_bytes(result, "big") == (x - 2 * y) % modulus
+        assert int.from_bytes(invoke("lower(uint256,uint256)", [x, y], True), "big") == min(x, y)
+        assert int.from_bytes(invoke("when_equal(uint256,uint256)", [x, y], True), "big") == (x if x == y else 0)
         assert invoke("adjust(uint256)", [x]) == b""
         expected = (expected - 4 * x) % modulus
         assert state.get_storage(account, 0) == expected
@@ -745,7 +747,7 @@ def main():
         source = project / "register.tenet"
         original = source.read_text()
         for before, after in [("+old:", "old:"), ("return Unit{}", "returnUnit{}"),
-                              ("return Unit{}", "self.value := U256.one()")]:
+                              ("return Unit{}", "Tx.send(Tx.caller(), U256.one())")]:
             source.write_text(original.replace(before, after))
             run("build", success=False)
             assert artifact.read_bytes() == image

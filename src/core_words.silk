@@ -12,9 +12,13 @@ import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.usize
 
-enum Primitive { Other, Zero, Inc, Add, Sub, Mul }
+enum Primitive { Other, Zero, Inc, Add, Sub, Mul, Pick, Compare, Less, Equal }
 
 fn primitive(name: &[u8]) -> Primitive {
+  if equal(name,b"Bool.pick") {return Primitive.Pick}
+  if equal(name,b"Word.cmp") {return Primitive.Compare}
+  if equal(name,b"Cmp.is__lt") {return Primitive.Less}
+  if equal(name,b"Cmp.is__eq") {return Primitive.Equal}
   if equal(name,b"Word.zero") {return Primitive.Zero}
   if equal(name,b"Word.inc") {return Primitive.Inc}
   if equal(name,b"Word.add") {return Primitive.Add}
@@ -64,15 +68,38 @@ effect fn select(c:&mut Core, book:&Book, term:usize, inputs:usize, budget:&mut 
   if n.op==K.VAR && n.a<inputs {
     return run code.append(Step.Input{index:n.a})
   }
-  let mut args:[usize;3]=[0;3]
+  let mut args:[usize;4]=[0;4]
   let mut count:usize=0
-  while n.op==K.APP && count<3 {
+  while n.op==K.APP && count<4 {
     args[count]=n.b
     count=count+1
     n=c.nodes.get(n.a)
   }
   if n.op!=K.REF || count==0 {fail CheckError.Mismatch}
   let p=primitive(book.names.asSlice()[n.a].asSlice())
+  if p==Primitive.Pick && count==4 {
+    let condition=run Eval.head(&mut c.*,mode,&mut budget.*,args[2])
+    let test=c.nodes.get(condition)
+    if test.op!=K.APP {fail CheckError.Mismatch}
+    let testFn=c.nodes.get(test.a)
+    if testFn.op!=K.REF {fail CheckError.Mismatch}
+    let predicate=primitive(book.names.asSlice()[testFn.a].asSlice())
+    if predicate!=Primitive.Less && predicate!=Primitive.Equal {fail CheckError.Mismatch}
+    let cmp=run Eval.head(&mut c.*,mode,&mut budget.*,test.b)
+    let y=c.nodes.get(cmp)
+    if y.op!=K.APP {fail CheckError.Mismatch}
+    let x=c.nodes.get(y.a)
+    if x.op!=K.APP {fail CheckError.Mismatch}
+    let width=c.nodes.get(x.a)
+    if width.op!=K.APP || !wordWidth(&c.*,book,width.b) {fail CheckError.Mismatch}
+    let fnRef=c.nodes.get(width.a)
+    if fnRef.op!=K.REF || primitive(book.names.asSlice()[fnRef.a].asSlice())!=Primitive.Compare {fail CheckError.Mismatch}
+    run select(&mut c.*,book,args[0],inputs,&mut budget.*,depth+1,&mut code.*)
+    run select(&mut c.*,book,args[1],inputs,&mut budget.*,depth+1,&mut code.*)
+    run select(&mut c.*,book,y.b,inputs,&mut budget.*,depth+1,&mut code.*)
+    run select(&mut c.*,book,x.b,inputs,&mut budget.*,depth+1,&mut code.*)
+    return run code.append(if predicate==Primitive.Less {Step.PickLess} else {Step.PickEqual})
+  }
   if p==Primitive.Other || !wordWidth(&c.*,book,args[count-1]) {fail CheckError.Mismatch}
   if p==Primitive.Zero && count==1 {
     return run code.append(Step.Zero)
@@ -82,7 +109,7 @@ effect fn select(c:&mut Core, book:&Book, term:usize, inputs:usize, budget:&mut 
     run select(&mut c.*,book,args[0],inputs,&mut budget.*,depth+1,&mut code.*)
     return run code.append(Step.Add)
   }
-  if count!=3 || p==Primitive.Zero || p==Primitive.Inc {fail CheckError.Mismatch}
+  if count!=3 || (p!=Primitive.Add && p!=Primitive.Sub && p!=Primitive.Mul) {fail CheckError.Mismatch}
   run select(&mut c.*,book,args[0],inputs,&mut budget.*,depth+1,&mut code.*)
   run select(&mut c.*,book,args[1],inputs,&mut budget.*,depth+1,&mut code.*)
   run code.append(if p==Primitive.Sub {Step.Sub} else if p==Primitive.Mul {Step.Mul} else {Step.Add})

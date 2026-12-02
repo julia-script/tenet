@@ -18,7 +18,7 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
+enum Op { PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
 struct Expr { witness:usize, address:bool, op: Op, a: usize, b: usize }
 impl Copy for Expr {}
 
@@ -40,6 +40,8 @@ pub effect fn installHelper(m:&mut Method,index:usize,program:&[Step]) -> bool
       }
       Step.Zero => {}
       Step.One => {expr.op=Op.One}
+      Step.PickLess => {expr.op=Op.PickLess}
+      Step.PickEqual => {expr.op=Op.PickEqual}
       Step.Add => {expr.op=Op.Add}
       Step.Sub => {expr.op=Op.Sub}
       Step.Mul => {expr.op=Op.Mul}
@@ -50,6 +52,15 @@ pub effect fn installHelper(m:&mut Method,index:usize,program:&[Step]) -> bool
       drop stack.pop()
       expr.b=stack.get(stack.length()-1)
       drop stack.pop()
+    }
+    if expr.op==Op.PickLess || expr.op==Op.PickEqual {
+      if stack.length()<2 {return false}
+      let yes=stack.get(stack.length()-1)
+      drop stack.pop()
+      let no=stack.get(stack.length()-1)
+      drop stack.pop()
+      expr.witness=m.expr.length()
+      run m.expr.append(Expr{op:Op.Alternatives,a:yes,b:no,address:false,witness:Syntax.ROOT})
     }
     run stack.append(m.expr.length())
     run m.expr.append(expr)
@@ -69,9 +80,12 @@ fn fitsExpression(m:&Method,index:usize,depth:usize,remaining:&mut usize) -> boo
   remaining.*=remaining.*-1
   let e=m.expr.get(index)
   if e.op==Op.Helper {return false}
+  if e.op==Op.PickLess || e.op==Op.PickEqual {
+    return fitsExpression(m,e.a,depth+1,&mut remaining.*) && fitsExpression(m,e.b,depth+1,&mut remaining.*) && fitsExpression(m,e.witness,depth+1,&mut remaining.*)
+  }
   if e.op==Op.MapGet {return fitsExpression(m,e.b,depth+1,&mut remaining.*)}
   if e.op==Op.ReplyWord {return fitsExpression(m,e.a,depth+1,&mut remaining.*)}
-  if e.op==Op.Add || e.op==Op.Sub || e.op==Op.Mul || e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ReplyChoice {
+  if e.op==Op.Add || e.op==Op.Sub || e.op==Op.Mul || e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ReplyChoice || e.op==Op.Alternatives {
     return fitsExpression(m,e.a,depth+1,&mut remaining.*) && fitsExpression(m,e.b,depth+1,&mut remaining.*)
   }
   return true
@@ -455,6 +469,43 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
   let index = m.expr.length()
   run m.expr.append(node)
   return index
+}
+
+effect fn conditional(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mut Method,fields:&[Bytes],maps:&List<bool>) -> ()
+  ! SourceError | OutOfMemoryError ? &mut Allocator {
+  let index=at.*
+  if index+3>=tree.nodes.length() {fail SourceError.UnsupportedExpression}
+  let condition=tree.nodes.get(index)
+  let yes=tree.nodes.get(index+1)
+  let otherwise=tree.nodes.get(index+2)
+  let no=tree.nodes.get(index+3)
+  if yes.parent!=index || yes.block || otherwise.parent!=condition.parent || !otherwise.block ||
+     no.parent!=index+2 || no.block || !Syntax.equal(Slice.view(source,otherwise.start,otherwise.end-otherwise.start),b"else:") {fail SourceError.UnsupportedExpression}
+  let mut test=Cursor{text:Slice.view(source,condition.start,condition.end-condition.start),at:0}
+  run need(&mut test,b"if")
+  run need(&mut test,b"U256")
+  run need(&mut test,b".")
+  let less=take(&mut test,b"lt")
+  if !less {run need(&mut test,b"eq")}
+  run need(&mut test,b"(")
+  let lhs=run expression(&mut test,&mut m.*,fields,maps,0)
+  run need(&mut test,b",")
+  let rhs=run expression(&mut test,&mut m.*,fields,maps,0)
+  run need(&mut test,b")")
+  run need(&mut test,b":")
+  run end(&mut test)
+  let mut left=Cursor{text:Slice.view(source,yes.start,yes.end-yes.start),at:0}
+  let mut right=Cursor{text:Slice.view(source,no.start,no.end-no.start),at:0}
+  let a=run expression(&mut left,&mut m.*,fields,maps,0)
+  run end(&mut left)
+  let b=run expression(&mut right,&mut m.*,fields,maps,0)
+  run end(&mut right)
+  if m.expr.get(lhs).address || m.expr.get(rhs).address || m.expr.get(a).address || m.expr.get(b).address ||
+     m.returnsAddress || m.returnsBytes {fail SourceError.UnsupportedExpression}
+  let arms=m.expr.length()
+  run m.expr.append(Expr{op:Op.Alternatives,a:a,b:b,witness:Syntax.ROOT,address:false})
+  run m.expr.append(Expr{op:if less {Op.PickLess} else {Op.PickEqual},a:lhs,b:rhs,witness:arms,address:false})
+  at.*=index+3
 }
 
 // Only immutable bindings can index a live inequality across a storage write.
@@ -907,6 +958,8 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         let body=tree.nodes.get(i)
         let mut stmt=Cursor{text:Slice.view(source,body.start,body.end-body.start),at:0}
         if take(&mut stmt,b"return") {
+          stmt.at=0
+          run need(&mut stmt,b"return")
           run need(&mut stmt,b"Unit")
           run need(&mut stmt,b"{")
           run need(&mut stmt,b"}")
@@ -965,6 +1018,10 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       while i + 1 < tree.nodes.length() && tree.nodes.get(i + 1).parent == parent {
         i = i + 1
         let body = tree.nodes.get(i)
+        if !writes && body.block && method.expr.length()==0 {
+          run conditional(source,&tree,&mut i,&mut method,fields.asSlice(),&maps)
+          continue
+        }
         if body.form != Form.Statement || (body.block && (!method.raw || method.matched)) { fail SourceError.UnsupportedContract }
         let mut term = Cursor { text: Slice.view(source, body.start, body.end - body.start), at: 0 }
         if method.raw && !method.matched && !body.block {fail SourceError.UnsupportedContract}
@@ -1191,6 +1248,18 @@ effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMem
 
 effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
   let e = view.expr.get(index)
+  if e.op==Op.PickLess || e.op==Op.PickEqual {
+    run out.append(if e.op==Op.PickLess {b"Bool.pick(Word(256n),Cmp.is_lt(Word.cmp(256n,"} else {b"Bool.pick(Word(256n),Cmp.is_eq(Word.cmp(256n,"})
+    run term(view,e.a,bindings,&mut out.*)
+    run out.append(b",")
+    run term(view,e.b,bindings,&mut out.*)
+    run out.append(b")),")
+    let branches=view.expr.get(e.witness)
+    run term(view,branches.a,bindings,&mut out.*)
+    run out.append(b",")
+    run term(view,branches.b,bindings,&mut out.*)
+    return run out.append(b")")
+  }
   if e.op==Op.Helper {
     let helper=&view.helpers.asSlice()[e.a]
     run out.append(helper.name.asSlice())
@@ -1882,6 +1951,21 @@ effect fn mappingSlot(contract:&Contract,view:&Method,key:usize,field:usize,code
 
 effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
   let e = view.expr.get(index)
+  if e.op==Op.PickLess || e.op==Op.PickEqual {
+    let branches=view.expr.get(e.witness)
+    run emit(contract,view,branches.b,&mut code.*)
+    run emit(contract,view,branches.a,&mut code.*)
+    run emit(contract,view,e.b,&mut code.*)
+    run emit(contract,view,e.a,&mut code.*)
+    run op(&mut code.*,if e.op==Op.PickLess {Opcode.Lt} else {Opcode.Eq})
+    run push(&mut code.*,0)
+    run op(&mut code.*,Opcode.Sub)
+    run code.append(Instruction.Swap{depth:1})
+    run code.append(Instruction.Dup{depth:3})
+    run op(&mut code.*,Opcode.Xor)
+    run op(&mut code.*,Opcode.And)
+    return run op(&mut code.*,Opcode.Xor)
+  }
   if e.op==Op.ReplyWord {
     run emit(contract,view,e.a,&mut code.*)
     run op(&mut code.*,Opcode.Returndatasize)

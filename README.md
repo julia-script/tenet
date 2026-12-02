@@ -23,7 +23,7 @@ From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `te
 
 The [word-views example](examples/word-views) has two methods. Its law relates `double(x)` to the transparent word addition in Bend Base. Changing the body to `x` makes the proof fail. An open proof, omitted law-file import, unsupported contract body, failed backend comparison, or failed release check stops the build before artifact publication.
 
-The [helper example](examples/helpers) calls pure definitions from a view and a storage update. The compiler specializes the checked kernel terms at symbolic word arguments, reduces higher-order calls and local bindings, then selects EVM operations for the residual U256 arithmetic. Both proof kernels compare the emitted bytecode to the original definition.
+The [helper example](examples/helpers) calls pure definitions from a view and a storage update. The compiler specializes the checked kernel terms at symbolic word arguments, reduces higher-order calls and local bindings, then selects EVM operations for the residual U256 arithmetic and comparison-based choices. Word-valued views also accept an indented `if U256.lt(x, y)` or `if U256.eq(x, y)` with an `else` branch. Both proof kernels compare the emitted bytecode to the original definition.
 
 The [constructor example](examples/constructor) accepts ABI-encoded word arguments and ETH, then initializes persistent fields. The creation validator checks the appended argument length, the runtime copy, each store, and a universally quantified equality to the source initializer. Structured invariant proofs use that same initializer.
 
