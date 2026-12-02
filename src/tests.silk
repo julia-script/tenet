@@ -357,6 +357,31 @@ effect fn corruptTranslation() -> () ! SourceError | AssertionError<'static> | O
 
 }
 
+effect fn corruptPrecompile() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError ? &mut Allocator {
+  let contract=run Views.parse(b"import Base\ncontract H:\n  view digest(data: Bytes) -> Bytes32:\n    Tx.sha256(data)\n")
+  let mut code=run Views.runtime(&contract)
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  let prefix=b"\x60\x40\x60\x02\x5a\xfa\x15"
+  let mut pc:usize=0
+  while pc+prefix.length<=code.length() {
+    if same(Slice.view(code.asSlice(),pc,prefix.length),prefix) {
+      let mut i:usize=0
+      while i<prefix.length {
+        let original=code.get(pc+i)
+        code.set(pc+i,original^1)
+        let init=run creationForViews(code.asSlice())
+        run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject altered precompile call operands or success guard")
+        code.set(pc+i,original)
+        i=i+1
+      }
+      return
+    }
+    pc=pc+1
+  }
+  run Testing.expect(false,"find the emitted SHA-256 call")
+}
+
 effect fn corruptEntryBranch() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
   let contract=run Views.parse(b"import Base\ncontract Branch:\n  state:\n    value: U256\n  entry set(on: Bool):\n    do Tx<Branch, Unit>:\n      if on:\n        self.value := U256.one()\n      else:\n        self.value := U256.zero()\n")
   let mut runtime=run Views.runtime(&contract)
@@ -434,6 +459,7 @@ effect fn corruptConditionalPayment() -> () ! SourceError | AssertionError<'stat
 test effect fn translationValidation() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError {
   let mut allocator = Allocator.systemAllocatorProvider()
   run corruptTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptPrecompile() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptEntryBranch() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptConditionalEvent() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptConditionalPayment() |> Effect.provideMut<Allocator>(&mut allocator)

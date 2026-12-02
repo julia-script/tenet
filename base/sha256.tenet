@@ -1,0 +1,282 @@
+import Base
+import ./trace.bend as F
+import ./abi.bend as A
+import ./runtime.bend as R
+import ./numbers.bend as N
+import ./bytes32.bend as B32
+
+# SHA-256, FIPS 180-4 sections 5.1.1, 5.3.3 and 6.2.2.
+# Each lane holds four octets, least significant first. Fixed products keep
+# closed compression rounds within the reduction budget of both kernels.
+type Octet is Data:
+  Octet{b0: Bool,b1: Bool,b2: Bool,b3: Bool,b4: Bool,b5: Bool,b6: Bool,b7: Bool}
+
+type Lane is Data:
+  Lane{b0: Octet,b1: Octet,b2: Octet,b3: Octet}
+
+type Added is Data:
+  Added{byte: Octet,carry: Bool}
+
+def carry1(a: Octet,b: Octet) -> Octet:
+  match a b:
+    case Octet{a0,a1,a2,a3,a4,a5,a6,a7} Octet{b0,b1,b2,b3,b4,b5,b6,b7}:
+      Octet{a7,b0,b1,b2,b3,b4,b5,b6}
+
+def carry2(a: Octet,b: Octet) -> Octet:
+  match a b:
+    case Octet{a0,a1,a2,a3,a4,a5,a6,a7} Octet{b0,b1,b2,b3,b4,b5,b6,b7}:
+      Octet{a6,a7,b0,b1,b2,b3,b4,b5}
+
+def carry3(a: Octet,b: Octet) -> Octet:
+  match a b:
+    case Octet{a0,a1,a2,a3,a4,a5,a6,a7} Octet{b0,b1,b2,b3,b4,b5,b6,b7}:
+      Octet{a5,a6,a7,b0,b1,b2,b3,b4}
+
+def carry5(a: Octet,b: Octet) -> Octet:
+  match a b:
+    case Octet{a0,a1,a2,a3,a4,a5,a6,a7} Octet{b0,b1,b2,b3,b4,b5,b6,b7}:
+      Octet{a3,a4,a5,a6,a7,b0,b1,b2}
+
+def carry6(a: Octet,b: Octet) -> Octet:
+  match a b:
+    case Octet{a0,a1,a2,a3,a4,a5,a6,a7} Octet{b0,b1,b2,b3,b4,b5,b6,b7}:
+      Octet{a2,a3,a4,a5,a6,a7,b0,b1}
+
+def carry7(a: Octet,b: Octet) -> Octet:
+  match a b:
+    case Octet{a0,a1,a2,a3,a4,a5,a6,a7} Octet{b0,b1,b2,b3,b4,b5,b6,b7}:
+      Octet{a1,a2,a3,a4,a5,a6,a7,b0}
+
+def octets(x: U32) -> Lane:
+  match x:
+    case U32{WCon{b0,WCon{b1,WCon{b2,WCon{b3,WCon{b4,WCon{b5,WCon{b6,WCon{b7,WCon{b8,WCon{b9,WCon{b10,WCon{b11,WCon{b12,WCon{b13,WCon{b14,WCon{b15,WCon{b16,WCon{b17,WCon{b18,WCon{b19,WCon{b20,WCon{b21,WCon{b22,WCon{b23,WCon{b24,WCon{b25,WCon{b26,WCon{b27,WCon{b28,WCon{b29,WCon{b30,WCon{b31,WNil{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}: Lane{Octet{b0,b1,b2,b3,b4,b5,b6,b7},Octet{b8,b9,b10,b11,b12,b13,b14,b15},Octet{b16,b17,b18,b19,b20,b21,b22,b23},Octet{b24,b25,b26,b27,b28,b29,b30,b31}}
+
+def append_byte(-n: Nat,b: Octet,tail: Word(n)) -> Word(Nat.add(8n,n)):
+  match b:
+    case Octet{b0,b1,b2,b3,b4,b5,b6,b7}: WCon{b0,WCon{b1,WCon{b2,WCon{b3,WCon{b4,WCon{b5,WCon{b6,WCon{b7,tail}}}}}}}}
+
+def as_u32(x: Lane) -> U32:
+  match x:
+    case Lane{b0,b1,b2,b3}: U32{append_byte(24n,b0,append_byte(16n,b1,append_byte(8n,b2,append_byte(0n,b3,WNil{}))))}
+
+def mix8(x: Octet,y: Octet,z: Octet) -> Octet:
+  match x y z:
+    case Octet{a0,a1,a2,a3,a4,a5,a6,a7} Octet{b0,b1,b2,b3,b4,b5,b6,b7} Octet{c0,c1,c2,c3,c4,c5,c6,c7}:
+      Octet{Bool.xor(Bool.xor(a0,b0),c0),Bool.xor(Bool.xor(a1,b1),c1),Bool.xor(Bool.xor(a2,b2),c2),Bool.xor(Bool.xor(a3,b3),c3),Bool.xor(Bool.xor(a4,b4),c4),Bool.xor(Bool.xor(a5,b5),c5),Bool.xor(Bool.xor(a6,b6),c6),Bool.xor(Bool.xor(a7,b7),c7)}
+
+def mix(x: Lane,y: Lane,z: Lane) -> Lane:
+  match x y z:
+    case Lane{a0,a1,a2,a3} Lane{b0,b1,b2,b3} Lane{c0,c1,c2,c3}: Lane{mix8(a0,b0,c0),mix8(a1,b1,c1),mix8(a2,b2,c2),mix8(a3,b3,c3)}
+
+def choose8(x: Octet,y: Octet,z: Octet) -> Octet:
+  match x y z:
+    case Octet{a0,a1,a2,a3,a4,a5,a6,a7} Octet{b0,b1,b2,b3,b4,b5,b6,b7} Octet{c0,c1,c2,c3,c4,c5,c6,c7}:
+      Octet{Bool.pick(Bool,a0,b0,c0),Bool.pick(Bool,a1,b1,c1),Bool.pick(Bool,a2,b2,c2),Bool.pick(Bool,a3,b3,c3),Bool.pick(Bool,a4,b4,c4),Bool.pick(Bool,a5,b5,c5),Bool.pick(Bool,a6,b6,c6),Bool.pick(Bool,a7,b7,c7)}
+
+def choose(x: Lane,y: Lane,z: Lane) -> Lane:
+  match x y z:
+    case Lane{a0,a1,a2,a3} Lane{b0,b1,b2,b3} Lane{c0,c1,c2,c3}: Lane{choose8(a0,b0,c0),choose8(a1,b1,c1),choose8(a2,b2,c2),choose8(a3,b3,c3)}
+
+def majority8(x: Octet,y: Octet,z: Octet) -> Octet:
+  match x y z:
+    case Octet{+a0,+a1,+a2,+a3,+a4,+a5,+a6,+a7} Octet{b0,b1,b2,b3,b4,b5,b6,b7} Octet{c0,c1,c2,c3,c4,c5,c6,c7}:
+      Octet{Bool.pick(Bool,Bool.xor(a0,b0),c0,a0),Bool.pick(Bool,Bool.xor(a1,b1),c1,a1),Bool.pick(Bool,Bool.xor(a2,b2),c2,a2),Bool.pick(Bool,Bool.xor(a3,b3),c3,a3),Bool.pick(Bool,Bool.xor(a4,b4),c4,a4),Bool.pick(Bool,Bool.xor(a5,b5),c5,a5),Bool.pick(Bool,Bool.xor(a6,b6),c6,a6),Bool.pick(Bool,Bool.xor(a7,b7),c7,a7)}
+
+def majority(x: Lane,y: Lane,z: Lane) -> Lane:
+  match x y z:
+    case Lane{a0,a1,a2,a3} Lane{b0,b1,b2,b3} Lane{c0,c1,c2,c3}: Lane{majority8(a0,b0,c0),majority8(a1,b1,c1),majority8(a2,b2,c2),majority8(a3,b3,c3)}
+
+# Binary addition. When the input bits differ, carry propagates; when equal,
+# their common value is the outgoing carry. Discard the final word overflow.
+def add8(x: Octet,y: Octet,+c0: Bool) -> Added:
+  match x y:
+    case Octet{+a0,+a1,+a2,+a3,+a4,+a5,+a6,+a7} Octet{b0,b1,b2,b3,b4,b5,b6,b7}:
+      +p0 = Bool.xor(a0,b0)
+      +c1 = Bool.pick(Bool,p0,c0,a0)
+      +p1 = Bool.xor(a1,b1)
+      +c2 = Bool.pick(Bool,p1,c1,a1)
+      +p2 = Bool.xor(a2,b2)
+      +c3 = Bool.pick(Bool,p2,c2,a2)
+      +p3 = Bool.xor(a3,b3)
+      +c4 = Bool.pick(Bool,p3,c3,a3)
+      +p4 = Bool.xor(a4,b4)
+      +c5 = Bool.pick(Bool,p4,c4,a4)
+      +p5 = Bool.xor(a5,b5)
+      +c6 = Bool.pick(Bool,p5,c5,a5)
+      +p6 = Bool.xor(a6,b6)
+      +c7 = Bool.pick(Bool,p6,c6,a6)
+      +p7 = Bool.xor(a7,b7)
+      +c8 = Bool.pick(Bool,p7,c7,a7)
+      Added{Octet{Bool.xor(p0,c0),Bool.xor(p1,c1),Bool.xor(p2,c2),Bool.xor(p3,c3),Bool.xor(p4,c4),Bool.xor(p5,c5),Bool.xor(p6,c6),Bool.xor(p7,c7)},c8}
+
+def finish(b0: Octet,b1: Octet,b2: Octet,last: Added) -> Lane:
+  match last:
+    case Added{b3,overflow}: Lane{b0,b1,b2,b3}
+
+def add3(b0: Octet,b1: Octet,low: Added,x3: Octet,y3: Octet) -> Lane:
+  match low:
+    case Added{b2,carry}: finish(b0,b1,b2,add8(x3,y3,carry))
+
+def add2(b0: Octet,low: Added,x2: Octet,y2: Octet,x3: Octet,y3: Octet) -> Lane:
+  match low:
+    case Added{b1,carry}: add3(b0,b1,add8(x2,y2,carry),x3,y3)
+
+def add1(low: Added,x1: Octet,y1: Octet,x2: Octet,y2: Octet,x3: Octet,y3: Octet) -> Lane:
+  match low:
+    case Added{b0,carry}: add2(b0,add8(x1,y1,carry),x2,y2,x3,y3)
+
+def add(x: Lane,y: Lane) -> Lane:
+  match x y:
+    case Lane{x0,x1,x2,x3} Lane{y0,y1,y2,y3}: add1(add8(x0,y0,False{}),x1,y1,x2,y2,x3,y3)
+
+def empty_byte() -> Octet: Octet{False{},False{},False{},False{},False{},False{},False{},False{}}
+
+# Each rotation permutes octets and combines the cross-octet bit fragments.
+# The two logical right shifts introduce zero bits in the high octets.
+def ror2(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry6(b0,b1),carry6(b1,b2),carry6(b2,b3),carry6(b3,b0)}
+
+def ror13(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry3(b1,b2),carry3(b2,b3),carry3(b3,b0),carry3(b0,b1)}
+
+def ror22(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry2(b2,b3),carry2(b3,b0),carry2(b0,b1),carry2(b1,b2)}
+
+def ror6(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry2(b0,b1),carry2(b1,b2),carry2(b2,b3),carry2(b3,b0)}
+
+def ror11(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry5(b1,b2),carry5(b2,b3),carry5(b3,b0),carry5(b0,b1)}
+
+def ror25(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry7(b3,b0),carry7(b0,b1),carry7(b1,b2),carry7(b2,b3)}
+
+def ror7(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry1(b0,b1),carry1(b1,b2),carry1(b2,b3),carry1(b3,b0)}
+
+def ror18(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry6(b2,b3),carry6(b3,b0),carry6(b0,b1),carry6(b1,b2)}
+
+def ror17(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry7(b2,b3),carry7(b3,b0),carry7(b0,b1),carry7(b1,b2)}
+
+def ror19(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry5(b2,b3),carry5(b3,b0),carry5(b0,b1),carry5(b1,b2)}
+
+def shr3(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry5(b0,b1),carry5(b1,b2),carry5(b2,b3),carry5(b3,empty_byte())}
+
+def shr10(x: Lane) -> Lane:
+  match x:
+    case Lane{+b0,+b1,+b2,+b3}: Lane{carry6(b1,b2),carry6(b2,b3),carry6(b3,empty_byte()),carry6(empty_byte(),empty_byte())}
+
+type State is Data:
+  Working{a: Lane,b: Lane,c: Lane,d: Lane,e: Lane,f: Lane,g: Lane,h: Lane}
+
+type Schedule is Data:
+  Words{w0: Lane,w1: Lane,w2: Lane,w3: Lane,w4: Lane,w5: Lane,w6: Lane,w7: Lane,w8: Lane,w9: Lane,w10: Lane,w11: Lane,w12: Lane,w13: Lane,w14: Lane,w15: Lane}
+
+def big0(+w: Lane) -> Lane: mix(ror2(w),ror13(w),ror22(w))
+def big1(+w: Lane) -> Lane: mix(ror6(w),ror11(w),ror25(w))
+def small0(+w: Lane) -> Lane: mix(ror7(w),ror18(w),shr3(w))
+def small1(+w: Lane) -> Lane: mix(ror17(w),ror19(w),shr10(w))
+def next(k: U32,w: Lane,state: State) -> State:
+  match state:
+    case Working{+a,+b,+c,d,+e,+f,+g,h}:
+      +t1 = add(add(add(h,big1(e)),choose(e,f,g)),add(octets(k),w))
+      t2 = add(big0(a),majority(a,b,c))
+      Working{add(t1,t2),a,b,c,add(d,t1),e,f,g}
+
+def rounds(ks: List<&2,U32>,window: Schedule,state: State) -> State:
+  match ks:
+    case Nil{}: state
+    case Con{k,rest}:
+      match window:
+        case Words{+w0,+w1,w2,w3,w4,w5,w6,w7,w8,+w9,w10,w11,w12,w13,+w14,w15}:
+          extended = add(add(w0,small0(w1)),add(w9,small1(w14)))
+          rounds(rest,Words{w1,w2,w3,w4,w5,w6,w7,w8,w9,w10,w11,w12,w13,w14,w15,extended},next(k,w0,state))
+
+# K[0..63], in FIPS 180-4 ordering.
+def constants() -> List<&2,U32>:
+  Con{1116352408,Con{1899447441,Con{3049323471,Con{3921009573,Con{961987163,Con{1508970993,Con{2453635748,Con{2870763221,
+  Con{3624381080,Con{310598401,Con{607225278,Con{1426881987,Con{1925078388,Con{2162078206,Con{2614888103,Con{3248222580,
+  Con{3835390401,Con{4022224774,Con{264347078,Con{604807628,Con{770255983,Con{1249150122,Con{1555081692,Con{1996064986,
+  Con{2554220882,Con{2821834349,Con{2952996808,Con{3210313671,Con{3336571891,Con{3584528711,Con{113926993,Con{338241895,
+  Con{666307205,Con{773529912,Con{1294757372,Con{1396182291,Con{1695183700,Con{1986661051,Con{2177026350,Con{2456956037,
+  Con{2730485921,Con{2820302411,Con{3259730800,Con{3345764771,Con{3516065817,Con{3600352804,Con{4094571909,Con{275423344,
+  Con{430227734,Con{506948616,Con{659060556,Con{883997877,Con{958139571,Con{1322822218,Con{1537002063,Con{1747873779,
+  Con{1955562222,Con{2024104815,Con{2227730452,Con{2361852424,Con{2428436474,Con{2756734187,Con{3204031479,Con{3329325298,
+  Nil{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}
+
+def initial() -> State: Working{octets(1779033703),octets(3144134277),octets(1013904242),octets(2773480762),octets(1359893119),octets(2600822924),octets(528734635),octets(1541459225)}
+
+def combine(x: State,y: State) -> State:
+  match x y:
+    case Working{a,b,c,d,e,f,g,h} Working{i,j,k,l,m,n,o,p}:
+      Working{add(a,i),add(b,j),add(c,k),add(d,l),add(e,m),add(f,n),add(g,o),add(h,p)}
+
+def unpack_word(decoded: Maybe<&2,A.Decoded<4n>>) -> U32:
+  match decoded:
+    case Some{A.ReadBytes{w,rest}}: U32{w}
+    case None{}: 0
+
+def read_word(data: F.Bytes) -> Lane: octets(unpack_word(A.Abi.take(4n,data)))
+
+def input_window(+data: F.Bytes) -> Schedule:
+  Words{read_word(List.drop(&2,Word(8n),data,0n)),
+    read_word(List.drop(&2,Word(8n),data,4n)),
+    read_word(List.drop(&2,Word(8n),data,8n)),
+    read_word(List.drop(&2,Word(8n),data,12n)),
+    read_word(List.drop(&2,Word(8n),data,16n)),
+    read_word(List.drop(&2,Word(8n),data,20n)),
+    read_word(List.drop(&2,Word(8n),data,24n)),
+    read_word(List.drop(&2,Word(8n),data,28n)),
+    read_word(List.drop(&2,Word(8n),data,32n)),
+    read_word(List.drop(&2,Word(8n),data,36n)),
+    read_word(List.drop(&2,Word(8n),data,40n)),
+    read_word(List.drop(&2,Word(8n),data,44n)),
+    read_word(List.drop(&2,Word(8n),data,48n)),
+    read_word(List.drop(&2,Word(8n),data,52n)),
+    read_word(List.drop(&2,Word(8n),data,56n)),
+    read_word(List.drop(&2,Word(8n),data,60n))}
+
+def blocks(count: Nat,data: F.Bytes,+state: State) -> State:
+  match count:
+    case 0n: state
+    case 1n+left:
+      +chunk = data
+      after = rounds(constants(),input_window(chunk),state)
+      blocks(left,List.drop(&2,Word(8n),chunk,64n),combine(state,after))
+
+# Append the delimiter, zero padding, and the low 64 bits of the bit length.
+def padding(+data: F.Bytes) -> F.Bytes:
+  n = List.length(&2,Word(8n),data)
+  zeroes = Nat.mod(Nat.sub(119n,Nat.mod(n,64n)),64n)
+  bits = Word.shl(256n,Word.shl(256n,Word.shl(256n,R.byte_length(data))))
+  last = R.pack(8n,N.U256.num(bits),Nil{})
+  Con{N.Word.low(8n,N.Word.num(32n,R.bits(128))),List.append(&2,Word(8n),A.Abi.zeros(zeroes),last)}
+
+def digest_bytes(state: State) -> F.Bytes:
+  match state:
+    case Working{a,b,c,d,e,f,g,h}: R.prefix(as_u32(a),R.prefix(as_u32(b),R.prefix(as_u32(c),R.prefix(as_u32(d),R.prefix(as_u32(e),R.prefix(as_u32(f),R.prefix(as_u32(g),R.prefix(as_u32(h),Nil{}))))))))
+
+def as_digest(word: Maybe<&2,Word(256n)>) -> B32.Bytes32:
+  match word:
+    case Some{result}: B32.from_word(result)
+    case None{}: B32.from_word(Word.zero(256n))
+
+def digest(+data: F.Bytes) -> B32.Bytes32:
+  +padded = List.append(&2,Word(8n),data,padding(data))
+  block_count = Nat.div(List.length(&2,Word(8n),padded),64n)
+  as_digest(A.Abi.word(digest_bytes(blocks(block_count,padded,initial()))))

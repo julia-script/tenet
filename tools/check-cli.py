@@ -63,16 +63,26 @@ def check_precompile_views(artifact):
     from eth_abi import encode
 
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
-    selector = keccak(b"echo(bytes,bytes)")[:4]
-    for length in [0, 1, 31, 32, 33, 55, 56, 63, 64, 65, 128, 193]:
-        data = bytes((i * 17 + 3) % 256 for i in range(length))
-        payload = selector + encode(["bytes", "bytes"], [b"skip this argument", data])
-        result = vm.apply_message(state, Message(500_000, account, sender, 0, payload, runtime, is_static=True), tx)
-        assert not result.is_error and result.output == encode(["bytes"], [data])
-        child, = result.children
-        assert int.from_bytes(child.msg.code_address, "big") == 4
-        assert child.msg.is_static and child.msg.data_as_bytes == data and child.output == data
-        assert child.get_gas_used() == 15 + 3 * ((length + 31) // 32)
+    inputs = [b"abc"] + [bytes((i * 17 + 3) % 256 for i in range(length))
+                          for length in [0, 1, 31, 32, 33, 55, 56, 63, 64, 65, 128, 193]]
+    for data in inputs:
+        words = (len(data) + 31) // 32
+        digest = hashlib.sha256(data).digest()
+        for selector, params, target, raw, expected, cost in [
+            (b"echo(bytes,bytes)", encode(["bytes", "bytes"], [b"skip this argument", data]),
+             4, data, encode(["bytes"], [data]), 15 + 3 * words),
+            (b"digest(bytes)", encode(["bytes"], [data]), 2, digest, digest, 60 + 12 * words),
+        ]:
+            payload = keccak(selector)[:4] + params
+            result = vm.apply_message(state, Message(500_000, account, sender, 0, payload, runtime, is_static=True), tx)
+            assert not result.is_error and result.output == expected
+            child, = result.children
+            assert int.from_bytes(child.msg.code_address, "big") == target
+            assert child.msg.is_static and child.msg.data_as_bytes == data and child.output == raw
+            assert child.get_gas_used() == cost
+            malformed = Message(500_000, account, sender, 0, payload[:-1], runtime, is_static=True)
+            rejected = vm.apply_message(state, malformed, tx)
+            assert rejected.is_error and not rejected.children
 
 
 def check_frame_context(artifact):

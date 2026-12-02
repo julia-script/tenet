@@ -76,7 +76,7 @@ Public methods accept Solidity ABI `int256` as `I256`, and views can return it. 
 
 The [byte-string example](examples/bytes) accepts multiple Solidity ABI `bytes` arguments alongside scalar fields and returns a dynamic byte string. The decoder checks offsets, declared lengths, zero padding, and the exact end of the last tail.
 
-A view can return `Tx.identity(data)` for a `Bytes` argument. It invokes Cancun precompile 4 with the exact payload. The checked model proves byte-for-byte identity. See the [precompile example](examples/precompiles).
+A view can return `Tx.sha256(data)` as `Bytes32` or `Tx.identity(data)` as `Bytes` for a `Bytes` argument. These actions invoke Cancun precompiles 2 and 4 with the exact unpadded payload. Translation validation checks the static call, failure branch, ABI and returned bytes. The SHA-256 proof model implements the FIPS 180-4 padding, schedule and compression function. See the [precompile example](examples/precompiles).
 
 The [byte-string interface example](examples/bytes-interface) sends dynamic arguments to a static query, decodes a byte-string reply, forwards it to another query, and then sends both replies in one call. The proof checks the first query’s encoded input. The Cancun tests inspect the calldata at all three callees and check rollback on malformed replies.
 
