@@ -1,6 +1,8 @@
 //! Bootstrap adapter for the shared Bend surface. Snapshot the import graph
 //! before checking it so the verifier and optional export see the same book.
 import silk.build.source { Source }
+import pipeline as Pipeline
+import surface_core { ElabError }
 import core_words
 import kernel_stack as KernelStack
 import laws as Laws
@@ -263,7 +265,7 @@ effect fn sourceUris(files: &List<Path>) -> Bytes ! OutOfMemoryError ? &mut Allo
   return move uris
 }
 
-effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<Path>, verdict: bool, build: bool) -> i32
+effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path>, verdict: bool, build: bool) -> i32
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
   run files.append(run Path.fromBytes(source.rawBytes()))
@@ -290,25 +292,21 @@ effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<
     run write(b"build requires exactly one supported contract in the proof import graph\n", true)
     return 1
   }
-  let check = run bend(scratch, checker, b"./module0.bend", b"--check-only", false)
-  run write(ChildProcess.errorBytes(&check), true)
-  if ChildProcess.exitCode(&check).unwrapOr(1) != 0 {
-    run write(ChildProcess.outputBytes(&check),true)
-    let mut i: usize = 0
-    while i < files.length() {
-      let module = run name(i)
-      run write(module.asSlice(), true)
-      run write(b" = ", true)
-      run write(files.asSlice()[i].rawBytes(), true)
-      run write(b"\n", true)
-      i = i + 1
+  let nativeBookText=match move run checkedModule(scratch,dir,b"module0",verdict) {
+    Option<Bytes>.Some{value} => move value
+    Option<Bytes>.None => {
+      let mut i:usize=0
+      while i<files.length() {
+        let module=run name(i)
+        run write(module.asSlice(),true)
+        run write(b" = ",true)
+        run write(files.asSlice()[i].rawBytes(),true)
+        run write(b"\n",true)
+        i=i+1
+      }
+      return 1
     }
-    return 1
   }
-  let mut nativeBookText = Bytes.make()
-  let checkedCore = run exportNative(scratch,checker,b"./module0.bend",verdict)
-  if let Option<Bytes>.Some {value} = move checkedCore { nativeBookText = move value }
-  else { return 1 }
   if let Option<Path>.Some { value: path } = &output.* {
     if build {
       let module = run name(inputs.indices.get(0))
@@ -342,15 +340,11 @@ effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<
       }
       let testBook = run Path.join(scratch, "comparison.bend")
       run FileSystem.writeFile(&testBook, built.obligations.asSlice())
-      let checked = run bend(scratch, checker, b"./comparison.bend", b"--check-only", false)
-      run write(ChildProcess.errorBytes(&checked), true)
-      if ChildProcess.exitCode(&checked).unwrapOr(1) != 0 {
-        run write(ChildProcess.outputBytes(&checked),true)
-        run write(b"bytecode results did not verify against the source book\n", true)
+      let certificate=run checkedModule(scratch,dir,b"comparison",verdict)
+      if !certificate.isSome() {
+        run write(b"bytecode results did not verify against the source book\n",true)
         return 1
       }
-      let certificate = run exportNative(scratch,checker,b"./comparison.bend",verdict)
-      if !certificate.isSome() { return 1 }
       run FileSystem.writeFileAtomic(&path, built.bundle.asSlice(), FileSystem.replaceExisting(), FileSystem.buffered())
       run write(b"ALL PROOFS CHECK\n",false)
       run write(b"Wrote ", false)
@@ -362,6 +356,56 @@ effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<
   }
   run write(b"ALL PROOFS CHECK\n",false)
   return 0
+}
+
+effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool) -> Option<Bytes>
+  ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
+  let attempt=run Effect.result(Pipeline.elaborate(scratch,module))
+  match move attempt {
+    Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Success{value} => {
+      let stack=KernelStack.acquire()
+      let checked=run Effect.result(checkBook(&value))
+      KernelStack.restore(&stack)
+      return match move checked {
+        Result<Bytes,FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Success{value:bytes} =>
+          run verifyExport(scratch,move bytes,official)
+        Result<Bytes,FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Failure{error} => {drop error
+          run write(b"SOME PROOFS FAIL\n",true)
+          return Option<Bytes>.none()}
+      }
+    }
+    Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Failure{error} => match move error {
+      ElabError why => {if why!=ElabError.Unsupported {
+        run write(b"SOME PROOFS FAIL\ninvalid or unfilled native declaration\n",true)
+        return Option<Bytes>.none()
+      }}
+      FormatError why => {drop why
+        run write(b"invalid embedded kernel prelude\n",true)
+        return Option<Bytes>.none()}
+      FileError e => {fail move e}
+      OutOfMemoryError e => {fail move e}
+    }
+  }
+  let repository = match move run HostInput.variableNamed("TENET_BEND") {
+    Option<Bytes>.Some { value } => run local(dir, value.asSlice())
+    Option<Bytes>.None => { run write(b"set TENET_BEND to the pinned bendlang/bend checkout\n", true)
+      return Option<Bytes>.none() }
+  }
+  if !(run pinned(&repository)) {
+    run write(b"TENET_BEND must match bendlang/bend at 6180be5b21c4af6895395b27ad3cde026909364e\n", true)
+    return Option<Bytes>.none()
+  }
+  let checker = run Path.join(&repository, "bend2/main.ts")
+  let mut source=run Bytes.copy(b"./")
+  run source.append(module)
+  run source.append(b".bend")
+  let check=run bend(scratch,&checker,source.asSlice(),b"--check-only",false)
+  run write(ChildProcess.errorBytes(&check),true)
+  if ChildProcess.exitCode(&check).unwrapOr(1)!=0 {
+    run write(ChildProcess.outputBytes(&check),true)
+    return Option<Bytes>.none()
+  }
+  return run exportNative(scratch,&checker,source.asSlice(),official)
 }
 
 effect fn exportNative(scratch: &Path,checker: &Path,source: &[u8],official:bool) -> Option<Bytes>
@@ -386,6 +430,11 @@ effect fn exportNative(scratch: &Path,checker: &Path,source: &[u8],official:bool
       run write(b"native BendTT verification or export failed\n",true)
       return Option<Bytes>.none() }
   }
+  return run verifyExport(scratch,move native,official)
+}
+
+effect fn verifyExport(scratch:&Path,native:Bytes,official:bool) -> Option<Bytes>
+  ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   if !official {return Option<Bytes>.some(move native)}
   let normalized = run Path.join(scratch,"native.bendtt")
   run FileSystem.writeFile(&normalized,native.asSlice())
@@ -414,22 +463,26 @@ effect fn checkAndExport(text: &[u8]) -> Bytes ! FormatError | LiveError | Check
       run write(b"\n",true)
       fail move error }
   }
+  return run checkBook(&book)
+}
+
+effect fn checkBook(book:&Book) -> Bytes ! FormatError | LiveError | CheckError | WriterError | OutOfMemoryError ? &mut Allocator {
   let mut index: usize = 0
-  let checked = run Effect.result(KernelLive.check(&book,&mut index))
+  let checked = run Effect.result(KernelLive.check(book,&mut index))
   if let Result<(),LiveError | OutOfMemoryError>.Failure {error} = move checked {
     run write(b"native live check rejected ",true)
     run write(book.names.asSlice()[u32.toUsize(book.defs.asSlice()[index].name.index)].asSlice(),true)
     run write(b"\n",true)
     fail move error
   }
-  let typed = run Effect.result(KernelCheck.book(&book,&mut index))
+  let typed = run Effect.result(KernelCheck.book(book,&mut index))
   if let Result<(),CheckError | OutOfMemoryError>.Failure {error} = move typed {
     run write(b"native type check rejected ",true)
     if index<book.defs.length() {run write(book.names.asSlice()[u32.toUsize(book.defs.asSlice()[index].name.index)].asSlice(),true)}
     run write(b"\n",true)
     fail move error
   }
-  return run KernelExport.encode(&book)
+  return run KernelExport.encode(book)
 }
 
 // Both kernels see the exact same normalized book. The independent verifier
@@ -522,16 +575,6 @@ pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
     Option<Path>.None => { run write(b"expected a proof file\n", true)
       return 2 }
   }
-  let repository = match move run HostInput.variableNamed("TENET_BEND") {
-    Option<Bytes>.Some { value } => run local(dir, value.asSlice())
-    Option<Bytes>.None => { run write(b"set TENET_BEND to the pinned bendlang/bend checkout\n", true)
-      return 2 }
-  }
-  if !(run pinned(&repository)) {
-    run write(b"TENET_BEND must match bendlang/bend at 6180be5b21c4af6895395b27ad3cde026909364e\n", true)
-    return 1
-  }
-  let checker = run Path.join(&repository, "bend2/main.ts")
   let tmpRoot = match move run HostInput.variableNamed("TMPDIR") {
     Option<Bytes>.Some { value } => {
       // macOS supplies a directory name ending in '/'. Silk Path takes
@@ -544,7 +587,7 @@ pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
     Option<Bytes>.None => run Path.fromBytes(b"/tmp")
   }
   let scratch = run FileSystem.temporaryDirectory(&tmpRoot, "tenet-proof-")
-  let result = run Effect.result(verify(&scratch.path, &checker, &input, &output, explicitVerdict || (!build && !checkOnly), build))
+  let result = run Effect.result(verify(&scratch.path, dir, &input, &output, explicitVerdict || (!build && !checkOnly), build))
   run FileSystem.releaseIgnored(move scratch)
   return match move result {
     Result<i32, AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError>.Success { value } => value

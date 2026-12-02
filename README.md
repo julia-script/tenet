@@ -4,7 +4,7 @@ Tenet is a proof language for EVM contracts. This bootstrap compiler, written in
 
 ## Try the compiler
 
-Put Silk `0.1.0-dev.109+17bfab96ada9` and Bun `1.4.5` on your path. Bun runs the pinned Bend source frontend, which elaborates the project into a core book. The native Silk kernel checks that book. The Linux CI workflow includes the Silk download and archive digest. [Linux CI](.github/workflows/check.yml)
+Build Tenet with Silk `0.1.0-dev.109+17bfab96ada9`. The resulting executable can build the word-views example offline on its own. Its native frontend handles first-order word functions, local bindings, imports, and equality laws. Contract features beyond that subset use Bun `1.4.5` and the pinned Bend source frontend to elaborate the whole project. The native Silk kernel checks the resulting book in both cases. The Linux CI workflow includes the Silk download and archive digest. [Linux CI](.github/workflows/check.yml)
 
 ```sh
 git clone https://github.com/bendlang/bend ../tenet-bend
@@ -26,7 +26,7 @@ From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `te
 | `tenet build` | Native Silk | `["silk"]` |
 | `tenet build --release` | Native Silk and the independent Lean-built BendTT verifier | `["silk", "lean-bendtt"]` |
 
-Ordinary builds work offline once Silk, Bun, and the Bend sources are installed. Release builds and `tenet prove --verdict` fetch a standalone BendTT executable on first use and verify its SHA-256 against the platform digest embedded in Tenet. Subsequent checks reuse the verified cache. For offline verification, set `TENET_BENDTT` to the absolute path of the matching release asset. The same digest check applies. Only maintainers rebuilding the verifier assets need a Lean installation. [Verifier binaries](https://github.com/julia-script/tenet/releases/tag/bendtt-6180be5-lean4.34.0) · [Pinned digests](runtime/verifiers.json)
+Projects using the Bend source frontend also build offline once Bun and the pinned sources are installed. Release builds and `tenet prove --verdict` fetch a standalone BendTT executable on first use and verify its SHA-256 against the platform digest embedded in Tenet. Subsequent checks reuse the verified cache. For offline verification, set `TENET_BENDTT` to the absolute path of the matching release asset. The same digest check applies. Only maintainers rebuilding the verifier assets need a Lean installation. [Verifier binaries](https://github.com/julia-script/tenet/releases/tag/bendtt-6180be5-lean4.34.0) · [Pinned digests](runtime/verifiers.json)
 
 The [word-views example](examples/word-views) has two methods. Its law relates `double(x)` to the transparent word addition in Bend Base. Changing the body to `x` makes the proof fail. An open proof, omitted law-file import, unsupported contract body, failed backend comparison, or failed release check stops the build before artifact publication.
 

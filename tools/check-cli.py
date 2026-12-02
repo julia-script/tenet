@@ -751,6 +751,20 @@ def main():
         assert not invocations.exists() and not (home / ".cache/tenet/verifiers").exists()
         artifact = project / "tenet-artifact.json"
         image = artifact.read_bytes()
+        # A native word module and its comparison laws need only the Tenet binary.
+        no_tools = {"HOME": str(home), "PATH": str(home / "empty-path")}
+        run("build", "-o", "native.json", env=no_tools)
+        assert (project / "native.json").read_bytes() == image
+        run("prove", "--check-only", "PROOF.tenet", env=no_tools)
+        proof_path = project / "PROOF.tenet"
+        original_proof = proof_path.read_text()
+        for proof in (original_proof.replace("{==}", "False{}"),
+                      original_proof.split("def Laws.")[0],
+                      original_proof + original_proof[original_proof.index("def Laws."):]):
+            proof_path.write_text(proof)
+            run("build", "-o", "native.json", env=no_tools, success=False)
+            assert (project / "native.json").read_bytes() == image
+        proof_path.write_text(original_proof)
         parsed = json.loads(image)
         manifest = parsed["manifest"]
         assert manifest["kernels"] == ["silk"] and manifest["verifier"] == "Silk"
@@ -778,7 +792,7 @@ def main():
             assert artifact.read_bytes() == image and rejected_book.read_bytes() == prior_book
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
-        verified_env = {**isolated, "TENET_BENDTT": kernel}
+        verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
         invocations.unlink(missing_ok=True)
         run("prove", "--verdict", "PROOF.tenet", env=verified_env)
         assert len(invocations.read_text().splitlines()) == 1
