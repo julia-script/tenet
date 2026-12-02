@@ -1,5 +1,5 @@
 //! Evaluate closed contract data into sparse Solidity storage and transient slots.
-import map_keys { Shape, Key }
+import map_keys { Shape }
 import kernel { Book, NameId }
 import kernel_core as K { Core, Node, CheckError }
 import kernel_eval as Eval
@@ -102,10 +102,9 @@ pub effect fn storeMember(cells:&mut List<Slot>,slot:Word,member:Member,value:Wo
   run store(&mut cells.*,slot,member.write(Word.zero(),value))
 }
 
-struct Branch { node: usize, depth: usize, key: Word }
+struct Branch { node: usize, depth: usize, key: Word, base:Word, level:usize }
 
-effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: Word, shape:Shape, unit: usize,
-                  cells: &mut List<Slot>, fuel: &mut usize) -> ()
+effect fn enqueueMap(book:&Book,c:&mut Core,term:usize,base:Word,level:usize,unit:usize,pending:&mut List<Branch>,fuel:&mut usize) -> ()
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   let root = run unpack(&mut c.*, term, &mut fuel.*)
   if root.tag == Words.nameId(book, b"None") { return run end(&mut c.*, root.fields, unit, &mut fuel.*) }
@@ -113,16 +112,22 @@ effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: Word, shape:Shap
   let mut fields = root.fields
   let node = run field(&mut c.*, &mut fields, &mut fuel.*)
   run end(&mut c.*, fields, unit, &mut fuel.*)
+  run pending.append(Branch{node:node,depth:0,key:Word.zero(),base:base,level:level})
+}
+
+effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: Word, shape:&Shape, unit: usize,
+                  cells: &mut List<Slot>, fuel: &mut usize) -> ()
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
   let left = Words.nameId(book, b"storage_3a_OnlyLeft")
   let right = Words.nameId(book, b"storage_3a_OnlyRight")
   let both = Words.nameId(book, b"storage_3a_TwoSides")
   let mut pending = List<Branch>.make()
-  run pending.append(Branch { node: node, depth: 0, key: Word.zero() })
+  run enqueueMap(book,&mut c.*,term,slot,0,unit,&mut pending,&mut fuel.*)
   while let Option<Branch>.Some { value: branch } = pending.pop() {
-    if branch.depth == shape.outer.width() {
-      let addressed = keyedSlot(slot, branch.key)
-      if shape.inner!=Key.None {
-        run mapping(book, &mut c.*, branch.node, addressed, Shape{outer:shape.inner,inner:Key.None}, unit, &mut cells.*, &mut fuel.*)
+    if branch.depth == shape.key(branch.level).width() {
+      let addressed = keyedSlot(branch.base, branch.key)
+      if branch.level+1<shape.depth() {
+        run enqueueMap(book,&mut c.*,branch.node,addressed,branch.level+1,unit,&mut pending,&mut fuel.*)
       } else {
         let value = run Words.readWord(&mut c.*, book, branch.node, &mut fuel.*)
         run store(&mut cells.*, addressed, value)
@@ -133,13 +138,13 @@ effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: Word, shape:Shap
       let mut children = fork.fields
       if fork.tag != right {
         let child = run field(&mut c.*, &mut children, &mut fuel.*)
-        run pending.append(Branch { node: child, depth: branch.depth+1, key: branch.key })
+        run pending.append(Branch { node: child, base:branch.base, level:branch.level, depth: branch.depth+1, key: branch.key })
       }
       if fork.tag != left {
         let child = run field(&mut c.*, &mut children, &mut fuel.*)
         // Word(n) exposes its low bit first.
         let bit = Word.fromU64(1).shiftLeft(Word.fromU64(usize.toU64(branch.depth)))
-        run pending.append(Branch { node: child, depth: branch.depth+1, key: branch.key.bitOr(bit) })
+        run pending.append(Branch { node: child, base:branch.base, level:branch.level, depth: branch.depth+1, key: branch.key.bitOr(bit) })
       }
       run end(&mut c.*, children, unit, &mut fuel.*)
     }
@@ -195,10 +200,9 @@ pub effect fn project(book: &Book, c: &mut Core, term: usize, constructor: NameI
       else {run field(&mut c.*,&mut tail,&mut fuel)}
     if i+1==endRecord {run end(&mut c.*,recordTail,unit,&mut fuel)}
     let slot = layout.slots[i]
-    if layout.maps[i].outer==Key.None && layout.maps[i].inner!=Key.None {fail CheckError.Mismatch}
-    if layout.maps[i].outer!=Key.None {
+    if layout.maps[i].depth()!=0 {
       if layout.transients[i] || layout.packing[i].width!=32 || layout.packing[i].offset!=0 { fail CheckError.Mismatch }
-      run mapping(book, &mut c.*, member, Word.fromU64(usize.toU64(slot)), layout.maps[i], unit, &mut state.storage, &mut fuel)
+      run mapping(book, &mut c.*, member, Word.fromU64(usize.toU64(slot)), &layout.maps[i], unit, &mut state.storage, &mut fuel)
     } else {
       let part=layout.packing[i]
       if part.width==0 || part.width>32 || part.offset>32-part.width {fail CheckError.Mismatch}

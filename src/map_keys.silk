@@ -1,10 +1,12 @@
-//! Declared mapping keys determine source types, trie width, and Solidity layout.
+//! Each key has a source type, trie width and Solidity layout identity.
 import word { Word }
+import decimal { number }
 import silk.collections.bytes { Bytes }
-import silk.core.ownership { Copy }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
-pub enum Key { None, Address, U256, Bytes32 }
+pub enum Key { Address, U256, Bytes32 }
 
 impl Key {
   pub fn width(self:Self) -> usize {return if self==Key.Address {160} else {256}}
@@ -15,83 +17,160 @@ impl Key {
   pub fn accepts(self:Self,w:Word) -> bool {return self!=Key.Address || w.byteLength()<=20}
 }
 
-pub struct Shape {pub outer:Key,pub inner:Key}
-impl Copy for Shape {}
+pub struct Shape {pub keys:List<Key>}
 pub enum Name { Type, Empty, Get, Put }
 impl Shape {
-  pub fn scalar() -> Self {return Shape{outer:Key.None,inner:Key.None}}
-  pub fn depth(self:Self) -> u8 {return if self.outer==Key.None {0} else if self.inner==Key.None {1} else {2}}
-  pub fn same(self:Self,other:Self) -> bool {return self.outer==other.outer && self.inner==other.inner}
-  pub fn addressOnly(self:Self) -> bool {return self.outer==Key.Address && (self.inner==Key.Address || self.inner==Key.None)}
-  pub fn uses(self:Self,k:Key) -> bool {return self.outer==k || self.inner==k}
-  pub effect fn name(self:Self,kind:Name) -> Bytes ! OutOfMemoryError ? &mut Allocator {
-    let nested=self.inner!=Key.None
-    if self.addressOnly() {
-      return run Bytes.copy(if kind==Name.Type {if nested {b"NestedMap"} else {b"AddressMap"}}
+  pub fn scalar() -> Self {return Shape{keys:List<Key>.make()}}
+  pub effect fn from(keys:&[Key]) -> Self ! OutOfMemoryError ? &mut Allocator {
+    let mut shape=Shape.scalar()
+    run shape.keys.appendSlice(keys)
+    return move shape
+  }
+  pub fn depth(self:&Self) -> usize {return self.keys.length()}
+  pub fn key(self:&Self,i:usize) -> Key {return self.keys.get(i)}
+  pub fn suffix(self:&Self,i:usize) -> &[Key] {return Slice.view(self.keys.asSlice(),i,self.depth()-i)}
+  pub fn same(self:&Self,other:&[Key]) -> bool {
+    if self.depth()!=other.length {return false}
+    let mut i:usize=0
+    while i<other.length {if self.key(i)!=other[i] {return false}
+      i=i+1}
+    return true
+  }
+  pub fn uses(self:&Self,k:Key) -> bool {
+    let mut i:usize=0
+    while i<self.depth() {if self.key(i)==k {return true}
+      i=i+1}
+    return false
+  }
+  pub fn legacy(self:&Self) -> bool {return self.depth()>0 && self.depth()<=2 && !self.uses(Key.U256) && !self.uses(Key.Bytes32)}
+  pub effect fn write(self:&Self,kind:Name,prefix:&[u8],suffix:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    run out.append(prefix)
+    if self.legacy() {
+      let nested=self.depth()==2
+      run out.append(if kind==Name.Type {if nested {b"NestedMap"} else {b"AddressMap"}}
         else if kind==Name.Get {if nested {b"nested_get"} else {b"map_get"}}
         else if kind==Name.Put {if nested {b"nested_put"} else {b"map_put"}}
         else {if nested {b"nested_empty"} else {b"map_empty"}})
+    } else {
+      run out.append(if kind==Name.Type {b"Map"} else if kind==Name.Get {b"map_get"} else if kind==Name.Put {b"map_put"} else {b"map_empty"})
+      let mut i:usize=0
+      while i<self.depth() {run out.append(b"_")
+        run out.append(self.key(i).label())
+        i=i+1}
     }
-    let mut out=run Bytes.copy(if kind==Name.Type {b"Map_"} else if kind==Name.Get {b"map_get_"} else if kind==Name.Put {b"map_put_"} else {b"map_empty_"})
-    run out.append(self.outer.label())
-    if nested {run out.append(b"_")
-      run out.append(self.inner.label())}
-    return move out
-  }
-  pub effect fn write(self:Self,kind:Name,prefix:&[u8],suffix:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
-    let name=run self.name(kind)
-    run out.append(prefix)
-    run out.append(name.asSlice())
     run out.append(suffix)
   }
-  pub effect fn solidity(self:Self,id:bool,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
-    run out.append(if id {b"t_mapping("} else {b"mapping("})
-    run out.append(if id {self.outer.id()} else {self.outer.label()})
-    run out.append(if id {b","} else {b" => "})
-    if self.inner==Key.None {run out.append(if id {b"t_uint256"} else {b"uint256"})}
-    else {let child=Shape{outer:self.inner,inner:Key.None}
-      run child.solidity(id,&mut out.*)}
-    run out.append(b")")
+  pub effect fn solidity(self:&Self,from:usize,id:bool,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut i=from
+    while i<self.depth() {
+      run out.append(if id {b"t_mapping("} else {b"mapping("})
+      run out.append(if id {self.key(i).id()} else {self.key(i).label()})
+      run out.append(if id {b","} else {b" => "})
+      i=i+1
+    }
+    run out.append(if id {b"t_uint256"} else {b"uint256"})
+    while i>from {run out.append(b")")
+      i=i-1}
   }
-  pub effect fn definition(self:Self,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
-    let ty=run self.name(Name.Type)
-    let empty=run self.name(Name.Empty)
-    let get=run self.name(Name.Get)
-    let put=run self.name(Name.Put)
-    let nested=self.inner!=Key.None
-    let mut widths=run Bytes.copy(self.outer.bits())
-    if nested {run widths.append(b",")
-      run widths.append(self.inner.bits())}
-    run out.append(b"def ")
-    run out.append(ty.asSlice())
-    run out.append(if nested {b"() -> Data: Maps.PairTable("} else {b"() -> Data: Maps.WordTable("})
-    run out.append(widths.asSlice())
-    run out.append(b")\ndef ")
-    run out.append(empty.asSlice())
-    run out.append(b"() -> ")
+
+  // Emit a layer of trie operations. Every inner layer is itself a sparse
+  // trie. Erasing its last word erases the outer row as well.
+  pub effect fn definition(self:&Self,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    let child=run Shape.from(self.suffix(1))
+    let nested=child.depth()!=0
+    let mut ty=Bytes.make()
+    run self.write(Name.Type,b"",b"",&mut ty)
+    let mut valueType=Bytes.make()
+    if nested {run child.write(Name.Type,b"",b"",&mut valueType)} else {run valueType.append(b"Word(256n)")}
+    run self.write(Name.Type,b"def ",b"() -> Data: MapStorage.Trie(",&mut out.*)
+    run out.append(self.key(0).bits())
+    run out.append(b",")
+    run out.append(valueType.asSlice())
+    run out.append(b")\n")
+    run self.write(Name.Empty,b"def ",b"() -> ",&mut out.*)
     run out.append(ty.asSlice())
     run out.append(b": None{}\n")
+    if nested {
+      run tyHelper(&mut out.*,ty.asSlice(),b"def row_",b"(opt: Maybe<&2,")
+      run out.append(valueType.asSlice())
+      run out.append(b">) -> ")
+      run out.append(valueType.asSlice())
+      run out.append(b":\n  match opt:\n    case None{}: None{}\n    case Some{r}: r\n")
+      run tyHelper(&mut out.*,ty.asSlice(),b"def keep_",b"(r: ")
+      run out.append(valueType.asSlice())
+      run out.append(b") -> Maybe<&2,")
+      run out.append(valueType.asSlice())
+      run out.append(b">:\n  match r:\n    case None{}: None{}\n    case Some{r}: Some{Some{r}}\n")
+    }
     let mut n:usize=0
     while n<2 {
       let writing=n==1
-      run out.append(b"def ")
-      run out.append(if writing {put.asSlice()} else {get.asSlice()})
-      run out.append(b"(m: ")
+      run self.write(if writing {Name.Put} else {Name.Get},b"def ",if nested && writing {b"(+m: "} else {b"(m: "},&mut out.*)
       run out.append(ty.asSlice())
-      run out.append(b",a: ")
-      run out.append(self.outer.model())
-      if nested {run out.append(b",b: ")
-        run out.append(self.inner.model())}
+      let mut i:usize=0
+      while i<self.depth() {
+        run out.append(if nested && writing && i==0 {b",+k"} else {b",k"})
+        run number(&mut out.*,i)
+        run out.append(b": ")
+        run out.append(self.key(i).model())
+        i=i+1
+      }
       if writing {run out.append(b",v: Word(256n)")}
       run out.append(b") -> ")
       run out.append(if writing {ty.asSlice()} else {b"Word(256n)"})
-      run out.append(if nested {if writing {b": Maps.put_pair("} else {b": Maps.get_pair("}} else {if writing {b": Maps.put_word("} else {b": Maps.get_word("}})
-      run out.append(widths.asSlice())
-      run out.append(if self.outer==Key.Bytes32 {b",m,B32.to_word(a)"} else {b",m,a"})
-      if nested {run out.append(if self.inner==Key.Bytes32 {b",B32.to_word(b)"} else {b",b"})}
-      if writing {run out.append(b",v")}
+      run out.append(b": ")
+      if !nested {
+        run out.append(if writing {b"Maps.put_word("} else {b"Maps.get_word("})
+        run out.append(self.key(0).bits())
+        run out.append(b",m,")
+        run rawKey(&mut out.*,self.key(0))
+        if writing {run out.append(b",v")}
+      } else {
+        if writing {
+          run trieCall(&mut out.*,b"MapStorage.Trie.put(",self.key(0),valueType.asSlice())
+          run tyHelper(&mut out.*,ty.asSlice(),b",keep_",b"(")
+        }
+        run child.write(if writing {Name.Put} else {Name.Get},b"",b"(",&mut out.*)
+        run tyHelper(&mut out.*,ty.asSlice(),b"row_",b"(")
+        run trieCall(&mut out.*,b"MapStorage.Trie.at(",self.key(0),valueType.asSlice())
+        run out.append(b"))")
+        i=1
+        while i<self.depth() {run out.append(b",k")
+          run number(&mut out.*,i)
+          i=i+1}
+        if writing {run out.append(b",v))")}
+      }
       run out.append(b")\n")
       n=n+1
     }
+  }
+}
+
+effect fn rawKey(out:&mut Bytes,key:Key) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(if key==Key.Bytes32 {b"B32.to_word(k0)"} else {b"k0"})
+}
+effect fn tyHelper(out:&mut Bytes,ty:&[u8],prefix:&[u8],suffix:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(prefix)
+  run out.append(ty)
+  run out.append(suffix)
+}
+effect fn trieCall(out:&mut Bytes,operation:&[u8],key:Key,value:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(operation)
+  run out.append(key.bits())
+  run out.append(b",")
+  run out.append(value)
+  run out.append(b",m,")
+  run rawKey(&mut out.*,key)
+}
+
+// A parent definition and the Solidity types table both reference all suffixes.
+pub effect fn collect(shapes:&mut List<Shape>,shape:&Shape) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i=shape.depth()
+  while i>0 {
+    i=i-1
+    let suffix=shape.suffix(i)
+    let mut j:usize=0
+    while j<shapes.length() && !shapes.asSlice()[j].same(suffix) {j=j+1}
+    if j==shapes.length() {run shapes.append(run Shape.from(suffix))}
   }
 }

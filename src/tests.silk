@@ -311,17 +311,24 @@ effect fn corruptTranslation() -> () ! SourceError | AssertionError<'static> | O
   runtime.set(0, 0x33)
   init = run creationForViews(runtime.asSlice())
   run Testing.expect(!(run Validator.verify(&contract, init.asSlice(), runtime.asSlice(), &mut goals, &mut starts)), "reject altered value guard")
-  let nested = run Views.parse(b"contract M:\n  state:\n    table: Map<Address, Map<Address, U256>>\n  view read(a: Address, b: Address) -> U256:\n    self.table[a][b]\n")
+  let nested = run Views.parse(b"contract M:\n  state:\n    table: Map<Address, Map<U256, Map<Bytes32, Map<Address, U256>>>>\n  view read(a: Address, b: U256, c: Bytes32, d: Address) -> U256:\n    self.table[a][b][c][d]\n")
   runtime = run Views.runtime(&nested)
   init = run creationForViews(runtime.asSlice())
-  run Testing.expect(run Validator.verify(&nested, init.asSlice(), runtime.asSlice(), &mut goals, &mut starts), "accept nested map slots")
+  run Testing.expect(run Validator.verify(&nested, init.asSlice(), runtime.asSlice(), &mut goals, &mut starts), "accept a four-key mapping access")
   let preimage = b"\x20\x60\x20\x52\x5f\x52\x60\x40\x5f\x20"
   let mut i:usize=0
-  while i+preimage.length<=runtime.length() && !same(Slice.view(runtime.asSlice(),i,preimage.length),preimage) {i=i+1}
-  run Testing.expect(i+preimage.length<=runtime.length(), "find both nested hash operations")
-  runtime.set(i+7,32)
-  init = run creationForViews(runtime.asSlice())
-  run Testing.expect(!(run Validator.verify(&nested, init.asSlice(), runtime.asSlice(), &mut goals, &mut starts)), "reject truncating the inner mapping preimage")
+  let mut depth:usize=1
+  while i+preimage.length<=runtime.length() {
+    if same(Slice.view(runtime.asSlice(),i,preimage.length),preimage) {
+      runtime.set(i+7,32)
+      init=run creationForViews(runtime.asSlice())
+      run Testing.expect(!(run Validator.verify(&nested,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)), "reject a truncated mapping hash at every nested level")
+      runtime.set(i+7,64)
+      depth=depth+1
+    }
+    i=i+1
+  }
+  run Testing.expect(depth==4,"decode one 64-byte preimage per nested key")
 
   let product=run Views.parse(b"import Base\ncontract C:\n  state:\n    total: U256\n  entry scale(a: U256, b: U256):\n    do Tx<C, Unit>:\n      p: U256 <- Tx.fit(a *? b)\n      self.total := p\n")
   runtime=run Views.runtime(&product)
@@ -334,6 +341,7 @@ effect fn corruptTranslation() -> () ! SourceError | AssertionError<'static> | O
   runtime.set(i+2,0x16)
   init=run creationForViews(runtime.asSlice())
   run Testing.expect(!(run Validator.verify(&product,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)),"reject masking away a nonzero divisor")
+
 
 }
 
@@ -555,7 +563,7 @@ effect fn projectStorage() -> () ! FormatError | CheckError | AssertionError<'st
   let state = run constructor(&book, &mut core, b"State", unit, &[map, one, one])
   let tag = NameId { index: usize.toU32(Words.nameId(&book, b"State")) }
   let whole=Member{width:32,offset:0}
-  let layout = Projection.Layout { groups:&[],packing:&[whole,whole,whole], slots: &[7, 0, 0], maps: &[Shape{outer:Key.Address,inner:Key.None},Shape.scalar(),Shape.scalar()], transients: &[false, false, true] }
+  let layout = Projection.Layout { groups:&[],packing:&[whole,whole,whole], slots: &[7, 0, 0], maps: &[run Shape.from(&[Key.Address]),Shape.scalar(),Shape.scalar()], transients: &[false, false, true] }
   let result = run Pipeline.project(&book, &mut core, state, tag, &layout)
   run Testing.expect(result.storage.length() == 2 && result.transient.length() == 1, "omit zero map leaves and keep storage namespaces separate")
   // Keccak-256 of the padded address followed by the padded declaration slot 7.
@@ -563,7 +571,7 @@ effect fn projectStorage() -> () ! FormatError | CheckError | AssertionError<'st
   let mapCell = result.storage.get(0)
   run Testing.expect(mapCell.key.compare(expected) == 0 && mapCell.value.compare(Word.fromU64(1)) == 0, "map uses all 160 low-first address bits and the Solidity layout")
   run Testing.expect(result.storage.get(1).key.byteLength() == 0 && result.transient.get(0).key.byteLength() == 0, "persistent and transient slot zero coexist")
-  let incomplete = Projection.Layout { groups:&[],packing:&[whole], slots: &[7], maps: &[Shape{outer:Key.Address,inner:Key.None}], transients: &[false] }
+  let incomplete = Projection.Layout { groups:&[],packing:&[whole], slots: &[7], maps: &[run Shape.from(&[Key.Address])], transients: &[false] }
   match move run Effect.result(Pipeline.project(&book, &mut core, state, tag, &incomplete)) {
     Result<Projection.State, CheckError | OutOfMemoryError>.Success { value } => {
       drop value

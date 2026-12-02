@@ -1,6 +1,6 @@
 //! Differential checks for bootstrap view contracts. Each result obtained by
 //! running bytecode becomes a concrete equality against a checked Bend def.
-import map_keys { Shape, Key, Name }
+import map_keys as Mapping { Shape, Key, Name }
 import records as Records
 import initializer as Init
 import projection as Projection
@@ -18,7 +18,7 @@ import syntax as Syntax
 import helper_proofs as HelperProofs
 import scalar { Scalar, ScalarKind }
 import views { Contract, EventField, Method, runtime }
-import machine as VM { Context, Slot, VmError }
+import machine as VM { Context, MapHash, Slot, VmError }
 import pipeline as Pipeline { Outcome }
 import evm { AssemblyError }
 import word { Word }
@@ -152,17 +152,34 @@ effect fn includeKey(keys:&mut List<Word>,value:Word) -> () ! OutOfMemoryError ?
   }
   run keys.append(value)
 }
-// Enumerate candidate keys from the frame because Solidity slot hashes cannot
-// be inverted. Two-level tables check every ordered pair of candidate addresses.
-fn sampleSlot(field:usize,keys:&[Word],index:usize,shape:Shape) -> Word {
-  if shape.inner==Key.None {return Projection.mappingSlot(field,keys[index])}
-  let row=Projection.mappingSlot(field,keys[index/keys.length])
-  return Projection.keyedSlot(row,keys[index%keys.length])
+// Follow the actual 64-byte Keccak preimages back to their declaration.
+// Keys are recovered from leaf to root, including keys computed by the program.
+effect fn mapPath(field:usize,shape:&Shape,hashes:&[MapHash],slot:Word,reverse:&mut List<Word>) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut digest=slot
+  let mut level=shape.depth()
+  while level>0 {
+    level=level-1
+    let mut i:usize=0
+    while i<hashes.length && hashes[i].digest.compare(digest)!=0 {i=i+1}
+    if i==hashes.length || !shape.key(level).accepts(hashes[i].key) {return false}
+    run reverse.append(hashes[i].key)
+    digest=hashes[i].base
+  }
+  return digest.compare(Word.fromU64(usize.toU64(field)))==0
 }
 
-fn fitsKeyPair(keys:&[Word],index:usize,shape:Shape) -> bool {
-  if shape.inner==Key.None {return shape.outer.accepts(keys[index])}
-  return shape.outer.accepts(keys[index/keys.length]) && shape.inner.accepts(keys[index%keys.length])
+effect fn seedPath(field:usize,shape:&Shape,start:usize,keys:&[Word],value:Word,hashes:&mut List<MapHash>,slots:&mut List<Slot>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut slot=Word.fromU64(usize.toU64(field))
+  let mut i:usize=0
+  while i<shape.depth() {
+    let key=keys[(start+i)%keys.length]
+    if !shape.key(i).accepts(key) {return}
+    let digest=Projection.keyedSlot(slot,key)
+    run hashes.append(MapHash{key:key,base:slot,digest:digest})
+    slot=digest
+    i=i+1
+  }
+  run slots.append(Slot{key:slot,value:value})
 }
 
 effect fn keyLiteral(out:&mut Bytes,key:Key,w:Word) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -171,56 +188,47 @@ effect fn keyLiteral(out:&mut Bytes,key:Key,w:Word) -> () ! OutOfMemoryError ? &
   if key==Key.Bytes32 {run out.append(b")")}
 }
 
-effect fn mapLiteral(out:&mut Bytes,field:usize,shape:Shape,keys:&[Word],slots:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
-  let nested=shape.inner!=Key.None
-  let count=if nested {keys.length*keys.length} else {keys.length}
-  let mut i=count
-  while i>0 {
-    i=i-1
-    if fitsKeyPair(keys,i,shape) && VM.load(slots,sampleSlot(field,keys,i,shape)).byteLength()!=0 {
+effect fn mapLiteral(out:&mut Bytes,field:usize,shape:&Shape,hashes:&[MapHash],slots:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut args=Bytes.make()
+  let mut i:usize=0
+  while i<slots.length {
+    let mut keys=List<Word>.make()
+    if slots[i].value.byteLength()!=0 && (run mapPath(field,shape,hashes,slots[i].key,&mut keys)) {
       run shape.write(Name.Put,b"V.",b"(",&mut out.*)
-    }
-  }
-  run shape.write(Name.Empty,b"V.",b"()",&mut out.*)
-  while i<count {
-    if fitsKeyPair(keys,i,shape) {
-      let value=VM.load(slots,sampleSlot(field,keys,i,shape))
-      if value.byteLength()!=0 {
-        run out.append(b", ")
-        if nested {
-          run keyLiteral(&mut out.*,shape.outer,keys[i/keys.length])
-          run out.append(b", ")
-        }
-        run keyLiteral(&mut out.*,if nested {shape.inner} else {shape.outer},keys[i%keys.length])
-        run out.append(b", ")
-        run literal(&mut out.*,value)
-        run out.append(b")")
+      let mut level:usize=0
+      while level<shape.depth() {
+        run args.append(b", ")
+        run keyLiteral(&mut args,shape.key(level),keys.get(shape.depth()-1-level))
+        level=level+1
       }
+      run args.append(b", ")
+      run literal(&mut args,slots[i].value)
+      run args.append(b")")
     }
     i=i+1
   }
+  run shape.write(Name.Empty,b"V.",b"()",&mut out.*)
+  run out.append(args.asSlice())
 }
-fn declaredSlot(contract:&Contract,keys:&[Word],slot:Word,transient:bool) -> bool {
+effect fn declaredSlot(contract:&Contract,hashes:&[MapHash],slot:Word,transient:bool) -> bool ! OutOfMemoryError ? &mut Allocator {
   let mut i:usize=0
   while i<contract.fields.length() {
-    if contract.transients.get(i)!=transient {i=i+1
-      continue}
-    let physical=contract.slots.get(i)
-    if contract.maps.get(i).depth()!=0 {
-      let shape=contract.maps.get(i)
-      let count=if shape.inner!=Key.None {keys.length*keys.length} else {keys.length}
-      let mut j:usize=0
-      while j<count {
-        if fitsKeyPair(keys,j,shape) && sampleSlot(physical,keys,j,shape).compare(slot)==0 {return true}
-        j=j+1
+    if contract.transients.get(i)==transient {
+      let shape=&contract.maps.asSlice()[i]
+      let field=contract.slots.get(i)
+      if shape.depth()==0 {
+        if Word.fromU64(usize.toU64(field)).compare(slot)==0 {return true}
+      } else {
+        let mut keys=List<Word>.make()
+        if run mapPath(field,shape,hashes,slot,&mut keys) {return true}
       }
-    } else if Word.fromU64(usize.toU64(physical)).compare(slot)==0 {return true}
+    }
     i=i+1
   }
   return false
 }
 
-effect fn stateLiteral(out: &mut Bytes, contract: &Contract, keys:&[Word],slots: &[Slot],transient:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
+effect fn stateLiteral(out: &mut Bytes, contract: &Contract, hashes:&[MapHash],slots: &[Slot],transient:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
   run out.append(b"V.")
   run out.append(contract.name.asSlice())
   run out.append(b"{")
@@ -229,7 +237,7 @@ effect fn stateLiteral(out: &mut Bytes, contract: &Contract, keys:&[Word],slots:
     if i != 0 { run out.append(b", ") }
     run Records.openMember(contract.groups.asSlice(),i,b"V.",&mut out.*)
     let physical=contract.slots.get(i)
-    if contract.maps.get(i).depth()!=0 {run mapLiteral(&mut out.*,physical,contract.maps.get(i),keys,slots)}
+    if contract.maps.asSlice()[i].depth()!=0 {run mapLiteral(&mut out.*,physical,&contract.maps.asSlice()[i],hashes,slots)}
     else {
       let member=contract.packing.get(i)
       let slot=VM.load(if contract.transients.get(i) {transient} else {slots},Word.fromU64(usize.toU64(physical)))
@@ -423,7 +431,7 @@ effect fn batchEvents(out:&mut Bytes,contract:&Contract,logs:&[VM.Event]) -> () 
   run out.append(b")")
 }
 
-effect fn batchResult(out:&mut Bytes,contract:&Contract,keys:&[Word],frame:&Outcome,ctx:&Context) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+effect fn batchResult(out:&mut Bytes,contract:&Contract,keys:&[MapHash],frame:&Outcome,ctx:&Context) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
   if frame.balance.compare(ctx.balance)!=0 || frame.output.length()!=0 {fail BackendError.OutcomeMismatch}
   run out.append(b"V.Batch{")
   run stateLiteral(&mut out.*,contract,keys,frame.storage.asSlice(),frame.transient.asSlice())
@@ -496,7 +504,7 @@ effect fn byteList(out:&mut Bytes,data:&[u8]) -> () ! OutOfMemoryError ? &mut Al
     i=i-1}
 }
 
-effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,seeds:&[Word],code:&[u8],data:&[u8],slots:&[Slot],transient:&[Slot],ctx:&Context,which:usize)
+effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,seeds:&[MapHash],code:&[u8],data:&[u8],slots:&[Slot],transient:&[Slot],ctx:&Context,which:usize)
   -> () ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
   let mut blob:[u8;96]=[0;96]
   blob[31]=32
@@ -516,11 +524,9 @@ effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,seeds:&[Word],c
     i=i+1
   }
   let frame=run VM.executeWithReplies(code,data,slots,transient,ctx,100000,replies.asSlice())
-  let mut keys=List<Word>.make()
-  run keys.appendSlice(seeds)
-  i=0
-  while i<frame.hashKeys.length() {run includeKey(&mut keys,frame.hashKeys.get(i))
-    i=i+1}
+  let mut hashes=List<MapHash>.make()
+  run hashes.appendSlice(seeds)
+  run hashes.appendSlice(frame.mapHashes.asSlice())
   run out.append(b",False{},")
   run literal(&mut out.*,ctx.balance)
   run out.append(b"),")
@@ -528,7 +534,7 @@ effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,seeds:&[Word],c
   while i<frame.calls.length() {
     let call=&frame.calls.asSlice()[i]
     run out.append(b"Con{RT.Returned{")
-    run stateLiteral(&mut out.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
+    run stateLiteral(&mut out.*,contract,hashes.asSlice(),call.storage.asSlice(),call.transient.asSlice())
     run out.append(b",")
     run literal(&mut out.*,call.returnedBalance)
     run out.append(if call.accepted {b",F.Good{"} else {b",F.Bad{"})
@@ -543,7 +549,7 @@ effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,seeds:&[Word],c
   while i<frame.calls.length() {
     let call=&frame.calls.asSlice()[i]
     run out.append(if call.readOnly {b"RT.ObservedQuery{"} else {b"RT.ObservedCall{"})
-    run stateLiteral(&mut out.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
+    run stateLiteral(&mut out.*,contract,hashes.asSlice(),call.storage.asSlice(),call.transient.asSlice())
     run out.append(if call.readOnly {b",F.Query{"} else {b",F.Request{"})
     run wordLiteral(&mut out.*,call.target,160)
     run out.append(b",")
@@ -559,7 +565,7 @@ effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,seeds:&[Word],c
     run byteList(&mut out.*,frame.data.asSlice())
   } else {
     run out.append(b"RT.Completed{")
-    run stateLiteral(&mut out.*,contract,keys.asSlice(),frame.storage.asSlice(),frame.transient.asSlice())
+    run stateLiteral(&mut out.*,contract,hashes.asSlice(),frame.storage.asSlice(),frame.transient.asSlice())
     run out.append(b",")
     run byteList(&mut out.*,frame.data.asSlice())
   }
@@ -600,6 +606,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     let mut slots = List<Slot>.make()
     let mut transient=List<Slot>.make()
     let mut keys=List<Word>.make()
+    let mut hashes=List<MapHash>.make()
     let mut j: usize = 0
     if view.readsCaller {ctx.caller=sampleAddress(which,view.args.length()+1)}
     if view.environment[FrameInputs.SELF] {ctx.address=sampleAddress(which,view.args.length()+2)}
@@ -620,13 +627,12 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     }
     while j < contract.fields.length() {
       let value = sample(which, view.args.length() + j)
-      if contract.maps.get(j).depth()!=0 {
+      if contract.maps.asSlice()[j].depth()!=0 {
         let mut k:usize=0
         while k<keys.length() {
           let cell=if which==0 {Word.zero()} else {Word.fromU64(usize.toU64(2+k+j))}
           if cell.byteLength()!=0 {
-            let id=if contract.maps.get(j).depth()==2 {k*keys.length()+(k+1)%keys.length()} else {k}
-            if fitsKeyPair(keys.asSlice(),id,contract.maps.get(j)) {run slots.append(Slot {key:sampleSlot(contract.slots.get(j),keys.asSlice(),id,contract.maps.get(j)),value:cell})}
+            run seedPath(contract.slots.get(j),&contract.maps.asSlice()[j],k,keys.asSlice(),cell,&mut hashes,&mut slots)
           }
           k=k+1
         }
@@ -645,11 +651,11 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       run projectionDefs.append(b"\ndef projectedSample() -> V.")
       run projectionDefs.append(contract.name.asSlice())
       run projectionDefs.append(b": ")
-      run stateLiteral(&mut projectionDefs.*,contract,keys.asSlice(),slots.asSlice(),transient.asSlice())
+      run stateLiteral(&mut projectionDefs.*,contract,hashes.asSlice(),slots.asSlice(),transient.asSlice())
       run projectionDefs.append(b"\n")
       run projections.append(run projectionCase(b"projectedSample",slots.asSlice(),transient.asSlice()))
     }
-    if contract.fields.length() != 0 { run stateLiteral(&mut goals.*,contract,keys.asSlice(),slots.asSlice(),transient.asSlice()) }
+    if contract.fields.length() != 0 { run stateLiteral(&mut goals.*,contract,hashes.asSlice(),slots.asSlice(),transient.asSlice()) }
     j = 0
     let mut tails=Bytes.make()
     while j < view.args.length() {
@@ -707,7 +713,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     }
     ctx.readOnly = !view.writes && which % 2 == 0
     if view.composed() {
-      run sampleFlow(&mut goals.*,contract,view,keys.asSlice(),code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,which)
+      run sampleFlow(&mut goals.*,contract,view,hashes.asSlice(),code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,which)
       which=which+1
       continue
     }
@@ -729,21 +735,17 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     } else {
       Pipeline.observe(run VM.executeWithReplies(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,100000,&[move accepted]),before)
     }
-    j=0
-    while j<actual.hashKeys.length() {
-      run includeKey(&mut keys,actual.hashKeys.get(j))
-      j=j+1
-    }
+    run hashes.appendSlice(actual.mapHashes.asSlice())
     let observesCall=view.sends && (!view.branchPayment || actual.trace.calls.length()!=0)
     if view.resumes {
       run goals.append(b",")
       if actual.trace.calls.length()!=0 {
         let observed=&actual.trace.calls.asSlice()[0]
-        run stateLiteral(&mut goals.*,contract,keys.asSlice(),observed.storage.asSlice(),observed.transient.asSlice())
+        run stateLiteral(&mut goals.*,contract,hashes.asSlice(),observed.storage.asSlice(),observed.transient.asSlice())
         run goals.append(b",")
         run literal(&mut goals.*,if ok {observed.balance} else {ctx.balance})
       } else {
-        run stateLiteral(&mut goals.*,contract,keys.asSlice(),slots.asSlice(),transient.asSlice())
+        run stateLiteral(&mut goals.*,contract,hashes.asSlice(),slots.asSlice(),transient.asSlice())
         run goals.append(b",Word.zero(256n)")
       }
     }
@@ -766,7 +768,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       if actual.trace.calls.length()!=0 {
         let call=&actual.trace.calls.asSlice()[0]
         run goals.append(b"V.defer(")
-        run stateLiteral(&mut goals.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
+        run stateLiteral(&mut goals.*,contract,hashes.asSlice(),call.storage.asSlice(),call.transient.asSlice())
         run goals.append(b",")
         run wordLiteral(&mut goals.*,call.target,160)
         run goals.append(b",")
@@ -810,21 +812,21 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     j = 0
     while j < actual.storage.length() {
       let slot = actual.storage.get(j)
-      if !declaredSlot(contract,keys.asSlice(),slot.key,false) { fail BackendError.OutcomeMismatch }
+      if !(run declaredSlot(contract,hashes.asSlice(),slot.key,false)) { fail BackendError.OutcomeMismatch }
       j = j + 1
     }
     j=0
     while j<actual.transient.length() {
-      if !declaredSlot(contract,keys.asSlice(),actual.transient.get(j).key,true) {fail BackendError.OutcomeMismatch}
+      if !(run declaredSlot(contract,hashes.asSlice(),actual.transient.get(j).key,true)) {fail BackendError.OutcomeMismatch}
       j=j+1
     }
-    if view.batch() {run batchResult(&mut goals.*,contract,keys.asSlice(),&actual,&ctx)} else if view.writes {
+    if view.batch() {run batchResult(&mut goals.*,contract,hashes.asSlice(),&actual,&ctx)} else if view.writes {
       if actual.output.length() != 0 { fail BackendError.OutcomeMismatch }
       if view.foreignRequest() {run goals.append(b"V.Foreign{")} else if view.resumes {run goals.append(b"V.Continued{")} else if observesCall {run goals.append(b"V.Payment{")} else if view.fallible {run goals.append(b"V.Succeeded{")} else if view.emits {run goals.append(b"V.Emitted{")}
       if view.resumes {
         let call=&actual.trace.calls.asSlice()[0]
-        run stateLiteral(&mut goals.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
-      } else {run stateLiteral(&mut goals.*,contract,keys.asSlice(),actual.storage.asSlice(),actual.transient.asSlice())}
+        run stateLiteral(&mut goals.*,contract,hashes.asSlice(),call.storage.asSlice(),call.transient.asSlice())
+      } else {run stateLiteral(&mut goals.*,contract,hashes.asSlice(),actual.storage.asSlice(),actual.transient.asSlice())}
       if observesCall {
         let call=&actual.trace.calls.asSlice()[0]
         run goals.append(b", ")
@@ -835,7 +837,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
           run callLiteral(&mut goals.*,call.data.asSlice())} else if view.raw {run goals.append(b",Nil{}")}
         if view.resumes {
           run goals.append(b",")
-          run stateLiteral(&mut goals.*,contract,keys.asSlice(),actual.storage.asSlice(),actual.transient.asSlice())
+          run stateLiteral(&mut goals.*,contract,hashes.asSlice(),actual.storage.asSlice(),actual.transient.asSlice())
         }
       }
       if view.emits || (view.fallible && contract.events.length()!=0) {
@@ -1032,13 +1034,6 @@ effect fn sourceMap(out: &mut Bytes, code: &[u8], contract: &Contract, module: u
   }
 }
 
-effect fn includeShape(shapes:&mut List<Shape>,shape:Shape) -> () ! OutOfMemoryError ? &mut Allocator {
-  let mut i:usize=0
-  while i<shapes.length() {if shapes.get(i).same(shape) {return}
-    i=i+1}
-  run shapes.append(shape)
-}
-
 effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOfMemoryError ? &mut Allocator {
   run out.append(b"{\"storage\":[")
   let mut i:usize=0
@@ -1082,14 +1077,13 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
     run out.append(b"\",\"offset\":")
     run number(&mut out.*,member.offset)
     run out.append(b",\"type\":\"")
-    let shape=contract.maps.get(i)
-    if shape.outer!=Key.None {
+    let shape=&contract.maps.asSlice()[i]
+    if shape.depth()!=0 {
       hasWord=true
       if shape.uses(Key.Address) {hasAddress=true}
       if shape.uses(Key.Bytes32) {hasFixed=true}
-      run shape.solidity(true,&mut out.*)
-      if shape.inner!=Key.None {run includeShape(&mut shapes,Shape{outer:shape.inner,inner:Key.None})}
-      run includeShape(&mut shapes,shape)
+      run shape.solidity(0,true,&mut out.*)
+      run Mapping.collect(&mut shapes,shape)
     } else if member.width==20 {hasAddress=true
       run out.append(b"t_address")}
     else if member.width==1 {hasBool=true
@@ -1112,18 +1106,15 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
   if hasFixed {run out.append(b",\"t_bytes32\":{\"encoding\":\"inplace\",\"label\":\"bytes32\",\"numberOfBytes\":\"32\"}")}
   i=0
   while i<shapes.length() {
-    let shape=shapes.get(i)
+    let shape=&shapes.asSlice()[i]
     run out.append(b",\"")
-    run shape.solidity(true,&mut out.*)
+    run shape.solidity(0,true,&mut out.*)
     run out.append(b"\":{\"encoding\":\"mapping\",\"key\":\"")
-    run out.append(shape.outer.id())
+    run out.append(shape.key(0).id())
     run out.append(b"\",\"value\":\"")
-    if shape.inner==Key.None {run out.append(b"t_uint256")} else {
-      let inner=Shape{outer:shape.inner,inner:Key.None}
-      run inner.solidity(true,&mut out.*)
-    }
+    run shape.solidity(1,true,&mut out.*)
     run out.append(b"\",\"label\":\"")
-    run shape.solidity(false,&mut out.*)
+    run shape.solidity(0,false,&mut out.*)
     run out.append(b"\",\"numberOfBytes\":\"32\"}")
     i=i+1
   }
@@ -1252,17 +1243,17 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
     if contract.fields.length()!=0 {run projections.append(run projectionCase(b"projectedInitial",created.storage.asSlice(),created.transient.asSlice()))}
   }
   if contract.init.custom() {
-    let keys=List<Word>.make()
+    let hashes=created.mapHashes.asSlice()
     let samplePayment=Word.fromU64(if contract.init.payable {9} else {0})
     i=0
     while i<created.storage.length() {
-      if !declaredSlot(contract,keys.asSlice(),created.storage.get(i).key,false) {fail BackendError.OutcomeMismatch}
+      if !(run declaredSlot(contract,hashes,created.storage.get(i).key,false)) {fail BackendError.OutcomeMismatch}
       i=i+1
     }
     if created.logs.length()!=0 || created.calls.length()!=0 || created.transient.length()!=0 ||
        created.balance.compare(samplePayment)!=0 {fail BackendError.OutcomeMismatch}
     run goals.append(b"\ndef deployed_image() -> {projectedInitial() == ")
-    run stateLiteral(&mut goals,contract,keys.asSlice(),created.storage.asSlice(),created.transient.asSlice())
+    run stateLiteral(&mut goals,contract,hashes,created.storage.asSlice(),created.transient.asSlice())
     run goals.append(b" : V.")
     run goals.append(contract.name.asSlice())
     run goals.append(b"}: {==}\n")
@@ -1298,7 +1289,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"kernels\":[")
   run out.append(if verdict {b"\"silk\",\"lean-bendtt\""} else {b"\"silk\""})
   run out.append(b"],\"validationScope\":\"")
-  run out.append(if contract.hasKey(Key.U256) || contract.hasKey(Key.Bytes32) {b"word-key-mapping-v1"} else if contract.groups.length()!=0 {b"record-storage-v1"} else if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.mapDepth()==2 {b"nested-address-mapping-storage-v1"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
+  run out.append(if contract.mapDepth()>2 {b"nested-mapping-storage-v2"} else if contract.hasKey(Key.U256) || contract.hasKey(Key.Bytes32) {b"word-key-mapping-v1"} else if contract.groups.length()!=0 {b"record-storage-v1"} else if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.mapDepth()==2 {b"nested-address-mapping-storage-v1"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
   run out.append(if verdict {b"\",\"verifier\":\"BendTT\""} else {b"\",\"verifier\":\"Silk\""})
   run out.append(b",\"unsafe\":")
   run out.append(trust)

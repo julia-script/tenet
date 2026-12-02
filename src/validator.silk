@@ -155,7 +155,7 @@ struct Comparison {name:usize,lo:Value,hi:Value,complement:bool}
 impl Copy for Comparison {}
 struct Branch {returned:bool,ok:Value,lo:Value,hi:Value,custom:bool}
 impl Copy for Branch {}
-struct MapKey {field:usize,outer:Value,index:Value,nested:bool}
+struct MapKey {field:usize,parent:usize,index:Value,depth:usize}
 impl Copy for MapKey {}
 
 effect fn printBool(out:&mut Bytes,v:Value) -> bool ! OutOfMemoryError ? &mut Allocator {
@@ -287,17 +287,24 @@ effect fn printMapKey(out:&mut Bytes,key:Key,value:Value) -> bool ! OutOfMemoryE
   return true
 }
 
-effect fn mapOperation(out:&mut Bytes,temp:usize,field:Value,key:MapKey,value:Value,writes:bool,shape:Shape) -> bool ! OutOfMemoryError ? &mut Allocator {
+effect fn mapOperation(out:&mut Bytes,temp:usize,field:Value,key:MapKey,keys:&[MapKey],value:Value,writes:bool,shape:&Shape) -> bool ! OutOfMemoryError ? &mut Allocator {
   run out.append(b"+v")
   run number(&mut out.*,temp)
   run shape.write(if writes {Name.Put} else {Name.Get},b" = V.",b"(",&mut out.*)
   if !(run printValue(&mut out.*,field)) {return false}
-  run out.append(b", ")
-  if key.nested {
-    if !(run printMapKey(&mut out.*,shape.outer,key.outer)) {return false}
-    run out.append(b", ")
+  let mut parts=List<Value>.make()
+  let mut node=key
+  while true {
+    run parts.append(node.index)
+    if node.depth==1 {break}
+    node=keys[node.parent]
   }
-  if !(run printMapKey(&mut out.*,if key.nested {shape.inner} else {shape.outer},key.index)) {return false}
+  let mut i:usize=0
+  while i<shape.depth() {
+    run out.append(b", ")
+    if !(run printMapKey(&mut out.*,shape.key(i),parts.get(shape.depth()-1-i))) {return false}
+    i=i+1
+  }
   if writes {run out.append(b", ")
     if !(run printValue(&mut out.*,value)) {return false}}
   run out.append(b")\n  ")
@@ -1203,8 +1210,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       let offset = stack.get(size - 1)
       if op==0x54 && offset.kind==Kind.MappingSlot {
         let k=keys.get(offset.n)
-        if k.nested!=(contract.maps.get(k.field).depth()==2) {return false}
-        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,k.index,false,contract.maps.get(k.field))) {return false}
+        if k.depth!=contract.maps.asSlice()[k.field].depth() {return false}
+        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,keys.asSlice(),k.index,false,&contract.maps.asSlice()[k.field])) {return false}
         stack.set(size-1,Value {kind:Kind.Temp,n:temp})
         temp=temp+1
         continue
@@ -1242,7 +1249,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         } else {stack.set(size - 1, Value { kind: if method.flagArgument(arg) {Kind.BoolInput} else {Kind.Input}, n: fieldCount + arg })}
       } else {
         let field=contract.lookupSlot(offset.n,op==0x5c)
-        if field>=fieldCount || contract.maps.get(field).depth()!=0 {return false}
+        if field>=fieldCount || contract.maps.asSlice()[field].depth()!=0 {return false}
         if contract.packing.get(field).width==32 {stack.set(size-1,fields.get(field))} else {
           if size==1024 {return false}
           let store=packedField(&mut r.*,contract,offset.n,op==0x5c,true)
@@ -1272,8 +1279,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       if slot.kind==Kind.MappingSlot {
         if op!=0x55 {return false}
         let k=keys.get(slot.n)
-        if k.nested!=(contract.maps.get(k.field).depth()==2) {return false}
-        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,value,true,contract.maps.get(k.field))) {return false}
+        if k.depth!=contract.maps.asSlice()[k.field].depth() {return false}
+        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,keys.asSlice(),value,true,&contract.maps.asSlice()[k.field])) {return false}
         paths.wrote(k.field)
         fields.set(k.field,Value {kind:Kind.Temp,n:temp})
         temp=temp+1
@@ -1282,7 +1289,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         fields.set(slot.n,value)
       } else {
         let field=contract.lookupSlot(slot.n,op==0x5d)
-        if slot.kind!=Kind.Constant || field>=fieldCount || contract.maps.get(field).depth()!=0 || contract.packing.get(field).width!=32 {return false}
+        if slot.kind!=Kind.Constant || field>=fieldCount || contract.maps.asSlice()[field].depth()!=0 || contract.packing.get(field).width!=32 {return false}
         paths.wrote(field)
         fields.set(field,value)
       }
@@ -1323,10 +1330,10 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       // keccak(inner || keccak(outer || declaration)). Both memory stores and
       // the exact slice being hashed must agree with the decoded first hash.
       let parent=keys.get(stack.get(size-2).n)
-      if parent.nested || contract.maps.get(parent.field).depth()!=2 || immediate(&mut r.*)!=0 ||
+      if parent.depth>=contract.maps.asSlice()[parent.field].depth() || immediate(&mut r.*)!=0 ||
           !byte(&mut r.*,0x52) || immediate(&mut r.*)!=64 || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x20) {return false}
       let index=keys.length()
-      run keys.append(MapKey {field:parent.field,outer:parent.index,index:stack.get(size-3),nested:true})
+      run keys.append(MapKey {field:parent.field,parent:stack.get(size-2).n,index:stack.get(size-3),depth:parent.depth+1})
       drop stack.pop()
       drop stack.pop()
       stack.set(size-3,Value {kind:Kind.MappingSlot,n:index})
@@ -1335,10 +1342,10 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       // keccak256(abi.encode(key, field)) uses both halves of scratch memory.
       // All temporaries live above this area. Check the entire preimage and hash.
       let field=contract.lookupSlot(immediate(&mut r.*),false)
-      if field>=fieldCount || contract.maps.get(field).depth()==0 || immediate(&mut r.*)!=32 || !byte(&mut r.*,0x52) ||
+      if field>=fieldCount || contract.maps.asSlice()[field].depth()==0 || immediate(&mut r.*)!=32 || !byte(&mut r.*,0x52) ||
          immediate(&mut r.*)!=64 || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x20) {return false}
       let index=keys.length()
-      run keys.append(MapKey {field:field,outer:stack.get(size-2),index:stack.get(size-2),nested:false})
+      run keys.append(MapKey {field:field,parent:0,index:stack.get(size-2),depth:1})
       drop stack.pop()
       stack.set(size-2,Value {kind:Kind.MappingSlot,n:index})
     } else if op == 0x51 || (op == 0x52 && method.writes) {
@@ -1471,7 +1478,7 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
     }
     let slot=immediate(&mut r)
     let mut field=c.lookupSlot(slot,false)
-    if field>=c.fields.length() || c.maps.get(field).depth()!=0 {return false}
+    if field>=c.fields.length() || c.maps.asSlice()[field].depth()!=0 {return false}
     if c.packing.get(field).width!=32 {
       if !byte(&mut r,0x54) {return false}
       field=packedField(&mut r,c,slot,false,true)
@@ -1495,7 +1502,7 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
   while i<fields.length() {
     if i!=0 {run goals.append(b",")}
     run Records.openMember(c.groups.asSlice(),i,b"V.",&mut goals.*)
-    if c.maps.get(i).outer!=Key.None {run c.emitEmptyField(i,b"V.",&mut goals.*)} else {run Init.value(&mut goals.*,&c.init,fields.get(i),c.packing.get(i).width)}
+    if c.maps.asSlice()[i].depth()!=0 {run c.emitEmptyField(i,b"V.",&mut goals.*)} else {run Init.value(&mut goals.*,&c.init,fields.get(i),c.packing.get(i).width)}
     run Records.closeMember(c.groups.asSlice(),i,&mut goals.*)
     i=i+1
   }

@@ -1,6 +1,6 @@
 //! Straight-line contracts with word storage, nonpayable entries, and views. The same
 //! expression tree supplies a transparent Bend definition and EVM instructions.
-import map_keys { Shape, Key, Name }
+import map_keys as Mapping { Shape, Key, Name }
 import scalar { Scalar, ScalarKind, wordType }
 import initializer as Init { Plan, Source, Store }
 import records as Records
@@ -492,11 +492,11 @@ impl Contract {
       i=i+1}
     return false
   }
-  pub fn mapDepth(self:&Self) -> u8 {
-    let mut levels:u8=0
+  pub fn mapDepth(self:&Self) -> usize {
+    let mut levels:usize=0
     let mut i:usize=0
     while i<self.maps.length() {
-      if self.maps.get(i).depth()>levels {levels=self.maps.get(i).depth()}
+      if self.maps.asSlice()[i].depth()>levels {levels=self.maps.asSlice()[i].depth()}
       i=i+1
     }
     return levels
@@ -504,19 +504,19 @@ impl Contract {
   pub fn hasKey(self:&Self,key:Key) -> bool {
     let mut i:usize=0
     while i<self.maps.length() {
-      if self.maps.get(i).uses(key) {return true}
+      if self.maps.asSlice()[i].uses(key) {return true}
       i=i+1
     }
     return false
   }
   pub effect fn emitFieldType(self:&Self,i:usize,prefix:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
-    let shape=self.maps.get(i)
-    if shape.outer==Key.None {return run out.append(self.fieldType(i))}
+    let shape=&self.maps.asSlice()[i]
+    if shape.depth()==0 {return run out.append(self.fieldType(i))}
     run shape.write(Name.Type,prefix,b"",&mut out.*)
   }
   pub effect fn emitEmptyField(self:&Self,i:usize,prefix:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
-    let shape=self.maps.get(i)
-    if shape.outer==Key.None {return run out.append(self.zeroField(i))}
+    let shape=&self.maps.asSlice()[i]
+    if shape.depth()==0 {return run out.append(self.zeroField(i))}
     run shape.write(Name.Empty,prefix,b"()",&mut out.*)
   }
   pub fn hasMaps(self:&Self) -> bool {return self.mapDepth()!=0}
@@ -652,20 +652,27 @@ fn matchesKey(m:&Method,index:usize,key:Key) -> bool {
   return if key==Key.Bytes32 {m.scalarExpr(index)==ScalarKind.Bytes32} else {key==Key.U256 && m.scalarExpr(index)==ScalarKind.Word}
 }
 
-effect fn mapKeys(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<Shape>,shape:Shape,depth:usize) -> usize
+effect fn mapKeys(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<Shape>,shape:&Shape,depth:usize) -> usize
   ! SourceError | OutOfMemoryError ? &mut Allocator {
-  run need(&mut c.*,b"[")
-  let outer=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
-  if !matchesKey(&m.*,outer,shape.outer) {fail SourceError.UnsupportedExpression}
-  run need(&mut c.*,b"]")
-  if shape.inner==Key.None {return outer}
-  run need(&mut c.*,b"[")
-  let inner=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
-  if !matchesKey(&m.*,inner,shape.inner) {fail SourceError.UnsupportedExpression}
-  run need(&mut c.*,b"]")
-  let index=m.expr.length()
-  run m.expr.append(Expr{op:Op.MapKeys,a:outer,b:inner,address:false,witness:Syntax.ROOT})
-  return index
+  let mut parts=List<usize>.make()
+  let mut i:usize=0
+  while i<shape.depth() {
+    run need(&mut c.*,b"[")
+    let part=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
+    if !matchesKey(&m.*,part,shape.key(i)) {fail SourceError.UnsupportedExpression}
+    run need(&mut c.*,b"]")
+    run parts.append(part)
+    i=i+1
+  }
+  i=i-1
+  let mut node=parts.get(i)
+  while i>0 {
+    i=i-1
+    let tail=node
+    node=m.expr.length()
+    run m.expr.append(Expr{op:Op.MapKeys,a:parts.get(i),b:tail,address:false,witness:Syntax.ROOT})
+  }
+  return node
 }
 
 effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&List<Shape>, depth: usize) -> usize
@@ -800,8 +807,8 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     node.op = Op.Field
     node.a = run fieldIndex(fields, name.asSlice())
     node.address=m.fieldWidths.get(node.a)==20
-    if maps.get(node.a).depth()!=0 {
-      node.b=run mapKeys(&mut c.*,&mut m.*,fields,maps,maps.get(node.a),depth)
+    if maps.asSlice()[node.a].depth()!=0 {
+      node.b=run mapKeys(&mut c.*,&mut m.*,fields,maps,&maps.asSlice()[node.a],depth)
       node.op=Op.MapGet
     }
   } else if qualifiedOrCall(&mut c.*) {
@@ -997,7 +1004,7 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
     run need(&mut c,b".")
     let name=run storageName(&mut c)
     let field=run fieldIndex(fields,name.asSlice())
-    let key=if maps.get(field).depth()==0 {Syntax.ROOT} else {run mapKeys(&mut c,&mut m.*,fields,maps,maps.get(field),0)}
+    let key=if maps.asSlice()[field].depth()==0 {Syntax.ROOT} else {run mapKeys(&mut c,&mut m.*,fields,maps,&maps.asSlice()[field],0)}
     run need(&mut c,b":=")
     let rhs=run expression(&mut c,&mut m.*,fields,maps,0)
     run end(&mut c)
@@ -1597,11 +1604,11 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       if transient {transientCount=transientCount+1}
       let mut shape=Shape.scalar()
       while take(&mut c,b"Map") {
-        if transient || shape.inner!=Key.None {fail SourceError.UnsupportedContract}
+        if transient {fail SourceError.UnsupportedContract}
         run need(&mut c,b"<")
         let key=if take(&mut c,b"Address") {Key.Address} else if take(&mut c,b"Bytes32") {Key.Bytes32} else {run need(&mut c,b"U256")
           Key.U256}
-        if shape.outer==Key.None {shape.outer=key} else {shape.inner=key}
+        run shape.keys.append(key)
         run need(&mut c,b",")
       }
       let levels=shape.depth()
@@ -1609,12 +1616,13 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         else if levels==0 && take(&mut c,b"Bool") {1}
         else {run need(&mut c,b"U256")
           32}
-      if levels==2 {run need(&mut c,b">")}
-      if levels!=0 {run need(&mut c,b">")}
+      let mut closing=levels
+      while closing>0 {run need(&mut c,b">")
+        closing=closing-1}
       let placed=if transient {transientCursor.place(width)} else {storageCursor.place(width)}
       run slots.append(placed.slot)
       run packing.append(placed.member)
-      run maps.append(shape)
+      run maps.append(move shape)
       run end(&mut c)
       run fields.append(move field)
     } else if n.form == Form.Init && n.parent == root && root != Syntax.ROOT && !explicitInit {
@@ -1667,7 +1675,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
           run need(&mut stmt,b".")
           let field=run storageName(&mut stmt)
           let slot=run fieldIndex(fields.asSlice(),field.asSlice())
-          if maps.get(slot).depth()!=0 || transients.get(slot) {fail SourceError.UnsupportedExpression}
+          if maps.asSlice()[slot].depth()!=0 || transients.get(slot) {fail SourceError.UnsupportedExpression}
           run need(&mut stmt,b":=")
           ws(&mut stmt)
           let mut src=Source.Arg
@@ -1730,7 +1738,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       let mut f:usize=0
       while f<packing.length() {
         run method.fieldWidths.append(packing.get(f).width)
-        run method.fieldMaps.append(maps.get(f))
+        run method.fieldMaps.append(run Shape.from(maps.asSlice()[f].keys.asSlice()))
         f=f+1
       }
       method.start = n.start
@@ -1804,8 +1812,8 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             field=run fieldIndex(fields.asSlice(),dest.asSlice())
             address=packing.get(field).width==20
             expected=if packing.get(field).width==1 {ScalarKind.Flag} else {ScalarKind.Word}
-            if maps.get(field).depth()!=0 {
-              key=run mapKeys(&mut term,&mut method,fields.asSlice(),&maps,maps.get(field),0)
+            if maps.asSlice()[field].depth()!=0 {
+              key=run mapKeys(&mut term,&mut method,fields.asSlice(),&maps,&maps.asSlice()[field],0)
             }
             run need(&mut term,b":=")
           } else {
@@ -2096,7 +2104,7 @@ pub effect fn renderTerm(view:&Method,index:usize,bindings:&List<usize>,actuals:
     return run term(view,e.b,bindings,&mut out.*)
   }
   if e.op==Op.MapGet {
-    run view.fieldMaps.get(e.a).write(Name.Get,b"",b"(",&mut out.*)
+    run view.fieldMaps.asSlice()[e.a].write(Name.Get,b"",b"(",&mut out.*)
     run indexed(&mut out.*,b"field",bindings.get(e.a))
     run out.append(b", ")
     run renderTerm(view,e.b,bindings,actuals,&mut out.*)
@@ -2231,23 +2239,23 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
     run out.append(b"def tenet_identity(data: F.Bytes) -> F.Bytes: data\n")
   }
   if contract.hasMaps() {
-    run out.append(b"import ./map_words.bend as Maps\n")
+    run out.append(b"import ./map_words.bend as Maps\nimport ./storage.bend as MapStorage\n")
     run out.append(b"def AddressMap() -> Data: Maps.Table\n")
     run out.append(b"def map_empty() -> AddressMap: Maps.empty()\n")
     run out.append(b"def map_get(m: AddressMap,k: Word(160n)) -> Word(256n): Maps.get(m,k)\n")
     run out.append(b"def map_put(m: AddressMap,k: Word(160n),v: Word(256n)) -> AddressMap: Maps.put(m,k,v)\n")
   }
-  if contract.mapDepth()==2 {
+  if contract.mapDepth()>=2 {
     run out.append(b"def NestedMap() -> Data: Maps.NestedTable\ndef nested_empty() -> NestedMap: None{}\ndef nested_get(m: NestedMap,a: Word(160n),b: Word(160n)) -> Word(256n): Maps.nested_get(m,a,b)\ndef nested_put(m: NestedMap,a: Word(160n),b: Word(160n),v: Word(256n)) -> NestedMap: Maps.nested_put(m,a,b,v)\n")
   }
+  let mut shapes=List<Shape>.make()
   let mut m:usize=0
-  while m<contract.maps.length() {
-    let shape=contract.maps.get(m)
-    if shape.outer!=Key.None && !shape.addressOnly() {
-      let mut j:usize=0
-      while j<m && !contract.maps.get(j).same(shape) {j=j+1}
-      if j==m {run shape.definition(&mut out)}
-    }
+  while m<contract.maps.length() {run Mapping.collect(&mut shapes,&contract.maps.asSlice()[m])
+    m=m+1}
+  m=0
+  while m<shapes.length() {
+    let shape=&shapes.asSlice()[m]
+    if !shape.legacy() {run shape.definition(&mut out)}
     m=m+1
   }
   run Records.emitTypes(contract.records.asSlice(),&mut out)
@@ -2752,7 +2760,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         }
         run out.append(b" = ")
         if store.key!=Syntax.ROOT {
-          run contract.maps.get(store.slot).write(Name.Put,b"",b"(",&mut out)
+          run contract.maps.asSlice()[store.slot].write(Name.Put,b"",b"(",&mut out)
           run indexed(&mut out,b"field",bindings.get(store.slot))
           run out.append(b", ")
           run term(view,store.key,&bindings,&mut out)
@@ -2875,12 +2883,19 @@ effect fn mark(code: &mut List<Instruction>, index: usize) -> () ! OutOfMemoryEr
 
 // The 64-byte ABI preimage is the typed key word followed by the declaration slot.
 effect fn mappingSlot(contract:&Contract,view:&Method,key:usize,field:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
-  let keys=view.expr.get(key)
-  if keys.op==Op.MapKeys {
-    // Keep the inner key on the stack while hashing the outer key.
-    run emit(contract,view,keys.b,&mut code.*)
-    run emit(contract,view,keys.a,&mut code.*)
-  } else {run emit(contract,view,key,&mut code.*)}
+  let mut parts=List<usize>.make()
+  let mut index=key
+  while view.expr.get(index).op==Op.MapKeys {
+    let pair=view.expr.get(index)
+    run parts.append(pair.a)
+    index=pair.b
+  }
+  run emit(contract,view,index,&mut code.*)
+  let mut level=parts.length()
+  while level>0 {
+    level=level-1
+    run emit(contract,view,parts.get(level),&mut code.*)
+  }
   run push(&mut code.*,0)
   run op(&mut code.*,Opcode.Mstore)
   run push(&mut code.*,usize.toU64(contract.slots.get(field)))
@@ -2889,7 +2904,8 @@ effect fn mappingSlot(contract:&Contract,view:&Method,key:usize,field:usize,code
   run push(&mut code.*,64)
   run push(&mut code.*,0)
   run op(&mut code.*,Opcode.Keccak256)
-  if keys.op==Op.MapKeys {
+  while level<parts.length() {
+    level=level+1
     run push(&mut code.*,32)
     run op(&mut code.*,Opcode.Mstore)
     run push(&mut code.*,0)

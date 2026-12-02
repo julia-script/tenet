@@ -1170,6 +1170,55 @@ def check_word_keys(artifact):
     if reference: assert observe(reference)==actual
 
 
+def check_deep_maps(artifact):
+    reference = check_solc_layout(artifact, """
+        mapping(address=>mapping(bytes32=>mapping(uint256=>uint256))) ledger;
+        function put(address owner,bytes32 tag,uint256 key,uint256 amount) external {
+            unchecked { ledger[owner][tag][key+1]=amount; }
+        }
+        function get(address owner,bytes32 tag,uint256 key) external view returns(uint256) {
+            return ledger[owner][tag][key];
+        }
+    """, bytecode=True)
+    assert artifact["manifest"]["validationScope"] == "nested-mapping-storage-v2"
+    maximum = 2**256 - 1
+    owner, tag, key = 2**159+19, 2**255+29, 2**255+41
+    changes = [(owner, tag, key, maximum), (owner, tag, 41, 13),
+               (owner, 29, key, 23), (owner+1, tag, key, 37),
+               (owner, tag, maximum, 53), (owner, tag, key, 0)]
+    paths = [(a, b, (k+1) & maximum) for a, b, k, _ in changes]
+
+    def observe(image):
+        state, account, sender, tx, vm, runtime = deploy_cancun(image, reject_trailing=False)
+        def call(signature, args, static=False):
+            data = keccak(signature)[:4] + b"".join(w.to_bytes(32, "big") for w in args)
+            return vm.apply_message(state, Message(800_000, account, sender, 0, data, runtime, is_static=static), tx)
+        expected = {}
+        snapshots = []
+        for (a, b, k, amount), path in zip(changes, paths):
+            args = (a, b, k, amount)
+            assert call(b"put(address,bytes32,uint256,uint256)", args, static=True).is_error
+            assert not call(b"put(address,bytes32,uint256,uint256)", args).is_error
+            expected[path] = amount
+            observed = []
+            for candidate in paths:
+                slot = bytes(32)
+                for component in candidate:
+                    slot = keccak(component.to_bytes(32, "big") + slot)
+                value = state.get_storage(account, int.from_bytes(slot, "big"))
+                read = call(b"get(address,bytes32,uint256)", candidate, static=True)
+                assert value == expected.get(candidate, 0)
+                assert not read.is_error and read.output == value.to_bytes(32, "big")
+                observed.append(value)
+            snapshots.append(observed)
+        assert call(b"put(address,bytes32,uint256,uint256)", (2**160, tag, key, 1)).is_error
+        return snapshots
+
+    actual = observe(artifact)
+    if reference:
+        assert observe(reference) == actual
+
+
 def check_allowances(artifact):
     check_solc_layout(artifact, "uint256 revision; mapping(address => mapping(address => uint256)) allowances;")
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
@@ -1698,6 +1747,18 @@ def main():
             source.write_text(original.replace(before,after))
             run("build",success=False)
             assert artifact.read_bytes()==prior
+        project = work / "deep-maps"
+        shutil.copytree(ROOT / "examples/deep-maps", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        prior = artifact.read_bytes()
+        check_deep_maps(json.loads(prior))
+        source = project / "registry.tenet"
+        original = source.read_text()
+        for wrong in ("[owner][key][key]", "[owner][tag]", "[owner][tag][key][key]"):
+            source.write_text(original.replace("[owner][tag][key]", wrong))
+            run("build", success=False)
+            assert artifact.read_bytes() == prior
         project = work / "allowances"
         shutil.copytree(ROOT / "examples/allowances", project)
         run("build", "--release")
