@@ -993,6 +993,17 @@ effect fn datatypeHead(st:&mut State,paramType:TermId) -> NameId ! ElabError | O
   return parent
 }
 
+// An anonymous pattern has no source-visible name. Constructor names require
+// braces even when a bare token could otherwise introduce a fresh binder.
+effect fn patternBinding(st:&State,m:&Module,name:Bytes) -> Bytes ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let bytes=name.asSlice()
+  if equal(bytes,b"_") {return Bytes.make()}
+  if reservedBase(bytes,true) {fail ElabError.Unsupported}
+  let key=run qualified(st,m.name.asSlice(),bytes)
+  if ctorIndex(st,key.asSlice())!=usize.MAX || ctorIndex(st,bytes)!=usize.MAX {fail ElabError.Unsupported}
+  return move name
+}
+
 effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scope:&mut List<Binding>,inputs:&[Binding],steps:&mut List<PatternStep>,depth:usize) -> usize
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>64 {fail ElabError.Unsupported}
@@ -1041,14 +1052,14 @@ effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scop
       j=j+1
       continue
     }
-    if equal(name.asSlice(),b"_") {fail ElabError.Unsupported}
+    let binding=run patternBinding(&st.*,m,move name)
     let mut k:usize=0
     while k<inputs.length {
-      if equal(inputs[k].name.asSlice(),name.asSlice()) {fail ElabError.Unsupported}
+      if equal(inputs[k].name.asSlice(),binding.asSlice()) {fail ElabError.Unsupported}
       k=k+1
     }
-    run fresh(&scope.*,name.asSlice())
-    run scope.append(Binding{name:move name,q:quantity,typeId:st.ctors.asSlice()[index].fields.get(j).typeId})
+    if binding.length()!=0 {run fresh(&scope.*,binding.asSlice())}
+    run scope.append(Binding{name:move binding,q:quantity,typeId:st.ctors.asSlice()[index].fields.get(j).typeId})
     run steps.append(PatternStep{action:PatternAction.Bind,quantity:quantity,tag:unit})
     j=j+1
   }
@@ -1142,7 +1153,7 @@ effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&
     let mut i:usize=0
     while i<st.emptyTypes.length() && st.emptyTypes.get(i).index!=parents[column].index {i=i+1}
     if i==st.emptyTypes.length() {fail ElabError.Unsupported}
-    if selected.length!=0 {fail ElabError.Invalid}
+    if selected.length!=0 {fail ElabError.Unsupported}
   }
   return run add(&mut st.book,Term.Prj{handler:dispatch})
 }
@@ -1209,8 +1220,8 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
           if spec.parent.index==parents.get(j).index && spec.fields.length()!=0 {fail ElabError.Unsupported}
           k=k+1
         }
-        let name=run symbolName(&mut arm)
-        run fresh(&locals,name.asSlice())
+        let name=run patternBinding(&st.*,m,run symbolName(&mut arm))
+        if name.length()!=0 {run fresh(&locals,name.asSlice())}
         let input=&scope.asSlice()[positions.get(j)]
         run locals.append(Binding{name:move name,q:input.q,typeId:input.typeId})
         let unit=run intern(&mut st.book,b"()")
@@ -1338,8 +1349,8 @@ effect fn pairBody(st:&mut State,m:&Module,row:&mut Cursor<'_>,scope:&List<Bindi
   while i<2 {
     if i!=0 {run need(&mut row.*,b",")}
     let quantity=q(&mut row.*)
-    let name=run symbolName(&mut row.*)
-    run fresh(&locals,name.asSlice())
+    let name=run patternBinding(&st.*,m,run symbolName(&mut row.*))
+    if name.length()!=0 {run fresh(&locals,name.asSlice())}
     run locals.append(Binding{name:move name,typeId:TermId{index:u32.MAX},q:quantity})
     run quantities.append(quantity)
     i=i+1

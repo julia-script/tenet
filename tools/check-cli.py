@@ -168,8 +168,13 @@ def swapped() -> {flip((True{},False{})) == (False{},True{}) : Bool & Bool}: {==
 """
     for text, valid in (
         (source, True),
+        (source.replace("case goal True{}: goal", "case Bool True{}: Bool"), True),
+        (source + "def first(h: Bool & Bool) -> Bool:\n  (x,_) = h\n  x\n", True),
         (source.replace("case goal True{}: goal", "case goal True{}: Keep{}"), False),
         (source.replace("    case Keep{} False{}: x\n", ""), False),
+        (source.replace("case goal True{}: goal", "case _ True{}: _"), False),
+        (source.replace("case goal True{}: goal", "case Keep True{}: Keep"), False),
+        (source.replace("(x,y) = h", "(_,y) = h").replace("  (y,x)", "  (y,_)"), False),
         (source.replace("  (y,x)", "  (x,y)"), False),
         (source.replace("def flip(h:", "def flip(-h:"), False),
     ):
