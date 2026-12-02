@@ -8,6 +8,7 @@ import word_program { Step }
 import views as Views { Contract, Method }
 import syntax { equal }
 import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.usize
@@ -115,12 +116,50 @@ effect fn select(c:&mut Core, book:&Book, term:usize, inputs:usize, budget:&mut 
   run code.append(if p==Primitive.Sub {Step.Sub} else if p==Primitive.Mul {Step.Mul} else {Step.Add})
 }
 
-effect fn lower(c:&mut Core,book:&Book,module:&[u8],method:&mut Method,site:usize) -> ()
+fn white(ch:u8) -> bool {return ch==32 || ch==9}
+fn importedModule<'a>(imports:&'a [u8],alias:&[u8]) -> &'a [u8] {
+  let mut line:usize=0
+  while line<imports.length {
+    let mut end=line
+    while end<imports.length && imports[end]!=10 {end=end+1}
+    let mut i=line+6
+    while i<end && white(imports[i]) {i=i+1}
+    let mut stem=i
+    while i<end && !white(imports[i]) {
+      if imports[i]==47 {stem=i+1}
+      i=i+1
+    }
+    let stop=i
+    while i<end && white(imports[i]) {i=i+1}
+    if i+2<end && equal(Slice.view(imports,i,2),b"as") && white(imports[i+2]) {
+      i=i+2
+      while i<end && white(imports[i]) {i=i+1}
+      let start=i
+      while i<end && !white(imports[i]) && imports[i]!=35 {i=i+1}
+      if equal(Slice.view(imports,start,i-start),alias) && stop>=stem+5 && equal(Slice.view(imports,stop-5,5),b".bend") {
+        return Slice.view(imports,stem,stop-stem-5)
+      }
+    }
+    line=end+1
+  }
+  return b""
+}
+
+effect fn lower(c:&mut Core,book:&Book,module:&[u8],imports:&[u8],method:&mut Method,site:usize) -> ()
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   let helper=&method.helpers.asSlice()[site]
-  let mut name=run Bytes.copy(module)
-  run name.append(b"_3a_")
+  let mut dot:usize=0
+  while dot<helper.name.length() && helper.name.asSlice()[dot]!=46 {dot=dot+1}
+  let owner=if dot==helper.name.length() {module} else {importedModule(imports,Slice.view(helper.name.asSlice(),0,dot))}
+  if owner.length==0 {fail CheckError.UnknownName}
+  let mut name=Bytes.make()
   let mut j:usize=0
+  while j<owner.length {
+    if owner[j]==95 {run name.append(b"__")} else {run name.append(&[owner[j]])}
+    j=j+1
+  }
+  run name.append(b"_3a_")
+  j=if dot==helper.name.length() {0} else {dot+1}
   while j<helper.name.length() {
     let ch=helper.name.asSlice()[j]
     if ch==95 {run name.append(b"__")} else {run name.append(&[ch])}
@@ -164,12 +203,13 @@ pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
     id=id+1
   }
   while first<contract.methods.length() {
+    let imports=contract.imports.asSlice()
     let method=&mut contract.methods.asMutSlice()[first]
     if method.helpers.length()!=0 {
       let root=Views.viewRoot(&method.*)
       let mut site:usize=0
       while site<method.helpers.length() {
-        run lower(&mut c,&book,module,&mut method.*,site)
+        run lower(&mut c,&book,module,imports,&mut method.*,site)
         site=site+1
       }
       run Views.finishHelpers(&mut method.*,root)

@@ -884,7 +884,13 @@ def main():
         previous = artifact.read_bytes()
         check_helpers(json.loads(previous))
         source = project / "main.tenet"
-        source.write_text(source.read_text().replace("Word.sub(256n,x,doubled)", "Word.add(256n,x,doubled)"))
+        original = source.read_text()
+        source.write_text(original.replace("Word.sub(256n,x,doubled)", "Word.add(256n,x,doubled)"))
+        run("build", success=False)
+        assert artifact.read_bytes() == previous
+        source.write_text(original)
+        library = project / "word_ops.tenet"
+        library.write_text(library.read_text().replace("a,Word.zero(256n)", "a,a"))
         run("build", success=False)
         assert artifact.read_bytes() == previous
         project = work / "bytes"

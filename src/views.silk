@@ -118,7 +118,7 @@ struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
 pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
 pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pub signature:Word}
-pub struct Contract { pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
+pub struct Contract { pub imports:Bytes,pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 impl Method {
   pub fn dynamic(self:&Self) -> bool {
@@ -345,10 +345,15 @@ effect fn blob(name:&[u8],m:&Method) -> Expr ! SourceError {
   return Expr{op:Op.BlobLocal,a:slot,b:0,address:false,witness:Syntax.ROOT}
 }
 
+fn qualifiedOrCall(c:&mut Cursor<'_>) -> bool {
+  ws(&mut c.*)
+  return c.at<c.text.length && (c.text[c.at]==40 || c.text[c.at]==46)
+}
+
 effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&List<bool>, depth: usize) -> usize
   ! OutOfMemoryError | SourceError ? &mut Allocator {
   if depth > 128 { fail SourceError.UnsupportedExpression }
-  let id = run ident(&mut c.*)
+  let mut id = run ident(&mut c.*)
   let mut node = Expr { witness:Syntax.ROOT,address:false, op: Op.Argument, a: 0, b: 0 }
   if Syntax.equal(id.asSlice(),b"Bytes") {
     run need(&mut c.*,b".")
@@ -433,7 +438,13 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
       run need(&mut c.*,b"]")
       node.op=Op.MapGet
     }
-  } else if take(&mut c.*,b"(") {
+  } else if qualifiedOrCall(&mut c.*) {
+    if take(&mut c.*,b".") {
+      let member=run ident(&mut c.*)
+      run id.append(b".")
+      run id.append(member.asSlice())
+    }
+    run need(&mut c.*,b"(")
     node.op=Op.Helper
     let mut args=List<usize>.make()
     if !take(&mut c.*,b")") {
@@ -804,6 +815,29 @@ effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fi
   run m.statements.append(Statement{send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:copyable,slot:site,expr:0})
 }
 
+// Source maps use the original offsets. Collect the rewritten import lines
+// separately after the proof driver assigns stable names to the snapshot.
+pub effect fn importsOf(source:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut imports=Bytes.make()
+  let mut i:usize=0
+  while i<source.length {
+    let begin=i
+    while i<source.length && source[i]!=10 && source[i]!=13 {i=i+1}
+    let line=Slice.view(source,begin,i-begin)
+    if line.length>7 && Syntax.equal(Slice.view(line,0,6),b"import") && (line[6]==32 || line[6]==9) {
+      let mut c=Cursor{text:line,at:6}
+      let base=take(&mut c,b"Base")
+      ws(&mut c)
+      if !base || c.at!=line.length {
+        run imports.append(line)
+        run imports.append(b"\n")
+      }
+    }
+    while i<source.length && (source[i]==10 || source[i]==13) {i=i+1}
+  }
+  return move imports
+}
+
 pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError ? &mut Allocator {
   let mut diagnostics = List<Diagnostic>.make()
   let tree = run Syntax.parse(source, &mut diagnostics)
@@ -829,7 +863,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     let n = tree.nodes.get(i)
     let text = Slice.view(source, n.start, n.end - n.start)
     let mut c = Cursor { text: text, at: 0 }
-    if n.form == Form.Import && n.parent == Syntax.ROOT && Syntax.equal(text, b"import Base") {}
+    if n.form == Form.Import && n.parent == Syntax.ROOT {}
     else if n.form==Form.Definition && n.parent==Syntax.ROOT && root==Syntax.ROOT {
       let mut last=n.end
       while i+1<tree.nodes.length() && tree.nodes.get(i+1).parent!=Syntax.ROOT {
@@ -1229,7 +1263,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     i = i + 1
   }
   if root == Syntax.ROOT || methods.length() == 0 { fail SourceError.UnsupportedContract }
-  return Contract {init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
+  return Contract {imports:run importsOf(source),init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
 }
 
 effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -1431,6 +1465,7 @@ effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize
 
 pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   let mut out = run Bytes.copy(b"import Base\n")
+  run out.append(contract.imports.asSlice())
   if contract.hasBytes() {run out.append(b"import ./dynamic_abi.bend as DABI\n")}
   if contract.fields.length()!=0 || contract.hasBytes() {run out.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\nimport ./chain.bend as C\nimport ./abi.bend as A\n")}
   if contract.hasChecks() {run out.append(b"import ./checked_words.bend as CheckedWords\n")}
