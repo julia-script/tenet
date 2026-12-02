@@ -148,6 +148,26 @@ def check_batch(artifact):
     assert call(static=True).is_error and balances() == (10, 4, 4) and state.get_storage(account, 0) == 91
 
 
+def check_helpers(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    modulus = 1 << 256
+
+    def invoke(signature, args, static=False):
+        calldata = keccak(signature.encode())[:4] + b"".join(n.to_bytes(32, "big") for n in args)
+        result = vm.apply_message(state, Message(500_000, account, sender, 0, calldata, runtime, is_static=static), tx)
+        assert not result.is_error
+        return result.output
+
+    state.set_storage(account, 0, 17)
+    expected = 17
+    for x, y in [(7, 3), (0, 1), (modulus - 1, modulus - 1), (19, 1 << 255)]:
+        result = invoke("adjusted_value(uint256,uint256)", [x, y], True)
+        assert int.from_bytes(result, "big") == (x - 2 * y) % modulus
+        assert invoke("adjust(uint256)", [x]) == b""
+        expected = (expected - 4 * x) % modulus
+        assert state.get_storage(account, 0) == expected
+
+
 def check_bytes(artifact):
     from eth_abi import encode
 
@@ -748,6 +768,16 @@ def main():
                           .replace("U256.check_le(before, after)", "U256.check_le(before, before)"))
         run("build", success=False)
         assert checked.read_bytes() == image
+        project = work / "helpers"
+        shutil.copytree(ROOT / "examples/helpers", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        previous = artifact.read_bytes()
+        check_helpers(json.loads(previous))
+        source = project / "main.tenet"
+        source.write_text(source.read_text().replace("Word.sub(256n,x,doubled)", "Word.add(256n,x,doubled)"))
+        run("build", success=False)
+        assert artifact.read_bytes() == previous
         project = work / "bytes"
         shutil.copytree(ROOT / "examples/bytes", project)
         run("build", "--release")

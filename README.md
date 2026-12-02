@@ -23,6 +23,8 @@ From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `te
 
 The [word-views example](examples/word-views) has two methods. Its law relates `double(x)` to the transparent word addition in Bend Base. Changing the body to `x` makes the proof fail. An open proof, omitted law-file import, unsupported contract body, failed backend comparison, or failed release check stops the build before artifact publication.
 
+The [helper example](examples/helpers) calls pure definitions from a view and a storage update. The compiler specializes the checked kernel terms at symbolic word arguments, reduces higher-order calls and local bindings, then selects EVM operations for the residual U256 arithmetic. Both proof kernels compare the emitted bytecode to the original definition.
+
 The [register example](examples/register) stores two words in consecutive Solidity slots. Its entry binds the original value, writes the new value, and then copies the saved value into the previous slot. A payable entry adds the call value to the register. Three universally quantified laws check these updates. Run `tenet build examples/register/PROOF.tenet -o /tmp/register.json` to build it.
 
 The [checked-add example](examples/checked-add) uses `Tx.need(U256.check_fits(a, b), error)` to obtain the evidence for `U256.add(a, b, fits)`. It proves the unbounded sum on success and the overflow condition and error arguments on rejection.

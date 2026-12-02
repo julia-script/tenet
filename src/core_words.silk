@@ -1,0 +1,152 @@
+//! Specialize a checked definition at symbolic ABI inputs. The kernel reducer handles
+//! applications, let bindings, and case trees. Word primitives stay neutral until selection.
+import kernel { Book }
+import kernel_core as K { Core, CheckError }
+import kernel_eval as Eval
+import kernel_text as Text { FormatError }
+import word_program { Step }
+import views as Views { Contract, Method }
+import syntax { equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+enum Primitive { Other, Zero, Inc, Add, Sub, Mul }
+
+fn primitive(name: &[u8]) -> Primitive {
+  if equal(name,b"Word.zero") {return Primitive.Zero}
+  if equal(name,b"Word.inc") {return Primitive.Inc}
+  if equal(name,b"Word.add") {return Primitive.Add}
+  if equal(name,b"Word.sub") {return Primitive.Sub}
+  if equal(name,b"Word.mul") {return Primitive.Mul}
+  return Primitive.Other
+}
+
+fn nameId(book:&Book, name:&[u8]) -> usize {
+  let mut i:usize=0
+  while i<book.names.length() {
+    if equal(book.names.asSlice()[i].asSlice(),name) {return i}
+    i=i+1
+  }
+  return K.NONE
+}
+
+fn wordWidth(c:&Core, book:&Book, t:usize) -> bool {
+  let mut current=t
+  let succ=nameId(book,b"Succ")
+  let zero=nameId(book,b"Zero")
+  let nil=nameId(book,b"()")
+  let mut i:usize=0
+  while i<=256 {
+    let pair=c.nodes.get(current)
+    if pair.op!=K.TUP {return false}
+    let tag=c.nodes.get(pair.a)
+    let fields=c.nodes.get(pair.b)
+    if tag.op!=K.LAB {return false}
+    if i==256 {return tag.a==zero && fields.op==K.LAB && fields.a==nil}
+    if tag.a!=succ || fields.op!=K.TUP {return false}
+    let end=c.nodes.get(fields.b)
+    if end.op!=K.LAB || end.a!=nil {return false}
+    current=fields.a
+    i=i+1
+  }
+  return false
+}
+
+effect fn select(c:&mut Core, book:&Book, term:usize, inputs:usize, budget:&mut usize,
+                 depth:usize, code:&mut List<Step>) -> ()
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if depth>256 || code.length()>24576 {fail CheckError.OutOfFuel}
+  let mode=Eval.Mode{rigid:false,transparent:false,closed:false}
+  let head=run Eval.head(&mut c.*,mode,&mut budget.*,term)
+  let mut n=c.nodes.get(head)
+  if n.op==K.VAR && n.a<inputs {
+    return run code.append(Step.Input{index:n.a})
+  }
+  let mut args:[usize;3]=[0;3]
+  let mut count:usize=0
+  while n.op==K.APP && count<3 {
+    args[count]=n.b
+    count=count+1
+    n=c.nodes.get(n.a)
+  }
+  if n.op!=K.REF || count==0 {fail CheckError.Mismatch}
+  let p=primitive(book.names.asSlice()[n.a].asSlice())
+  if p==Primitive.Other || !wordWidth(&c.*,book,args[count-1]) {fail CheckError.Mismatch}
+  if p==Primitive.Zero && count==1 {
+    return run code.append(Step.Zero)
+  }
+  if p==Primitive.Inc && count==2 {
+    run code.append(Step.One)
+    run select(&mut c.*,book,args[0],inputs,&mut budget.*,depth+1,&mut code.*)
+    return run code.append(Step.Add)
+  }
+  if count!=3 || p==Primitive.Zero || p==Primitive.Inc {fail CheckError.Mismatch}
+  run select(&mut c.*,book,args[0],inputs,&mut budget.*,depth+1,&mut code.*)
+  run select(&mut c.*,book,args[1],inputs,&mut budget.*,depth+1,&mut code.*)
+  run code.append(if p==Primitive.Sub {Step.Sub} else if p==Primitive.Mul {Step.Mul} else {Step.Add})
+}
+
+effect fn lower(c:&mut Core,book:&Book,module:&[u8],method:&mut Method,site:usize) -> ()
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let helper=&method.helpers.asSlice()[site]
+  let mut name=run Bytes.copy(module)
+  run name.append(b"_3a_")
+  let mut j:usize=0
+  while j<helper.name.length() {
+    let ch=helper.name.asSlice()[j]
+    if ch==95 {run name.append(b"__")} else {run name.append(&[ch])}
+    j=j+1
+  }
+  let id=nameId(book,name.asSlice())
+  if id==K.NONE || c.indices.get(id)==K.NONE {fail CheckError.UnknownName}
+  let mut ty=c.defs.get(c.indices.get(id)).ty
+  let mut term=run c.put(K.REF,1,id,0,0)
+  j=0
+  while j<helper.args.length() {
+    let binder=c.nodes.get(ty)
+    if binder.op!=K.ALL || binder.q==0 {fail CheckError.ExpectedType}
+    let input=run c.put(K.VAR,1,j,0,0)
+    term=run c.put(K.APP,binder.q,term,input,0)
+    ty=binder.b
+    j=j+1
+  }
+  let mut budget:usize=1000000
+  let mut program=List<Step>.make()
+  run select(&mut c.*,book,term,j,&mut budget,0,&mut program)
+  if !(run Views.installHelper(&mut method.*,site,program.asSlice())) {fail CheckError.Mismatch}
+}
+
+pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
+  ! CheckError | FormatError | OutOfMemoryError ? &mut Allocator {
+  let mut first:usize=0
+  while first<contract.methods.length() && contract.methods.asSlice()[first].helpers.length()==0 {first=first+1}
+  if first==contract.methods.length() {return}
+  let mut offset:usize=0
+  let book=run Text.parse(text,&mut offset)
+  let mut c=run K.read(&book)
+  let mut id:usize=0
+  while id<book.names.length() {
+    let ix=c.indices.get(id)
+    if ix!=K.NONE && primitive(book.names.asSlice()[id].asSlice())!=Primitive.Other {
+      let mut d=c.defs.get(ix)
+      d.opaque=true
+      c.defs.set(ix,d)
+    }
+    id=id+1
+  }
+  while first<contract.methods.length() {
+    let method=&mut contract.methods.asMutSlice()[first]
+    if method.helpers.length()!=0 {
+      let root=Views.viewRoot(&method.*)
+      let mut site:usize=0
+      while site<method.helpers.length() {
+        run lower(&mut c,&book,module,&mut method.*,site)
+        site=site+1
+      }
+      run Views.finishHelpers(&mut method.*,root)
+    }
+    first=first+1
+  }
+}
