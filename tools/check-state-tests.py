@@ -71,23 +71,25 @@ def check_transition(test, runner, directory, replayed):
     import rlp
 
     # The legacy transaction is already signed. Put its fields inside a block transaction list.
-    post = test["post"]["Cancun"][0]
-    signed = rlp.decode(unhex(post["txbytes"]))
     env = dict(test["env"], withdrawals=[], parentBeaconBlockRoot="0x" + "00" * 32)
-    block = dict(alloc=test["pre"], env=env, txs="0x" + rlp.encode([signed]).hex())
+    block = dict(alloc=test["pre"], env=env)
     path = directory / "transition.json"
     sentinel = directory / "trace-keep.jsonl"
     sentinel.write_text("keep")
 
-    def execute():
+    def execute(*flags):
         path.write_text(json.dumps(block))
-        return json.loads(subprocess.check_output([runner, "execute", path], cwd=directory))
+        return json.loads(subprocess.check_output([runner, "execute", *flags, path], cwd=directory))
 
-    output = execute()
-    result = output["result"]
-    assert result["stateRoot"] == post["hash"] and result["logsHash"] == post["logs"]
-    assert int(result["gasUsed"], 16) == replayed[0]["gasUsed"] and result["rejected"] == []
-    assert output["body"] == block["txs"] and len(result["receipts"]) == 1
+    for post, oracle in zip(test["post"]["Cancun"], replayed, strict=True):
+        signed = rlp.decode(unhex(post["txbytes"]))
+        block["txs"] = "0x" + rlp.encode([signed]).hex()
+        output = execute("--native")
+        result = output["result"]
+        assert result["stateRoot"] == post["hash"] and result["logsHash"] == post["logs"]
+        assert int(result["gasUsed"], 16) == oracle["gasUsed"] and result["rejected"] == []
+        assert output["body"] == block["txs"] and len(result["receipts"]) == 1
+    print(f'{len(replayed)} released signed MCOPY transactions matched py-evm and EELS through native execution')
     # The same nonce cannot commit twice. Keep the first receipt and identify the rejected index.
     block["txs"] = "0x" + rlp.encode([signed, signed]).hex()
     repeated = execute()["result"]

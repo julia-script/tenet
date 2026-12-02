@@ -84,6 +84,13 @@ def main():
                  tx(0, 0, chain=2), tx(0, 0, gas=21_000)])
         compare([tx(2, 0)], alloc={hx(SENDER): dict(balance=hex(10**18), code="0x00")})
         compare([tx(0, 0, to=SENDER), tx(2, 1, to=MINER), tx(1, 2, to=bytes(19)+b"\x04", data=b"hello")])
+        env["currentCoinbase"] = hx(SENDER)
+        compare([tx(2, 0, priority=0, to=SENDER), tx(0, 1, to=EMPTY)], code="00")
+        env["currentCoinbase"] = hx(MINER)
+        env["currentBaseFee"] = "0x0"
+        # A recovered signer with zero balance can send a zero-fee, zero-value message.
+        compare([tx(0, 0, price=0, value=0, key=keys.PrivateKey(bytes.fromhex("55"*32)))])
+        env["currentBaseFee"] = "0xa"
         # Environment observations affect storage roots, net gas and accounts.
         compare([tx(2, 0, access=[(TARGET, [1])])], code="3a5f554160015544600255486003556002406004554a600555")
         # Fund a future address, deploy a runtime, then invoke it in a later transaction.
