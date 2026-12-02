@@ -1,7 +1,7 @@
 //! Turn a checked source result into a chain-model frame. The ABI reader,
 //! log encoding and reply-dependent continuations stay inside BendTT.
 import frame_inputs as FrameInputs
-import views { Contract, Event, Method, wordType }
+import views as Views { Contract, Event, Method, wordType }
 import word { Word }
 import decimal { number }
 import word_text { wordLiteral }
@@ -165,6 +165,7 @@ effect fn interpreter(out: &mut Bytes, c: &Contract) -> ()
   if c.errors.length() != 0 {
     run out.append(b"    case Rejected{err}: F.Stop{error_bytes(err)}\n")
   }
+  if c.hasBatch() {run out.append(b"    case Batch{st,transfers,after}: F.Stop{Nil{}}\n")}
   if c.hasPostChecks() {
     run out.append(b"    case Deferred{st,to,v,data,")
     if c.events.length()!=0 {run out.append(b"before,")}
@@ -207,6 +208,9 @@ effect fn interpreter(out: &mut Bytes, c: &Contract) -> ()
       b"    case Succeeded{st}: RT.gate($0,Bool.not(Bool.and(static,changed)),F.Over{st,Nil{}})\n",
       &[state],
     )
+  }
+  if c.hasBatch() {
+    run template(&mut out.*,b"def run_batch(+static: Bool,+changed: Bool,b: Word(256n),result: Checked) -> F.Run<$0>:\n  match result:\n    case Batch{st,transfers,after}: RT.gate($0,Bool.not(Bool.and(static,changed)),RT.batch($0,transfers,static,st,b,after))\n    case other: interpret(static,changed,other)\n",&[state])
   }
   if c.hasContinuations() {
     let tail=if c.events.length()!=0 {b",before,after"} else {b""}
@@ -288,7 +292,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     run template(&mut out.*, b"RT.gate($0,RT.zero(C.pay(e)),", &[state])
   }
   if m.fallible {
-    run out.append(if m.raw {b"start_raw(b,RT.frozen(e),"} else if m.foreignRequest() {b"start_foreign(RT.frozen(e),"} else if m.resumes {b"start_continued(RT.frozen(e),"} else {b"interpret(RT.frozen(e),"})
+    run out.append(if m.batch() {b"run_batch(RT.frozen(e),"} else if m.raw {b"start_raw(b,RT.frozen(e),"} else if m.foreignRequest() {b"start_foreign(RT.frozen(e),"} else if m.resumes {b"start_continued(RT.frozen(e),"} else {b"interpret(RT.frozen(e),"})
     run out.append(
       if (m.sends && m.changedBeforeSend) || (!m.sends && m.mutates) {
         b"True{},"
@@ -296,6 +300,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
         b"False{},"
       },
     )
+    if m.batch() {run out.append(b"b,")}
     if m.typed && !m.raw {run out.append(if m.query {b"True{},"} else {b"False{},"})}
     run invoke(&mut out.*, m,false)
     if m.resumes {
@@ -441,10 +446,19 @@ effect fn decodedCall(out: &mut Bytes, m: &Method, first: usize, unwrapped: usiz
   )
 }
 
-pub effect fn append(out: &mut Bytes, c: &Contract) -> ()
+pub effect fn book(c:&Contract) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  // Batch definitions contain encoded events. Declare their encoders before use.
+  let mut encoders=Bytes.make()
+  if c.hasBatch() {run payloads(&mut encoders,c)}
+  let mut model=run Views.book(c,encoders.asSlice())
+  if c.fields.length()!=0 {run append(&mut model,c)}
+  return move model
+}
+
+effect fn append(out: &mut Bytes, c: &Contract) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
-  run payloads(&mut out.*, c)
+  if !c.hasBatch() {run payloads(&mut out.*, c)}
   run interpreter(&mut out.*, c)
   let state = c.name.asSlice()
   run template(&mut out.*, b"\ndef empty_state() -> $0: $0{", &[state])

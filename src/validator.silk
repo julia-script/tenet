@@ -83,6 +83,8 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
 enum Kind { ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
 struct Value { kind: Kind, n: usize }
 impl Copy for Value {}
+struct Transfer {to:Value,value:Value,logs:usize}
+impl Copy for Transfer {}
 struct Comparison {name:usize,lo:Value,hi:Value,complement:bool}
 impl Copy for Comparison {}
 struct Branch {returned:bool,ok:Value,lo:Value,hi:Value,custom:bool}
@@ -311,6 +313,38 @@ effect fn logList(out:&mut Bytes,start:usize,count:usize) -> () ! OutOfMemoryErr
     i=i-1}
 }
 
+effect fn batchLogs(out:&mut Bytes,start:usize,end:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  if start==end {return run out.append(b"Nil{}")}
+  run out.append(b"V.raw_logs(")
+  run logList(&mut out.*,start,end)
+  run out.append(b")")
+}
+
+effect fn batchSteps(out:&mut Bytes,transfers:&List<Transfer>,logs:usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  let mut previous:usize=0
+  run out.append(b",")
+  while i<transfers.length() {
+    let t=transfers.get(i)
+    run out.append(b"Con{RT.Pay{")
+    if !(run printValue(&mut out.*,t.to)) {return false}
+    run out.append(b",")
+    if !(run printValue(&mut out.*,t.value)) {return false}
+    run out.append(b",")
+    run batchLogs(&mut out.*,previous,t.logs)
+    run out.append(b"},")
+    previous=t.logs
+    i=i+1
+  }
+  run out.append(b"Nil{}")
+  while i>0 {run out.append(b"}")
+    i=i-1}
+  run out.append(b",")
+  run batchLogs(&mut out.*,previous,logs)
+  run out.append(b"}")
+  return true
+}
+
 // The symbolic stack holds references to shared Bend bindings, so repeated
 // storage updates never expand an expression tree exponentially.
 effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, index: usize, out: &mut Bytes) -> bool
@@ -348,6 +382,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   let mut comparisons=List<Comparison>.make()
   let mut logs:usize=0
   let mut mutates=false
+  let mut transfers=List<Transfer>.make()
   let mut paid=false
   let mut handoff=List<Value>.make()
   let mut resumed=List<Value>.make()
@@ -409,11 +444,11 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
           }
           i=i+1
         }
-        run out.append(if method.foreignRequest() {b"V.Foreign{"} else if method.resumes {b"V.Continued{"} else if paid {b"V.Payment{"} else {b"V.Succeeded{"})
+        run out.append(if method.batch() {b"V.Batch{"} else if method.foreignRequest() {b"V.Foreign{"} else if method.resumes {b"V.Continued{"} else if paid {b"V.Payment{"} else {b"V.Succeeded{"})
       } else if method.emits {run out.append(b"V.Emitted{")}
       if method.resumes {if !(run record(&mut out.*,contract,&handoff)) {return false}}
       else if !(run record(&mut out.*,contract,&fields)) {return false}
-      if paid {
+      if paid && !method.batch() {
         run out.append(b", ")
         if !(run printValue(&mut out.*,recipient)) {return false}
         run out.append(b", ")
@@ -424,7 +459,9 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
           if !(run record(&mut out.*,contract,&fields)) {return false}
         }
       }
-      if method.emits || (method.fallible && contract.events.length()!=0) {
+      if method.batch() {
+        if !(run batchSteps(&mut out.*,&transfers,logs)) {return false}
+      } else if method.emits || (method.fallible && contract.events.length()!=0) {
         run out.append(b", ")
         if paid {run logList(&mut out.*,0,cut)
           run out.append(b", ")
@@ -482,7 +519,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       stack.clear()
     } else if op==0x5a {
       let expected:usize=if method.query {5} else {6}
-      if !method.sends || paid || size!=expected || !byte(&mut r.*,if method.query {0xfa} else {0xf1}) {return false}
+      if !method.sends || (paid && !method.batch()) || size!=expected || !byte(&mut r.*,if method.query {0xfa} else {0xf1}) {return false}
       let mut i:usize=0
       let argCount=method.foreignArgCount()
       let buffer=method.calldataBuffer()
@@ -540,7 +577,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         }
       }
       cut=logs
-      if mutates!=method.changedBeforeSend {return false}
+      if !paid && mutates!=method.changedBeforeSend {return false}
+      if method.batch() {run transfers.append(Transfer{to:recipient,value:payment,logs:logs})}
       if method.resumes {
         run handoff.appendSlice(fields.asSlice())
         let mut k:usize=0
@@ -699,7 +737,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       finished = true
     } else { return false }
   }
-  if !finished || method.sends!=paid || method.mutates!=mutates || method.writesAfter!=writesAfter || (paid && method.hasTrailingLogs()!=(logs>cut)) { return false }
+  if method.batch() && method.transferCount()!=transfers.length() {return false}
+  if !finished || method.sends!=paid || method.mutates!=mutates || method.writesAfter!=writesAfter || (paid && !method.batch() && method.hasTrailingLogs()!=(logs>cut)) { return false }
   run out.append(b"\n\ndef refinement")
   run number(&mut out.*, index)
   run out.append(b"(")

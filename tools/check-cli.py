@@ -97,6 +97,45 @@ def check_continuation(artifact):
     assert notify(static=True).is_error and state.get_storage(account, 0) == 15
 
 
+def check_batch(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    assert artifact["manifest"]["validationScope"] == "ordered-payment-batch-v10"
+    first, second = ((0xcafe + i).to_bytes(20, "big") for i in range(2))
+    amount = (4).to_bytes(32, "big")
+    payload = keccak(b"distribute(address,address,uint256)")[:4] + first.rjust(32, b"\0") + second.rjust(32, b"\0") + amount
+
+    # Each recipient logs one marker. The first also calls touch() on the parent.
+    marker = bytes.fromhex("5f5fa0")
+    state.set_code(first, marker + b"\x63" + keccak(b"touch()")[:4] +
+                   bytes.fromhex("60e01b5f525f5f60045f5f") + b"\x73" + account + bytes.fromhex("5af100"))
+    state.set_code(second, marker + b"\x00")
+
+    def call(static=False):
+        return vm.apply_message(state, Message(1_000_000, account, sender, 0, payload, runtime, is_static=static), tx)
+
+    def balances():
+        return tuple(state.get_balance(who) for who in (account, first, second))
+
+    state.set_balance(account, 10)
+    paid = call()
+    topic = int.from_bytes(keccak(b"Sent(address,uint256)"), "big")
+    assert not paid.is_error and balances() == (2, 4, 4) and state.get_storage(account, 0) == 5
+    assert paid.get_log_entries() == (
+        (first, (), b""), (account, (topic, int.from_bytes(first, "big")), amount),
+        (second, (), b""), (account, (topic, int.from_bytes(second, "big")), amount))
+    # Enough ETH for the first payment alone. Its callback and logs roll back.
+    state.set_balance(account, 7)
+    state.set_storage(account, 0, 91)
+    short = call()
+    assert short.is_error and short.output == b"" and not short.get_log_entries()
+    assert balances() == (7, 4, 4) and state.get_storage(account, 0) == 91
+    state.set_balance(account, 10)
+    state.set_code(second, bytes.fromhex("60ab5f5360015ffd"))
+    refused = call()
+    assert refused.is_error and refused.output == b"\xab" and not refused.get_log_entries()
+    assert call(static=True).is_error and balances() == (10, 4, 4) and state.get_storage(account, 0) == 91
+
+
 def check_interfaces(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     oracle = (0xcafe).to_bytes(20, "big")
@@ -555,6 +594,19 @@ def main():
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project = work / "batch-payments"
+        shutil.copytree(ROOT / "examples/batch-payments", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        image = checked.read_bytes()
+        check_batch(json.loads(image))
+        source = project / "distributor.tenet"
+        original = source.read_text()
+        for changed in (original.replace("Tx.send(second, value)", "Tx.send(first, value)"),
+                        original.replace("Tx.send(second, value)", "Tx.send(second, self.amount)")):
+            source.write_text(changed)
+            run("build", success=False)
+            assert checked.read_bytes() == image
         project = work / "raw-replies"
         shutil.copytree(ROOT / "examples/raw-replies", project)
         run("build", "--release")
