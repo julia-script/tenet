@@ -79,12 +79,29 @@ async function check() {
   // Snapshot ids match the manifest's sourceUris and per-law hashes.
   const spans = JSON.parse(readFileSync("trust-laws.json", "utf8"));
   const namespaces = new Map(), human = new Map(), roots = new Set();
+  const deployed = new Set(), specOnly = new Set();
+  // These are the recursive folds underlying Map.sum in Tenet's staged
+  // storage library. Ordinary imported wrappers inherit their restriction.
+  const folds = new Map([
+    [resolve("storage.bend"), ["Trie.node_sum", "Trie.sum"]],
+    [resolve("surface.bend"), ["subtotal", "total", "sum"]],
+  ]);
   const owned = (ns, name) => ns ? ns + ":" + name : name;
   for (const [file, ns] of seen) {
+    for (const name of folds.get(file) ?? []) specOnly.add(owned(ns, name));
     const match = /^module(\d+)\.bend$/.exec(basename(file));
     if (!match) continue;
     const module = Number(match[1]);
     namespaces.set(ns, module);
+    if (existsSync(file + ".spec")) {
+      for (const name of readFileSync(file + ".spec", "utf8").trimEnd().split("\n")) {
+        const key = owned(ns, name), decl = parsed.tlds[key];
+        if (decl?.$ !== "Def" || decl.v === null || decl.i !== undefined || decl.u || decl.l) {
+          throw Error("@spec requires a checked definition in " + basename(file) + ": " + name);
+        }
+        specOnly.add(key);
+      }
+    }
     const raw = readFileSync(file + ".source");
     for (const span of spans.filter(span => span.module === module)) {
       const text = raw.subarray(span.start, span.end).toString("utf8");
@@ -100,8 +117,16 @@ async function check() {
         const key = owned(ns, name);
         if (!Object.hasOwn(book.tlds, key)) throw Error("unresolved contract root " + key);
         roots.add(key);
+        deployed.add(key);
       }
     }
+  }
+  const live = closure(deployed, edges);
+  for (const name of specOnly) {
+    if (!live.has(name)) continue;
+    const callers = closure([name], users);
+    const methods = [...deployed].filter(key => callers.has(key));
+    throw Error("deployed definition " + methods.join(", ") + " reaches @spec " + name);
   }
   for (const [key, decl] of Object.entries(book.tlds)) {
     if (decl.l && !decl.b) roots.add(key);

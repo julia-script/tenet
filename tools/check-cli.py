@@ -2516,6 +2516,87 @@ def main():
         run("build", "--release")
         check_packed_fields(json.loads((project / "tenet-artifact.json").read_bytes()))
 
+        project = work / "proof-only"
+        project.mkdir()
+        contract = project / "cell.tenet"
+        checks = project / "checks.tenet"
+        wrapped = project / "wrappers.tenet"
+        laws = project / "LAWS.tenet"
+        proof = project / "PROOF.tenet"
+        checks.write_text("import Base\n@spec\n# proof projection\n\ndef isolated(x: Word(256n)) -> Word(256n): x\n")
+        wrapped.write_text("import Base\nimport ./checks.tenet as Q\n"
+                           "def forwarded(x: Word(256n)) -> Word(256n): Q.isolated(x)\n")
+        source = """import Base
+import ./checks.tenet as Q
+import ./wrappers.tenet as W
+@spec def local_only(x: Word(256n)) -> Word(256n): x
+contract Cell:
+  state:
+    value: U256
+  init(n: U256):
+    do Tx<Cell, Unit>:
+      self.value := n
+  entry put(n: U256):
+    do Tx<Cell, Unit>:
+      self.value := n
+  view get() -> U256:
+    self.value
+"""
+        contract.write_text(source)
+        laws.write_text("""import Base
+import ./cell.tenet as V
+import ./wrappers.tenet as W
+import Tenet.Surface as T
+import Tenet.Numbers as N
+law proof_projection:
+  for +x: Word(256n)
+  {V.local_only(W.forwarded(x)) == x : Word(256n)}
+law empty_sum:
+  {T.total(160n,None{}) == N.NZero{} : N.Num}
+""")
+        proof.write_text("import Base\nimport ./LAWS.tenet as L\n"
+                         "def L.proof_projection(x): {==}\ndef L.empty_sum(): {==}\n")
+        for flags in [(), ("--release",)]:
+            run("build", *flags)
+            artifact = project / "tenet-artifact.json"
+            previous = artifact.read_bytes()
+            result = json.loads(previous)
+            assert result["manifest"]["unsafe"] == []
+            paths = [Path(unquote(uri)).name for uri in result["sourceUris"]]
+            for path in (checks, wrapped, contract, laws, proof):
+                assert result["manifest"]["sourcesSha256"][paths.index(path.name)] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert "ALL PROOFS CHECK" in run("prove", "--verdict", "PROOF.tenet")
+        for method, statement, marker in [
+            ("get", source.replace("    self.value\n", "    local_only(self.value)\n"), "local_only"),
+            ("get", source.replace("    self.value\n", "    W.forwarded(self.value)\n"), "isolated"),
+            ("put", source.replace("self.value := n\n  view", "self.value := Q.isolated(n)\n  view"), "isolated"),
+        ]:
+            contract.write_text(statement)
+            for flags in [(), ("--release", "--allow-unsafe")]:
+                refusal = run("build", *flags, success=False)
+                assert "reaches @spec" in refusal and method in refusal and marker in refusal, refusal
+                assert artifact.read_bytes() == previous
+        for expression in ("local_only(n)", "W.forwarded(n)"):
+            contract.write_text(source.replace("self.value := n\n  entry", "self.value := " + expression + "\n  entry"))
+            run("build", "--allow-unsafe", success=False)
+            assert artifact.read_bytes() == previous
+        contract.write_text(source)
+        for bad in ["@spec\n", "@spec\n@unsafe\ndef ok(x: Nat) -> Nat: x\n",
+                    "@spec def forbidden?(x: Nat) -> Nat: x\n", "@spec\ntype Thing is Data:\n  Thing{}\n"]:
+            checks.write_text("import Base\n" + bad)
+            assert "@spec requires a top-level definition" in run("build", success=False)
+            assert artifact.read_bytes() == previous
+        # The library's real fold is restricted even with no user markers and
+        # when its result is passed to an ordinary helper that ignores it.
+        checks.write_text("import Base\nimport Tenet.Surface as T\nimport Tenet.Numbers as N\n"
+                          "def ignore(value: N.Num,x: Word(256n)) -> Word(256n): x\n"
+                          "def isolated(x: Word(256n)) -> Word(256n): ignore(T.total(160n,None{}),x)\n")
+        contract.write_text(source.replace("@spec def", "def").replace("    self.value\n", "    W.forwarded(self.value)\n"))
+        for flags in [(), ("--allow-unsafe",)]:
+            refusal = run("build", *flags, success=False)
+            assert "reaches @spec" in refusal and "total" in refusal, refusal
+            assert artifact.read_bytes() == previous
+
         project = work / "trust"
         shutil.copytree(ROOT / "examples/word-views", project)
         proof = project / "PROOF.tenet"

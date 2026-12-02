@@ -9,6 +9,7 @@ import core_words
 import kernel_stack as KernelStack
 import laws as Laws
 import prelude
+import spec_defs as Spec
 import chain_model
 import kernel_check as KernelCheck
 import kernel_core { CheckError }
@@ -93,6 +94,9 @@ struct Snapshots { properties:List<Declaration>, trustSyntax:bool, contracts: Li
 effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Path, build: bool) -> bool
   ! FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
   let mut structured=List<usize>.make()
+  let mut helperRoots=List<usize>.make()
+  let mut libraryModules=List<bool>.make()
+  let mut dependencies=List<List<usize>>.make()
   let mut index: usize = 0
   while index < files.length() {
     let file = run Path.fromBytes(files.asSlice()[index].rawBytes())
@@ -108,12 +112,26 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
         run write(b"\n", true)
         return false }
     }
-    let src = content.asSlice()
-    run inputs.hashes.append(Sha256.hash(src))
-    run Artifact.lawHashes(src, index, &mut inputs.laws)
+    let original=content.asSlice()
+    run inputs.hashes.append(Sha256.hash(original))
+    run Artifact.lawHashes(original, index, &mut inputs.laws)
+    let mut prepared=Bytes.make()
+    let mut specs=Bytes.make()
+    if contains(original,b"@spec") {
+      if !(run Spec.prepare(original,&mut prepared,&mut specs)) {
+        run write(b"@spec requires a top-level definition in ",true)
+        run write(file.rawBytes(),true)
+        run write(b"\n",true)
+        return false
+      }
+      if specs.length()!=0 {inputs.trustSyntax=true}
+    }
+    let src=if specs.length()!=0 {prepared.asSlice()} else {original}
     let mut copy = Bytes.make()
     let mut line: usize = 0
     let mut copied: usize = 0
+    let mut imports=List<usize>.make()
+    let mut library=false
     let mut isContract = false
     let mut safety=false
     while line < src.length {
@@ -143,6 +161,7 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
         if !equal(path, b"Base") {
           let embedded=prelude.builtin(path)
           if embedded.length!=0 {
+            library=true
             run prelude.stage(scratch,true,true,true)
             run copy.append(Slice.view(src,copied,a-copied))
             run copy.append(b"./")
@@ -156,6 +175,7 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
             return false
           }
           let target = run intern(&mut files.*, run local(&dir, path))
+          run imports.append(target)
           let staged = run name(target)
           run copy.append(Slice.view(src, copied, a - copied))
           run copy.append(b"./")
@@ -174,7 +194,13 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
       let mut raw=run Bytes.copy(filename.asSlice())
       run raw.append(b".source")
       let saved=run Path.joinBytes(scratch,raw.asSlice())
-      run FileSystem.writeFile(&saved,src)
+      run FileSystem.writeFile(&saved,original)
+      if specs.length()!=0 {
+        let mut metadata=run Bytes.copy(filename.asSlice())
+        run metadata.append(b".spec")
+        let declarations=run Path.joinBytes(scratch,metadata.asSlice())
+        run FileSystem.writeFile(&declarations,specs.asSlice())
+      }
     }
     if isContract {
       let mut contract = match move run Effect.result(Views.parse(src)) {
@@ -187,13 +213,18 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
       }
       run prelude.stage(scratch,contract.hasMaps(),contract.hasChecks(),contract.fields.length()!=0 || contract.hasBytes() || contract.init.custom())
       if build {
+        // MapStorage is also in scope in the generated contract module.
+        if contract.hasMaps() && contains(src,b"MapStorage") {library=true}
         let mut roots=Bytes.make()
+        let mut hasHelpers=false
         let mut m:usize=0
         while m<contract.methods.length() {
+          if contract.methods.asSlice()[m].helpers.length()!=0 {hasHelpers=true}
           run roots.append(contract.methods.asSlice()[m].name.asSlice())
           run roots.append(b"\n")
           m=m+1
         }
+        if hasHelpers {run helperRoots.append(index)}
         if contract.fields.length()!=0 {run roots.append(b"entry\n")}
         if contract.init.custom() {run roots.append(b"initial_state\ninitialize\n")}
         let mut rootName=run Bytes.copy(filename.asSlice())
@@ -209,8 +240,13 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
     if safety {run structured.append(index)
       run Laws.declarations(src,index,&mut inputs.properties)}
     run FileSystem.writeFile(&destination, copy.asSlice())
+    run dependencies.append(move imports)
+    run libraryModules.append(library)
     index = index + 1
   }
+  // Built-in storage folds can enter a deployed expression through a source
+  // helper importing a library. Run the resolved graph check on that path.
+  if helperRoots.length()!=0 && (run Spec.usesLibrary(&mut helperRoots,dependencies.asSlice(),libraryModules.asSlice())) {inputs.trustSyntax=true}
   if inputs.contracts.length()==1 && inputs.contracts.asSlice()[0].transientCount!=0 {
     let parent=match move run files.asSlice()[0].parent() {
       Option<Path>.Some{value} => move value
