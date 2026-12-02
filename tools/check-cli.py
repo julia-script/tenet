@@ -185,6 +185,9 @@ def check_helpers(artifact):
         assert not result.is_error
         return result.output
 
+    assert int.from_bytes(invoke("maximum()", [], True), "big") == modulus - 1
+    assert int.from_bytes(invoke("five()", [], True), "big") == 5
+    assert int.from_bytes(invoke("mask()", [], True), "big") == modulus - (1 << 32) + 0x12345678
     state.set_storage(account, 0, 17)
     expected = 17
     for x, y in [(7, 3), (0, 1), (modulus - 1, modulus - 1), (19, 1 << 255)]:
@@ -886,6 +889,11 @@ def main():
         source = project / "main.tenet"
         original = source.read_text()
         source.write_text(original.replace("Word.sub(256n,x,doubled)", "Word.add(256n,x,doubled)"))
+        run("build", success=False)
+        assert artifact.read_bytes() == previous
+        source.write_text(original)
+        literal = "0x" + "f" * 56 + "12345678"
+        source.write_text(original.replace(literal, str(2**256)))
         run("build", success=False)
         assert artifact.read_bytes() == previous
         source.write_text(original)

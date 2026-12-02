@@ -7,6 +7,7 @@ import word { Word }
 import initializer as Init { Source, Store }
 import views { CallSite, Contract, Event, Method, wordType, abiType }
 import decimal { number }
+import word_text { wordLiteral }
 import syntax { equal }
 import keccak { keccak256 }
 import silk.collections.bytes { Bytes }
@@ -156,9 +157,13 @@ effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mu
     return true}
   if v.kind==Kind.Answer {run out.append(b"answer")
     return true}
-  if v.kind==Kind.MappingSlot || v.kind==Kind.Topic {return false}
+  if v.kind==Kind.MappingSlot {return false}
+  if v.kind==Kind.Topic {run out.append(b"topic")
+    run number(&mut out.*,v.n)
+    return true}
   if v.kind == Kind.Constant {
-    if v.n > 1 { return false }
+    if v.n>1 {run wordLiteral(&mut out.*,Word.fromU64(usize.toU64(v.n)),256)
+      return true}
     run out.append(if v.n == 0 { b"Word.zero(256n)" } else { b"Word.inc(256n, Word.zero(256n))" })
   } else {
     run out.append(if v.kind == Kind.Input { b"x" } else if v.kind==Kind.Returned {b"back"} else { b"v" })
@@ -301,7 +306,7 @@ effect fn customFailure(r:&mut Reader<'_>,contract:&Contract,m:&Method,locals:&L
   return immediate(&mut r.*)==4+32*i && immediate(&mut r.*)==0 && byte(&mut r.*,0xfd) && r.pc==target && byte(&mut r.*,0x5b)
 }
 
-effect fn pushTopic(r:&mut Reader<'_>,contract:&Contract) -> usize ! OutOfMemoryError ? &mut Allocator {
+effect fn pushTopic(r:&mut Reader<'_>,contract:&Contract,word:&mut Word) -> usize ! OutOfMemoryError ? &mut Allocator {
   let width=u8.toUsize(r.code[r.pc]-0x5f)
   r.pc=r.pc+1
   if width>r.code.length-r.pc {return INVALID}
@@ -309,6 +314,7 @@ effect fn pushTopic(r:&mut Reader<'_>,contract:&Contract) -> usize ! OutOfMemory
   Slice.copyInto(&mut bytes,32-width,Slice.view(r.code,r.pc,width))
   r.pc=r.pc+width
   let value=Word.fromBytes(&bytes)
+  word.*=value
   let mut i:usize=0
   while i<contract.events.length() {
     if value.compare(run digest(&contract.events.asSlice()[i]))==0 {return i}
@@ -464,9 +470,24 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       continue
     }
     if op>0x63 && op<=0x7f {
-      let topic=run pushTopic(&mut r.*,contract)
-      if topic==INVALID || stack.length()>=1024 {return false}
-      run stack.append(Value {kind:Kind.Topic,n:topic})
+      let width=u8.toUsize(op-0x5f)
+      if width>r.code.length-r.pc-1 || stack.length()>=1024 {return false}
+      let mut value=Word.zero()
+      let topic=run pushTopic(&mut r.*,contract,&mut value)
+      if topic==INVALID {
+        run out.append(b"+v")
+        run number(&mut out.*,temp)
+        run stack.append(Value{kind:Kind.Temp,n:temp})
+        temp=temp+1
+      } else {
+        run stack.append(Value{kind:Kind.Topic,n:topic})
+        if !method.usesLiteral(value) {continue}
+        run out.append(b"+topic")
+        run number(&mut out.*,topic)
+      }
+      run out.append(b" = ")
+      run wordLiteral(&mut out.*,value,256)
+      run out.append(b"\n  ")
       continue
     }
     r.pc = r.pc + 1
