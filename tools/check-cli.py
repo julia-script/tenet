@@ -769,6 +769,63 @@ def check_raw_replies(artifact):
     assert state.get_balance(target) == 4
 
 
+def check_branch_raw_replies(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    target = (0xcafe).to_bytes(20, "big")
+
+    target_word = int.from_bytes(target,"big")
+    other = (0xd00d).to_bytes(20,"big")
+    def invoke(signature,*args):
+        data = keccak(signature.encode())[:4] + b"".join(x.to_bytes(32,"big") for x in args)
+        return vm.apply_message(state,Message(1_000_000,account,sender,0,data,runtime),tx)
+
+    def callback(response):
+        save = (b"\x63"+keccak(b"save(uint256)")[:4]+bytes.fromhex("60e01b5f52605a600452"))
+        issue = bytes.fromhex("5f5f60245f5f")+b"\x73"+account+bytes.fromhex("5af150")
+        return save+issue+response
+
+    def reset(code):
+        state.set_storage(account,0,10)
+        state.set_balance(account,12)
+        state.set_balance(target,0)
+        state.set_code(target,code)
+
+    selected = "choose(bool,address,uint256)"
+    # The same four bytes mean a malformed but successful U256 response or a caught revert.
+    for code,expected,balances in [(bytes.fromhex("63deadbeef5f526004601cf3"),91,(10,2)),
+                                   (bytes.fromhex("63deadbeef5f526004601cfd"),14,(12,0)),
+                                   (bytes.fromhex("602a5f5260205ff3"),132,(10,2))]:
+        reset(callback(code))
+        frame = invoke(selected,1,target_word,2)
+        assert not frame.is_error and len(frame.children) == 1
+        assert frame.children[0].msg.data_as_bytes == keccak(b"read()")[:4] and frame.children[0].msg.value == 2
+        assert not frame.children[0].children[0].is_error
+        assert state.get_storage(account,0) == expected
+        assert (state.get_balance(account),state.get_balance(target)) == balances
+
+    reset(bytes.fromhex("60035ff3"))
+    transfer = invoke(selected,0,target_word,3)
+    assert not transfer.is_error and transfer.children[0].msg.data_as_bytes == b""
+    assert state.get_storage(account,0) == 3 and state.get_balance(target) == 3
+    unaffordable = invoke(selected,0,target_word,99)
+    assert not unaffordable.is_error and not unaffordable.children and state.get_storage(account,0) == 0
+
+    single = "optional(bool,address)"
+    reset(bytes.fromhex("60045ffd"))
+    caught = invoke(single,1,target_word)
+    assert not caught.is_error and caught.children[0].is_error and state.get_storage(account,0) == 5
+    dry = invoke(single,0,target_word)
+    assert not dry.is_error and not dry.children and state.get_storage(account,0) == 1
+
+    reset(callback(bytes.fromhex("60025ff3")))
+    state.set_code(other,bytes.fromhex("63feedface5f526004601cfd"))
+    refused = invoke("raw_then_send(bool,address,address)",1,target_word,int.from_bytes(other,"big"))
+    assert refused.is_error and refused.output == bytes.fromhex("feedface")
+    assert len(refused.children)==2 and not refused.children[0].is_error and refused.children[1].is_error
+    assert state.get_storage(account,0)==10 and state.get_balance(account)==12
+    assert state.get_balance(target)==0 and state.get_balance(other)==0
+
+
 def check_reply_helpers(artifact):
     check_raw_replies(artifact)
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
@@ -2966,12 +3023,20 @@ def L.initialized(payment): {==}
         run("build", "--release")
         source = project / "recorder.tenet"
         checked = project / "tenet-artifact.json"
-        check_raw_replies(json.loads(checked.read_bytes()))
+        image = checked.read_bytes()
+        check_raw_replies(json.loads(image))
+        check_branch_raw_replies(json.loads(image))
         original = source.read_text()
-        source.write_text(original.replace("case Bad{reason}: U256.zero()", "case Good{reason}: U256.zero()"))
-        run("build", success=False)
-        source.write_text(original[:original.index("      marker:")])
-        run("build", success=False)
+        for altered in (
+            original.replace("case Bad{reason}: U256.zero()", "case Good{reason}: U256.zero()"),
+            original[:original.index("      marker:")],
+            original.replace("case Bad{reason}: Bytes.length(reason)\n        self.observed", "case Good{reason}: Bytes.length(reason)\n        self.observed", 1),
+            original.replace("marker: U256 <- match reply:\n          case Good{data}:", "self.observed := U256.zero()\n        marker: U256 <- match reply:\n          case Good{data}:", 1),
+            original.replace("Bytes.word_or(data,U256.one())", "Bytes.word_or(data,U256.zero())", 1),
+        ):
+            source.write_text(altered)
+            run("build", success=False)
+            assert checked.read_bytes() == image
         project = work / "reply-helpers"
         shutil.copytree(ROOT / "examples/reply-helpers", project)
         run("build", "--release")

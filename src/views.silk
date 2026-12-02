@@ -294,7 +294,10 @@ impl Method {
   pub fn calldataSize(self:&Self) -> usize {return if self.receive {0} else {4+32*self.args.length()}}
   pub fn observationBudget(self:&Self) -> usize {return 1+self.transferCount()+self.emissions.length()}
   pub fn transferCount(self:&Self) -> usize {return self.transfers.length()}
-  pub fn flowBranches(self:&Self) -> bool {return self.branching() && self.transferCount()>1}
+  pub fn flowBranches(self:&Self) -> bool {
+    if !self.branching() || self.transferCount()==0 {return false}
+    return self.transferCount()>1 || !self.branchPayment || self.site(0).raw
+  }
   pub fn batch(self:&Self) -> bool {return !self.flowBranches() && self.transfers.length()>1 && !self.resumes && !self.orderedGuards}
   pub fn dynamicCalls(self:&Self) -> bool {
     let mut i:usize=0
@@ -1067,6 +1070,67 @@ effect fn conditionalPayment(m:&mut Method) -> () ! SourceError | OutOfMemoryErr
   }
 }
 
+effect fn rawBinding(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fields:&[Bytes],maps:&List<Shape>,binding:Bytes) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+  run need(&mut c.*,b"<-")
+  run need(&mut c.*,b"Tx")
+  run need(&mut c.*,b".")
+  if callName(&mut c.*,b"try_call") {
+    run foreign(&mut c.*,&mut m.*,interfaces,fields,maps,false,true,false,false,true,false,ScalarKind.Word)
+  } else {
+    run need(&mut c.*,b"try_send")
+    run plainSend(&mut c.*,&mut m.*,fields,maps)
+    let index=m.transferCount()-1
+    let mut site=m.site(index)
+    site.raw=true
+    site.result=m.locals.length()
+    m.transfers.set(index,site)
+    m.raw=true
+    m.resumes=true
+    m.replySlot=site.result
+    m.cut=m.emissions.length()
+  }
+  m.matched=false
+  run m.locals.append(move binding)
+  run m.localScalars.append(ScalarKind.Word)
+  run m.localAddresses.append(false)
+}
+
+effect fn rawMatch(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<Shape>,binding:Bytes,copyable:bool) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+  let field=m.locals.length()
+  run need(&mut c.*,b"match")
+  let reply=run ident(&mut c.*)
+  if !Syntax.equal(reply.asSlice(),m.locals.asSlice()[m.replySlot].asSlice()) {fail SourceError.UnsupportedExpression}
+  run need(&mut c.*,b":")
+  run end(&mut c.*)
+  let owner=at.*
+  let mut arms:[usize;2]=[Syntax.ROOT;2]
+  while at.*+1<tree.nodes.length() && tree.nodes.get(at.*+1).parent==owner {
+    at.*=at.*+1
+    let branch=tree.nodes.get(at.*)
+    let mut arm=Cursor{text:Slice.view(source,branch.start,branch.end-branch.start),at:0}
+    run need(&mut arm,b"case")
+    let side:usize=if take(&mut arm,b"Good") {0} else {run need(&mut arm,b"Bad")
+      1}
+    if arms[side]!=Syntax.ROOT {fail SourceError.UnsupportedContract}
+    run need(&mut arm,b"{")
+    m.armName=run ident(&mut arm)
+    run need(&mut arm,b"}")
+    run need(&mut arm,b":")
+    arms[side]=run expression(&mut arm,&mut m.*,fields,maps,0)
+    if !m.unsignedExpr(arms[side]) {fail SourceError.UnsupportedExpression}
+    run end(&mut arm)
+    m.armName=Bytes.make()
+  }
+  if arms[0]==Syntax.ROOT || arms[1]==Syntax.ROOT {fail SourceError.UnsupportedContract}
+  let expr=m.expr.length()
+  run m.expr.append(Expr{op:Op.ReplyChoice,a:arms[0],b:arms[1],address:false,witness:m.transfers.length()-1})
+  run m.locals.append(move binding)
+  run m.localScalars.append(ScalarKind.Word)
+  run m.localAddresses.append(false)
+  run m.statements.append(Statement{send:false,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:true,copyable:copyable,slot:field,expr:expr})
+  m.matched=true
+}
+
 // Preserve source order so expressions, events and requests see earlier writes in their arm.
 effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m:&mut Method,
                    fields:&[Bytes],maps:&List<Shape>,events:&List<Event>,interfaces:&List<Interface>,depth:usize) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
@@ -1076,7 +1140,9 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
     at.*=at.*+1
     let line=tree.nodes.get(at.*)
     if line.form!=Form.Statement {fail SourceError.UnsupportedContract}
-    if line.block {
+    let pending=m.raw && !m.matched
+    if pending && !line.block {fail SourceError.UnsupportedContract}
+    if line.block && !pending {
       run conditionalWrites(source,tree,&mut at.*,&mut m.*,fields,maps,events,interfaces,depth+1)
       continue
     }
@@ -1115,10 +1181,21 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
         k=k+1
       }
       run need(&mut c,b":")
+      if take(&mut c,b"Reply") {
+        if copyable || pending {fail SourceError.UnsupportedContract}
+        run rawBinding(&mut c,&mut m.*,interfaces,fields,maps,move binding)
+        m.branchPayment=true
+        continue
+      }
       let scalar=scalarType(&mut c)
       let bytes=scalar==ScalarKind.Word && take(&mut c,b"Bytes")
       let address=if scalar==ScalarKind.Word && !bytes {run addressType(&mut c)} else {false}
       run need(&mut c,b"<-")
+      if pending {
+        if scalar!=ScalarKind.Word || address || bytes {fail SourceError.UnsupportedContract}
+        run rawMatch(source,tree,&mut at.*,&mut c,&mut m.*,fields,maps,move binding,copyable)
+        continue
+      }
       let expressionStart=c.at
       let member=take(&mut c,b"Tx") && take(&mut c,b".")
       let query=member && callName(&mut c,b"ask")
@@ -1152,6 +1229,7 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
     run m.statements.append(Statement{send:false,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,
       key:key,local:false,copyable:false,slot:field,expr:rhs})
   }
+  if m.raw && !m.matched {fail SourceError.UnsupportedContract}
   // Keep the storage allocated for the reply, and end its lexical scope.
   let mut k=firstLocal
   while k<m.locals.length() {
@@ -2114,7 +2192,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       while i + 1 < tree.nodes.length() && tree.nodes.get(i + 1).parent == parent {
         i = i + 1
         let body = tree.nodes.get(i)
-        if writes && body.block && !method.raw {
+        if writes && body.block && (!method.raw || method.matched) {
           run conditionalWrites(source,&tree,&mut i,&mut method,fields.asSlice(),&maps,&events,&interfaces,0)
           continue
         }
@@ -2183,39 +2261,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             let ty=term.at
             if take(&mut term,b"Reply") {
               if copyable {fail SourceError.UnsupportedContract}
-              run need(&mut term,b"<-")
-              run need(&mut term,b"Tx")
-              run need(&mut term,b".")
-              method.raw=true
-              method.matched=false
-              if callName(&mut term,b"try_call") {
-                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,false,true,false,false,true,false,ScalarKind.Word)
-              } else {
-                run need(&mut term,b"try_send")
-                run need(&mut term,b"(")
-                method.recipient=run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
-                run need(&mut term,b",")
-                method.payment=run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
-                run need(&mut term,b")")
-                run end(&mut term)
-                if !method.expr.get(method.recipient).address || !method.unsignedExpr(method.payment) {fail SourceError.UnsupportedExpression}
-                method.replySlot=method.locals.length()
-                method.unit=true
-                method.resumes=true
-                if !method.sends {method.changedBeforeSend=method.mutates}
-                method.sends=true
-                method.fallible=true
-                method.cut=method.emissions.length()
-                method.typed=false
-                method.query=false
-                method.replyAddress=false
-                let site=method.transfers.length()
-                run method.transfers.append(CallSite{scalar:ScalarKind.Word,dynamicArgs:false,bytesResult:false,to:method.recipient,value:method.payment,logs:method.cut,typed:false,query:false,raw:true,unit:true,address:false,result:method.replySlot,selector:0,args:0,count:0})
-                run method.statements.append(Statement{send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:false,slot:site,expr:0})
-              }
-              run method.locals.append(move binding)
-              run method.localScalars.append(ScalarKind.Word)
-              run method.localAddresses.append(false)
+              run rawBinding(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,move binding)
               continue
             }
             term.at=ty
@@ -2234,38 +2280,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         } else if method.expr.length() != 0 { fail SourceError.UnsupportedContract }
         if body.block {
           if !local || expected!=ScalarKind.Word || address || !method.raw || method.matched {fail SourceError.UnsupportedContract}
-          run need(&mut term,b"match")
-          let reply=run ident(&mut term)
-          if !Syntax.equal(reply.asSlice(),method.locals.asSlice()[method.replySlot].asSlice()) {fail SourceError.UnsupportedExpression}
-          run need(&mut term,b":")
-          run end(&mut term)
-          let owner=i
-          let mut arms:[usize;2]=[Syntax.ROOT;2]
-          while i+1<tree.nodes.length() && tree.nodes.get(i+1).parent==owner {
-            i=i+1
-            let branch=tree.nodes.get(i)
-            let mut arm=Cursor{text:Slice.view(source,branch.start,branch.end-branch.start),at:0}
-            run need(&mut arm,b"case")
-            let side:usize=if take(&mut arm,b"Good") {0} else {run need(&mut arm,b"Bad")
-              1}
-            if arms[side]!=Syntax.ROOT {fail SourceError.UnsupportedContract}
-            run need(&mut arm,b"{")
-            method.armName=run ident(&mut arm)
-            run need(&mut arm,b"}")
-            run need(&mut arm,b":")
-            arms[side]=run expression(&mut arm,&mut method,fields.asSlice(),&maps,0)
-            if !method.unsignedExpr(arms[side]) {fail SourceError.UnsupportedExpression}
-            run end(&mut arm)
-            method.armName=Bytes.make()
-          }
-          if arms[0]==Syntax.ROOT || arms[1]==Syntax.ROOT {fail SourceError.UnsupportedContract}
-          let expr=method.expr.length()
-          run method.expr.append(Expr{op:Op.ReplyChoice,a:arms[0],b:arms[1],address:false,witness:method.transfers.length()-1})
-          run method.locals.append(move binding)
-          run method.localScalars.append(ScalarKind.Word)
-          run method.localAddresses.append(false)
-          run method.statements.append(Statement{send:false,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:true,copyable:copyable,slot:field,expr:expr})
-          method.matched=true
+          run rawMatch(source,&tree,&mut i,&mut term,&mut method,fields.asSlice(),&maps,move binding,copyable)
           continue
         }
         let start=term.at
