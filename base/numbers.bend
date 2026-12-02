@@ -164,3 +164,23 @@ def U256.add(a: U256, b: U256, fits: U256.Fits(a, b)) -> U256:
 
 def U256.add_num(+a: U256, +b: U256, +fits: U256.Fits(a, b)) -> {U256.num(U256.add(a, b, fits)) == Num.add(U256.num(a), U256.num(b)) : Num}:
   Word.roundtrip(256n, Num.add(U256.num(a), U256.num(b)), fits)
+
+def U256.check_fits(a: U256, b: U256) -> Maybe<&2, U256.Fits(a, b)>:
+  FitsIn.check(256n, Num.add(U256.num(a), U256.num(b)))
+
+def U256.checked_go(a: U256, b: U256, witness: Maybe<&2, U256.Fits(a, b)>) -> Maybe<&2, U256>:
+  match witness:
+    case None{}: None{}
+    case Some{ok}: Some{U256.add(a, b, ok)}
+
+def U256.checked_add(+a: U256, +b: U256) -> Maybe<&2, U256>:
+  U256.checked_go(a, b, U256.check_fits(a, b))
+
+def U256.add_wrap(a: U256, b: U256) -> U256:
+  Word.low(256n, Num.add(U256.num(a), U256.num(b)))
+
+def U256.max() -> U256:
+  Word.not(256n, Word.zero(256n))
+
+def U256.one() -> U256:
+  Word.inc(256n, Word.zero(256n))

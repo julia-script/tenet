@@ -1,3 +1,4 @@
+import machine as Machine { Context, Slot, VmError }
 import evm { assemble, creation, Instruction, Label, Opcode, AssemblyError }
 import keccak { keccak256 }
 import word { Word }
@@ -104,4 +105,53 @@ test effect fn wordArithmetic() -> () ! AssertionError<'static> {
   run Testing.expect((b.arithmeticRight(Word.fromU64(260))).compare(Word { limbs: [18446744073709551615, 18446744073709551615, 18446744073709551615, 18446744073709551615] }) == 0, "b.arithmeticRight(Word.fromU64(260))")
   run Testing.expect((a.power(Word.fromU64(17))).compare(Word { limbs: [17751191711891039719, 10243726081857524354, 5377372631644751515, 10796261221403233107] }) == 0, "a.power(Word.fromU64(17))")
   run Testing.expect((b.divMod(Word.zero()).remainder).compare(Word { limbs: [0, 0, 0, 0] }) == 0, "b.divMod(Word.zero()).remainder")
+}
+
+effect fn vmCases() -> () ! VmError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let empty = List<Slot>.make()
+  let ctx = Context.empty()
+  // ethereum/tests v14.1, GeneralStateTests/stExample/add11.json, recipient code.
+  let added = run Machine.execute(b"\x60\x01\x60\x01\x01\x60\x00\x55\x00", b"", empty.asSlice(), empty.asSlice(), &ctx, 20)
+  run Testing.expect(!added.reverted && Machine.load(added.storage.asSlice(), Word.zero()).compare(Word.fromU64(2)) == 0, "add11 storage postcondition")
+  let rollback = run Machine.execute(b"\x60\xff\x5f\x55\x60\xaa\x5f\x5d\x60\x01\x5f\xfd", b"", added.storage.asSlice(), empty.asSlice(), &ctx, 12)
+  run Testing.expect(rollback.reverted && same(rollback.data.asSlice(), b"\x00") && rollback.transient.length() == 0 && Machine.load(rollback.storage.asSlice(), Word.zero()).compare(Word.fromU64(2)) == 0, "REVERT restores both stores and returns exact bytes")
+  let calldata = b"abcdef"
+  let copied = run Machine.execute(b"\x60\x06\x5f\x5f\x37\x60\x05\x5f\x60\x01\x5e\x60\x06\x5f\xf3", calldata, empty.asSlice(), empty.asSlice(), &ctx, 20)
+  run Testing.expect(same(copied.data.asSlice(), b"aabcde"), "MCOPY overlaps")
+  let code = b"\x60\x04\x5f\xf3"
+  let init = run creation(code)
+  let deployment = run Machine.execute(init.asSlice(), b"", empty.asSlice(), empty.asSlice(), &ctx, 20)
+  run Testing.expect(same(deployment.data.asSlice(), code), "init code returns runtime")
+}
+
+test effect fn evmFrames() -> () ! VmError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run vmCases() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn vmFault(code: &[u8], expected: VmError) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let empty = List<Slot>.make()
+  let mut ctx = Context.empty()
+  ctx.readOnly = true
+  return match move run Effect.result(Machine.execute(code, b"", empty.asSlice(), empty.asSlice(), &ctx, 2000)) {
+    Result<Machine.FrameResult, VmError | OutOfMemoryError>.Success { value } => { drop value
+      return false }
+    Result<Machine.FrameResult, VmError | OutOfMemoryError>.Failure { error } => match move error {
+      VmError value => value == expected
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+effect fn vmFaults() -> () ! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  run Testing.expect(run vmFault(b"\x60\x5b\x60\x01\x56", VmError.BadJump), "JUMPDEST inside immediate data")
+  run Testing.expect(run vmFault(b"\x5f\x5f\x55", VmError.WriteInStaticFrame), "static SSTORE")
+  run Testing.expect(run vmFault(b"\x5f\x5f\x5d", VmError.WriteInStaticFrame), "static TSTORE")
+  run Testing.expect(run vmFault(b"\x01", VmError.StackUnderflow), "empty ADD")
+  run Testing.expect(run vmFault(b"\x5b\x5f\x56", VmError.ResourceLimit), "host step budget")
+}
+
+test effect fn evmFaults() -> () ! OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run vmFaults() |> Effect.provideMut<Allocator>(&mut allocator)
 }

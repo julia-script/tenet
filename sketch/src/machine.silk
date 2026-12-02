@@ -1,0 +1,319 @@
+//! Single-frame Cancun interpreter for differential tests. Unsupported instructions
+//! and host resource limits propagate separately from exceptional EVM halts.
+import word { Word }
+import keccak { keccak256 }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+
+pub enum VmError { StackUnderflow, StackOverflow, BadJump, WriteInStaticFrame, InvalidInstruction, UnsupportedInstruction, ResourceLimit }
+
+pub struct Slot { pub key: Word, pub value: Word }
+impl Copy for Slot {}
+
+pub struct Context {
+  pub address: Word, pub caller: Word, pub value: Word, pub balance: Word,
+  pub timestamp: Word, pub number: Word, pub chain: Word, pub readOnly: bool,
+}
+
+impl Context {
+  pub fn empty() -> Context {
+    let z = Word.zero()
+    return Context { address: z, caller: z, value: z, balance: z, timestamp: z, number: z, chain: z, readOnly: false }
+  }
+}
+
+pub struct FrameResult {
+  pub reverted: bool, pub data: List<u8>, pub storage: List<Slot>, pub transient: List<Slot>,
+}
+
+struct Machine {
+  pc: usize, stack: List<Word>, memory: List<u8>, jumps: List<u8>,
+  storage: List<Slot>, transient: List<Slot>,
+}
+
+pub fn load(slots: &[Slot], key: Word) -> Word {
+  let mut i: usize = 0
+  while i < slots.length {
+    if slots[i].key.compare(key) == 0 { return slots[i].value }
+    i = i + 1
+  }
+  return Word.zero()
+}
+
+effect fn store(slots: &mut List<Slot>, key: Word, value: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i: usize = 0
+  while i < slots.length() {
+    if slots.get(i).key.compare(key) == 0 {
+      if value.byteLength() == 0 { drop slots.remove(i) }
+      else { slots.set(i, Slot { key: key, value: value }) }
+      return ()
+    }
+    i = i + 1
+  }
+  if value.byteLength() != 0 { run slots.append(Slot { key: key, value: value }) }
+}
+
+effect fn pop(m: &mut Machine) -> Word ! VmError {
+  return match m.stack.pop() {
+    Option<Word>.Some { value } => value
+    Option<Word>.None => { fail VmError.StackUnderflow }
+  }
+}
+
+effect fn push(m: &mut Machine, word: Word) -> () ! VmError | OutOfMemoryError ? &mut Allocator {
+  if m.stack.length() == 1024 { fail VmError.StackOverflow }
+  return run m.stack.append(word)
+}
+
+fn flag(yes: bool) -> Word {
+  return Word.fromU64(if yes { 1 } else { 0 })
+}
+
+fn signedLess(a: Word, b: Word) -> bool {
+  if a.negative() != b.negative() { return a.negative() }
+  return a.compare(b) < 0
+}
+
+effect fn binary(op: u8, a: Word, b: Word) -> Word ! VmError {
+  return match op {
+    0x01 => a.wrappingAdd(b)
+    0x02 => a.wrappingMul(b)
+    0x03 => a.wrappingSub(b)
+    0x04 => a.divMod(b).quotient
+    0x05 => a.signedDivMod(b).quotient
+    0x06 => a.divMod(b).remainder
+    0x07 => a.signedDivMod(b).remainder
+    0x0a => a.power(b)
+    0x0b => {
+      if a.compare(Word.fromU64(31)) >= 0 { return b }
+      let shift = Word.fromU64(248 - a.limbs[0] * 8)
+      return b.shiftLeft(shift).arithmeticRight(shift)
+    }
+    0x10 => flag(a.compare(b) < 0)
+    0x11 => flag(a.compare(b) > 0)
+    0x12 => flag(signedLess(a, b))
+    0x13 => flag(signedLess(b, a))
+    0x14 => flag(a.compare(b) == 0)
+    0x16 => a.bitAnd(b)
+    0x17 => a.bitOr(b)
+    0x18 => a.bitXor(b)
+    0x1a => {
+      if a.compare(Word.fromU64(32)) >= 0 { return Word.zero() }
+      return Word.fromU64(u8.toU64(b.lowByte(31 - u64.toUsize(a.limbs[0]))))
+    }
+    0x1b => b.shiftLeft(a)
+    0x1c => b.shiftRight(a)
+    0x1d => b.arithmeticRight(a)
+    _ => { fail VmError.InvalidInstruction }
+  }
+}
+
+fn at(source: &[u8], offset: Word, extra: usize) -> u8 {
+  if offset.compare(Word.fromU64(usize.toU64(source.length))) >= 0 { return 0 }
+  let start = u64.toUsize(offset.limbs[0])
+  if extra >= source.length - start { return 0 }
+  return source[start + extra]
+}
+
+fn readWord(source: &[u8], offset: Word) -> Word {
+  let mut bytes: [u8; 32] = [0; 32]
+  let mut i: usize = 0
+  while i < 32 {
+    bytes[i] = at(source, offset, i)
+    i = i + 1
+  }
+  return Word.fromBytes(&bytes)
+}
+
+struct Region { start: usize, size: usize }
+
+effect fn region(m: &mut Machine, offset: Word, length: Word) -> Region
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  if length.byteLength() == 0 { return Region { start: 0, size: 0 } }
+  let limit = Word.fromU64(16777216)
+  if length.compare(limit) > 0 || offset.compare(limit.wrappingSub(length)) > 0 { fail VmError.ResourceLimit }
+  let start = u64.toUsize(offset.limbs[0])
+  let size = u64.toUsize(length.limbs[0])
+  let end = (start + size + 31) / 32 * 32
+  let old = m.memory.length()
+  if old < end { run m.memory.appendRepeated(0, end - old) }
+  return Region { start: start, size: size }
+}
+
+effect fn duplicate(m: &mut Machine, op: u8) -> () ! VmError | OutOfMemoryError ? &mut Allocator {
+  let count = m.stack.length()
+  if op < 0x90 {
+    let depth = u8.toUsize(op - 0x7f)
+    if count < depth { fail VmError.StackUnderflow }
+    let word = m.stack.get(count - depth)
+    return run push(&mut m.*, word)
+  }
+  let depth = u8.toUsize(op - 0x8f)
+  if count <= depth { fail VmError.StackUnderflow }
+  let i = count - depth - 1
+  let top = m.stack.get(count - 1)
+  let other = m.stack.get(i)
+  m.stack.set(count - 1, other)
+  m.stack.set(i, top)
+}
+
+effect fn destinations(code: &[u8]) -> List<u8> ! OutOfMemoryError ? &mut Allocator {
+  let mut valid = List<u8>.make()
+  run valid.appendRepeated(0, code.length)
+  let mut i: usize = 0
+  while i < code.length {
+    let op = code[i]
+    if op == 0x5b { valid.set(i, 1) }
+    i = i + 1
+    if op >= 0x60 && op <= 0x7f { i = i + u8.toUsize(op - 0x5f) }
+  }
+  return move valid
+}
+
+/// Run against snapshots. Reverts return both original stores, exceptional halts
+/// return errors, and only a successful frame produces updated stores.
+pub effect fn execute(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slot], ctx: &Context, steps: usize) -> FrameResult
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut m = Machine { pc: 0, stack: List<Word>.make(), memory: List<u8>.make(),
+    jumps: run destinations(code), storage: List<Slot>.make(), transient: List<Slot>.make() }
+  run m.storage.appendSlice(initial)
+  run m.transient.appendSlice(transient)
+  let mut output = List<u8>.make()
+  let mut reverted = false
+  let mut fuel = steps
+  while m.pc < code.length {
+    if fuel == 0 { fail VmError.ResourceLimit }
+    fuel = fuel - 1
+    let op = code[m.pc]
+    m.pc = m.pc + 1
+    if op == 0 { break }
+    if op >= 0x5f && op <= 0x7f {
+      let n = u8.toUsize(op - 0x5f)
+      let mut bytes: [u8; 32] = [0; 32]
+      let mut i: usize = 0
+      while i < n {
+        if m.pc + i < code.length { bytes[32 - n + i] = code[m.pc + i] }
+        i = i + 1
+      }
+      m.pc = m.pc + n
+      run push(&mut m, Word.fromBytes(&bytes))
+    } else if op >= 0x80 && op <= 0x9f {
+      run duplicate(&mut m, op)
+    } else if op >= 1 && op <= 0x1d {
+      let a = run pop(&mut m)
+      let mut result = Word.zero()
+      if op == 0x15 { result = flag(a.byteLength() == 0) }
+      else if op == 0x19 { result = a.bitNot() }
+      else {
+        let b = run pop(&mut m)
+        if op == 8 || op == 9 {
+          let modulus = run pop(&mut m)
+          result = if op == 8 { a.addMod(b, modulus) } else { a.mulMod(b, modulus) }
+        } else { result = run binary(op, a, b) }
+      }
+      run push(&mut m, result)
+    } else if op == 0x20 || op == 0xf3 || op == 0xfd {
+      let offset = run pop(&mut m)
+      let length = run pop(&mut m)
+      let r = run region(&mut m, offset, length)
+      let view = Slice.view(m.memory.asSlice(), r.start, r.size)
+      if op == 0x20 {
+        let digest = keccak256(view)
+        run push(&mut m, Word.fromBytes(&digest))
+      } else {
+        run output.appendBytes(view)
+        reverted = op == 0xfd
+        break
+      }
+    } else if op == 0x37 || op == 0x39 || op == 0x5e {
+      let dest = run pop(&mut m)
+      let src = run pop(&mut m)
+      let length = run pop(&mut m)
+      let r = run region(&mut m, dest, length)
+      if op == 0x5e {
+        let from = run region(&mut m, src, length)
+        let mut i: usize = 0
+        while i < r.size {
+          let j = if r.start > from.start { r.size - i - 1 } else { i }
+          let byte = m.memory.get(from.start + j)
+          m.memory.set(r.start + j, byte)
+          i = i + 1
+        }
+      } else {
+        let source = if op == 0x37 { calldata } else { code }
+        let mut i: usize = 0
+        while i < r.size { m.memory.set(r.start + i, at(source, src, i))
+          i = i + 1 }
+      }
+    } else if op >= 0x51 && op <= 0x53 {
+      let offset = run pop(&mut m)
+      let r = run region(&mut m, offset, Word.fromU64(if op == 0x53 { 1 } else { 32 }))
+      if op == 0x51 {
+        let word = readWord(m.memory.asSlice(), offset)
+        run push(&mut m, word)
+      } else {
+        let value = run pop(&mut m)
+        let mut i: usize = 0
+        while i < r.size {
+          m.memory.set(r.start + i, value.lowByte(r.size - i - 1))
+          i = i + 1
+        }
+      }
+    } else if op == 0x54 || op == 0x55 || op == 0x5c || op == 0x5d {
+      let key = run pop(&mut m)
+      if op == 0x54 || op == 0x5c {
+        let value = if op == 0x54 { load(m.storage.asSlice(), key) } else { load(m.transient.asSlice(), key) }
+        run push(&mut m, value)
+      } else {
+        if ctx.readOnly { fail VmError.WriteInStaticFrame }
+        let value = run pop(&mut m)
+        if op == 0x55 { run store(&mut m.storage, key, value) }
+        else { run store(&mut m.transient, key, value) }
+      }
+    } else if op == 0x56 || op == 0x57 {
+      let dest = run pop(&mut m)
+      let take = if op == 0x56 { true } else { (run pop(&mut m)).byteLength() != 0 }
+      if take {
+        if dest.compare(Word.fromU64(usize.toU64(code.length))) >= 0 { fail VmError.BadJump }
+        let target = u64.toUsize(dest.limbs[0])
+        if m.jumps.get(target) == 0 { fail VmError.BadJump }
+        m.pc = target
+      }
+    } else {
+      match op {
+        0x30 => { run push(&mut m, ctx.address) }
+        0x33 => { run push(&mut m, ctx.caller) }
+        0x34 => { run push(&mut m, ctx.value) }
+        0x35 => { let offset = run pop(&mut m)
+          run push(&mut m, readWord(calldata, offset)) }
+        0x36 => { run push(&mut m, Word.fromU64(usize.toU64(calldata.length))) }
+        0x38 => { run push(&mut m, Word.fromU64(usize.toU64(code.length))) }
+        0x42 => { run push(&mut m, ctx.timestamp) }
+        0x43 => { run push(&mut m, ctx.number) }
+        0x46 => { run push(&mut m, ctx.chain) }
+        0x47 => { run push(&mut m, ctx.balance) }
+        0x50 => { drop run pop(&mut m) }
+        0x58 => { let pc = m.pc - 1
+          run push(&mut m, Word.fromU64(usize.toU64(pc))) }
+        0x59 => { let size = m.memory.length()
+          run push(&mut m, Word.fromU64(usize.toU64(size))) }
+        0x5b => {}
+        0xfe => { fail VmError.InvalidInstruction }
+        _ => { fail VmError.UnsupportedInstruction }
+      }
+    }
+  }
+  if reverted {
+    m.storage.clear()
+    m.transient.clear()
+    run m.storage.appendSlice(initial)
+    run m.transient.appendSlice(transient)
+  }
+  return FrameResult { reverted: reverted, data: move output, storage: move m.storage, transient: move m.transient }
+}
