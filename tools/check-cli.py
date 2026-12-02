@@ -1080,6 +1080,24 @@ def check_conditional_writes(artifact):
     assert rejected.is_error and not rejected.get_log_entries()
     assert state.get_balance(account) == 7
 
+    def respond(value):
+        state.set_code(recipient, b"\x7f" + value.to_bytes(32, "big") + bytes.fromhex("5f5260205ff3"))
+
+    for flag in (0, 1, 2):
+        respond(flag)
+        frame = transfer("flag_if(bool,address)", 1, address)
+        assert frame.is_error == (flag == 2)
+        assert state.get_storage(account, 3) == min(flag, 1)
+    high = (1 << 255) + 0x123456
+    for signature, foreign in [("delta_if(bool,address)", "delta()"), ("digest_if(bool,address)", "digest()")]:
+        respond(high)
+        frame = transfer(signature, 1, address)
+        assert not frame.is_error and frame.children[0].msg.data == keccak(foreign.encode())[:4]
+        assert state.get_storage(account, 2) == high
+        dry = transfer(signature, 0, address)
+        assert not dry.is_error and not dry.children and state.get_storage(account, 2) == 0
+
+
 
 def check_nominal_storage(artifact, transient=False):
     declarations = """
