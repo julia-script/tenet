@@ -180,6 +180,16 @@ effect fn seedPath(field:usize,shape:&Shape,start:usize,keys:&[Word],value:Word,
     slot=digest
     i=i+1
   }
+  if shape.recordValue() {
+    let mut f:usize=0
+    while f<shape.fields() {
+      let part=shape.place(f)
+      let leaf=if part.member.kind==ScalarKind.Flag {Word.fromU64(1)} else {value.wrappingAdd(Word.fromU64(usize.toU64(f)))}
+      run Projection.storeMember(&mut slots.*,slot.wrappingAdd(Word.fromU64(usize.toU64(part.slot))),part.member,leaf)
+      f=f+1
+    }
+    return
+  }
   let leaf=if shape.value.kind==ScalarKind.Flag {Word.fromU64(1)} else {shape.member().read(value)}
   run slots.append(Slot{key:slot,value:leaf})
 }
@@ -190,7 +200,56 @@ effect fn keyLiteral(out:&mut Bytes,key:Key,w:Word) -> () ! OutOfMemoryError ? &
   if key==Key.Bytes32 {run out.append(b")")}
 }
 
+// Several physical words (and packed members of one word) can belong to
+// one record at the same complete key path. Rebuild that record exactly once.
+effect fn recordMapLiteral(out:&mut Bytes,field:usize,shape:&Shape,hashes:&[MapHash],slots:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut seen=List<Word>.make()
+  let mut args=Bytes.make()
+  let mut i:usize=0
+  while i<hashes.length {
+    let base=hashes[i].digest
+    i=i+1
+    let before=seen.length()
+    run includeKey(&mut seen,base)
+    if before==seen.length() {continue}
+    let mut keys=List<Word>.make()
+    if !(run mapPath(field,shape,hashes,base,&mut keys)) {continue}
+    let mut values=List<Word>.make()
+    let mut nonzero=false
+    let mut f:usize=0
+    while f<shape.fields() {
+      let part=shape.place(f)
+      let loc=base.wrappingAdd(Word.fromU64(usize.toU64(part.slot)))
+      let value=part.member.read(VM.load(slots,loc))
+      if value.byteLength()!=0 {nonzero=true}
+      run values.append(value)
+      f=f+1
+    }
+    if !nonzero {continue}
+    run shape.write(Name.Put,b"V.",b"(",&mut out.*)
+    let mut level:usize=0
+    while level<shape.depth() {
+      run args.append(b", ")
+      run keyLiteral(&mut args,shape.key(level),keys.get(shape.depth()-1-level))
+      level=level+1
+    }
+    run args.append(b",V.")
+    run args.append(shape.record.name.asSlice())
+    run args.append(b"{")
+    f=0
+    while f<shape.fields() {
+      if f!=0 {run args.append(b",")}
+      run storageLiteral(&mut args,shape.place(f).member,values.get(f))
+      f=f+1
+    }
+    run args.append(b"})")
+  }
+  run shape.write(Name.Empty,b"V.",b"()",&mut out.*)
+  run out.append(args.asSlice())
+}
+
 effect fn mapLiteral(out:&mut Bytes,field:usize,shape:&Shape,hashes:&[MapHash],slots:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
+  if shape.recordValue() {return run recordMapLiteral(&mut out.*,field,shape,hashes,slots)}
   let mut args=Bytes.make()
   let mut i:usize=0
   while i<slots.length {
@@ -222,8 +281,13 @@ effect fn declaredSlot(contract:&Contract,hashes:&[MapHash],slot:Word,transient:
       if shape.depth()==0 {
         if Word.fromU64(usize.toU64(field)).compare(slot)==0 {return true}
       } else {
-        let mut keys=List<Word>.make()
-        if run mapPath(field,shape,hashes,slot,&mut keys) {return true}
+        let mut f:usize=0
+        while f<shape.fields() {
+          let mut keys=List<Word>.make()
+          let base=slot.wrappingSub(Word.fromU64(usize.toU64(shape.place(f).slot)))
+          if run mapPath(field,shape,hashes,base,&mut keys) {return true}
+          f=f+1
+        }
       }
     }
     i=i+1
@@ -1086,8 +1150,8 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
   let mut first=true
   let mut types=StorageTypes{seen:[false;5]}
   let mut shapes=List<Shape>.make()
-  let mut recordGroups=List<usize>.make()
-  run recordGroups.appendRepeated(contract.groups.length(),contract.records.length())
+  let mut usedRecords=List<bool>.make()
+  run usedRecords.appendRepeated(false,contract.records.length())
   while i < contract.fields.length() {
     if contract.transients.get(i)!=transient {i=i+1
       continue}
@@ -1096,7 +1160,7 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
     let g=Records.start(contract.groups.asSlice(),i)
     if g<contract.groups.length() {
       let group=&contract.groups.asSlice()[g]
-      recordGroups.set(group.definition,g)
+      usedRecords.set(group.definition,true)
       run out.append(b"{\"label\":\"")
       run out.append(group.field.asSlice())
       run out.append(b"\",\"slot\":\"")
@@ -1121,11 +1185,18 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
     run out.append(b",\"type\":\"")
     let shape=&contract.maps.asSlice()[i]
     if shape.depth()!=0 {
-      types.include(shape.value)
+      if shape.recordValue() {
+        let mut record:usize=0
+        while record<contract.records.length() && !Syntax.equal(contract.records.asSlice()[record].name.asSlice(),shape.record.name.asSlice()) {record=record+1}
+        if record<usedRecords.length() {usedRecords.set(record,true)}
+        let mut f:usize=0
+        while f<shape.fields() {types.include(shape.record.scalars.get(f))
+          f=f+1}
+      } else {types.include(shape.value)}
       if shape.uses(Key.U256) {types.include(Scalar{kind:ScalarKind.Word,address:false})}
       if shape.uses(Key.Address) {types.include(Scalar{kind:ScalarKind.Word,address:true})}
       if shape.uses(Key.Bytes32) {types.include(Scalar{kind:ScalarKind.Bytes32,address:false})}
-      run shape.solidity(0,true,&mut out.*)
+      run shape.solidity(0,true,contract.name.asSlice(),&mut out.*)
       run Mapping.collect(&mut shapes,shape)
     } else {types.include(member.scalar())
       run out.append(member.scalar().storageId())}
@@ -1138,21 +1209,19 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
   while i<shapes.length() {
     let shape=&shapes.asSlice()[i]
     run out.append(b",\"")
-    run shape.solidity(0,true,&mut out.*)
+    run shape.solidity(0,true,contract.name.asSlice(),&mut out.*)
     run out.append(b"\":{\"encoding\":\"mapping\",\"key\":\"")
     run out.append(shape.key(0).id())
     run out.append(b"\",\"value\":\"")
-    run shape.solidity(1,true,&mut out.*)
+    run shape.solidity(1,true,contract.name.asSlice(),&mut out.*)
     run out.append(b"\",\"label\":\"")
-    run shape.solidity(0,false,&mut out.*)
+    run shape.solidity(0,false,contract.name.asSlice(),&mut out.*)
     run out.append(b"\",\"numberOfBytes\":\"32\"}")
     i=i+1
   }
   i=0
-  while i<recordGroups.length() {
-    let id=recordGroups.get(i)
-    if id<contract.groups.length() {
-      let group=&contract.groups.asSlice()[id]
+  while i<usedRecords.length() {
+    if usedRecords.get(i) {
       let def=&contract.records.asSlice()[i]
       run out.append(b",\"")
       run Records.typeKey(def.name.asSlice(),&mut out.*)
@@ -1161,17 +1230,16 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
       run out.append(b".")
       run out.append(def.name.asSlice())
       run out.append(b"\",\"numberOfBytes\":\"")
-      let base=contract.slots.get(group.first)
-      run number(&mut out.*,32*(contract.slots.get(group.first+group.count-1)-base+1))
+      run number(&mut out.*,32*(def.placement(def.members.length()-1).slot+1))
       run out.append(b"\",\"members\":[")
       let mut j:usize=0
-      while j<group.count {
+      while j<def.members.length() {
         if j!=0 {run out.append(b",")}
-        let member=contract.packing.get(group.first+j)
+        let member=def.placement(j).member
         run out.append(b"{\"label\":\"")
         run out.append(def.members.asSlice()[j].asSlice())
         run out.append(b"\",\"slot\":\"")
-        run number(&mut out.*,contract.slots.get(group.first+j)-base)
+        run number(&mut out.*,def.placement(j).slot)
         run out.append(b"\",\"offset\":")
         run number(&mut out.*,member.offset)
         run out.append(b",\"type\":\"")
@@ -1322,7 +1390,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"kernels\":[")
   run out.append(if verdict {b"\"silk\",\"lean-bendtt\""} else {b"\"silk\""})
   run out.append(b"],\"validationScope\":\"")
-  run out.append(if contract.usesKeccak() {b"keccak-abi-bytes-v1"} else if contract.typedMapValues() {b"typed-mapping-values-v1"} else if contract.mapDepth()>2 {b"nested-mapping-storage-v2"} else if contract.hasKey(Key.U256) || contract.hasKey(Key.Bytes32) {b"word-key-mapping-v1"} else if contract.groups.length()!=0 {b"record-storage-v1"} else if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.mapDepth()==2 {b"nested-address-mapping-storage-v1"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
+  run out.append(if contract.usesKeccak() {b"keccak-abi-bytes-v1"} else if contract.recordMapValues() {b"record-mapping-values-v1"} else if contract.typedMapValues() {b"typed-mapping-values-v1"} else if contract.mapDepth()>2 {b"nested-mapping-storage-v2"} else if contract.hasKey(Key.U256) || contract.hasKey(Key.Bytes32) {b"word-key-mapping-v1"} else if contract.groups.length()!=0 {b"record-storage-v1"} else if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.mapDepth()==2 {b"nested-address-mapping-storage-v1"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
   run out.append(if verdict {b"\",\"verifier\":\"BendTT\""} else {b"\",\"verifier\":\"Silk\""})
   run out.append(b",\"unsafe\":")
   run out.append(trust)

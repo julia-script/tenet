@@ -814,8 +814,12 @@ def check_solc_layout(artifact, declarations, *, bytecode=False):
         assert actual["storage"] == [member(field) for field in reference[key]["storage"]]
         types = {}
         for tag, definition in (reference[key]["types"] or {}).items():
+            definition = dict(definition)
+            for ref in ("key", "value"):
+                if ref in definition:
+                    definition[ref] = type_id(definition[ref])
             if "members" in definition:
-                definition = {**definition, "members": [member(field) for field in definition["members"]]}
+                definition["members"] = [member(field) for field in definition["members"]]
             types[type_id(tag)] = definition
         assert actual["types"] == types
     if bytecode:
@@ -1409,6 +1413,66 @@ def check_word_keys(artifact):
         return snapshots
     actual=observe(artifact)
     if reference: assert observe(reference)==actual
+
+
+def check_map_records(artifact):
+    reference = check_solc_layout(artifact, """
+        struct Position { address owner; bool open; uint256 amount; bytes32 digest; }
+        mapping(uint256 => mapping(bytes32 => Position)) books;
+        function set_owner(uint256 i, bytes32 t, address a) external { books[i][t].owner=a; }
+        function set_open(uint256 i, bytes32 t, bool b) external { books[i][t].open=b; }
+        function set_amount(uint256 i, bytes32 t, uint256 n) external { books[i][t].amount=n; }
+        function set_digest(uint256 i, bytes32 t, bytes32 h) external { books[i][t].digest=h; }
+        function owner(uint256 i, bytes32 t) external view returns(address) { return books[i][t].owner; }
+        function is_open(uint256 i, bytes32 t) external view returns(bool) { return books[i][t].open; }
+        function amount(uint256 i, bytes32 t) external view returns(uint256) { return books[i][t].amount; }
+        function digest(uint256 i, bytes32 t) external view returns(bytes32) { return books[i][t].digest; }
+    """, bytecode=True)
+    assert artifact["manifest"]["validationScope"] == "record-mapping-values-v1"
+    limit = 2**256 - 1
+    address_mask = 2**160 - 1
+    paths = [(2**255+7,2**254+5), (7,2**254+5), (2**255+7,5)]
+    books = []
+    for path in paths:
+        base = bytes(32)
+        for key in path:
+            base = keccak(key.to_bytes(32, "big") + base)
+        books.append(int.from_bytes(base, "big"))
+    fields = [(b"owner",b"owner",b"address"),(b"open",b"is_open",b"bool"),(b"amount",b"amount",b"uint256"),(b"digest",b"digest",b"bytes32")]
+    def observe(image):
+        state, account, sender, tx, vm, runtime = deploy_cancun(image, reject_trailing=False)
+        def call(sig, args, static=False):
+            data = keccak(sig)[:4] + b"".join(w.to_bytes(32, "big") for w in args)
+            return vm.apply_message(state, Message(2_000_000,account,sender,0,data,runtime,is_static=static),tx)
+        # Keep dirty high bytes and a noncanonical true. Updating the adjacent
+        # address preserves both until that bool itself is overwritten.
+        expected = [[(limit ^ (2**168-1)) | (0x80 << 160) | 0x1234,0,0], [0,0,0], [0,0,0]]
+        state.set_storage(account,books[0],expected[0][0])
+        snapshots = []
+        for row, field, value in [(0,0,address_mask),(0,2,limit),(0,3,2**255),(1,1,1),(2,2,19),
+                                  (0,1,0),(0,0,0),(0,2,0),(0,3,0),(1,1,0)]:
+            member,_,ty = fields[field]
+            sig = b"set_"+member+b"(uint256,bytes32,"+ty+b")"
+            args = [*paths[row],value]
+            assert call(sig,args,True).is_error
+            assert not call(sig,args).is_error
+            words = expected[row]
+            if field == 0: words[0] = (words[0] & ~address_mask) | value
+            elif field == 1: words[0] = (words[0] & ~(255<<160)) | (value<<160)
+            else: words[field-1] = value
+            read = []
+            for path,base,raw in zip(paths,books,expected):
+                assert [state.get_storage(account,(base+k)&limit) for k in range(3)] == raw
+                logical = [raw[0]&address_mask,int(bool((raw[0]>>160)&255)),*raw[1:]]
+                for (_,getter,_), want in zip(fields,logical):
+                    result=call(getter+b"(uint256,bytes32)",path,True)
+                    assert not result.is_error and result.output == want.to_bytes(32,"big")
+                    read.append(want)
+            snapshots.append(read)
+        return snapshots
+    actual = observe(artifact)
+    if reference:
+        assert observe(reference) == actual
 
 
 def check_map_values(artifact):
@@ -2116,6 +2180,19 @@ def main():
             source.write_text(original.replace(before,after))
             run("build",success=False)
             assert artifact.read_bytes()==prior
+        project = work / "map-records"
+        shutil.copytree(ROOT / "examples/map-records", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        prior = artifact.read_bytes()
+        check_map_records(json.loads(prior))
+        source = project / "positions.tenet"
+        original = source.read_text()
+        for before,after in [(".open := open",".owner := open"),(".amount := amount"," := amount"),
+                             (".amount := amount",".missing := amount"), (".digest := digest",".amount := digest")]:
+            source.write_text(original.replace(before,after))
+            run("build", success=False)
+            assert artifact.read_bytes() == prior
         project = work / "map-values"
         shutil.copytree(ROOT / "examples/map-values", project)
         run("build", "--release")

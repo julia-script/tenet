@@ -1,5 +1,7 @@
 //! Each key has a source type, trie width and Solidity layout identity.
-import storage_layout { Member }
+import records as Records { Definition }
+import syntax { equal }
+import storage_layout { Member, Placement }
 import scalar { Scalar, ScalarKind }
 import word { Word }
 import decimal { number }
@@ -19,10 +21,10 @@ impl Key {
   pub fn accepts(self:Self,w:Word) -> bool {return self!=Key.Address || w.byteLength()<=20}
 }
 
-pub struct Shape {pub keys:List<Key>,pub value:Scalar}
+pub struct Shape {pub keys:List<Key>,pub value:Scalar,pub record:Records.Definition}
 pub enum Name { Type, Empty, Get, Put }
 impl Shape {
-  pub fn scalar() -> Self {return Shape{keys:List<Key>.make(),value:Scalar{kind:ScalarKind.Word,address:false}}}
+  pub fn scalar() -> Self {return Shape{record:Definition.empty(),keys:List<Key>.make(),value:Scalar{kind:ScalarKind.Word,address:false}}}
   pub effect fn from(keys:&[Key]) -> Self ! OutOfMemoryError ? &mut Allocator {
     let mut shape=Shape.scalar()
     run shape.keys.appendSlice(keys)
@@ -31,9 +33,25 @@ impl Shape {
   pub effect fn tail(self:&Self,from:usize) -> Self ! OutOfMemoryError ? &mut Allocator {
     let mut shape=run Shape.from(self.suffix(from))
     shape.value=self.value
+    shape.record=run self.record.copy()
     return move shape
   }
-  pub fn wordValue(self:&Self) -> bool {return self.value.kind==ScalarKind.Word && !self.value.address}
+  pub fn wordValue(self:&Self) -> bool {return !self.recordValue() && self.value.kind==ScalarKind.Word && !self.value.address}
+  pub fn recordValue(self:&Self) -> bool {return self.record.members.length()!=0}
+  pub fn fields(self:&Self) -> usize {return if self.recordValue() {self.record.members.length()} else {1}}
+  pub fn place(self:&Self,i:usize) -> Placement {
+    if self.recordValue() {return self.record.placement(i)}
+    return Placement{slot:0,member:self.member()}
+  }
+  pub fn leafType(self:&Self) -> &[u8] {return if self.recordValue() {self.record.name.asSlice()} else {self.value.kind.ty(self.value.address)}}
+  pub effect fn accessor(self:&Self,kind:Name,field:usize,prefix:&[u8],suffix:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.write(kind,prefix,b"",&mut out.*)
+    if self.recordValue() {
+      run out.append(b"_member_")
+      run out.append(self.record.members.asSlice()[field].asSlice())
+    }
+    run out.append(suffix)
+  }
   pub fn member(self:&Self) -> Member {return Member{kind:self.value.kind,width:self.value.storageBytes(),offset:0}}
   pub fn depth(self:&Self) -> usize {return self.keys.length()}
   pub fn key(self:&Self,i:usize) -> Key {return self.keys.get(i)}
@@ -66,12 +84,12 @@ impl Shape {
       while i<self.depth() {run out.append(b"_")
         run out.append(self.key(i).label())
         i=i+1}
-      if !self.wordValue() {run out.append(b"_to_")
-        run out.append(self.value.kind.abi(self.value.address))}
+      if !self.wordValue() {run out.append(if self.recordValue() {b"_to_record_"} else {b"_to_"})
+        run out.append(if self.recordValue() {self.record.name.asSlice()} else {self.value.kind.abi(self.value.address)})}
     }
     run out.append(suffix)
   }
-  pub effect fn solidity(self:&Self,from:usize,id:bool,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  pub effect fn solidity(self:&Self,from:usize,id:bool,contract:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
     let mut i=from
     while i<self.depth() {
       run out.append(if id {b"t_mapping("} else {b"mapping("})
@@ -79,22 +97,33 @@ impl Shape {
       run out.append(if id {b","} else {b" => "})
       i=i+1
     }
-    run out.append(if id {self.value.storageId()} else {self.value.kind.abi(self.value.address)})
+    if self.recordValue() {
+      if id {run Records.typeKey(self.record.name.asSlice(),&mut out.*)} else {
+        run out.append(b"struct ")
+        run out.append(contract)
+        run out.append(b".")
+        run out.append(self.record.name.asSlice())
+      }
+    } else {run out.append(if id {self.value.storageId()} else {self.value.kind.abi(self.value.address)})}
     while i>from {run out.append(b")")
       i=i-1}
   }
 
   effect fn scalarAccess(self:&Self,out:&mut Bytes,writing:bool) -> () ! OutOfMemoryError ? &mut Allocator {
     let kind=self.value.kind
-    let ty=kind.ty(self.value.address)
+    let ty=self.leafType()
     if writing {
       run trieCall(&mut out.*,b"MapStorage.Trie.put(",self.key(0),ty)
       run out.append(b",Maps.keep_value(")
       run out.append(ty)
       run out.append(b",v,")
-      run out.append(if kind==ScalarKind.Flag {b"Bool.not(v)"} else if self.value.address {b"Cmp.is_eq(Word.cmp(160n,v,Word.zero(160n)))"}
+      if self.recordValue() {
+        run out.append(b"record_zero_")
+        run out.append(self.record.name.asSlice())
+        run out.append(b"(v)")
+      } else {run out.append(if kind==ScalarKind.Flag {b"Bool.not(v)"} else if self.value.address {b"Cmp.is_eq(Word.cmp(160n,v,Word.zero(160n)))"}
         else if kind==ScalarKind.Bytes32 {b"Cmp.is_eq(Word.cmp(256n,B32.to_word(v),Word.zero(256n)))"}
-        else {b"Cmp.is_eq(Word.cmp(256n,Signed.to_word(v),Word.zero(256n)))"})
+        else {b"Cmp.is_eq(Word.cmp(256n,Signed.to_word(v),Word.zero(256n)))"})}
       run out.append(b")")
     } else {
       // Canonical ABI decoding reconstructs the public nominal constructor.
@@ -105,7 +134,7 @@ impl Shape {
       run out.append(b",")
       run trieCall(&mut out.*,b"MapStorage.Trie.at(",self.key(0),ty)
       run out.append(b"),")
-      run out.append(self.value.zero())
+      if self.recordValue() {run self.record.zero(b"",&mut out.*)} else {run out.append(self.value.zero())}
       if kind.nominal() {run out.append(b"))")}
     }
   }
@@ -118,7 +147,7 @@ impl Shape {
     let mut ty=Bytes.make()
     run self.write(Name.Type,b"",b"",&mut ty)
     let mut valueType=Bytes.make()
-    if nested {run child.write(Name.Type,b"",b"",&mut valueType)} else {run valueType.append(self.value.kind.ty(self.value.address))}
+    if nested {run child.write(Name.Type,b"",b"",&mut valueType)} else {run valueType.append(self.leafType())}
     run self.write(Name.Type,b"def ",b"() -> Data: MapStorage.Trie(",&mut out.*)
     run out.append(self.key(0).bits())
     run out.append(b",")
@@ -154,10 +183,10 @@ impl Shape {
       }
       if writing {
         run out.append(if !nested && !self.wordValue() {b",+v: "} else {b",v: "})
-        run out.append(self.value.kind.ty(self.value.address))
+        run out.append(self.leafType())
       }
       run out.append(b") -> ")
-      run out.append(if writing {ty.asSlice()} else {self.value.kind.ty(self.value.address)})
+      run out.append(if writing {ty.asSlice()} else {self.leafType()})
       run out.append(b": ")
       if !nested && !self.wordValue() {
         run self.scalarAccess(&mut out.*,writing)
@@ -184,6 +213,55 @@ impl Shape {
       }
       run out.append(b")\n")
       n=n+1
+    }
+    if self.recordValue() {run self.memberDefinitions(ty.asSlice(),&mut out.*)}
+  }
+
+  effect fn memberDefinitions(self:&Self,ty:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut f:usize=0
+    while f<self.fields() {
+      let member=self.record.members.asSlice()[f].asSlice()
+      let scalar=self.record.scalars.get(f)
+      let mut n:usize=0
+      while n<2 {
+        let put=n!=0
+        run self.accessor(if put {Name.Put} else {Name.Get},f,b"def ",if put {b"(+m: "} else {b"(m: "},&mut out.*)
+        run out.append(ty)
+        let mut i:usize=0
+        let mut args=run Bytes.copy(b"m")
+        while i<self.depth() {
+          run out.append(if put {b",+k"} else {b",k"})
+          run number(&mut out.*,i)
+          run out.append(b": ")
+          run out.append(self.key(i).model())
+          run args.append(b",k")
+          run number(&mut args,i)
+          i=i+1
+        }
+        if put {run out.append(b",v: ")
+          run out.append(scalar.kind.ty(scalar.address))}
+        run out.append(b") -> ")
+        run out.append(if put {ty} else {scalar.kind.ty(scalar.address)})
+        run out.append(b": ")
+        if put {
+          run self.write(Name.Put,b"",b"(",&mut out.*)
+          run out.append(args.asSlice())
+          run out.append(b",")
+        }
+        if !put && scalar.kind.nominal() {
+          run out.append(scalar.kind.fromWord())
+          run out.append(scalar.kind.toWord())
+        }
+        run out.append(if put {b"record_set_"} else {b"record_get_"})
+        run out.append(self.record.name.asSlice())
+        run out.append(b"_")
+        run out.append(member)
+        run self.write(Name.Get,b"(",b"(",&mut out.*)
+        run out.append(args.asSlice())
+        run out.append(if put {b"),v))\n"} else if scalar.kind.nominal() {b"))))\n"} else {b"))\n"})
+        n=n+1
+      }
+      f=f+1
     }
   }
 }
@@ -214,7 +292,7 @@ pub effect fn collect(shapes:&mut List<Shape>,shape:&Shape) -> () ! OutOfMemoryE
     let mut j:usize=0
     while j<shapes.length() {
       let other=&shapes.asSlice()[j]
-      if other.value.kind==shape.value.kind && other.value.address==shape.value.address && other.same(suffix) {break}
+      if equal(other.record.name.asSlice(),shape.record.name.asSlice()) && other.value.kind==shape.value.kind && other.value.address==shape.value.address && other.same(suffix) {break}
       j=j+1
     }
     if j==shapes.length() {run shapes.append(run shape.tail(i))}

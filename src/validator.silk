@@ -155,7 +155,7 @@ struct Comparison {name:usize,lo:Value,hi:Value,complement:bool}
 impl Copy for Comparison {}
 struct Branch {returned:bool,ok:Value,lo:Value,hi:Value,custom:bool}
 impl Copy for Branch {}
-struct MapKey {field:usize,parent:usize,index:Value,depth:usize}
+struct MapKey {field:usize,parent:usize,index:Value,depth:usize,offset:usize,member:usize}
 impl Copy for MapKey {}
 
 effect fn printBool(out:&mut Bytes,v:Value) -> bool ! OutOfMemoryError ? &mut Allocator {
@@ -296,11 +296,12 @@ effect fn printMapKey(out:&mut Bytes,key:Key,value:Value) -> bool ! OutOfMemoryE
 }
 
 effect fn mapOperation(out:&mut Bytes,temp:usize,field:Value,key:MapKey,keys:&[MapKey],value:Value,writes:bool,shape:&Shape) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let scalar=shape.place(key.member).member.scalar()
   run out.append(b"+v")
   run number(&mut out.*,temp)
   run out.append(b" = ")
-  if !writes && shape.value.kind.nominal() {run out.append(shape.value.kind.toWord())}
-  run shape.write(if writes {Name.Put} else {Name.Get},b"V.",b"(",&mut out.*)
+  if !writes && scalar.kind.nominal() {run out.append(scalar.kind.toWord())}
+  run shape.accessor(if writes {Name.Put} else {Name.Get},key.member,b"V.",b"(",&mut out.*)
   if !(run printValue(&mut out.*,field)) {return false}
   let mut parts=List<Value>.make()
   let mut node=key
@@ -317,15 +318,15 @@ effect fn mapOperation(out:&mut Bytes,temp:usize,field:Value,key:MapKey,keys:&[M
   }
   if writes {
     run out.append(b", ")
-    if shape.value.kind==ScalarKind.Flag {
+    if scalar.kind==ScalarKind.Flag {
       if !(run printBool(&mut out.*,value)) {return false}
     } else {
-      run out.append(shape.value.kind.fromWord())
+      run out.append(scalar.kind.fromWord())
       if !(run printValue(&mut out.*,value)) {return false}
-      if shape.value.kind.nominal() {run out.append(b")")}
+      if scalar.kind.nominal() {run out.append(b")")}
     }
   }
-  if !writes && shape.value.kind.nominal() {run out.append(b")")}
+  if !writes && scalar.kind.nominal() {run out.append(b")")}
   run out.append(b")\n  ")
   return true
 }
@@ -404,6 +405,30 @@ fn pushedWord(r:&mut Reader<'_>,word:&mut Word) -> bool {
 fn pushEquals(r:&mut Reader<'_>,expected:Word) -> bool {
   let mut actual=Word.zero()
   return pushedWord(&mut r.*,&mut actual) && actual.compare(expected)==0
+}
+
+fn mappedField(r:&mut Reader<'_>,shape:&Shape,offset:usize,store:bool) -> usize {
+  let mut i:usize=0
+  while i<shape.fields() {
+    let placed=shape.place(i)
+    if placed.slot==offset {
+      let p=placed.member
+      if p.width==32 {return i}
+      let mut at=Reader{code:r.code,pc:r.pc}
+      let valid=if store {
+        sequence(&mut at,b"\x81\x54") && pushEquals(&mut at,p.positioned().bitNot()) && sequence(&mut at,b"\x16\x90") &&
+        (p.offset==0 || (immediate(&mut at)==8*p.offset && byte(&mut at,0x1b))) &&
+        pushEquals(&mut at,p.positioned()) && sequence(&mut at,b"\x16\x17\x90") && at.pc<at.code.length && at.code[at.pc]==0x55
+      } else {
+        (p.offset==0 || (immediate(&mut at)==8*p.offset && byte(&mut at,0x1c))) &&
+        pushEquals(&mut at,p.mask()) && byte(&mut at,0x16) && (p.width!=1 || sequence(&mut at,b"\x15\x15"))
+      }
+      if valid {r.pc=at.pc
+        return i}
+    }
+    i=i+1
+  }
+  return INVALID
 }
 
 // Follow the physical read/modify/write in the image. Match both masks,
@@ -1285,27 +1310,25 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       // SWAP1, DUP2 preserves the computed destination while SLOAD obtains
       // its padding. Require both masks, the merge and the same hash at SSTORE.
       let index=stack.get(size-1).n
-      let path=keys.get(index)
+      let mut path=keys.get(index)
       let shape=&contract.maps.asSlice()[path.field]
-      let part=shape.member()
-      if size>1022 || !method.writes || path.depth!=shape.depth() || part.width==32 ||
-         !sequence(&mut r.*,b"\x81\x54") || !pushEquals(&mut r.*,part.mask().bitNot()) || !sequence(&mut r.*,b"\x16\x90") ||
-         !pushEquals(&mut r.*,part.mask()) || !sequence(&mut r.*,b"\x16\x17\x90") ||
-         r.pc>=r.code.length || r.code[r.pc]!=0x55 {return false}
-      stack.set(size-1,Value{kind:Kind.NarrowMappingSlot,n:index})
+      if size>1022 || !method.writes || path.depth!=shape.depth() {return false}
+      path.member=mappedField(&mut r.*,shape,path.offset,true)
+      if path.member==INVALID || shape.place(path.member).member.width==32 {return false}
+      stack.set(size-1,Value{kind:Kind.NarrowMappingSlot,n:keys.length()})
+      run keys.append(path)
     } else if op == 0x35 || op == 0x54 || op == 0x5c {
       if op!=0x35 && afterPayment && !method.resumes {return false}
       if size == 0 { return false }
       let offset = stack.get(size - 1)
       if op==0x54 && offset.kind==Kind.MappingSlot {
-        let k=keys.get(offset.n)
-        if k.depth!=contract.maps.asSlice()[k.field].depth() {return false}
+        let mut k=keys.get(offset.n)
         let shape=&contract.maps.asSlice()[k.field]
-        let part=shape.member()
-        if part.width!=32 && (!pushEquals(&mut r.*,part.mask()) || !byte(&mut r.*,0x16) ||
-            (part.width==1 && !sequence(&mut r.*,b"\x15\x15"))) {return false}
+        if k.depth!=shape.depth() {return false}
+        k.member=mappedField(&mut r.*,shape,k.offset,false)
+        if k.member==INVALID {return false}
         if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,keys.asSlice(),k.index,false,shape)) {return false}
-        stack.set(size-1,Value {kind:if shape.value.kind==ScalarKind.Flag {Kind.Boolean} else {Kind.Temp},n:temp})
+        stack.set(size-1,Value {kind:if shape.place(k.member).member.kind==ScalarKind.Flag {Kind.Boolean} else {Kind.Temp},n:temp})
         temp=temp+1
         continue
       }
@@ -1388,9 +1411,15 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       let value=stack.get(size-2)
       if slot.kind==Kind.MappingSlot || slot.kind==Kind.NarrowMappingSlot {
         if op!=0x55 {return false}
-        let k=keys.get(slot.n)
+        let mut k=keys.get(slot.n)
         let shape=&contract.maps.asSlice()[k.field]
-        if k.depth!=shape.depth() || (slot.kind==Kind.NarrowMappingSlot)!=(shape.member().width!=32) {return false}
+        if k.depth!=shape.depth() {return false}
+        if slot.kind==Kind.MappingSlot {
+          let mut i:usize=0
+          while i<shape.fields() && (shape.place(i).slot!=k.offset || shape.place(i).member.width!=32) {i=i+1}
+          if i==shape.fields() {return false}
+          k.member=i
+        }
         if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,keys.asSlice(),value,true,shape)) {return false}
         paths.wrote(k.field)
         fields.set(k.field,Value {kind:Kind.Temp,n:temp})
@@ -1418,6 +1447,16 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       drop stack.pop()
       stack.set(size-2,Value{kind:Kind.Temp,n:temp})
       temp=temp+1
+    } else if op==0x01 && size>=2 && stack.get(size-2).kind==Kind.MappingSlot && stack.get(size-1).kind==Kind.Constant {
+      let mut p=keys.get(stack.get(size-2).n)
+      let shape=&contract.maps.asSlice()[p.field]
+      let offset=stack.get(size-1).n
+      if !shape.recordValue() || p.offset!=0 || p.depth!=shape.depth() || offset==0 ||
+          offset>shape.place(shape.fields()-1).slot {return false}
+      p.offset=offset
+      drop stack.pop()
+      stack.set(size-2,Value{kind:Kind.MappingSlot,n:keys.length()})
+      run keys.append(p)
     } else if (op>=1 && op<=4) || (op>=0x16 && op<=0x19) {
       let unary=op==0x19
       if size==0 || (!unary && size<2) {return false}
@@ -1444,7 +1483,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       if parent.depth>=contract.maps.asSlice()[parent.field].depth() || immediate(&mut r.*)!=0 ||
           !byte(&mut r.*,0x52) || immediate(&mut r.*)!=64 || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x20) {return false}
       let index=keys.length()
-      run keys.append(MapKey {field:parent.field,parent:stack.get(size-2).n,index:stack.get(size-3),depth:parent.depth+1})
+      run keys.append(MapKey {offset:0,member:0,field:parent.field,parent:stack.get(size-2).n,index:stack.get(size-3),depth:parent.depth+1})
       drop stack.pop()
       drop stack.pop()
       stack.set(size-3,Value {kind:Kind.MappingSlot,n:index})
@@ -1456,7 +1495,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       if field>=fieldCount || contract.maps.asSlice()[field].depth()==0 || immediate(&mut r.*)!=32 || !byte(&mut r.*,0x52) ||
          immediate(&mut r.*)!=64 || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x20) {return false}
       let index=keys.length()
-      run keys.append(MapKey {field:field,parent:0,index:stack.get(size-2),depth:1})
+      run keys.append(MapKey {offset:0,member:0,field:field,parent:0,index:stack.get(size-2),depth:1})
       drop stack.pop()
       stack.set(size-2,Value {kind:Kind.MappingSlot,n:index})
     } else if op == 0x51 || (op == 0x52 && method.writes) {

@@ -1,10 +1,44 @@
 //! A source record groups adjacent scalar members into one checked constructor.
-import scalar { Scalar }
+import scalar { Scalar, ScalarKind }
+import decimal { number }
+import storage_layout { StorageCursor, Placement }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
 pub struct Definition {pub name:Bytes, pub members:List<Bytes>, pub scalars:List<Scalar>}
+impl Definition {
+  pub fn empty() -> Self {return Definition{name:Bytes.make(),members:List<Bytes>.make(),scalars:List<Scalar>.make()}}
+  pub effect fn copy(self:&Self) -> Self ! OutOfMemoryError ? &mut Allocator {
+    let mut d=Definition.empty()
+    run d.name.append(self.name.asSlice())
+    run d.scalars.appendSlice(self.scalars.asSlice())
+    let mut i:usize=0
+    while i<self.members.length() {run d.members.append(run Bytes.copy(self.members.asSlice()[i].asSlice()))
+      i=i+1}
+    return move d
+  }
+  pub fn placement(self:&Self,index:usize) -> Placement {
+    let mut cursor=StorageCursor.make()
+    let mut i:usize=0
+    while i<index {drop cursor.place(self.scalars.get(i))
+      i=i+1}
+    return cursor.place(self.scalars.get(index))
+  }
+  pub effect fn zero(self:&Self,prefix:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    run out.append(prefix)
+    run out.append(self.name.asSlice())
+    run out.append(b"{")
+    let mut i:usize=0
+    while i<self.scalars.length() {
+      if i!=0 {run out.append(b",")}
+      run out.append(self.scalars.get(i).zero())
+      i=i+1
+    }
+    run out.append(b"}")
+  }
+}
+
 pub struct Group {pub first:usize, pub count:usize, pub definition:usize, pub field:Bytes, pub typeName:Bytes}
 
 pub fn start(groups:&[Group],i:usize) -> usize {
@@ -54,6 +88,95 @@ pub effect fn emitTypes(defs:&[Definition],out:&mut Bytes) -> () ! OutOfMemoryEr
     run out.append(b"}\n")
     i=i+1
   }
+}
+
+// A sparse record trie removes a path only when all logical members are zero.
+pub effect fn mapHelpers(d:&Definition,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  let name=d.name.asSlice()
+  run out.append(b"def record_zero_")
+  run out.append(name)
+  run out.append(b"(r: ")
+  run out.append(name)
+  run out.append(b") -> Bool:\n  match r:\n    case ")
+  run pattern(d,&mut out.*)
+  let mut i:usize=0
+  while i<d.scalars.length() {
+    if i+1<d.scalars.length() {run out.append(b"Bool.and(")}
+    let scalar=d.scalars.get(i)
+    if scalar.kind==ScalarKind.Flag {run out.append(b"Bool.not(")
+      run arg(&mut out.*,i)
+      run out.append(b")")} else {
+      let width=if scalar.address {b"160n"} else {b"256n"}
+      run out.append(b"Cmp.is_eq(Word.cmp(")
+      run out.append(width)
+      run out.append(b",")
+      run out.append(scalar.kind.toWord())
+      run arg(&mut out.*,i)
+      if scalar.kind.nominal() {run out.append(b")")}
+      run out.append(b",Word.zero(")
+      run out.append(width)
+      run out.append(b")))")
+    }
+    if i+1<d.scalars.length() {run out.append(b",")}
+    i=i+1
+  }
+  while i>1 {run out.append(b")")
+    i=i-1}
+  run out.append(b"\n")
+  i=0
+  while i<d.scalars.length() {
+    let v=d.scalars.get(i)
+    let field=d.members.asSlice()[i].asSlice()
+    let mut n:usize=0
+    while n<2 {
+      let put=n!=0
+      run out.append(if put {b"def record_set_"} else {b"def record_get_"})
+      run out.append(name)
+      run out.append(b"_")
+      run out.append(field)
+      run out.append(b"(r: ")
+      run out.append(name)
+      if put {run out.append(b",v: ")
+        run out.append(v.kind.ty(v.address))}
+      run out.append(b") -> ")
+      run out.append(if put {name} else {v.kind.ty(v.address)})
+      run out.append(b":\n  match r:\n    case ")
+      run pattern(d,&mut out.*)
+      if put {
+        run out.append(name)
+        run out.append(b"{")
+        let mut k:usize=0
+        while k<d.scalars.length() {
+          if k!=0 {run out.append(b",")}
+          if k==i {run out.append(b"v")} else {run arg(&mut out.*,k)}
+          k=k+1
+        }
+        run out.append(b"}")
+      } else {
+        if v.kind.nominal() {run out.append(v.kind.fromWord())
+          run out.append(v.kind.toWord())}
+        run arg(&mut out.*,i)
+        if v.kind.nominal() {run out.append(b"))")}
+      }
+      run out.append(b"\n")
+      n=n+1
+    }
+    i=i+1
+  }
+}
+
+effect fn arg(out:&mut Bytes,i:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"f")
+  run number(&mut out.*,i)
+}
+effect fn pattern(d:&Definition,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(d.name.asSlice())
+  run out.append(b"{")
+  let mut i:usize=0
+  while i<d.members.length() {if i!=0 {run out.append(b",")}
+    run arg(&mut out.*,i)
+    i=i+1}
+  run out.append(b"}: ")
 }
 
 pub effect fn typeKey(name:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
