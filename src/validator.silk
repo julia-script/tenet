@@ -73,11 +73,14 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
   return ((u8.toUsize(digest[0]) * 256 + u8.toUsize(digest[1])) * 256 + u8.toUsize(digest[2])) * 256 + u8.toUsize(digest[3])
 }
 
-enum Kind { Constant, Input, Temp }
+enum Kind { Constant, Input, Temp, MappingSlot }
 struct Value { kind: Kind, n: usize }
 impl Copy for Value {}
+struct MapKey {field:usize,index:Value}
+impl Copy for MapKey {}
 
 effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if v.kind==Kind.MappingSlot {return false}
   if v.kind == Kind.Constant {
     if v.n > 1 { return false }
     run out.append(if v.n == 0 { b"Word.zero(256n)" } else { b"Word.inc(256n, Word.zero(256n))" })
@@ -88,17 +91,18 @@ effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mu
   return true
 }
 
-effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, fields:usize,method:&Method) -> () ! OutOfMemoryError ? &mut Allocator {
+effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, contract:&Contract,method:&Method) -> () ! OutOfMemoryError ? &mut Allocator {
   let mut i = start
   while i < end {
     if i != start { run out.append(b", ") }
     run out.append(if typed { b"+x" } else { b"x" })
     run number(&mut out.*, i)
     if typed {
+      let fields=contract.fields.length()
       let arg=i>=fields && i-fields<method.argAddresses.length()
       let address=(arg && method.argAddresses.get(i-fields)) || (method.readsCaller && i==end-1)
       run out.append(b": ")
-      run out.append(wordType(address))
+      run out.append(if i<fields && contract.maps.get(i) {b"V.AddressMap"} else {wordType(address)})
     }
     i = i + 1
   }
@@ -115,6 +119,24 @@ effect fn record(out: &mut Bytes, contract: &Contract, fields: &List<Value>) -> 
     i = i + 1
   }
   run out.append(b"}")
+  return true
+}
+
+fn returnsWord(code:&[u8],pc:usize) -> bool {
+  let mut r=Reader {code:code,pc:pc}
+  return immediate(&mut r)==32 && immediate(&mut r)==0 && byte(&mut r,0xf3)
+}
+
+effect fn mapOperation(out:&mut Bytes,temp:usize,field:Value,key:Value,value:Value,writes:bool) -> bool ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"+v")
+  run number(&mut out.*,temp)
+  run out.append(if writes {b" = V.map_put("} else {b" = V.map_get("})
+  if !(run printValue(&mut out.*,field)) {return false}
+  run out.append(b", ")
+  if !(run printValue(&mut out.*,key)) {return false}
+  if writes {run out.append(b", ")
+    if !(run printValue(&mut out.*,value)) {return false}}
+  run out.append(b")\n  ")
   return true
 }
 
@@ -138,7 +160,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   run out.append(b"\ndef decoded")
   run number(&mut out.*, index)
   run out.append(b"(")
-  run params(&mut out.*, 0, count, true,fieldCount,method)
+  run params(&mut out.*, 0, count, true,contract,method)
   run out.append(b") -> ")
   if method.writes { run out.append(b"V.")
     run out.append(contract.name.asSlice()) }
@@ -148,6 +170,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   let mut temp: usize = 0
   let mut finished = false
   let mut locals = List<Value>.make()
+  let mut keys=List<MapKey>.make()
   while r.pc < r.code.length && !finished {
     let op = r.code[r.pc]
     if op >= 0x5f && op <= 0x63 {
@@ -171,19 +194,34 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
     } else if op == 0x35 || op == 0x54 {
       if size == 0 { return false }
       let offset = stack.get(size - 1)
+      if op==0x54 && offset.kind==Kind.MappingSlot {
+        let k=keys.get(offset.n)
+        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k.index,k.index,false)) {return false}
+        stack.set(size-1,Value {kind:Kind.Temp,n:temp})
+        temp=temp+1
+        continue
+      }
       if offset.kind != Kind.Constant { return false }
       if op == 0x35 {
         if offset.n < 4 || (offset.n - 4) % 32 != 0 || (offset.n - 4) / 32 >= method.args.length() { return false }
         stack.set(size - 1, Value { kind: Kind.Input, n: fieldCount + (offset.n - 4) / 32 })
       } else {
-        if offset.n >= fieldCount { return false }
+        if offset.n >= fieldCount || contract.maps.get(offset.n) { return false }
         stack.set(size - 1, fields.get(offset.n))
       }
     } else if op == 0x55 {
       if !method.writes || size < 2 { return false }
       let slot = stack.get(size - 1)
-      if slot.kind != Kind.Constant || slot.n >= fieldCount { return false }
-      fields.set(slot.n, stack.get(size - 2))
+      let value=stack.get(size-2)
+      if slot.kind==Kind.MappingSlot {
+        let k=keys.get(slot.n)
+        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k.index,value,true)) {return false}
+        fields.set(k.field,Value {kind:Kind.Temp,n:temp})
+        temp=temp+1
+      } else {
+        if slot.kind!=Kind.Constant || slot.n>=fieldCount || contract.maps.get(slot.n) {return false}
+        fields.set(slot.n,value)
+      }
       drop stack.pop()
       drop stack.pop()
     } else if op >= 1 && op <= 3 {
@@ -198,11 +236,22 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       drop stack.pop()
       stack.set(size - 2, Value { kind: Kind.Temp, n: temp })
       temp = temp + 1
+    } else if op==0x52 && size>=2 && stack.get(size-1).kind==Kind.Constant && stack.get(size-1).n==0 &&
+        contract.hasMaps() && !returnsWord(r.code,r.pc) {
+      // keccak256(abi.encode(key, field)) uses both halves of scratch memory.
+      // All temporaries live above this area. Check the entire preimage and hash.
+      let field=immediate(&mut r.*)
+      if field>=fieldCount || !contract.maps.get(field) || immediate(&mut r.*)!=32 || !byte(&mut r.*,0x52) ||
+         immediate(&mut r.*)!=64 || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x20) {return false}
+      let index=keys.length()
+      run keys.append(MapKey {field:field,index:stack.get(size-2)})
+      drop stack.pop()
+      stack.set(size-2,Value {kind:Kind.MappingSlot,n:index})
     } else if op == 0x51 || (op == 0x52 && method.writes) {
       if size == 0 {return false}
       let address=stack.get(size-1)
-      if address.kind!=Kind.Constant || address.n<32 || address.n%32!=0 {return false}
-      let slot=address.n/32-1
+      if address.kind!=Kind.Constant || address.n<64 || address.n%32!=0 {return false}
+      let slot=address.n/32-2
       if op==0x51 {
         if slot>=locals.length() {return false}
         stack.set(size-1,locals.get(slot))
@@ -225,11 +274,11 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   run out.append(b"\n\ndef refinement")
   run number(&mut out.*, index)
   run out.append(b"(")
-  run params(&mut out.*, 0, count, true,fieldCount,method)
+  run params(&mut out.*, 0, count, true,contract,method)
   run out.append(b") -> {decoded")
   run number(&mut out.*, index)
   run out.append(b"(")
-  run params(&mut out.*, 0, count, false,fieldCount,method)
+  run params(&mut out.*, 0, count, false,contract,method)
   run out.append(b") == V.")
   run out.append(method.name.asSlice())
   run out.append(b"(")
@@ -237,7 +286,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
     if !(run record(&mut out.*, contract, &initial)) { return false }
     if method.args.length() != 0 || method.payable || method.readsCaller { run out.append(b", ") }
   }
-  run params(&mut out.*, fieldCount, count, false,fieldCount,method)
+  run params(&mut out.*, fieldCount, count, false,contract,method)
   run out.append(b") : ")
   if method.writes { run out.append(b"V.")
     run out.append(contract.name.asSlice()) }

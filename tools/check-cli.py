@@ -88,6 +88,34 @@ def check_register(artifact):
     assert state.get_storage(account, 0) == (old + 17) % 2**256
 
 
+def check_deposits(artifact):
+    state, account, first, tx, vm, runtime = deploy_cancun(artifact)
+    second = (0x123456).to_bytes(20, "big")
+    manifest = artifact["manifest"]
+    assert manifest["validationScope"] == "address-mapping-word-storage-v3"
+    field, = artifact["storageLayout"]["storage"]
+    assert field["slot"] == "0"
+    mapping = artifact["storageLayout"]["types"][field["type"]]
+    assert mapping["encoding"] == "mapping" and mapping["key"] == "t_address"
+    expected = {first: 0, second: 0}
+    for caller in expected:
+        state.set_balance(caller, 100)
+    for caller, value in [(first, 9), (second, 20), (first, 12), (second, 0)]:
+        payload = keccak(b"deposit()")[:4]
+        result = vm.apply_message(state, Message(500_000, account, caller, value, payload, runtime), tx)
+        assert not result.is_error and not result.output
+        expected[caller] += value
+        assert state.get_balance(account) == sum(expected.values())
+        for who, amount in expected.items():
+            padded = who.rjust(32, b"\0")
+            slot = int.from_bytes(keccak(padded + bytes(32)), "big")
+            assert state.get_storage(account, slot) == amount
+            read = keccak(b"credit(address)")[:4] + padded
+            view = vm.apply_message(state, Message(500_000, account, first, 0, read, runtime, is_static=True), tx)
+            assert not view.is_error and int.from_bytes(view.output, "big") == amount
+        assert not state.get_storage(account, 0)
+
+
 def check_maps(artifact, project):
     def instructions(code):
         pc = 0
@@ -158,7 +186,8 @@ def main():
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
         exe = work / "tenet"
-        subprocess.run(["silk", "build", "src/main.silk", "-o", exe], check=True, cwd=ROOT)
+        subprocess.run(["silk", "build"], check=True, cwd=ROOT)
+        shutil.copy2(ROOT / "build/x86_64-unknown-linux-gnu/dev/tenet", exe)
         check_lsp(exe)
         project = work / "project with spaces"
         shutil.copytree(ROOT / "examples/word-views", project)
@@ -275,6 +304,17 @@ def main():
         source.write_text(original.replace("self.previous := old", "self.previous := self.value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project=work / "deposits"
+        shutil.copytree(ROOT / "examples/deposits",project)
+        run("build","--release")
+        artifact=project / "tenet-artifact.json"
+        image=artifact.read_bytes()
+        check_deposits(json.loads(image))
+        check_maps(json.loads(image),project)
+        source=project / "deposits.tenet"
+        source.write_text(source.read_text().replace("U256.add_wrap(self.credits[who], value)", "value"))
+        run("build",success=False)
+        assert artifact.read_bytes()==image
     print("CLI passed proof, export, reproducible build, Cancun execution, and refusal checks")
 
 
