@@ -44,9 +44,11 @@ The [vault release](examples/vault) records the hashes of all four original decl
 
 The [guarded flash loan](examples/flash-loan) uses transient storage to lock before a transfer, then checks the returned balance before unlocking. Both kernels prove that a committed loan covers its starting balance in unbounded arithmetic, a held lock refuses entry, and every successful frame restores the incoming lock value. The Cancun test checks repayment, the custom underpayment error and rollback.
 
+Public methods accept Solidity `bool` parameters as `Bool`, and views can return `Bool`. The decoder accepts exactly 0 and 1, including in signatures with dynamic byte strings. Use `True{}`, `False{}`, `U256.lt`, and `U256.eq` in expressions, and use a boolean as the condition of a view's `if` expression. `Bool.to_word(flag)` produces its unsigned ABI word. [Boolean example and laws](examples/bool)
+
 Public methods accept `Bytes32` parameters, and views can return `Bytes32`. Convert explicitly with `Bytes32.from_word(value)` and `Bytes32.to_word(value)`. The ABI uses Solidity `bytes32` with all 32 bytes inline, including in mixed signatures with dynamic byte strings. Laws can import the distinct proof type from `Tenet.Bytes32`. [Fixed-size bytes example](examples/bytes32)
 
-Public methods accept Solidity ABI `int256` as `I256`, and views can return it. `I256.from_word` and `I256.to_word` preserve all 256 two’s-complement bits. A view can branch on `I256.lt(x,y)` or `I256.gt(x,y)`. Laws can import the signed type and its comparison functions from `Tenet.I256`. [Signed ordering example](examples/signed)
+Public methods accept Solidity ABI `int256` as `I256`, and views can return it. `I256.from_word` and `I256.to_word` preserve all 256 two’s-complement bits. `I256.lt(x,y)` and `I256.gt(x,y)` return a `Bool` that a view can return or branch on. Laws can import the signed type and its comparison functions from `Tenet.I256`. [Signed ordering example](examples/signed)
 
 The [byte-string example](examples/bytes) accepts multiple Solidity ABI `bytes` arguments alongside scalar fields and returns a dynamic byte string. The decoder checks offsets, declared lengths, zero padding, and the exact end of the last tail.
 

@@ -22,12 +22,13 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-pub enum ScalarKind { Word, Bytes32, Signed }
+pub enum ScalarKind { Word, Bytes32, Signed, Flag }
 impl ScalarKind {
-  pub fn nominal(self:Self) -> bool {return self!=ScalarKind.Word}
+  pub fn nominal(self:Self) -> bool {return self==ScalarKind.Bytes32 || self==ScalarKind.Signed}
   pub fn fromWord(self:Self) -> &'static [u8] {
     return match self {
       ScalarKind.Word => b""
+      ScalarKind.Flag => b""
       ScalarKind.Bytes32 => b"B32.from_word("
       ScalarKind.Signed => b"Signed.from_word("
     }
@@ -35,6 +36,7 @@ impl ScalarKind {
   pub fn toWord(self:Self) -> &'static [u8] {
     return match self {
       ScalarKind.Word => b""
+      ScalarKind.Flag => b"BABI.word("
       ScalarKind.Bytes32 => b"B32.to_word("
       ScalarKind.Signed => b"Signed.to_word("
     }
@@ -42,6 +44,7 @@ impl ScalarKind {
   fn ty(self:Self,address:bool) -> &'static [u8] {
     return match self {
       ScalarKind.Word => wordType(address)
+      ScalarKind.Flag => b"Bool"
       ScalarKind.Bytes32 => b"B32.Bytes32"
       ScalarKind.Signed => b"Signed.I256"
     }
@@ -49,15 +52,18 @@ impl ScalarKind {
   fn abi(self:Self,address:bool) -> &'static [u8] {
     return match self {
       ScalarKind.Word => abiType(address)
+      ScalarKind.Flag => b"bool"
       ScalarKind.Bytes32 => b"bytes32"
       ScalarKind.Signed => b"int256"
     }
   }
 }
-enum Op { FromWord, ToWord, FromSignedWord, ToSignedWord, PickSignedLess, PickSignedGreater, Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, Div, ProvenDiv, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
-fn conversion(op:Op) -> bool {return op==Op.FromWord || op==Op.ToWord || op==Op.FromSignedWord || op==Op.ToSignedWord}
+enum Op { TrueFlag, FalseFlag, BoolWord, LessBool, EqualBool, SignedLessBool, SignedGreaterBool, PickFlag, FromWord, ToWord, FromSignedWord, ToSignedWord, PickSignedLess, PickSignedGreater, Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, Div, ProvenDiv, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
+fn conversion(op:Op) -> bool {return op==Op.BoolWord || op==Op.FromWord || op==Op.ToWord || op==Op.FromSignedWord || op==Op.ToSignedWord}
+fn comparison(op:Op) -> bool {return op==Op.LessBool || op==Op.EqualBool || op==Op.SignedLessBool || op==Op.SignedGreaterBool}
+fn signedComparison(op:Op) -> bool {return op==Op.SignedLessBool || op==Op.SignedGreaterBool || signedChoice(op)}
 fn signedChoice(op:Op) -> bool {return op==Op.PickSignedLess || op==Op.PickSignedGreater}
-fn choice(op:Op) -> bool {return op==Op.PickLess || op==Op.PickEqual || signedChoice(op)}
+fn choice(op:Op) -> bool {return op==Op.PickLess || op==Op.PickEqual || op==Op.PickFlag || signedChoice(op)}
 struct Expr { witness:usize, address:bool, op: Op, a: usize, b: usize }
 impl Copy for Expr {}
 
@@ -153,11 +159,11 @@ fn fitsExpression(m:&Method,index:usize,depth:usize,remaining:&mut usize) -> boo
   let e=m.expr.get(index)
   if e.op==Op.Helper {return false}
   if choice(e.op) {
-    return fitsExpression(m,e.a,depth+1,&mut remaining.*) && fitsExpression(m,e.b,depth+1,&mut remaining.*) && fitsExpression(m,e.witness,depth+1,&mut remaining.*)
+    return fitsExpression(m,e.a,depth+1,&mut remaining.*) && (e.op==Op.PickFlag || fitsExpression(m,e.b,depth+1,&mut remaining.*)) && fitsExpression(m,e.witness,depth+1,&mut remaining.*)
   }
   if e.op==Op.MapGet {return fitsExpression(m,e.b,depth+1,&mut remaining.*)}
   if conversion(e.op) || e.op==Op.ReplyWord || e.op==Op.Not {return fitsExpression(m,e.a,depth+1,&mut remaining.*)}
-  if e.op==Op.Add || e.op==Op.Sub || e.op==Op.Mul || e.op==Op.And || e.op==Op.Or || e.op==Op.Xor || e.op==Op.ShiftLeft || e.op==Op.ShiftRight || e.op==Op.Div || e.op==Op.ProvenDiv || e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ReplyChoice || e.op==Op.Alternatives {
+  if e.op==Op.Add || e.op==Op.Sub || e.op==Op.Mul || e.op==Op.And || e.op==Op.Or || e.op==Op.Xor || e.op==Op.ShiftLeft || e.op==Op.ShiftRight || e.op==Op.Div || e.op==Op.ProvenDiv || e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ReplyChoice || e.op==Op.Alternatives || comparison(e.op) {
     return fitsExpression(m,e.a,depth+1,&mut remaining.*) && fitsExpression(m,e.b,depth+1,&mut remaining.*)
   }
   return true
@@ -213,10 +219,14 @@ impl Method {
     if e.op==Op.Argument {return self.argScalars.get(e.a)}
     if e.op==Op.FromWord {return ScalarKind.Bytes32}
     if e.op==Op.FromSignedWord {return ScalarKind.Signed}
-    if signedChoice(e.op) {return self.resultScalar}
+    if e.op==Op.TrueFlag || e.op==Op.FalseFlag || comparison(e.op) {return ScalarKind.Flag}
+    if choice(e.op) {return self.scalarExpr(self.expr.get(e.witness).a)}
     return ScalarKind.Word
   }
-  fn nominalExpr(self:&Self,i:usize) -> bool {return self.scalarExpr(i).nominal()}
+  fn nominalExpr(self:&Self,i:usize) -> bool {return self.scalarExpr(i)!=ScalarKind.Word}
+  fn boolExpr(self:&Self,i:usize) -> bool {return self.scalarExpr(i)==ScalarKind.Flag}
+  pub fn flagArgument(self:&Self,i:usize) -> bool {return self.argScalars.get(i)==ScalarKind.Flag}
+  pub fn flagResult(self:&Self) -> bool {return self.resultScalar==ScalarKind.Flag}
   fn unsignedExpr(self:&Self,i:usize) -> bool {
     let e=self.expr.get(i)
     return !e.address && e.op!=Op.BlobArg && e.op!=Op.BlobLocal && !self.nominalExpr(i)
@@ -326,8 +336,9 @@ impl Contract {
     }
     return false
   }
+  pub fn hasBool(self:&Self) -> bool {return self.usesOperation(Op.BoolWord,Op.PickFlag) || self.hasScalar(ScalarKind.Flag)}
   pub fn hasBytes32(self:&Self) -> bool {return self.usesOperation(Op.FromWord,Op.ToWord) || self.hasScalar(ScalarKind.Bytes32)}
-  pub fn hasSigned(self:&Self) -> bool {return self.usesOperation(Op.FromSignedWord,Op.ToSignedWord) || self.usesOperation(Op.PickSignedLess,Op.PickSignedGreater) || self.hasScalar(ScalarKind.Signed)}
+  pub fn hasSigned(self:&Self) -> bool {return self.usesOperation(Op.FromSignedWord,Op.ToSignedWord) || self.usesOperation(Op.PickSignedLess,Op.PickSignedGreater) || self.usesOperation(Op.SignedLessBool,Op.SignedGreaterBool) || self.hasScalar(ScalarKind.Signed)}
   fn hasScalar(self:&Self,kind:ScalarKind) -> bool {
     let mut i:usize=0
     while i<self.methods.length() {
@@ -536,16 +547,31 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
   if startsNumber(&c.*) {return run wordNumber(&mut c.*,&mut m.*)}
   let mut id = run ident(&mut c.*)
   let mut node = Expr { witness:Syntax.ROOT,address:false, op: Op.Argument, a: 0, b: 0 }
-  if Syntax.equal(id.asSlice(),b"Bytes32") || Syntax.equal(id.asSlice(),b"I256") {
+  if Syntax.equal(id.asSlice(),b"True") || Syntax.equal(id.asSlice(),b"False") {
+    run need(&mut c.*,b"{}")
+    node.op=if Syntax.equal(id.asSlice(),b"True") {Op.TrueFlag} else {Op.FalseFlag}
+  } else if Syntax.equal(id.asSlice(),b"Bool") {
+    run need(&mut c.*,b".to_word(")
+    node.op=Op.BoolWord
+    node.a=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
+    if !m.boolExpr(node.a) {fail SourceError.UnsupportedExpression}
+    run need(&mut c.*,b")")
+  } else if Syntax.equal(id.asSlice(),b"Bytes32") || Syntax.equal(id.asSlice(),b"I256") {
     let kind=if Syntax.equal(id.asSlice(),b"I256") {ScalarKind.Signed} else {ScalarKind.Bytes32}
     run need(&mut c.*,b".")
     let member=run ident(&mut c.*)
+    let signCompare=kind==ScalarKind.Signed && (Syntax.equal(member.asSlice(),b"lt") || Syntax.equal(member.asSlice(),b"gt"))
     let from=Syntax.equal(member.asSlice(),b"from_word")
-    if !from && !Syntax.equal(member.asSlice(),b"to_word") {fail SourceError.UnsupportedExpression}
-    node.op=if kind==ScalarKind.Signed {if from {Op.FromSignedWord} else {Op.ToSignedWord}} else if from {Op.FromWord} else {Op.ToWord}
+    if !signCompare && !from && !Syntax.equal(member.asSlice(),b"to_word") {fail SourceError.UnsupportedExpression}
+    node.op=if signCompare {if Syntax.equal(member.asSlice(),b"lt") {Op.SignedLessBool} else {Op.SignedGreaterBool}} else if kind==ScalarKind.Signed {if from {Op.FromSignedWord} else {Op.ToSignedWord}} else if from {Op.FromWord} else {Op.ToWord}
     run need(&mut c.*,b"(")
     node.a=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
     if (from && !m.unsignedExpr(node.a)) || (!from && m.scalarExpr(node.a)!=kind) {fail SourceError.UnsupportedExpression}
+    if signCompare {
+      run need(&mut c.*,b",")
+      node.b=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
+      if m.scalarExpr(node.b)!=ScalarKind.Signed {fail SourceError.UnsupportedExpression}
+    }
     run need(&mut c.*,b")")
   } else if Syntax.equal(id.asSlice(),b"Bytes") {
     run need(&mut c.*,b".")
@@ -572,6 +598,7 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     let name = op.asSlice()
     node.op = if Syntax.equal(name, b"zero") { Op.Zero } else if Syntax.equal(name, b"one") { Op.One }
       else if Syntax.equal(name, b"add_wrap") { Op.Add } else if Syntax.equal(name, b"sub_wrap") { Op.Sub }
+      else if Syntax.equal(name,b"lt") {Op.LessBool} else if Syntax.equal(name,b"eq") {Op.EqualBool}
       else if Syntax.equal(name,b"shl") {Op.ShiftLeft} else if Syntax.equal(name,b"shr") {Op.ShiftRight}
       else if Syntax.equal(name,b"and") {Op.And} else if Syntax.equal(name,b"or") {Op.Or} else if Syntax.equal(name,b"xor") {Op.Xor} else if Syntax.equal(name,b"not") {Op.Not}
       else if Syntax.equal(name,b"div") {Op.ProvenDiv}
@@ -706,16 +733,9 @@ effect fn conditional(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mut Meth
      no.parent!=index+2 || no.block || !Syntax.equal(Slice.view(source,otherwise.start,otherwise.end-otherwise.start),b"else:") {fail SourceError.UnsupportedExpression}
   let mut test=Cursor{text:Slice.view(source,condition.start,condition.end-condition.start),at:0}
   run need(&mut test,b"if")
-  let signed=take(&mut test,b"I256")
-  if !signed {run need(&mut test,b"U256")}
-  run need(&mut test,b".")
-  let less=take(&mut test,b"lt")
-  if !less {run need(&mut test,if signed {b"gt"} else {b"eq"})}
-  run need(&mut test,b"(")
-  let lhs=run expression(&mut test,&mut m.*,fields,maps,0)
-  run need(&mut test,b",")
-  let rhs=run expression(&mut test,&mut m.*,fields,maps,0)
-  run need(&mut test,b")")
+  let predicate=run expression(&mut test,&mut m.*,fields,maps,0)
+  if !m.boolExpr(predicate) {fail SourceError.UnsupportedExpression}
+  let testExpr=m.expr.get(predicate)
   run need(&mut test,b":")
   run end(&mut test)
   let mut left=Cursor{text:Slice.view(source,yes.start,yes.end-yes.start),at:0}
@@ -724,13 +744,15 @@ effect fn conditional(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mut Meth
   run end(&mut left)
   let b=run expression(&mut right,&mut m.*,fields,maps,0)
   run end(&mut right)
-  let operands=if signed {m.scalarExpr(lhs)==ScalarKind.Signed && m.scalarExpr(rhs)==ScalarKind.Signed} else {m.unsignedExpr(lhs) && m.unsignedExpr(rhs)}
-  let armsOK=if signed && m.resultScalar==ScalarKind.Signed {m.scalarExpr(a)==ScalarKind.Signed && m.scalarExpr(b)==ScalarKind.Signed} else {!m.resultScalar.nominal() && m.unsignedExpr(a) && m.unsignedExpr(b)}
-  if !operands || !armsOK || m.returnsAddress || m.returnsBytes {fail SourceError.UnsupportedExpression}
+  if m.returnsAddress || m.returnsBytes || m.scalarExpr(a)!=m.resultScalar || m.scalarExpr(b)!=m.resultScalar {fail SourceError.UnsupportedExpression}
+  if m.resultScalar==ScalarKind.Word && (!m.unsignedExpr(a) || !m.unsignedExpr(b)) {fail SourceError.UnsupportedExpression}
+  let compare=comparison(testExpr.op)
+  let lhs=if compare {testExpr.a} else {predicate}
+  let rhs=if compare {testExpr.b} else {predicate}
   let arms=m.expr.length()
   run m.expr.append(Expr{op:Op.Alternatives,a:a,b:b,witness:Syntax.ROOT,address:false})
-  let op=if signed {if less {Op.PickSignedLess} else {Op.PickSignedGreater}} else if less {Op.PickLess} else {Op.PickEqual}
-  run m.expr.append(Expr{op:op,a:lhs,b:rhs,witness:arms,address:false})
+  let choice=if !compare {Op.PickFlag} else if testExpr.op==Op.SignedLessBool {Op.PickSignedLess} else if testExpr.op==Op.SignedGreaterBool {Op.PickSignedGreater} else if testExpr.op==Op.LessBool {Op.PickLess} else {Op.PickEqual}
+  run m.expr.append(Expr{op:choice,a:lhs,b:rhs,witness:arms,address:false})
   at.*=index+3
 }
 
@@ -813,6 +835,7 @@ effect fn fieldIndex(fields: &[Bytes], name: &[u8]) -> usize ! SourceError {
 }
 
 fn scalarType(c:&mut Cursor<'_>) -> ScalarKind {
+  if take(&mut c.*,b"Bool") {return ScalarKind.Flag}
   if take(&mut c.*,b"Bytes32") {return ScalarKind.Bytes32}
   if take(&mut c.*,b"I256") {return ScalarKind.Signed}
   return ScalarKind.Word
@@ -852,7 +875,7 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
       }
       run need(&mut c, b":")
       let scalar=scalarType(&mut c)
-      let fixed=scalar.nominal()
+      let fixed=scalar!=ScalarKind.Word
       if fixed && signatureOnly {fail SourceError.UnsupportedContract}
       let blob=!fixed && take(&mut c,b"Bytes")
       let address=!fixed && !blob && (run addressType(&mut c))
@@ -878,8 +901,8 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
   } else if !writes {
     run need(&mut c,b"->")
     resultScalar=scalarType(&mut c)
-    returnsBytes=!resultScalar.nominal() && take(&mut c,b"Bytes")
-    if !resultScalar.nominal() && !returnsBytes {returnsAddress=run addressType(&mut c)}
+    returnsBytes=resultScalar==ScalarKind.Word && take(&mut c,b"Bytes")
+    if resultScalar==ScalarKind.Word && !returnsBytes {returnsAddress=run addressType(&mut c)}
   }
   if !signatureOnly {run need(&mut c,b":")}
   run end(&mut c)
@@ -1519,28 +1542,41 @@ effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMem
 effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
   let e = view.expr.get(index)
   if conversion(e.op) {
-    run out.append(if e.op==Op.FromSignedWord {ScalarKind.Signed.fromWord()} else if e.op==Op.ToSignedWord {ScalarKind.Signed.toWord()} else if e.op==Op.FromWord {ScalarKind.Bytes32.fromWord()} else {ScalarKind.Bytes32.toWord()})
+    run out.append(if e.op==Op.BoolWord {ScalarKind.Flag.toWord()} else if e.op==Op.FromSignedWord {ScalarKind.Signed.fromWord()} else if e.op==Op.ToSignedWord {ScalarKind.Signed.toWord()} else if e.op==Op.FromWord {ScalarKind.Bytes32.fromWord()} else {ScalarKind.Bytes32.toWord()})
     run term(view,e.a,bindings,&mut out.*)
     return run out.append(b")")
   }
   if e.op==Op.Literal {return run wordLiteral(&mut out.*,view.literals.get(e.a),256)}
-  if choice(e.op) {
-    let branches=view.expr.get(e.witness)
-    let scalar=view.scalarExpr(branches.a)
-    run out.append(scalar.fromWord())
-    run out.append(b"Bool.pick(Word(256n),")
-    run out.append(if e.op==Op.PickSignedLess {b"Signed.lt("} else if e.op==Op.PickSignedGreater {b"Signed.gt("} else if e.op==Op.PickLess {b"Cmp.is_lt(Word.cmp(256n,"} else {b"Cmp.is_eq(Word.cmp(256n,"})
-    run term(view,e.a,bindings,&mut out.*)
-    run out.append(b",")
-    run term(view,e.b,bindings,&mut out.*)
-    run out.append(if signedChoice(e.op) {b"),"} else {b")),"})
-    run out.append(scalar.toWord())
-    run term(view,branches.a,bindings,&mut out.*)
-    run out.append(if scalar.nominal() {b"),"} else {b","})
-    run out.append(scalar.toWord())
-    run term(view,branches.b,bindings,&mut out.*)
-    return run out.append(if scalar.nominal() {b")))"} else {b")"})
+  if choice(e.op) || comparison(e.op) {
+    let selecting=choice(e.op)
+    let scalar=if selecting {view.scalarExpr(view.expr.get(e.witness).a)} else {ScalarKind.Word}
+    if selecting {
+      run out.append(scalar.fromWord())
+      run out.append(if scalar==ScalarKind.Flag {b"Bool.pick(Bool,"} else {b"Bool.pick(Word(256n),"})
+    }
+    if e.op==Op.PickFlag {run term(view,e.a,bindings,&mut out.*)} else {
+      run out.append(if e.op==Op.SignedLessBool || e.op==Op.PickSignedLess {b"Signed.lt("}
+        else if e.op==Op.SignedGreaterBool || e.op==Op.PickSignedGreater {b"Signed.gt("}
+        else if e.op==Op.LessBool || e.op==Op.PickLess {b"Cmp.is_lt(Word.cmp(256n,"}
+        else {b"Cmp.is_eq(Word.cmp(256n,"})
+      run term(view,e.a,bindings,&mut out.*)
+      run out.append(b",")
+      run term(view,e.b,bindings,&mut out.*)
+      run out.append(if signedComparison(e.op) {b")"} else {b"))"})
+    }
+    if selecting {
+      let arms=view.expr.get(e.witness)
+      run out.append(b",")
+      if scalar.nominal() {run out.append(scalar.toWord())}
+      run term(view,arms.a,bindings,&mut out.*)
+      run out.append(if scalar.nominal() {b"),"} else {b","})
+      if scalar.nominal() {run out.append(scalar.toWord())}
+      run term(view,arms.b,bindings,&mut out.*)
+      run out.append(if scalar.nominal() {b")))"} else {b")"})
+    }
+    return
   }
+  if e.op==Op.TrueFlag || e.op==Op.FalseFlag {return run out.append(if e.op==Op.TrueFlag {b"True{}"} else {b"False{}"})}
   if e.op==Op.Helper {
     let helper=&view.helpers.asSlice()[e.a]
     run out.append(helper.name.asSlice())
@@ -1726,6 +1762,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
   let mut out = run Bytes.copy(b"import Base\n")
   run out.append(contract.imports.asSlice())
   if contract.hasSigned() {run out.append(b"import ./signed.bend as Signed\n")}
+  if contract.hasBool() {run out.append(b"import ./boolean_abi.bend as BABI\n")}
   if contract.hasBytes32() {run out.append(b"import ./bytes32.bend as B32\n")}
   if contract.hasDivision() {run out.append(b"import ./division.bend as TenetDivision\n")}
   if contract.hasShifts() {run out.append(b"import ./shifts.bend as TenetShifts\n")}
@@ -2257,8 +2294,8 @@ effect fn wordNode(contract:&Contract,m:&Method,index:usize,depth:usize,memo:&mu
   if cached!=usize.MAX {return cached}
   let e=m.expr.get(index)
   if conversion(e.op) {return run wordNode(contract,m,e.a,depth+1,&mut memo.*,&mut p.*)}
-  let node=if e.op==Op.Zero || e.op==Op.One || e.op==Op.Literal {
-    let value=if e.op==Op.Literal {m.literals.get(e.a)} else if e.op==Op.One {Word.fromU64(1)} else {Word.zero()}
+  let node=if e.op==Op.Zero || e.op==Op.One || e.op==Op.Literal || e.op==Op.TrueFlag || e.op==Op.FalseFlag {
+    let value=if e.op==Op.Literal {m.literals.get(e.a)} else if e.op==Op.One || e.op==Op.TrueFlag {Word.fromU64(1)} else {Word.zero()}
     run p.add(Flat.Constant{value:value})
   } else if e.op==Op.Argument {
     run p.add(Flat.CalldataWord{offset:usize.toU32(4+32*e.a)})
@@ -2279,15 +2316,15 @@ effect fn wordNode(contract:&Contract,m:&Method,index:usize,depth:usize,memo:&mu
       else if e.op==Op.Sub || e.op==Op.ProvenSub {Operator.Sub} else if e.op==Op.Mul {Operator.Mul}
       else if e.op==Op.And {Operator.And} else if e.op==Op.Or {Operator.Or} else if e.op==Op.Xor {Operator.Xor}
       else if e.op==Op.Not {Operator.Not} else if e.op==Op.ShiftLeft {Operator.ShiftLeft}
-      else if e.op==Op.ShiftRight {Operator.ShiftRight} else if e.op==Op.PickEqual {Operator.Equal}
-      else if e.op==Op.PickSignedLess {Operator.SignedLess} else if e.op==Op.PickSignedGreater {Operator.SignedGreater}
-      else if e.op==Op.PickLess {Operator.Less} else {return usize.MAX}
+      else if e.op==Op.ShiftRight {Operator.ShiftRight} else if e.op==Op.PickEqual || e.op==Op.PickFlag || e.op==Op.EqualBool {Operator.Equal}
+      else if e.op==Op.PickSignedLess || e.op==Op.SignedLessBool {Operator.SignedLess} else if e.op==Op.PickSignedGreater || e.op==Op.SignedGreaterBool {Operator.SignedGreater}
+      else if e.op==Op.PickLess || e.op==Op.LessBool {Operator.Less} else {return usize.MAX}
     let a=run wordNode(contract,m,e.a,depth+1,&mut memo.*,&mut p.*)
     if a==usize.MAX {return usize.MAX}
     if e.op==Op.Not {run p.apply(operator,&[usize.toU32(a)])} else {
       let b=run wordNode(contract,m,e.b,depth+1,&mut memo.*,&mut p.*)
       if b==usize.MAX {return usize.MAX}
-      let result=run p.apply(operator,&[usize.toU32(a),usize.toU32(b)])
+      let result=if e.op==Op.PickFlag {usize.toU32(a)} else {run p.apply(operator,&[usize.toU32(a),usize.toU32(b)])}
       if choosing {
         let pair=m.expr.get(e.witness)
         let yes=run wordNode(contract,m,pair.a,depth+1,&mut memo.*,&mut p.*)
@@ -2323,9 +2360,15 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
     let branches=view.expr.get(e.witness)
     run emit(contract,view,branches.b,&mut code.*)
     run emit(contract,view,branches.a,&mut code.*)
-    run emit(contract,view,e.b,&mut code.*)
-    run emit(contract,view,e.a,&mut code.*)
-    run op(&mut code.*,if e.op==Op.PickSignedLess {Opcode.Slt} else if e.op==Op.PickSignedGreater {Opcode.Sgt} else if e.op==Op.PickLess {Opcode.Lt} else {Opcode.Eq})
+    if e.op==Op.PickFlag {
+      run emit(contract,view,e.a,&mut code.*)
+      run op(&mut code.*,Opcode.Iszero)
+      run op(&mut code.*,Opcode.Iszero)
+    } else {
+      run emit(contract,view,e.b,&mut code.*)
+      run emit(contract,view,e.a,&mut code.*)
+      run op(&mut code.*,if e.op==Op.PickSignedLess {Opcode.Slt} else if e.op==Op.PickSignedGreater {Opcode.Sgt} else if e.op==Op.PickLess {Opcode.Lt} else {Opcode.Eq})
+    }
     run push(&mut code.*,0)
     run op(&mut code.*,Opcode.Sub)
     run code.append(Instruction.Swap{depth:1})
@@ -2333,6 +2376,12 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
     run op(&mut code.*,Opcode.Xor)
     run op(&mut code.*,Opcode.And)
     return run op(&mut code.*,Opcode.Xor)
+  }
+  if e.op==Op.TrueFlag || e.op==Op.FalseFlag {return run push(&mut code.*,if e.op==Op.TrueFlag {1} else {0})}
+  if comparison(e.op) {
+    run emit(contract,view,e.b,&mut code.*)
+    run emit(contract,view,e.a,&mut code.*)
+    return run op(&mut code.*,if e.op==Op.SignedLessBool {Opcode.Slt} else if e.op==Op.SignedGreaterBool {Opcode.Sgt} else if e.op==Op.LessBool {Opcode.Lt} else {Opcode.Eq})
   }
   if e.op==Op.ReplyWord {
     run emit(contract,view,e.a,&mut code.*)
@@ -2788,10 +2837,10 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
     }
     let mut arg:usize=0
     while arg<view.args.length() {
-      if view.argAddresses.get(arg) {
+      if view.flagArgument(arg) || view.argAddresses.get(arg) {
         run push(&mut code,usize.toU64(4+32*arg))
         run op(&mut code,Opcode.Calldataload)
-        run push(&mut code,160)
+        run push(&mut code,if view.flagArgument(arg) {1} else {160})
         run op(&mut code,Opcode.Shr)
         run jumpIf(&mut code,reject)
       }

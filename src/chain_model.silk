@@ -346,7 +346,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     if m.returnsAddress {run out.append(b"RT.wide(")}
     run out.append(m.resultScalar.toWord())
     run invoke(&mut out.*, m,false)
-    if m.returnsAddress || m.resultScalar.nominal() {
+    if m.returnsAddress || m.resultScalar.nominal() || m.flagResult() {
       run out.append(b")")
     }
     run out.append(b")")
@@ -361,7 +361,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     run template(&mut out.*,b"def decode_$0(args: Maybe<&2,List<&2,DABI.Value>>) -> TenetCall:\n  match args:\n    case Some{",&[name])
     j=0
     while j<m.args.length() {
-      run out.append(if m.argBytes.get(j) {b"Con{DABI.BlobValue{"} else if m.argAddresses.get(j) {b"Con{DABI.AccountValue{"} else {b"Con{DABI.ScalarValue{"})
+      run out.append(if m.flagArgument(j) {b"Con{DABI.TruthValue{"} else if m.argBytes.get(j) {b"Con{DABI.BlobValue{"} else if m.argAddresses.get(j) {b"Con{DABI.AccountValue{"} else {b"Con{DABI.ScalarValue{"})
       run indexed(&mut out.*,b"x",j)
       run out.append(b"},")
       j=j+1
@@ -379,14 +379,14 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     }
     return run out.append(b"}\n    case other: UnknownCall{}\n")
   }
-  // One eliminator per address avoids an exponential product of failure arms.
+  // Narrow each constrained scalar in order to share failure arms.
   let mut stop = m.args.length()
   while stop > 0 {
     stop = stop - 1
-    if !m.argAddresses.get(stop) {
+    if !m.argAddresses.get(stop) && !m.flagArgument(stop) {
       continue
     }
-    run template(&mut out.*, b"def address_$0_", &[name])
+    run template(&mut out.*, b"def narrow_$0_", &[name])
     run number(&mut out.*, stop)
     run out.append(b"(")
     j = 0
@@ -397,9 +397,9 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
       run indexed(&mut out.*, b"x", j)
       run out.append(b": ")
       if j == stop {
-        run out.append(b"Maybe<&2,Word(160n)>")
+        run out.append(if m.flagArgument(j) {b"Maybe<&2,Bool>"} else {b"Maybe<&2,Word(160n)>"})
       } else {
-        run out.append(wordType(j < stop && m.argAddresses.get(j)))
+        run out.append(if j < stop && m.flagArgument(j) {b"Bool"} else {wordType(j < stop && m.argAddresses.get(j))})
       }
       j = j + 1
     }
@@ -434,14 +434,14 @@ effect fn decodedCall(out: &mut Bytes, m: &Method, first: usize, unwrapped: usiz
   ! OutOfMemoryError
   ? &mut Allocator {
   let mut next = first
-  while next < m.args.length() && !m.argAddresses.get(next) {
+  while next < m.args.length() && !m.argAddresses.get(next) && !m.flagArgument(next) {
     next = next + 1
   }
   if next == m.args.length() {
     run out.append(b"Invoke_")
     run out.append(m.name.asSlice())
   } else {
-    run out.append(b"address_")
+    run out.append(b"narrow_")
     run out.append(m.name.asSlice())
     run indexed(&mut out.*, b"_", next)
   }
@@ -458,7 +458,7 @@ effect fn decodedCall(out: &mut Bytes, m: &Method, first: usize, unwrapped: usiz
       run out.append(b",")
     }
     if i == next {
-      run out.append(b"RT.address(")
+      run out.append(if m.flagArgument(i) {b"BABI.decode("} else {b"RT.address("})
     }
     let fixed=next==m.args.length() && m.argScalars.get(i).nominal()
     if fixed {run out.append(m.argScalars.get(i).fromWord())}
@@ -669,7 +669,7 @@ effect fn append(out: &mut Bytes, c: &Contract) -> ()
       run out.append(b"(DABI.decode(")
       let mut k:usize=0
       while k<m.args.length() {
-        run out.append(if m.argBytes.get(k) {b"Con{DABI.Blob{},"} else if m.argAddresses.get(k) {b"Con{DABI.Account{},"} else {b"Con{DABI.Scalar{},"})
+        run out.append(if m.flagArgument(k) {b"Con{DABI.Truth{},"} else if m.argBytes.get(k) {b"Con{DABI.Blob{},"} else if m.argAddresses.get(k) {b"Con{DABI.Account{},"} else {b"Con{DABI.Scalar{},"})
         k=k+1
       }
       run out.append(b"Nil{}")
