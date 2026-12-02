@@ -6,6 +6,7 @@ import map_keys { Shape, Key, Name }
 import records as Records
 import frame_inputs as FrameInputs
 import word { Word }
+import event_history { History }
 import initializer as Init { Source, Store }
 import helper_proofs as HelperProofs
 import scalar { wordType, ScalarKind }
@@ -144,7 +145,7 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
   return ((u8.toUsize(digest[0]) * 256 + u8.toUsize(digest[1])) * 256 + u8.toUsize(digest[2])) * 256 + u8.toUsize(digest[3])
 }
 
-enum Kind { BoolReturned, PackedSlot, BoolInput, PackedSize, PackedOffset, BlobInput, BlobTemp, ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
+enum Kind { UnknownMemory, BoolReturned, PackedSlot, BoolInput, PackedSize, PackedOffset, BlobInput, BlobTemp, ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
 struct Value { kind: Kind, n: usize }
 impl Copy for Value {}
 struct Transfer {to:Value,value:Value,logs:usize}
@@ -172,7 +173,7 @@ effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mu
     run out.append(b")")
     return true
   }
-  if v.kind==Kind.BlobInput || v.kind==Kind.BlobTemp || v.kind==Kind.PackedSize || v.kind==Kind.PackedOffset || v.kind==Kind.Status {return false}
+  if v.kind==Kind.UnknownMemory || v.kind==Kind.BlobInput || v.kind==Kind.BlobTemp || v.kind==Kind.PackedSize || v.kind==Kind.PackedOffset || v.kind==Kind.Status {return false}
   if v.kind==Kind.ReplySize {run out.append(b"RT.reply_size(rawReply)")
     return true}
   if v.kind==Kind.Answer {run out.append(b"answer")
@@ -502,12 +503,15 @@ effect fn batchSteps(out:&mut Bytes,transfers:&List<Transfer>,logs:usize) -> boo
 
 fn sameValue(a:Value,b:Value) -> bool {return a.kind==b.kind && a.n==b.n}
 
-fn sameLocals(a:&List<Value>,b:&List<Value>) -> bool {
-  if a.length()!=b.length() {return false}
+// Event payloads use temporary memory. After a branch, reading a slot
+// written differently in its arms must first establish a new value there.
+fn joinMemory(positive:&List<Value>,memory:&mut List<Value>) -> () {
+  while memory.length()>positive.length() {drop memory.pop()}
   let mut i:usize=0
-  while i<a.length() {if !sameValue(a.get(i),b.get(i)) {return false}
-    i=i+1}
-  return true
+  while i<memory.length() {
+    if !sameValue(positive.get(i),memory.get(i)) {memory.set(i,Value{kind:Kind.UnknownMemory,n:0})}
+    i=i+1
+  }
 }
 
 // At the bytecode join, turn the two decoded stores into one logical state.
@@ -541,7 +545,8 @@ effect fn joinWrites(c:&Contract,out:&mut Bytes,positive:&List<Value>,fields:&mu
 
 struct WriteArm {
   falseTarget:usize,joinTarget:usize,writes:usize,id:usize,
-  locals:List<Value>,original:List<Value>,positive:List<Value>,touched:List<bool>,
+  locals:List<Value>,positiveLocals:List<Value>,original:List<Value>,positive:List<Value>,touched:List<bool>,
+  beforeLogs:usize,positiveLogs:usize,
 }
 enum Step {Invalid, Ordinary, Consumed}
 struct WritePaths {open:List<WriteArm>,count:usize}
@@ -556,7 +561,7 @@ impl WritePaths {
   }
 
   effect fn advance(self:&mut Self,r:&mut Reader<'_>,c:&Contract,limit:usize,stack:&mut List<Value>,
-                    locals:&List<Value>,fields:&mut List<Value>,out:&mut Bytes,temp:&mut usize)
+                    locals:&mut List<Value>,fields:&mut List<Value>,out:&mut Bytes,temp:&mut usize,history:&mut History)
     -> Step ! OutOfMemoryError ? &mut Allocator {
     let op=r.code[r.pc]
     let depth=self.open.length()
@@ -570,7 +575,12 @@ impl WritePaths {
       bound=if branch.joinTarget==INVALID {branch.falseTarget} else {branch.joinTarget}
       if r.pc>bound {return Step.Invalid}
       if r.pc==bound {
-        if branch.joinTarget==INVALID || stack.length()!=0 || branch.writes==0 || !sameLocals(&branch.locals,locals) {return Step.Invalid}
+        if branch.joinTarget==INVALID || stack.length()!=0 || branch.writes==0 {return Step.Invalid}
+        joinMemory(&branch.positiveLocals,&mut locals.*)
+        if branch.positiveLogs!=history.current {
+          run history.join(&mut out.*,b"V.TenetEvent",branch.id,branch.positiveLogs)
+          run out.append(b"\n  ")
+        }
         if !(run joinWrites(c,&mut out.*,&branch.positive,&mut fields.*,&branch.touched,&mut temp.*,branch.id)) {return Step.Invalid}
         drop self.open.remove(depth-1)
         if depth>1 {
@@ -582,12 +592,17 @@ impl WritePaths {
       }
       if op==0x56 {
         if branch.joinTarget!=INVALID || stack.length()!=1 || stack.get(0).kind!=Kind.Constant || branch.writes==0 ||
-           r.pc+1!=branch.falseTarget || !sameLocals(&branch.locals,locals) {return Step.Invalid}
+           r.pc+1!=branch.falseTarget {return Step.Invalid}
         let dest=stack.get(0).n
         if dest<=branch.falseTarget || dest>=r.code.length || r.code[dest]!=0x5b {return Step.Invalid}
         if dest>=outer {return Step.Invalid}
         stack.clear()
         run branch.positive.appendSlice(fields.asSlice())
+        run branch.positiveLocals.appendSlice(locals.asSlice())
+        branch.positiveLogs=history.current
+        history.current=branch.beforeLogs
+        locals.clear()
+        run locals.appendSlice(branch.locals.asSlice())
         fields.clear()
         run fields.appendSlice(branch.original.asSlice())
         branch.writes=0
@@ -595,7 +610,7 @@ impl WritePaths {
         r.pc=branch.falseTarget+1
         return Step.Consumed
       }
-      if op==0x55 || op==0x5d {branch.writes=branch.writes+1}
+      if op==0x55 || op==0x5d || (op>=0xa0 && op<=0xa4) {branch.writes=branch.writes+1}
     }
     if op!=0x15 {return Step.Ordinary}
     let mut at=Reader{code:r.code,pc:r.pc+1}
@@ -609,7 +624,8 @@ impl WritePaths {
     run out.append(b"\n  ")
     stack.clear()
     let mut arm=WriteArm{falseTarget:dest,joinTarget:INVALID,id:self.count,writes:0,
-      original:List<Value>.make(),positive:List<Value>.make(),locals:List<Value>.make(),touched:List<bool>.make()}
+      original:List<Value>.make(),positive:List<Value>.make(),locals:List<Value>.make(),positiveLocals:List<Value>.make(),
+      beforeLogs:history.current,positiveLogs:0,touched:List<bool>.make()}
     run arm.touched.appendRepeated(false,fields.length())
     run arm.original.appendSlice(fields.asSlice())
     run arm.locals.appendSlice(locals.asSlice())
@@ -671,11 +687,16 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   let mut cut:usize=0
   let mut recipient=Value {kind:Kind.Constant,n:0}
   let mut payment=recipient
+  let mut history=History.make()
+  if method.branching() && method.emits {
+    run history.start(&mut out.*,b"V.TenetEvent")
+    run out.append(b"\n  ")
+  }
   let mut paths=WritePaths{open:List<WriteArm>.make(),count:0}
   while r.pc < r.code.length && !finished {
     let op = r.code[r.pc]
     if method.branching() {
-      match run paths.advance(&mut r.*,contract,method.branchCount,&mut stack,&locals,&mut fields,&mut out.*,&mut temp) {
+      match run paths.advance(&mut r.*,contract,method.branchCount,&mut stack,&mut locals,&mut fields,&mut out.*,&mut temp,&mut history) {
         Step.Invalid => {return false}
         Step.Consumed => {continue}
         Step.Ordinary => {}
@@ -788,7 +809,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         if paid {run logList(&mut out.*,0,cut)
           run out.append(b", ")
           run logList(&mut out.*,cut,logs)
-        } else {run logList(&mut out.*,0,logs)}
+        } else if method.branching() {run history.ordered(&mut out.*,b"V.TenetEvent")}
+        else {run logList(&mut out.*,0,logs)}
         run out.append(b"}")
       } else if method.fallible {run out.append(b"}")}
       let mut i=checks.length()
@@ -1082,6 +1104,10 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         run number(&mut out.*,logs)
         run out.append(b"),_ =>\n  ")
         nested=nested+1
+      }
+      if method.branching() {
+        run history.prepend(&mut out.*,b"V.TenetEvent",b"log",logs)
+        run out.append(b"\n  ")
       }
       mutates=true
       logs=logs+1

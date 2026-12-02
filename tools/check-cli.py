@@ -814,6 +814,24 @@ def check_conditional_writes(artifact):
     assert call("route(bool,uint256)", 2, 99, fail=True) == current
     assert call("route(bool,uint256)", 1, 99, static=True, fail=True) == current
 
+    topic = int.from_bytes(keccak(b"Noted(address,bool,uint256)"), "big")
+    who = (1 << 159) + 23
+
+    def announce(on, extra, value, expected, *, static=False):
+        args = [on, extra, who, value]
+        payload = keccak(b"announce(bool,bool,address,uint256)")[:4] + b"".join(v.to_bytes(32,"big") for v in args)
+        frame = vm.apply_message(state, Message(500_000, account, sender, 0, payload, runtime, is_static=static), tx)
+        assert frame.is_error == static
+        assert list(frame.get_log_entries()) == [
+            (account, (topic, who, flag), amount.to_bytes(32,"big")) for flag, amount in expected
+        ]
+        return tuple(state.get_storage(account, key) for key in range(4))
+
+    assert announce(1, 0, 41, [(0,8), (1,41), (0,42), (1,41)]) == (33,17,41,0)
+    assert announce(0, 1, 27, [(0,41), (1,27), (0,41)]) == (33,17,41,0)
+    assert announce(0, 0, 12, [(0,41), (0,41)]) == (33,12,41,0)
+    assert announce(1, 1, 90, [], static=True) == (33,12,41,0)
+
 def check_records(artifact):
     reference = check_solc_layout(artifact, """
         struct Position { uint256 credits; address owner; bool live; }

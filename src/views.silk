@@ -12,6 +12,7 @@ import frame_inputs as FrameInputs
 import syntax as Syntax { Diagnostic, Form }
 import evm { Instruction, Label, Opcode, AssemblyError, assemble }
 import word { Word }
+import event_history { History }
 import storage_codegen as PackedCode
 import storage_layout as Packed { StorageCursor }
 import decimal { indexed, number }
@@ -169,7 +170,7 @@ pub effect fn finishHelpers(m:&mut Method,root:usize) -> () ! OutOfMemoryError ?
 enum Boundary {If, Else, End}
 struct WriteBranch {at:usize,expression:usize,kind:Boundary,id:usize,predicate:usize}
 impl Copy for WriteBranch {}
-struct ArmBindings {original:List<usize>,positive:List<usize>}
+struct ArmBindings {beforeLogs:usize,positiveLogs:usize,original:List<usize>,positive:List<usize>}
 struct Statement { send:bool,witness:usize, guarded:bool, emission:usize, key:usize, local: bool, copyable: bool, slot: usize, expr: usize }
 impl Copy for Statement {}
 pub struct CallSite {
@@ -877,17 +878,21 @@ effect fn branchAliases(m:&mut Method) -> () ! OutOfMemoryError ? &mut Allocator
 // Each arm is a sequence of source storage assignments. Store its original
 // order so a later right-hand side can read an earlier write in that arm.
 effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m:&mut Method,
-                   fields:&[Bytes],maps:&List<Shape>,depth:usize) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+                   fields:&[Bytes],maps:&List<Shape>,events:&List<Event>,depth:usize) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
   let start=m.statements.length()
   while at.*+1<tree.nodes.length() && tree.nodes.get(at.*+1).parent==parent {
     at.*=at.*+1
     let line=tree.nodes.get(at.*)
     if line.form!=Form.Statement {fail SourceError.UnsupportedContract}
     if line.block {
-      run conditionalWrites(source,tree,&mut at.*,&mut m.*,fields,maps,depth+1)
+      run conditionalWrites(source,tree,&mut at.*,&mut m.*,fields,maps,events,depth+1)
       continue
     }
     let mut c=Cursor{text:Slice.view(source,line.start,line.end-line.start),at:0}
+    if take(&mut c,b"Tx") {
+      run emitStatement(&mut c,&mut m.*,fields,maps,events)
+      continue
+    }
     run need(&mut c,b"self")
     run need(&mut c,b".")
     let name=run storageName(&mut c)
@@ -905,7 +910,7 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
   if start==m.statements.length() {fail SourceError.UnsupportedContract}
 }
 
-effect fn conditionalWrites(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mut Method,fields:&[Bytes],maps:&List<Shape>,depth:usize) -> ()
+effect fn conditionalWrites(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mut Method,fields:&[Bytes],maps:&List<Shape>,events:&List<Event>,depth:usize) -> ()
   ! SourceError | OutOfMemoryError ? &mut Allocator {
   if depth>128 {fail SourceError.UnsupportedContract}
   let index=at.*
@@ -919,13 +924,13 @@ effect fn conditionalWrites(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mu
   let id=m.branchCount
   m.branchCount=id+1
   run m.branches.append(WriteBranch{at:m.statements.length(),expression:m.expr.length(),kind:Boundary.If,id:id,predicate:predicate})
-  run writeArm(source,tree,index,&mut at.*,&mut m.*,fields,maps,depth)
+  run writeArm(source,tree,index,&mut at.*,&mut m.*,fields,maps,events,depth)
   if at.*+1>=tree.nodes.length() {fail SourceError.UnsupportedContract}
   at.*=at.*+1
   let other=tree.nodes.get(at.*)
   if !other.block || other.parent!=branch.parent || !Syntax.equal(Slice.view(source,other.start,other.end-other.start),b"else:") {fail SourceError.UnsupportedContract}
   run m.branches.append(WriteBranch{at:m.statements.length(),expression:m.expr.length(),kind:Boundary.Else,id:id,predicate:predicate})
-  run writeArm(source,tree,at.*,&mut at.*,&mut m.*,fields,maps,depth)
+  run writeArm(source,tree,at.*,&mut at.*,&mut m.*,fields,maps,events,depth)
   run m.branches.append(WriteBranch{at:m.statements.length(),expression:m.expr.length(),kind:Boundary.End,id:id,predicate:predicate})
   m.mutates=true
 }
@@ -1649,7 +1654,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         i = i + 1
         let body = tree.nodes.get(i)
         if writes && body.block && !method.raw {
-          run conditionalWrites(source,&tree,&mut i,&mut method,fields.asSlice(),&maps,0)
+          run conditionalWrites(source,&tree,&mut i,&mut method,fields.asSlice(),&maps,&events,0)
           continue
         }
         if !writes && body.block && method.expr.length()==0 {
@@ -1864,7 +1869,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       if method.raw && !method.matched {fail SourceError.UnsupportedContract}
       method.end = tree.nodes.get(i).end
       if method.expr.length() == 0 && !method.emits { fail SourceError.UnsupportedContract }
-      if method.branching() && (method.sends || method.emits || method.fallible) {fail SourceError.UnsupportedContract}
+      if method.branching() && (method.sends || method.fallible) {fail SourceError.UnsupportedContract}
       if method.branching() {run branchAliases(&mut method)}
       run methods.append(move method)
     } else { fail SourceError.UnsupportedContract }
@@ -2404,6 +2409,11 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         }
         arg=arg+1
       }
+      let mut history=History.make()
+      if view.branching() && view.emits {
+        run history.start(&mut out,b"TenetEvent")
+        run newLine(&mut out,guards)
+      }
       let mut mark:usize=0
       let mut arms=List<ArmBindings>.make()
       while j<=view.statements.length() {
@@ -2414,18 +2424,24 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
             run out.append(b": Bool = ")
             run term(view,branch.predicate,&bindings,&mut out)
             run newLine(&mut out,guards)
-            let mut arm=ArmBindings{original:List<usize>.make(),positive:List<usize>.make()}
+            let mut arm=ArmBindings{beforeLogs:history.current,positiveLogs:0,original:List<usize>.make(),positive:List<usize>.make()}
             run arm.original.appendSlice(bindings.asSlice())
             run arms.append(move arm)
           } else if branch.kind==Boundary.Else {
             let top=arms.length()-1
             let arm=&mut arms.asMutSlice()[top]
             run arm.positive.appendSlice(bindings.asSlice())
+            arm.positiveLogs=history.current
+            history.current=arm.beforeLogs
             bindings.clear()
             run bindings.appendSlice(arm.original.asSlice())
           } else {
             let top=arms.length()-1
             let arm=arms.remove(top)
+            if view.emits && history.current!=arm.positiveLogs {
+              run history.join(&mut out,b"TenetEvent",branch.id,arm.positiveLogs)
+              run newLine(&mut out,guards)
+            }
             let mut k:usize=0
             while k<count {
               if arm.positive.get(k)!=bindings.get(k) {
@@ -2590,6 +2606,10 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
             guards=guards+1
             run newLine(&mut out,guards)
           }
+          if view.branching() {
+            run history.prepend(&mut out,b"TenetEvent",b"event",store.emission)
+            run newLine(&mut out,guards)
+          }
           j=j+1
           continue
         }
@@ -2705,7 +2725,8 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
           run sourceEvents(&mut out,0,view.cut)
           run out.append(b", ")
           run sourceEvents(&mut out,view.cut,view.emissions.length())
-        } else {run sourceEvents(&mut out,0,view.emissions.length())}
+        } else if view.branching() {run history.ordered(&mut out,b"TenetEvent")}
+        else {run sourceEvents(&mut out,0,view.emissions.length())}
         run out.append(b"}")
       } else if view.fallible {run out.append(b"}")}
       while guards>0 {run out.append(b")")

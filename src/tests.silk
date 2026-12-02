@@ -1,4 +1,5 @@
 import map_keys { Shape, Key }
+import silk.num.u8
 import storage_layout { Member }
 import packed_tests as PackedTests
 import model_properties { PropertyError, Rules }
@@ -350,10 +351,37 @@ effect fn corruptEntryBranch() -> () ! SourceError | AssertionError<'static> | A
   run Testing.expect(false,"find the conditional store in the runtime image")
 }
 
+effect fn corruptConditionalEvent() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let c=run Views.parse(b"import Base\nevent Seen{who: indexed Address, amount: U256}\ncontract LogBranch:\n  state:\n    value: U256\n  entry report(on: Bool, +who: Address):\n    do Tx<LogBranch, Unit>:\n      if on:\n        Tx.emit(Seen{who, U256.one()})\n      else:\n        Tx.emit(Seen{who, U256.zero()})\n")
+  let mut code=run Views.runtime(&c)
+  let mut init=run creationForViews(code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"accept event-only arms")
+  let mut pc:usize=0
+  let mut seen:usize=0
+  while pc<code.length() {
+    let op=code.get(pc)
+    if op==0xa2 {
+      seen=seen+1
+      if seen==2 {
+        code.set(pc,0xa1)
+        init=run creationForViews(code.asSlice())
+        run Testing.expect(!(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject a missing indexed topic in the alternative arm")
+        return
+      }
+    }
+    pc=pc+1
+    if op>=0x60 && op<=0x7f {pc=pc+u8.toUsize(op-0x5f)}
+  }
+  run Testing.expect(false,"find both emitted LOG2 instructions")
+}
+
 test effect fn translationValidation() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError {
   let mut allocator = Allocator.systemAllocatorProvider()
   run corruptTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptEntryBranch() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptConditionalEvent() |> Effect.provideMut<Allocator>(&mut allocator)
 }
 
 effect fn nestedFrames() -> () ! VmError | AssemblyError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
