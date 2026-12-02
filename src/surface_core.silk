@@ -1,4 +1,4 @@
-//! Native elaboration of first-order word modules and their dependent equality laws.
+//! Native elaboration of word modules, tagged data, functions and dependent equality laws.
 //! A project leaves this path as a whole if it needs another surface construct.
 import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_text as Text { FormatError }
@@ -498,6 +498,28 @@ effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding
 
 // A data declaration is a tagged dependent pair. Its field types are
 // selected by a total match on the constructor tag, as in Bend's exporter.
+effect fn dataField(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,selfName:&[u8],selfId:NameId) -> ()
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  // A direct recursive field is strictly positive. A recurrence under any
+  // other type former goes through the full surface front end.
+  let saved=c.at
+  let quantity=q(&mut c.*)
+  let name=run symbolName(&mut c.*)
+  run need(&mut c.*,b":")
+  ws(&mut c.*)
+  if c.at<c.text.length && letter(c.text[c.at]) {
+    let ty=run ident(&mut c.*)
+    ws(&mut c.*)
+    if equal(ty.asSlice(),selfName) && c.at<c.text.length && (c.text[c.at]==44 || c.text[c.at]==125) {
+      run fresh(&scope.*,name.asSlice())
+      let ref=run add(&mut st.book,Term.Ref{name:selfId})
+      run scope.append(Binding{name:move name,q:quantity,typeId:ref})
+      return
+    }
+  }
+  c.at=saved
+  run bind(&mut st.*,m,&mut c.*,&mut scope.*)
+}
 effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut header=Cursor{text:line(m,start),at:0}
   run keyword(&mut header,b"type")
@@ -533,7 +555,7 @@ effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabE
     let mut quantities=List<Quantity>.make()
     if !take(&mut c,b"}") {
       while true {
-        run bind(&mut st.*,m,&mut c,&mut scope)
+        run dataField(&mut st.*,m,&mut c,&mut scope,name.asSlice(),parent)
         run quantities.append(scope.asSlice()[scope.length()-1].q)
         if take(&mut c,b"}") {break}
         run need(&mut c,b",")
@@ -646,8 +668,14 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
   let result=run typeExpr(&mut st.*,m,&mut c,&mut scope,0)
   run need(&mut c,b":")
   let ty=run all(&mut st.book,&scope,result)
+  // Make this signature available while elaborating recursive calls. The
+  // live checker verifies descent on the resulting constructor case tree.
+  let own=st.book.defs.length()
+  let placeholder=run add(&mut st.book,Term.Rfl)
+  run register(&mut st.*,key.asSlice(),ty,placeholder,false)
   let value=run body(&mut st.*,m,&mut c,&mut scope,i+1,last)
-  run register(&mut st.*,key.asSlice(),ty,value,false)
+  let defined=&mut st.book.defs.asMutSlice()[own]
+  defined.body=value
 }
 
 effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Module>,depth:usize) -> () ! ElabError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {

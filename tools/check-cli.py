@@ -951,6 +951,19 @@ def main():
             "def identity() -> {apply(Bool,x => x,True{}) == True{} : Bool}: {==}\n"
         )
         run("prove", "--check-only", functions.name, env=no_tools)
+        recursive = project / "recursive.bend"
+        traversal = (
+            "import Base\ntype Chain is Data:\n  End{}\n  Link{next: Chain}\n"
+            "def parity(value: Chain) -> Bool:\n  match value:\n"
+            "    case End{}: False{}\n    case Link{next}: Bool.not(parity(next))\n"
+            "def even() -> {parity(Link{Link{End{}}}) == False{} : Bool}: {==}\n"
+        )
+        recursive.write_text(traversal)
+        run("prove", "--check-only", recursive.name, env=no_tools)
+        recursive.write_text(traversal.replace("parity(next)", "parity(Link{Link{next}})"))
+        assert "native live check rejected parity" in run("prove", "--check-only", recursive.name,
+                                                         env=no_tools, success=False)
+        recursive.write_text(traversal)
         proof_path = project / "PROOF.tenet"
         original_proof = proof_path.read_text()
         for proof in (original_proof.replace("{==}", "False{}"),
@@ -988,6 +1001,7 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        run("prove", "--verdict", recursive.name, env=verified_env)
         run("prove", "--verdict", functions.name, env=verified_env)
         run("prove", "--verdict", match_path.name, env=verified_env)
         invocations.unlink(missing_ok=True)
