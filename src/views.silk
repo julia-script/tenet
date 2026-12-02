@@ -172,19 +172,20 @@ struct ArmBindings {original:List<usize>,positive:List<usize>}
 struct Statement { send:bool,witness:usize, guarded:bool, emission:usize, key:usize, local: bool, copyable: bool, slot: usize, expr: usize }
 impl Copy for Statement {}
 pub struct CallSite {
-  pub dynamicArgs:bool, pub bytesResult:bool,
+  pub dynamicArgs:bool, pub bytesResult:bool, pub scalar:ScalarKind,
   pub to:usize, pub value:usize, pub logs:usize, pub typed:bool, pub query:bool, pub raw:bool,
   pub unit:bool, pub address:bool, pub result:usize, pub selector:u64, pub args:usize, pub count:usize,
 }
 impl Copy for CallSite {}
 impl CallSite {
+  pub fn flag(self:Self) -> bool {return self.scalar==ScalarKind.Flag}
   pub fn output(self:Self) -> &'static [u8] {
-    return if self.raw {b"RT.RawOutput{}"} else if !self.typed {b"RT.SendOutput{}"} else if self.unit {b"RT.UnitOutput{}"} else if self.address {b"RT.AddressOutput{}"} else {b"RT.WordOutput{}"}
+    return if self.raw {b"RT.RawOutput{}"} else if !self.typed {b"RT.SendOutput{}"} else if self.unit {b"RT.UnitOutput{}"} else if self.address {b"RT.AddressOutput{}"} else if self.flag() {b"RT.FlagOutput{}"} else {b"RT.WordOutput{}"}
   }
 }
 struct Interface {name:Bytes, methods:List<Method>}
 pub struct Helper {pub owner:Bytes,pub name:Bytes,pub args:List<Argument>,pub result:usize}
-pub struct Method {aliases:List<bool>,branches:List<WriteBranch>,pub branchCount:usize,fieldWidths:List<usize>,localBools:List<bool>, pub proofSite:usize,literals:List<Word>,pub helpers:List<Helper>,pub lowered:bool,orderedGuards:bool,pub receive:bool,transfers:List<CallSite>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub resultScalar:ScalarKind,pub argScalars:List<ScalarKind>, pub argBytes:List<bool>,pub returnsBytes:bool,pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
+pub struct Method {aliases:List<bool>,branches:List<WriteBranch>,pub branchCount:usize,fieldWidths:List<usize>,localScalars:List<ScalarKind>, pub proofSite:usize,literals:List<Word>,pub helpers:List<Helper>,pub lowered:bool,orderedGuards:bool,pub receive:bool,transfers:List<CallSite>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub resultScalar:ScalarKind,pub argScalars:List<ScalarKind>, pub argBytes:List<bool>,pub returnsBytes:bool,pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
 struct Witness {sum:bool,name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
 struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
@@ -213,7 +214,8 @@ impl Method {
   }
   fn scalarExpr(self:&Self,i:usize) -> ScalarKind {
     let e=self.expr.get(i)
-    if (e.op==Op.Field && self.fieldWidths.get(e.a)==1) || (e.op==Op.Local && self.localBools.get(e.a)) {return ScalarKind.Flag}
+    if e.op==Op.Field && self.fieldWidths.get(e.a)==1 {return ScalarKind.Flag}
+    if e.op==Op.Local {return self.localScalars.get(e.a)}
     if e.op==Op.Argument {return self.argScalars.get(e.a)}
     if e.op==Op.FromWord {return ScalarKind.Bytes32}
     if e.op==Op.FromSignedWord {return ScalarKind.Signed}
@@ -295,7 +297,15 @@ impl Method {
     }
     return self.calldataBuffer()+32*slots
   }
-  pub fn composed(self:&Self) -> bool {return self.dynamicCalls() || self.orderedGuards || (self.transfers.length()>1 && self.resumes)}
+  pub fn composed(self:&Self) -> bool {
+    if self.dynamicCalls() || self.orderedGuards || (self.transfers.length()>1 && self.resumes) {return true}
+    let mut i:usize=0
+    while i<self.transfers.length() {
+      if self.site(i).scalar!=ScalarKind.Word {return true}
+      i=i+1
+    }
+    return false
+  }
   pub fn site(self:&Self,i:usize) -> CallSite {return self.transfers.get(i)}
   pub fn siteAddress(self:&Self,site:CallSite,i:usize) -> bool {return self.expr.get(self.foreignArgs.get(site.args+i)).address}
   pub fn needsBalance(self:&Self) -> bool {return self.composed() || self.raw || self.transfers.length()>1 || self.environment[FrameInputs.BALANCE]}
@@ -381,6 +391,9 @@ impl Contract {
       let m=&self.methods.asSlice()[i]
       if m.resultScalar==kind {return true}
       let mut j:usize=0
+      while j<m.localScalars.length() {if m.localScalars.get(j)==kind {return true}
+        j=j+1}
+      j=0
       while j<m.args.length() {if m.argScalars.get(j)==kind {return true}
         j=j+1}
       i=i+1
@@ -1083,8 +1096,9 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
   let mut unit=writes
   if signatureOnly && take(&mut c,b"->") {
     unit=take(&mut c,b"Unit")
-    if !unit {returnsBytes=take(&mut c,b"Bytes")
-      if !returnsBytes {returnsAddress=run addressType(&mut c)}}
+    if !unit {resultScalar=scalarType(&mut c)
+      returnsBytes=resultScalar==ScalarKind.Word && take(&mut c,b"Bytes")
+      if resultScalar==ScalarKind.Word && !returnsBytes {returnsAddress=run addressType(&mut c)}}
   } else if !writes {
     run need(&mut c,b"->")
     resultScalar=scalarType(&mut c)
@@ -1098,7 +1112,7 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
   let mut i: usize = 0
   while i < 4 { selector = selector * 256 + u8.toU64(hash[i])
     i = i + 1 }
-  return Method { aliases:List<bool>.make(),branches:List<WriteBranch>.make(),branchCount:0,fieldWidths:List<usize>.make(),localBools:List<bool>.make(), proofSite:Syntax.ROOT,literals:List<Word>.make(),helpers:List<Helper>.make(),lowered:false,orderedGuards:false,receive:receive,transfers:List<CallSite>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,resultScalar:resultScalar,argScalars:move argScalars,argBytes:move argBytes,returnsBytes:returnsBytes,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable || receive, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
+  return Method { aliases:List<bool>.make(),branches:List<WriteBranch>.make(),branchCount:0,fieldWidths:List<usize>.make(),localScalars:List<ScalarKind>.make(), proofSite:Syntax.ROOT,literals:List<Word>.make(),helpers:List<Helper>.make(),lowered:false,orderedGuards:false,receive:receive,transfers:List<CallSite>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,resultScalar:resultScalar,argScalars:move argScalars,argBytes:move argBytes,returnsBytes:returnsBytes,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable || receive, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
 }
 
 effect fn txBlock(text: &[u8], contract: &[u8]) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
@@ -1189,7 +1203,7 @@ fn callName(c:&mut Cursor<'_>,name:&[u8]) -> bool {
   return false
 }
 
-effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fields:&[Bytes],maps:&List<u8>,query:bool,unit:bool,address:bool,copyable:bool,raw:bool,bytesResult:bool) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fields:&[Bytes],maps:&List<u8>,query:bool,unit:bool,address:bool,copyable:bool,raw:bool,bytesResult:bool,scalar:ScalarKind) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
   m.raw=raw
   m.matched=false
   let first=m.foreignArgs.length()
@@ -1205,7 +1219,7 @@ effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fi
   while i<signatures.length() && !Syntax.equal(signatures.asSlice()[i].name.asSlice(),name.asSlice()) {i=i+1}
   if i==signatures.length() {fail SourceError.UnsupportedExpression}
   let sig=&signatures.asSlice()[i]
-  if !raw && sig.returnsBytes!=bytesResult {fail SourceError.UnsupportedExpression}
+  if !raw && (sig.returnsBytes!=bytesResult || sig.resultScalar!=scalar) {fail SourceError.UnsupportedExpression}
   if (query && sig.writes) || (!m.raw && (unit!=sig.returnsUnit || address!=sig.returnsAddress)) {fail SourceError.UnsupportedExpression}
   run need(&mut c.*,b"(")
   i=0
@@ -1248,7 +1262,7 @@ effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fi
   m.fallible=true
   m.cut=m.emissions.length()
   let site=m.transfers.length()
-  run m.transfers.append(CallSite{dynamicArgs:sig.dynamic(),bytesResult:!raw && sig.returnsBytes,to:m.recipient,value:m.payment,logs:m.cut,typed:true,query:query,raw:raw,unit:unit,address:address,result:m.replySlot,selector:sig.selector,args:first,count:sig.args.length()})
+  run m.transfers.append(CallSite{scalar:scalar,dynamicArgs:sig.dynamic(),bytesResult:!raw && sig.returnsBytes,to:m.recipient,value:m.payment,logs:m.cut,typed:true,query:query,raw:raw,unit:unit,address:address,result:m.replySlot,selector:sig.selector,args:first,count:sig.args.length()})
   run m.statements.append(Statement{send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:copyable,slot:site,expr:0})
 }
 
@@ -1627,7 +1641,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
               if !method.sends {method.changedBeforeSend=method.mutates
                 method.cut=method.emissions.length()}
               let transfer=method.transfers.length()
-              run method.transfers.append(CallSite{dynamicArgs:false,bytesResult:false,to:to,value:value,logs:method.emissions.length(),typed:false,query:false,raw:false,unit:true,address:false,result:0,selector:0,args:0,count:0})
+              run method.transfers.append(CallSite{scalar:ScalarKind.Word,dynamicArgs:false,bytesResult:false,to:to,value:value,logs:method.emissions.length(),typed:false,query:false,raw:false,unit:true,address:false,result:0,selector:0,args:0,count:0})
               method.sends=true
               method.fallible=true
               method.recipient=to
@@ -1639,7 +1653,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             if take(&mut term,b".") {
               let query=callName(&mut term,b"ask")
               if query || callName(&mut term,b"call") {
-                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,true,false,false,false,false)
+                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,true,false,false,false,false,ScalarKind.Word)
                 continue
               }
             }
@@ -1690,7 +1704,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
               method.raw=true
               method.matched=false
               if callName(&mut term,b"try_call") {
-                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,false,true,false,false,true,false)
+                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,false,true,false,false,true,false,ScalarKind.Word)
               } else {
                 run need(&mut term,b"try_send")
                 run need(&mut term,b"(")
@@ -1711,11 +1725,11 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
                 method.query=false
                 method.replyAddress=false
                 let site=method.transfers.length()
-                run method.transfers.append(CallSite{dynamicArgs:false,bytesResult:false,to:method.recipient,value:method.payment,logs:method.cut,typed:false,query:false,raw:true,unit:true,address:false,result:method.replySlot,selector:0,args:0,count:0})
+                run method.transfers.append(CallSite{scalar:ScalarKind.Word,dynamicArgs:false,bytesResult:false,to:method.recipient,value:method.payment,logs:method.cut,typed:false,query:false,raw:true,unit:true,address:false,result:method.replySlot,selector:0,args:0,count:0})
                 run method.statements.append(Statement{send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:false,slot:site,expr:0})
               }
               run method.locals.append(move binding)
-              run method.localBools.append(false)
+              run method.localScalars.append(ScalarKind.Word)
               run method.localAddresses.append(false)
               continue
             }
@@ -1727,14 +1741,14 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
               continue
             }
             term.at=ty
-            bytesResult=take(&mut term,b"Bytes")
-            let flag=!bytesResult && take(&mut term,b"Bool")
-            if flag {expected=ScalarKind.Flag} else if !bytesResult {address=run addressType(&mut term)}
+            expected=scalarType(&mut term)
+            bytesResult=expected==ScalarKind.Word && take(&mut term,b"Bytes")
+            if expected==ScalarKind.Word && !bytesResult {address=run addressType(&mut term)}
             run need(&mut term,b"<-")
           }
         } else if method.expr.length() != 0 { fail SourceError.UnsupportedContract }
         if body.block {
-          if !local || expected==ScalarKind.Flag || address || !method.raw || method.matched {fail SourceError.UnsupportedContract}
+          if !local || expected!=ScalarKind.Word || address || !method.raw || method.matched {fail SourceError.UnsupportedContract}
           run need(&mut term,b"match")
           let reply=run ident(&mut term)
           if !Syntax.equal(reply.asSlice(),method.locals.asSlice()[method.replySlot].asSlice()) {fail SourceError.UnsupportedExpression}
@@ -1763,7 +1777,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
           let expr=method.expr.length()
           run method.expr.append(Expr{op:Op.ReplyChoice,a:arms[0],b:arms[1],address:false,witness:method.transfers.length()-1})
           run method.locals.append(move binding)
-          run method.localBools.append(false)
+          run method.localScalars.append(ScalarKind.Word)
           run method.localAddresses.append(false)
           run method.statements.append(Statement{send:false,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:true,copyable:copyable,slot:field,expr:expr})
           method.matched=true
@@ -1773,10 +1787,9 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         if local && take(&mut term,b"Tx") && take(&mut term,b".") {
           let query=callName(&mut term,b"ask")
           if query || callName(&mut term,b"call") {
-            if expected==ScalarKind.Flag {fail SourceError.UnsupportedExpression}
-            run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,false,address,copyable,false,bytesResult)
+            run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,false,address,copyable,false,bytesResult,expected)
             run method.locals.append(move binding)
-            run method.localBools.append(false)
+            run method.localScalars.append(expected)
             run method.localAddresses.append(address)
             continue
           }
@@ -1795,7 +1808,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         if !writes && method.returnsBytes!=(method.expr.get(expr).op==Op.BlobArg) {fail SourceError.UnsupportedExpression}
         if address!=method.expr.get(expr).address {fail SourceError.UnsupportedExpression}
         if local {run method.locals.append(move binding)
-          run method.localBools.append(expected==ScalarKind.Flag)
+          run method.localScalars.append(expected)
           run method.localAddresses.append(address)}
         if writes {run method.statements.append(Statement {send:false,witness:Syntax.ROOT,guarded:guarded,emission:Syntax.ROOT,key:key,local:local,copyable:copyable,slot:field,expr:expr})}
         run end(&mut term)
@@ -2051,8 +2064,11 @@ effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize
   }
   if site.typed && !site.raw && !site.unit {
     run indexed(&mut out.*,if copyable {b"+local"} else {b"local"},site.result)
-    run indexed(&mut out.*,if site.bytesResult {b" = DABI.reply_blob(rawReply"} else if site.address {b" = RT.reply_address(rawReply"} else {b" = RT.reply_word_or(rawReply"},index)
-    run out.append(if site.address || site.bytesResult {b")"} else {b",Word.zero(256n))"})
+    run out.append(b" = ")
+    run out.append(site.scalar.fromWord())
+    run indexed(&mut out.*,if site.bytesResult {b"DABI.reply_blob(rawReply"} else if site.address {b"RT.reply_address(rawReply"} else if site.flag() {b"RT.reply_flag(rawReply"} else {b"RT.reply_word_or(rawReply"},index)
+    run out.append(if site.address || site.bytesResult || site.flag() {b")"} else {b",Word.zero(256n))"})
+    if site.scalar.nominal() {run out.append(b")")}
     run newLine(&mut out.*,depth+1)
   }
 }
@@ -2547,7 +2563,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         }
         if store.local {
           run indexed(&mut out,if store.copyable || view.aliased(view.args.length()+store.slot) {b"+local"} else {b"local"},store.slot)
-          if view.localBools.get(store.slot) {run out.append(b": Bool")}
+          let kind=view.localScalars.get(store.slot)
+          if kind!=ScalarKind.Word {run out.append(b": ")
+            run out.append(kind.ty(false))}
         } else {
           run indexed(&mut out,b"+field",count+j)
           if contract.packing.get(store.slot).width==1 {run out.append(b": Bool")}
@@ -3339,10 +3357,10 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
               run push(&mut code,0)
               run push(&mut code,dest)
               run op(&mut code,Opcode.Returndatacopy)
-              if site.address {
+              if site.address || site.flag() {
                 run push(&mut code,dest)
                 run op(&mut code,Opcode.Mload)
-                run push(&mut code,160)
+                run push(&mut code,if site.flag() {1} else {160})
                 run op(&mut code,Opcode.Shr)
                 run op(&mut code,Opcode.Iszero)
                 run jumpIf(&mut code,nextLabel)

@@ -484,6 +484,14 @@ def check_bytes_interface(artifact):
         save = selector("save(bytes,address,bytes)") + encode(["bytes", "address", "bytes"], [a, peer, b])
         assert result.children[2].msg.data_as_bytes == save
         assert state.get_storage(account, 0) == len(a) + len(b)
+    state.set_code(peer, b"\x00")
+    for flag, body in ((False, b""), (True, bytes(range(37)))):
+        digest = bytes(range(32))
+        arguments = encode(["address", "bool", "bytes", "bytes32"], [peer, flag, body, digest])
+        data = selector("notify(address,bool,bytes,bytes32)") + arguments
+        result = vm.apply_message(state, Message(1_000_000, account, sender, 0, data, runtime), tx)
+        expected = selector("note(bool,bytes,bytes32)") + encode(["bool", "bytes", "bytes32"], [flag, body, digest])
+        assert not result.is_error and result.children[0].msg.data_as_bytes == expected
     before = state.get_storage(account, 0)
     good = encode(["bytes"], [b"ok"])
     for bad in (b"", good[:-1], good + bytes(32), bytes(32) + good[32:],
@@ -582,6 +590,21 @@ def check_interfaces(artifact):
     for length in [0, 31, 33]:
         assert call("refresh(address,uint256)", [target, 32], bytes([0x60,length,0x5f,0xf3])).is_error
     assert state.get_storage(account, 0) == 19
+
+    for method, values in (("enabled", [0, 1]), ("delta", [1 << 255, (1 << 256) - 1]),
+                           ("digest", [(1 << 255) + 9, (1 << 256) - 1])):
+        for value in values:
+            response = b"\x7f" + value.to_bytes(32, "big") + bytes.fromhex("5f5260205ff3")
+            assert not call(f"{method}(address)", [target], response).is_error
+            assert seen == [(True, 0, keccak(f"{method}()".encode())[:4])]
+            assert state.get_storage(account, 0) == value
+        for length in (0, 31, 33):
+            assert call(f"{method}(address)", [target], bytes([0x60, length, 0x5f, 0xf3])).is_error
+            assert state.get_storage(account, 0) == values[-1]
+    for dirty in (2, 1 << 255):
+        response = b"\x7f" + dirty.to_bytes(32, "big") + bytes.fromhex("5f5260205ff3")
+        assert call("enabled(address)", [target], response).is_error
+        assert state.get_storage(account, 0) == (1 << 256) - 1
 
     # A canonical address is accepted, and addresses with nonzero high padding revert.
     result = call("forward(address,uint256)", [target, 37], bytes.fromhex("60ab5f5260205ff3"))
@@ -1661,7 +1684,6 @@ def L.initialized(payment): {==}
             ("    if flag:", "    if self.stored:"),
             ("      False{}", "      U256.zero()"),
             ("contract Flags:", "event Enabled{flag: Bool}\n\ncontract Flags:"),
-            ("contract Flags:", "interface Remote:\n  view echo() -> Bool\n\ncontract Flags:"),
         ]:
             source.write_text(original.replace(before, after))
             run("build", success=False)
@@ -1688,7 +1710,6 @@ def L.initialized(payment): {==}
             ("Bytes32.from_word(self.seed)", "Bytes32.from_word(Tx.caller())"),
             ("view echo(value: Bytes32) -> Bytes32", "view echo(value: Bytes32) -> U256"),
             ("contract Digest:", "event Announced{value: Bytes32}\n\ncontract Digest:"),
-            ("contract Digest:", "interface Remote:\n  view get() -> Bytes32\n\ncontract Digest:"),
         ]:
             source.write_text(original.replace(before, after))
             run("build", success=False)
@@ -1725,6 +1746,10 @@ def L.initialized(payment): {==}
         check_interfaces(json.loads(checked.read_bytes()))
         source = project / "oracle.tenet"
         original = source.read_text()
+        for old, new in (("flag: Bool <- Tx.ask", "flag: U256 <- Tx.ask"),
+                         ("d: I256 <- Tx.ask", "d: Bytes32 <- Tx.ask")):
+            source.write_text(original.replace(old, new))
+            run("build", success=False)
         for wrong_call in ("Oracle.record(Bool.to_word(flag),delta,digest)",
                            "Oracle.record(flag,digest,delta)"):
             source.write_text(original.replace("Oracle.record(flag,delta,digest)", wrong_call))
