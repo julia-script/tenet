@@ -13,7 +13,7 @@ from eth.vm.message import Message
 from eth.vm.transaction_context import BaseTransactionContext
 from eth_hash.auto import keccak
 
-SKETCH = Path(__file__).resolve().parents[1] / "sketch"
+ROOT = Path(__file__).resolve().parents[1]
 ALICE = (0x1234).to_bytes(20, "big")
 BOB = (0x5678).to_bytes(20, "big")
 VAULT = (0xC0DE).to_bytes(20, "big")
@@ -30,7 +30,7 @@ def selector(signature):
 def main():
     with tempfile.TemporaryDirectory() as directory:
         generator = Path(directory) / "vault-image"
-        subprocess.run(["silk", "build", "src/vault_image.silk", "-o", generator], cwd=SKETCH, check=True)
+        subprocess.run(["silk", "build", "src/vault_image.silk", "-o", generator], cwd=ROOT, check=True)
         creation = subprocess.check_output([generator])
     context = ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0)
     state = CancunVM.get_state_class()(AtomicDB(), context, BLANK_ROOT_HASH)

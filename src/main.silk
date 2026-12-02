@@ -1,0 +1,133 @@
+//! Source inspection for the Tenet bootstrap compiler.
+import syntax as Syntax { Form, Diagnostic }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import prover
+import console { write }
+import silk.io.writer { WriterError }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileSystem, FileError, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.num.usize
+
+effect fn decimal(value: usize) -> () ! WriterError {
+  let mut buffer: [u8; 20] = [0; 20]
+  let mut i: usize = 20
+  let mut n = value
+  while true {
+    i = i - 1
+    buffer[i] = 48 + usize.toU8(n % 10)
+    n = n / 10
+    if n == 0 { break }
+  }
+  run write(Slice.view(&buffer, i, 20 - i), true)
+}
+
+effect fn inspected(path: &Path, source: &[u8], ds: &mut List<Diagnostic>) -> Syntax.Syntax
+  ! WriterError | OutOfMemoryError ? &mut Allocator {
+  let tree = run Syntax.parse(source, &mut ds.*)
+  let mut i: usize = 0
+  let mut line: usize = 1
+  let mut at: usize = 0
+  while i < ds.length() {
+    let d = ds.get(i)
+    // Recovery can report a block header after its child.
+    if at > d.start { at = 0
+      line = 1 }
+    while at < d.start {
+      if source[at] == 10 || (source[at] == 13 && (at + 1 == source.length || source[at+1] != 10)) { line = line + 1 }
+      at = at + 1
+    }
+    run write(Path.rawBytes(path), true)
+    run write(b":", true)
+    run decimal(line)
+    run write(b": ", true)
+    let message = match d.code {
+      1 => b"tab in indentation"
+      2 => b"unexpected indentation"
+      3 => b"dedent does not match an enclosing block"
+      4 => b"expected a block body"
+      5 => b"expected a top-level declaration"
+      6 => b"unknown contract member"
+      7 => b"expected a block header ending in ':'"
+      8 => b"unbalanced delimiter"
+      9 => b"unterminated string"
+      _ => b"invalid source"
+    }
+    run write(message, true)
+    run write(b"\n", true)
+    i = i + 1
+  }
+  return move tree
+}
+
+effect fn command() -> i32 ! FileError | HostInputError | WriterError | OutOfMemoryError ? &mut HostInput | &mut Allocator {
+  let args = run HostInput.arguments()
+  let argv = args.asSlice()
+  let usage = b"Usage: tenet laws CONTRACT.tenet\n       tenet prove [--verdict] FILE [-o FILE.bendtt]\n       tenet build [PROOF.tenet] [-o FILE.json]\n"
+  if argv.length == 2 && Syntax.equal(argv[1].asSlice(), b"--help") { run write(usage, false)
+    return 0 }
+  if argv.length >= 2 && (Syntax.equal(argv[1].asSlice(), b"prove") || Syntax.equal(argv[1].asSlice(), b"build")) {
+    let cwd = run HostInput.workingDirectory()
+    let dir = run Path.fromBytes(cwd.asSlice())
+    let mut fs = run MachineFileSystem.make()
+    return run prover.prove(&dir, Slice.view(argv, 2, argv.length - 2), Syntax.equal(argv[1].asSlice(), b"build")) |> Effect.provideMut<FileSystem>(&mut fs)
+  }
+  if argv.length != 3 || !Syntax.equal(argv[1].asSlice(), b"laws") { run write(usage, true)
+    return 2 }
+  let cwd = run HostInput.workingDirectory()
+  let dir = run Path.fromBytes(cwd.asSlice())
+  let arg = argv[2].asSlice()
+  let contract = if arg.length > 0 && arg[0] == 47 { run Path.fromBytes(arg) } else { run Path.resolveBytes(&dir, arg) }
+  let parent = match move run contract.parent() {
+    Option<Path>.None => { run write(b"expected contract source path\n", true)
+      return 2 }
+    Option<Path>.Some { value } => move value
+  }
+  let laws = run Path.join(&parent, "LAWS.tenet")
+  let mut fs = run MachineFileSystem.make()
+  let source = run FileSystem.readFile(&contract) |> Effect.provideMut<FileSystem>(&mut fs)
+  let lawText = run FileSystem.readFile(&laws) |> Effect.provideMut<FileSystem>(&mut fs)
+  let mut ds = List<Diagnostic>.make()
+  let tree = run inspected(&contract, source.asSlice(), &mut ds)
+  if ds.length() > 0 { return 1 }
+  drop run inspected(&laws, lawText.asSlice(), &mut ds)
+  if ds.length() > 0 { return 1 }
+  let mut contracts: usize = 0
+  let mut i: usize = 0
+  while i < tree.nodes.length() {
+    let n = tree.nodes.get(i)
+    let mut visible = n.form == Form.Contract && n.parent == Syntax.ROOT
+    if visible { contracts = contracts + 1 }
+    if n.parent != Syntax.ROOT {
+      let parentForm = tree.nodes.get(n.parent).form
+      visible = parentForm == Form.Contract || parentForm == Form.State || parentForm == Form.Transient
+    }
+    if visible {
+      run write(Slice.view(source.asSlice(), n.start - n.indent, n.end - n.start + n.indent), false)
+      run write(b"\n", false)
+    }
+    i = i + 1
+  }
+  if contracts == 0 { run write(b"source contains no contract\n", true)
+    return 1 }
+  run write(b"\n", false)
+  run write(lawText.asSlice(), false)
+  return 0
+}
+
+pub effect fn main() -> i32 ? &mut HostInput {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return match move run Effect.result(command() |> Effect.provideMut<Allocator>(&mut allocator)) {
+    Result<i32, FileError | HostInputError | WriterError | OutOfMemoryError>.Success { value } => value
+    Result<i32, FileError | HostInputError | WriterError | OutOfMemoryError>.Failure { error } => {
+      drop error
+      drop run Effect.result(write(b"tenet: cannot read source, access the environment, allocate memory, or write output\n", true))
+      return 1
+    }
+  }
+}

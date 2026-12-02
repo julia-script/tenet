@@ -155,3 +155,76 @@ def moves_trace(-S: Data, -T: Data, -I: S -> N.U256 -> Type, -tr: S -> T, -R: S 
     case Answer{r, rest} Stop{error}: Unit{}
     case Answer{r, rest} Logged{log, next}: Unit{}
     case Answer{r, rest} Yield{s, req, next}: Unit{}
+
+def Keeps(-S: Data, -T: Data, I: S -> N.U256 -> Type, tr: S -> T, t0: T, bal: N.U256, t: Run<S>) -> Type:
+  match t:
+    case Over{s, data}: (I(s, bal) & {tr(s) == t0 : T})
+    case Stop{error}: Unit
+    case Logged{log, next}: Keeps(S, T, I, tr, t0, bal, next)
+    case Yield{s, req, next}:
+      ((CanPay(req, bal) -> I(s, Word.sub(256n, bal, Request.pay(req))))
+       & ((CanPay(req, bal) -> @back: S -> @b: N.U256 -> I(back, b) -> {tr(back) == tr(s) : T} ->
+           @data: Bytes -> Keeps(S, T, I, tr, t0, b, next(back, b, Good{data})))
+       & (@data: Bytes -> Keeps(S, T, I, tr, t0, bal, next(s, bal, Bad{data})))))
+    case Ask{s, query, next}:
+      (I(s, bal) & (@r: Reply -> Keeps(S, T, I, tr, t0, bal, next(s, bal, r))))
+
+type Account<-S: Data> is Data:
+  Acct{state: S, balance: N.U256}
+
+# A successful return commits the final state. An interrupted schedule or a
+# revert produces no replacement for the entering account.
+def finish(-S: Data, sc: Schedule<S>, +bal: N.U256, t: Run<S>) -> Maybe<&2, Account<S>>:
+  match sc t:
+    case any Over{s, data}: Some{Acct{s, bal}}
+    case Tick{rest} Logged{log, next}: finish(S, rest, bal, next)
+    case Succeed{+s, +b, data, rest} Yield{old, req, next}: finish(S, rest, b, next(s, b, Good{data}))
+    case Reject{data, rest} Yield{s, req, next}: finish(S, rest, bal, next(s, bal, Bad{data}))
+    case Answer{r, rest} Ask{s, query, next}: finish(S, rest, bal, next(s, bal, r))
+    case any tree: None{}
+
+def Post(-S: Data, -T: Data, I: S -> N.U256 -> Type, tr: S -> T, t0: T, result: Maybe<&2, Account<S>>) -> Type:
+  match result:
+    case None{}: Unit
+    case Some{Acct{s, b}}: (I(s, b) & {tr(s) == t0 : T})
+
+def Permission.resume(-B: Type, -C: Data, -I: Type, -E: Data, -Tail: Type,
+                      ok: Permission<C, I, E, Tail>, f: C -> I -> E -> Tail -> B) -> B:
+  match ok:
+    case ResumeFacts{can, inv, same, tail}: f(can, inv, same, tail)
+
+def Frame.sound(-S: Data, -T: Data, -I: S -> N.U256 -> Type, -tr: S -> T, -t0: T,
+                sc: Schedule<S>, +bal: N.U256, t: Run<S>, h: Keeps(S, T, I, tr, t0, bal, t), ok: Admissible(S, T, I, tr, sc, bal, t)) ->
+    Post(S, T, I, tr, t0, finish(S, sc, bal, t)):
+  match sc t:
+    case any Over{s, data}: h
+    case Tick{rest} Logged{log, next}:
+      Frame.sound(S, T, I, tr, t0, rest, bal, next, h, ok)
+    case Succeed{+back, +b, +data, rest} Yield{s, req, next}:
+      (seen, resume, failed) = h
+      Permission.resume(Post(S, T, I, tr, t0, finish(S, rest, b, next(back, b, Good{data}))),
+        CanPay(req, bal), I(back, b), {tr(back) == tr(s) : T}, Admissible(S, T, I, tr, rest, b, next(back, b, Good{data})),
+        ok, can => inv => same => tail =>
+          Frame.sound(S, T, I, tr, t0, rest, b, next(back, b, Good{data}), resume(can, back, b, inv, same, data), tail))
+    case Reject{+data, rest} Yield{s, req, next}:
+      (seen, resume, failed) = h
+      Frame.sound(S, T, I, tr, t0, rest, bal, next(s, bal, Bad{data}), failed(data), ok)
+    case Answer{+r, rest} Ask{s, query, next}:
+      (seen, resume) = h
+      Frame.sound(S, T, I, tr, t0, rest, bal, next(s, bal, r), resume(r), ok)
+    case EndSchedule{} Stop{error}: Unit{}
+    case EndSchedule{} Logged{log, next}: Unit{}
+    case EndSchedule{} Yield{s, req, next}: Unit{}
+    case EndSchedule{} Ask{s, query, next}: Unit{}
+    case Tick{rest} Stop{error}: Unit{}
+    case Tick{rest} Yield{s, req, next}: Unit{}
+    case Tick{rest} Ask{s, query, next}: Unit{}
+    case Succeed{back, b, data, rest} Stop{error}: Unit{}
+    case Succeed{back, b, data, rest} Logged{log, next}: Unit{}
+    case Succeed{back, b, data, rest} Ask{s, query, next}: Unit{}
+    case Reject{data, rest} Stop{error}: Unit{}
+    case Reject{data, rest} Logged{log, next}: Unit{}
+    case Reject{data, rest} Ask{s, query, next}: Unit{}
+    case Answer{r, rest} Stop{error}: Unit{}
+    case Answer{r, rest} Logged{log, next}: Unit{}
+    case Answer{r, rest} Yield{s, req, next}: Unit{}

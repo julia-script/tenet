@@ -1,0 +1,192 @@
+//! Differential checks for bootstrap view contracts. Each result obtained by
+//! running bytecode becomes a concrete equality against a checked Bend def.
+import views { Contract, View, runtime }
+import machine as VM { Context, Slot, VmError }
+import evm { AssemblyError, creationForViews }
+import word { Word }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.crypto.sha2 { Sha256 }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+
+pub enum BackendError { OutcomeMismatch, CodeTooLarge }
+pub struct TestedBuild { pub bundle: Bytes, pub obligations: Bytes }
+
+pub effect fn number(out: &mut Bytes, n: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut digits: [u8; 20] = [0; 20]
+  let mut i: usize = 20
+  let mut value = n
+  while true {
+    i = i - 1
+    digits[i] = 48 + usize.toU8(value % 10)
+    value = value / 10
+    if value == 0 { break }
+  }
+  run out.append(Slice.view(&digits, i, 20 - i))
+}
+
+effect fn hex(out: &mut Bytes, bytes: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let digits = b"0123456789abcdef"
+  let mut i: usize = 0
+  while i < bytes.length {
+    let byte = u8.toUsize(bytes[i])
+    run out.append(&[digits[byte / 16], digits[byte % 16]])
+    i = i + 1
+  }
+}
+
+effect fn literal(out: &mut Bytes, w: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  let invert = w.negative()
+  let small = if invert { w.bitNot() } else { w }
+  if invert { run out.append(b"Word.not(256n, ") }
+  let mut used = u8.toUsize(small.byteLength()) * 8
+  while used > 0 && !small.bit(used - 1) { used = used - 1 }
+  let mut i: usize = 0
+  while i < used {
+    run out.append(if small.bit(i) { b"WCon{True{}, " } else { b"WCon{False{}, " })
+    i = i + 1
+  }
+  run out.append(b"Word.zero(")
+  run number(&mut out.*, 256 - used)
+  run out.append(b"n)")
+  while i > 0 { run out.append(b"}")
+    i = i - 1 }
+  if invert { run out.append(b")") }
+}
+
+fn sample(which: usize, index: usize) -> Word {
+  let small = Word.fromU64(usize.toU64(index + 1))
+  if which == 0 { return Word.zero() }
+  if which == 1 { return small }
+  if which == 2 && index % 2 == 0 { return Word.zero().bitNot() }
+  if which == 3 && index % 2 == 0 { return small.shiftLeft(Word.fromU64(64)) }
+  return small
+}
+
+effect fn mustRevert(code: &[u8], data: &[u8], ctx: &Context, slots: &[Slot]) -> ()
+  ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
+  let actual = run VM.execute(code, data, slots, slots, ctx, 100000)
+  if !actual.reverted || actual.data.length() != 0 || actual.calls.length() != 0 || actual.logs.length() != 0 {
+    fail BackendError.OutcomeMismatch
+  }
+}
+
+effect fn testView(code: &[u8], view: &View, index: usize, goals: &mut Bytes, slots: &[Slot]) -> ()
+  ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
+  let mut ctx = Context.empty()
+  let mut which: usize = 0
+  while which < 4 {
+    let mut calldata = Bytes.make()
+    let selector = Word.fromU64(view.selector)
+    let mut i: usize = 4
+    while i > 0 { i = i - 1
+      run calldata.append(&[selector.lowByte(i)]) }
+    run goals.append(b"\ndef sample_")
+    run number(&mut goals.*, index)
+    run goals.append(b"_")
+    run number(&mut goals.*, which)
+    run goals.append(b"() -> {V.")
+    run goals.append(view.name.asSlice())
+    run goals.append(b"(")
+    let mut j: usize = 0
+    while j < view.args.length() {
+      let value = sample(which, j)
+      if j != 0 { run goals.append(b", ") }
+      run literal(&mut goals.*, value)
+      i = 32
+      while i > 0 { i = i - 1
+        run calldata.append(&[value.lowByte(i)]) }
+      j = j + 1
+    }
+    run goals.append(b") == ")
+    ctx.readOnly = which % 2 == 0
+    let actual = run VM.execute(code, calldata.asSlice(), slots, slots, &ctx, 100000)
+    if actual.reverted || actual.data.length() != 32 || actual.storage.length() != 0 || actual.transient.length() != 0 ||
+       actual.logs.length() != 0 || actual.calls.length() != 0 || actual.balance.byteLength() != 0 { fail BackendError.OutcomeMismatch }
+    let mut bytes: [u8; 32] = [0; 32]
+    Slice.copyInto(&mut bytes, 0, actual.data.asSlice())
+    run literal(&mut goals.*, Word.fromBytes(&bytes))
+    run goals.append(b" : Word(256n)}:\n  {==}\n")
+    if which == 1 {
+      run mustRevert(code, Slice.view(calldata.asSlice(), 0, calldata.length()-1), &ctx, slots)
+      ctx.value = Word.fromU64(1)
+      ctx.balance = ctx.value
+      run mustRevert(code, calldata.asSlice(), &ctx, slots)
+      ctx = Context.empty()
+      run calldata.append(b"\x00")
+      run mustRevert(code, calldata.asSlice(), &ctx, slots)
+    }
+    which = which + 1
+  }
+}
+
+effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i: usize = 0
+  while i < contract.views.length() {
+    let view = &contract.views.asSlice()[i]
+    if i != 0 { run out.append(b",") }
+    run out.append(b"{\"type\":\"function\",\"stateMutability\":\"view\",\"name\":\"")
+    run out.append(view.name.asSlice())
+    run out.append(b"\",\"inputs\":[")
+    let mut j: usize = 0
+    while j < view.args.length() {
+      if j != 0 { run out.append(b",") }
+      run out.append(b"{\"type\":\"uint256\",\"name\":\"")
+      run out.append(view.args.asSlice()[j].asSlice())
+      run out.append(b"\"}")
+      j = j + 1
+    }
+    run out.append(b"],\"outputs\":[{\"type\":\"uint256\",\"name\":\"\"}]}")
+    i = i + 1
+  }
+}
+
+pub effect fn prepare(contract: &Contract, moduleName: &[u8], lawsHash: &[u8; 32]) -> TestedBuild
+  ! BackendError | VmError | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let code = run runtime(contract)
+  if code.length() > 24576 { fail BackendError.CodeTooLarge }
+  let init = run creationForViews(code.asSlice())
+  let slots = List<Slot>.make()
+  let mut ctx = Context.empty()
+  let created = run VM.execute(init.asSlice(), b"", slots.asSlice(), slots.asSlice(), &ctx, 100000)
+  if created.reverted || created.data.length() != code.length() { fail BackendError.OutcomeMismatch }
+  let mut i: usize = 0
+  while i < code.length() {
+    if code.get(i) != created.data.get(i) { fail BackendError.OutcomeMismatch }
+    i = i + 1
+  }
+  ctx.value = Word.fromU64(1)
+  ctx.balance = ctx.value
+  run mustRevert(init.asSlice(), b"", &ctx, slots.asSlice())
+  ctx = Context.empty()
+  run mustRevert(code.asSlice(), b"", &ctx, slots.asSlice())
+  let mut goals = run Bytes.copy(b"import Base\nimport ./")
+  run goals.append(moduleName)
+  run goals.append(b" as V\n")
+  i = 0
+  while i < contract.views.length() {
+    run testView(code.asSlice(), &contract.views.asSlice()[i], i, &mut goals, slots.asSlice())
+    i = i + 1
+  }
+  let mut out = run Bytes.copy(b"{\"contractName\":\"")
+  run out.append(contract.name.asSlice())
+  run out.append(b"\",\"abi\":[")
+  run abi(&mut out, contract)
+  run out.append(b"],\"storageLayout\":{\"storage\":[],\"types\":{}},\"bytecode\":\"0x")
+  run hex(&mut out, init.asSlice())
+  run out.append(b"\",\"deployedBytecode\":\"0x")
+  run hex(&mut out, code.asSlice())
+  run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"tested\",\"verifier\":\"BendTT\",\"unsafe\":[],\"lawsFileSha256\":\"")
+  run hex(&mut out, lawsHash)
+  run out.append(b"\",\"runtimeSha256\":\"")
+  let digest = Sha256.hash(code.asSlice())
+  run hex(&mut out, &digest)
+  run out.append(b"\",\"creationSha256\":\"")
+  let creationHash = Sha256.hash(init.asSlice())
+  run hex(&mut out, &creationHash)
+  run out.append(b"\"}}\n")
+  return TestedBuild { bundle: move out, obligations: move goals }
+}
