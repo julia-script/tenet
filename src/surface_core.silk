@@ -451,6 +451,76 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
   }
   return run applyArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,value,ty)
 }
+// Read a visible function binder through transparent type aliases. Arguments
+// are skipped only across the matching outer lambdas. A type whose function
+// shape depends on an argument stays unresolved and goes to the bootstrap.
+fn functionBinder(b:&Book,ty:TermId) -> TermId {
+  let mut head=ty
+  let mut applied:usize=0
+  let mut fuel:usize=128
+  while head.index!=u32.MAX && fuel>0 {
+    fuel=fuel-1
+    match get(b,head) {
+      Term.All{quantity:_,domain:_,codomain:_} => {if applied==0 {return head}
+        break}
+      Term.App{quantity:_,function,argument:_} => {head=function
+        applied=applied+1}
+      Term.Ref{name} => {
+        let index=definition(b,name)
+        if index==usize.MAX || b.defs.asSlice()[index].opaque {break}
+        head=b.defs.asSlice()[index].body
+      }
+      Term.Lam{quantity:_,body} => {if applied==0 {break}
+        applied=applied-1
+        head=body}
+      _ => {break}
+    }
+  }
+  return TermId{index:u32.MAX}
+}
+
+// Bend compares functions extensionally. At higher-order arguments, write the
+// finite eta expansion of a named function explicitly for both small kernels.
+effect fn functionArgument(b:&mut Book,value:TermId,expected:TermId) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let symbol=match get(&b.*,value) {
+    Term.Ref{name} => name
+    _ => {return value}
+  }
+  let index=definition(&b.*,symbol)
+  if index==usize.MAX {return value}
+  let mut actual=b.defs.asSlice()[index].annotation
+  let mut want=expected
+  let mut inner=List<Quantity>.make()
+  let mut outer=List<Quantity>.make()
+  while true {
+    let target=functionBinder(&b.*,want)
+    if target.index==u32.MAX {break}
+    let source=functionBinder(&b.*,actual)
+    if source.index==u32.MAX {return value}
+    if inner.length()>=64 {fail ElabError.Unsupported}
+    if let Term.All{quantity,domain:_,codomain}=get(&b.*,target) {
+      run outer.append(quantity)
+      want=codomain
+    }
+    if let Term.All{quantity,domain:_,codomain}=get(&b.*,source) {
+      run inner.append(quantity)
+      actual=codomain
+    }
+  }
+  let mut term=value
+  let mut i:usize=0
+  while i<inner.length() {
+    let variable=run add(&mut b.*,Term.Var{index:usize.toU32(inner.length()-1-i)})
+    term=run add(&mut b.*,Term.App{quantity:inner.get(i),function:term,argument:variable})
+    i=i+1
+  }
+  while i>0 {i=i-1
+    term=run add(&mut b.*,Term.Lam{quantity:outer.get(i),body:term})
+  }
+  return term
+}
+
 effect fn applyArgs(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,value:TermId,domain:TermId) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut t=value
@@ -462,14 +532,14 @@ effect fn applyArgs(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
       return t
     }
     while true {
-      let binder=get(&st.book,ty)
-      let mult=match binder {
-        Term.All{quantity,domain:_,codomain} => {ty=codomain
-          quantity}
-        _ => {fail ElabError.Unsupported}
+      let signature=functionBinder(&st.book,ty)
+      if signature.index==u32.MAX {fail ElabError.Unsupported}
+      if let Term.All{quantity,domain:argType,codomain}=get(&st.book,signature) {
+        let input=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+        let arg=run functionArgument(&mut st.book,input,argType)
+        t=run add(&mut st.book,Term.App{quantity:quantity,function:t,argument:arg})
+        ty=codomain
       }
-      let arg=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
-      t=run add(&mut st.book,Term.App{quantity:mult,function:t,argument:arg})
       if take(&mut c.*,b")") {break}
       run need(&mut c.*,b",")
     }
