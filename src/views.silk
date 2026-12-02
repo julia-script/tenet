@@ -19,7 +19,7 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
+enum Op { Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not }
 struct Expr { witness:usize, address:bool, op: Op, a: usize, b: usize }
 impl Copy for Expr {}
 
@@ -51,8 +51,16 @@ pub effect fn installHelper(m:&mut Method,index:usize,program:&[Step]) -> bool
       Step.Add => {expr.op=Op.Add}
       Step.Sub => {expr.op=Op.Sub}
       Step.Mul => {expr.op=Op.Mul}
+      Step.And => {expr.op=Op.And}
+      Step.Or => {expr.op=Op.Or}
+      Step.Xor => {expr.op=Op.Xor}
+      Step.Not => {expr.op=Op.Not}
     }
-    if expr.op!=Op.Literal && expr.op!=Op.One && expr.op!=Op.Zero {
+    if expr.op==Op.Not {
+      if stack.length()==0 {return false}
+      expr.a=stack.get(stack.length()-1)
+      drop stack.pop()
+    } else if expr.op!=Op.Literal && expr.op!=Op.One && expr.op!=Op.Zero {
       if stack.length()<2 {return false}
       expr.a=stack.get(stack.length()-1)
       drop stack.pop()
@@ -90,8 +98,8 @@ fn fitsExpression(m:&Method,index:usize,depth:usize,remaining:&mut usize) -> boo
     return fitsExpression(m,e.a,depth+1,&mut remaining.*) && fitsExpression(m,e.b,depth+1,&mut remaining.*) && fitsExpression(m,e.witness,depth+1,&mut remaining.*)
   }
   if e.op==Op.MapGet {return fitsExpression(m,e.b,depth+1,&mut remaining.*)}
-  if e.op==Op.ReplyWord {return fitsExpression(m,e.a,depth+1,&mut remaining.*)}
-  if e.op==Op.Add || e.op==Op.Sub || e.op==Op.Mul || e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ReplyChoice || e.op==Op.Alternatives {
+  if e.op==Op.ReplyWord || e.op==Op.Not {return fitsExpression(m,e.a,depth+1,&mut remaining.*)}
+  if e.op==Op.Add || e.op==Op.Sub || e.op==Op.Mul || e.op==Op.And || e.op==Op.Or || e.op==Op.Xor || e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ReplyChoice || e.op==Op.Alternatives {
     return fitsExpression(m,e.a,depth+1,&mut remaining.*) && fitsExpression(m,e.b,depth+1,&mut remaining.*)
   }
   return true
@@ -421,13 +429,17 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     let name = op.asSlice()
     node.op = if Syntax.equal(name, b"zero") { Op.Zero } else if Syntax.equal(name, b"one") { Op.One }
       else if Syntax.equal(name, b"add_wrap") { Op.Add } else if Syntax.equal(name, b"sub_wrap") { Op.Sub }
+      else if Syntax.equal(name,b"and") {Op.And} else if Syntax.equal(name,b"or") {Op.Or} else if Syntax.equal(name,b"xor") {Op.Xor} else if Syntax.equal(name,b"not") {Op.Not}
       else if Syntax.equal(name,b"add") {Op.ProvenAdd} else if Syntax.equal(name,b"sub") {Op.ProvenSub} else if Syntax.equal(name, b"mul_wrap") { Op.Mul } else { fail SourceError.UnsupportedExpression }
     run need(&mut c.*, b"(")
     if node.op != Op.One && node.op != Op.Zero {
       node.a = run expression(&mut c.*, &mut m.*, fields, maps, depth + 1)
-      run need(&mut c.*, b",")
-      node.b = run expression(&mut c.*, &mut m.*, fields, maps, depth + 1)
-      if m.expr.get(node.a).address || m.expr.get(node.b).address {fail SourceError.UnsupportedExpression}
+      if m.expr.get(node.a).address {fail SourceError.UnsupportedExpression}
+      if node.op!=Op.Not {
+        run need(&mut c.*, b",")
+        node.b = run expression(&mut c.*, &mut m.*, fields, maps, depth + 1)
+        if m.expr.get(node.b).address {fail SourceError.UnsupportedExpression}
+      }
       if node.op==Op.ProvenSub || node.op==Op.ProvenAdd {
         run need(&mut c.*,b",")
         let cap=run ident(&mut c.*)
@@ -1404,8 +1416,9 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
   if e.op == Op.Field { return run indexed(&mut out.*, b"field", bindings.get(e.a)) }
   if e.op == Op.Zero { return run out.append(b"Word.zero(256n)") }
   if e.op == Op.One { return run out.append(b"Word.inc(256n, Word.zero(256n))") }
-  run out.append(if e.op == Op.Add { b"Word.add(256n, " } else if e.op == Op.Sub { b"Word.sub(256n, " } else { b"Word.mul(256n, " })
+  run out.append(if e.op == Op.Add { b"Word.add(256n, " } else if e.op == Op.Sub { b"Word.sub(256n, " } else if e.op==Op.And {b"Word.and(256n, "} else if e.op==Op.Or {b"Word.or(256n, "} else if e.op==Op.Xor {b"Word.xor(256n, "} else if e.op==Op.Not {b"Word.not(256n, "} else { b"Word.mul(256n, " })
   run term(view, e.a, bindings, &mut out.*)
+  if e.op==Op.Not {return run out.append(b")")}
   run out.append(b", ")
   run term(view, e.b, bindings, &mut out.*)
   run out.append(b")")
@@ -2115,9 +2128,13 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
     return run op(&mut code.*, Opcode.Calldataload)
   }
   if e.op == Op.Zero || e.op == Op.One { return run push(&mut code.*, if e.op == Op.One { 1 } else { 0 }) }
+  if e.op==Op.Not {
+    run emit(contract,view,e.a,&mut code.*)
+    return run op(&mut code.*,Opcode.Not)
+  }
   run emit(contract,view, e.b, &mut code.*)
   run emit(contract,view, e.a, &mut code.*)
-  run op(&mut code.*, if e.op == Op.Add || e.op==Op.ProvenAdd { Opcode.Add } else if e.op == Op.Sub || e.op==Op.ProvenSub { Opcode.Sub } else { Opcode.Mul })
+  run op(&mut code.*, if e.op == Op.Add || e.op==Op.ProvenAdd { Opcode.Add } else if e.op == Op.Sub || e.op==Op.ProvenSub { Opcode.Sub } else if e.op==Op.And {Opcode.And} else if e.op==Op.Or {Opcode.Or} else if e.op==Op.Xor {Opcode.Xor} else { Opcode.Mul })
 }
 
 effect fn emitLog(contract:&Contract,m:&Method,emission:Emission,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {

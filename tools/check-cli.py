@@ -191,6 +191,8 @@ def check_helpers(artifact):
     state.set_storage(account, 0, 17)
     expected = 17
     for x, y in [(7, 3), (0, 1), (modulus - 1, modulus - 1), (19, 1 << 255)]:
+        masked = invoke("masked(uint256,uint256,uint256)", [x, y, 0xFEED], True)
+        assert int.from_bytes(masked, "big") == ((x & ~y) ^ (0xFEED | y))
         result = invoke("adjusted_value(uint256,uint256)", [x, y], True)
         assert int.from_bytes(result, "big") == (x - 2 * y) % modulus
         assert int.from_bytes(invoke("lower(uint256,uint256)", [x, y], True), "big") == min(x, y)
