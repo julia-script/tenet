@@ -2,7 +2,8 @@
 //! body references. Only the authenticated, previously elaborated library
 //! prefix is eligible for removal. References use names, so declaration order
 //! and term identities survive filtering.
-import kernel { Book, Term, TermId }
+import kernel { Book, Def, Quantity, Term, TermId }
+import silk.core.ownership { Copy }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
@@ -33,7 +34,8 @@ pub effect fn dependencies(book:&mut Book,library:usize) -> () ! OutOfMemoryErro
     let index=u32.toUsize(t.index)
     if visited.get(index) {continue}
     visited.set(index,true)
-    match book.terms.get(index) {
+    let term=book.terms.get(index)
+    match term {
       Term.Ref{name} => {
         let d=indices.get(u32.toUsize(name.index))
         if d!=usize.MAX && !keep.get(d) {
@@ -42,41 +44,138 @@ pub effect fn dependencies(book:&mut Book,library:usize) -> () ! OutOfMemoryErro
           run terms.append(book.defs.asSlice()[d].body)
         }
       }
-      Term.Ann{term,annotation} => {run terms.append(term)
-        run terms.append(annotation)}
-      Term.Let{quantity:_,value,body} => {run terms.append(value)
-        run terms.append(body)}
-      Term.Kind{quantity} => {run terms.append(quantity)}
-      Term.Meet{left,right} => {run terms.append(left)
-        run terms.append(right)}
-      Term.All{quantity:_,domain,codomain} => {run terms.append(domain)
-        run terms.append(codomain)}
-      Term.Lam{quantity:_,body} => {run terms.append(body)}
-      Term.App{quantity:_,function,argument} => {run terms.append(function)
-        run terms.append(argument)}
-      Term.Sig{quantity:_,first,second} => {run terms.append(first)
-        run terms.append(second)}
-      Term.Tup{quantity:_,first,second} => {run terms.append(first)
-        run terms.append(second)}
-      Term.Prj{handler} => {run terms.append(handler)}
-      Term.Mat{label:_,handler,otherwise} => {run terms.append(handler)
-        run terms.append(otherwise)}
-      Term.Eql{left,right,annotation} => {run terms.append(left)
-        run terms.append(right)
-        run terms.append(annotation)}
-      Term.Rwt{proof,motive,body} => {run terms.append(proof)
-        run terms.append(motive)
-        run terms.append(body)}
-      Term.Var{index:_} => {}
-      Term.Enu{labels:_,count:_} => {}
-      Term.Lab{name:_} => {}
-      Term.Efq => {}
-      Term.Rfl => {}
+      _ => {run children(term,&mut terms,false)}
     }
   }
   i=library
   while i>0 {
     i=i-1
     if !keep.get(i) {drop book.defs.remove(i)}
+  }
+}
+
+// Library slicing follows every child. Declaration order follows only the
+// positions checked by kernel_live, so recursive type families and erased
+// proof arguments can still refer to later declarations.
+effect fn children(term:Term,terms:&mut List<TermId>,live:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  match term {
+    Term.Ann{term:value,annotation} => {run terms.append(value)
+      if !live {run terms.append(annotation)}}
+    Term.Let{quantity,value,body} => {if !live || quantity!=Quantity.Erased {run terms.append(value)}
+      run terms.append(body)}
+    Term.Kind{quantity} => {if !live {run terms.append(quantity)}}
+    Term.Meet{left,right} => {run terms.append(left)
+      run terms.append(right)}
+    Term.All{quantity:_,domain,codomain} => {if !live {run terms.append(domain)
+      run terms.append(codomain)}}
+    Term.Lam{quantity:_,body} => {run terms.append(body)}
+    Term.App{quantity,function,argument} => {run terms.append(function)
+      if !live || quantity!=Quantity.Erased {run terms.append(argument)}}
+    Term.Sig{quantity:_,first,second} => {if !live {run terms.append(first)
+      run terms.append(second)}}
+    Term.Tup{quantity,first,second} => {if !live || quantity!=Quantity.Erased {run terms.append(first)}
+      run terms.append(second)}
+    Term.Prj{handler} => {run terms.append(handler)}
+    Term.Mat{label:_,handler,otherwise} => {run terms.append(handler)
+      run terms.append(otherwise)}
+    Term.Eql{left,right,annotation} => {if !live {run terms.append(left)
+      run terms.append(right)
+      run terms.append(annotation)}}
+    Term.Rwt{proof,motive,body} => {run terms.append(proof)
+      if !live {run terms.append(motive)}
+      run terms.append(body)}
+    Term.Ref{name:_} => {}
+    Term.Var{index:_} => {}
+    Term.Enu{labels:_,count:_} => {}
+    Term.Lab{name:_} => {}
+    Term.Efq => {}
+    Term.Rfl => {}
+  }
+}
+
+struct Caller { definition:usize, next:usize }
+impl Copy for Caller {}
+
+/// A law's signature can be imported before its proof's helpers, and other
+/// definitions can already call that law. Only reorder the authored suffix
+/// when a filled body needs a later definition. Self calls remain subject
+/// to the kernel's descent check.
+pub effect fn orderBodies(book:&mut Book,library:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let count=book.defs.length()-library
+  if count<2 {return}
+  let mut indices=List<usize>.make()
+  run indices.appendRepeated(usize.MAX,book.names.length())
+  let mut i:usize=0
+  while i<count {
+    indices.set(u32.toUsize(book.defs.asSlice()[library+i].name.index),i)
+    i=i+1
+  }
+  let mut firstCaller=List<usize>.make()
+  let mut remaining=List<usize>.make()
+  run firstCaller.appendRepeated(usize.MAX,count)
+  run remaining.appendRepeated(0,count)
+  let mut callers=List<Caller>.make()
+  let mut visited=List<usize>.make()
+  run visited.appendRepeated(usize.MAX,book.terms.length())
+  let mut terms=List<TermId>.make()
+  let mut forward=false
+  i=count
+  while i>0 {
+    i=i-1
+    run terms.append(book.defs.asSlice()[library+i].body)
+    while terms.length()!=0 {
+      let at=u32.toUsize(terms.get(terms.length()-1).index)
+      drop terms.pop()
+      if visited.get(at)==i {continue}
+      visited.set(at,i)
+      let term=book.terms.get(at)
+      match term {
+        Term.Ref{name} => {
+          let callee=indices.get(u32.toUsize(name.index))
+          if callee!=usize.MAX && callee!=i {
+            forward=forward || callee>i
+            run callers.append(Caller{definition:i,next:firstCaller.get(callee)})
+            firstCaller.set(callee,callers.length()-1)
+            let needed=remaining.get(i)+1
+            remaining.set(i,needed)
+          }
+        }
+        _ => {run children(term,&mut terms,true)}
+      }
+    }
+  }
+  if !forward {return}
+
+  let mut order=List<usize>.make()
+  i=0
+  while i<count {
+    if remaining.get(i)==0 {run order.append(i)}
+    i=i+1
+  }
+  i=0
+  while i<order.length() {
+    let mut edge=firstCaller.get(order.get(i))
+    while edge!=usize.MAX {
+      let caller=callers.get(edge)
+      let needed=remaining.get(caller.definition)-1
+      remaining.set(caller.definition,needed)
+      if needed==0 {run order.append(caller.definition)}
+      edge=caller.next
+    }
+    i=i+1
+  }
+  // No ordering can discharge a mutual live cycle. Preserve the input to
+  // let the kernel reject it with the offending declaration's name.
+  if order.length()!=count {return}
+  let mut sorted=List<Def>.make()
+  i=0
+  while i<count {
+    run sorted.append(book.defs.get(library+order.get(i)))
+    i=i+1
+  }
+  i=0
+  while i<count {
+    book.defs.set(library+i,sorted.get(i))
+    i=i+1
   }
 }

@@ -181,6 +181,49 @@ def swapped() -> {flip((True{},False{})) == (False{},True{}) : Bool & Bool}: {==
     return path
 
 
+def check_imported_law_order(run, project, no_tools, verified_env):
+    folder = project / "law-order"
+    folder.mkdir()
+    equality = "{True{} == True{} : Bool}"
+    (folder / "LAWS.tenet").write_text(
+        f"import Base\nlaw yes:\n  {equality}\nlaw checked:\n  {equality}\n"
+    )
+    proof = folder / "PROOF.tenet"
+    source = (
+        "import Base\nimport ./LAWS.tenet as L\n"
+        "type Chain is Data:\n  End{}\n  Link{tail: Chain}\n"
+        f"def early() -> {equality}: L.yes()\n"
+        f"def ignore(-p: {equality}) -> {equality}: {{==}}\n"
+        f"def later() -> {equality}: ignore(L.yes())\n"
+        "def L.yes(): later()\ndef L.checked(): early()\n"
+    )
+    proof.write_text(source)
+    run("prove", "--check-only", proof, env=no_tools)
+    export = folder / "checked.bendtt"
+    run("prove", "--verdict", proof, "-o", export, env=verified_env)
+    book = export.read_text()
+    declarations = [line.split(" : ", 1)[0] for line in book.splitlines() if line and not line.startswith(" ")]
+    assert declarations.index("Chain.arms") + 1 == declarations.index("Chain")
+    assert declarations.index("later") < declarations.index("module1_3a_yes") < declarations.index("early")
+    assert declarations.index("early") < declarations.index("module1_3a_checked")
+    for old, new, diagnostic, raw_old, raw_new in [
+        ("ignore(L.yes())", "L.yes()", "native live check rejected",
+         "(ignore -module1_3a_yes)", "module1_3a_yes"),
+        ("def L.yes(): later()", "def L.yes(): False{}", "native type check rejected",
+         "\n  later\n", "\n  (.False,())\n"),
+    ]:
+        proof.write_text(source.replace(old, new))
+        assert diagnostic in run("prove", "--check-only", proof, env=no_tools, success=False)
+        run("prove", "--verdict", proof, "-o", export, env=verified_env, success=False)
+        assert export.read_text() == book
+        assert book.count(raw_old) == 1
+        mutant = folder / "mutant.bendtt"
+        mutant.write_text(book.replace(raw_old, raw_new))
+        assert diagnostic in run("kernel", mutant, success=False)
+        official = subprocess.run([verified_env["TENET_BENDTT"], mutant], capture_output=True)
+        assert official.returncode != 0, official.stdout
+
+
 def check_frame_context(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     state.set_balance(account, 7)
@@ -3110,6 +3153,7 @@ def main():
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
         verdict_only = {"PATH": str(bin_dir), "HOME": str(home), "TENET_BENDTT": kernel}
+        check_imported_law_order(run, project, no_tools, verified_env)
         run("prove", "--verdict", ROOT / "examples/templates/PROOF.tenet", "-o", "templates.bendtt", env=verdict_only)
         exported = (project / "templates.bendtt").read_text()
         assert ".parameter0" in exported and ".arg0" in exported and ".generic0" in exported
