@@ -1390,6 +1390,10 @@ def main():
         rewrite.write_text(rewrites.replace("%q : {a == _ : Bool}", "%q : {c == _ : Bool}"))
         run("prove", "--check-only", rewrite.name, env=no_tools, success=False)
         rewrite.write_text(rewrites)
+        signed = project / "native-signed.bend"
+        signed.write_text("import Base\nimport Tenet.I256 as I\n"
+                          "def same(x: Word(256n)) -> {I.to_word(I.from_word(x)) == x : Word(256n)}: {==}\n")
+        run("prove", "--check-only", signed.name, env=no_tools)
         namespaced = project / "box.bend"
         namespaced.write_text(
             "import Base\ntype Box is Data:\n  Stored{flag: Bool}\n"
@@ -1464,6 +1468,7 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        run("prove", "--verdict", signed.name, env=verified_env)
         run("prove", "--verdict", methods.name, env=verified_env)
         run("prove", "--verdict", family.name, env=verified_env)
         run("prove", "--verdict", products.name, env=verified_env)
