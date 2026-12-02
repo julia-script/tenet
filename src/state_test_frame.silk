@@ -1,5 +1,7 @@
 //! Recipient-frame runner used by the published Ethereum state fixture checks.
 import decimal { number }
+import world_frame as World
+import silk.json.scanner { JsonError }
 import console { write }
 import silk.num.u64
 import silk.num.u8
@@ -16,8 +18,14 @@ import silk.system.filesystem { FileSystem, FileError, Path }
 import silk.system.filesystem_machine { MachineFileSystem }
 
 effect fn frame(args:&[Bytes]) -> ()
-  ! FileError | OutOfMemoryError | VmError | WriterError
+  ! FileError | JsonError | OutOfMemoryError | VmError | WriterError
   ? &mut Allocator | &mut FileSystem | &mut Writer {
+  if args.length==2 && equal(args[0].asSlice(),b"--world") {
+    let path=run Path.fromBytes(args[1].asSlice())
+    let input=run FileSystem.readFile(&path)
+    let receipt=run World.execute(input.asSlice())
+    return run Writer.writeAll(receipt.asSlice())
+  }
   let output = args.length==3 && equal(args[2].asSlice(),b"--output")
   let metered=args.length==4 && equal(args[2].asSlice(),b"--gas")
   if args.length!=2 && !metered && !output {fail VmError.InvalidSchedule}
@@ -80,15 +88,16 @@ pub effect fn runFrame(args:&[Bytes]) -> i32 ! OutOfMemoryError ? &mut Allocator
   let mut stdout = StdoutWriter.make()
   let mut fs = run MachineFileSystem.make()
   return match move run Effect.result(frame(args) |> Effect.provideMut<Writer>(&mut stdout) |> Effect.provideMut<FileSystem>(&mut fs)) {
-    Result<(), FileError | OutOfMemoryError | VmError | WriterError>.Success { .. } => 0
-    Result<(), FileError | OutOfMemoryError | VmError | WriterError>.Failure {error} => {
+    Result<(), FileError | JsonError | OutOfMemoryError | VmError | WriterError>.Success { .. } => 0
+    Result<(), FileError | JsonError | OutOfMemoryError | VmError | WriterError>.Failure {error} => {
       let message=match move error {
         VmError fault => match fault {
-          VmError.UnsupportedInstruction => b"frame needs a world-state operation; use tenet execute with an allocation\n"
+          VmError.UnsupportedInstruction => b"native frame cannot execute this world-state operation; use tenet execute for a block transition\n"
           VmError.UnsupportedPrecompile => b"precompile provider unavailable\n"
           VmError.ResourceLimit => b"native frame reached the host resource limit\n"
           _ => b"invalid frame parameters or exceptional halt\n"
         }
+        JsonError _ => b"invalid world JSON\n"
         _ => b"could not read frame inputs or write result\n"
       }
       drop run Effect.result(write(message,true))

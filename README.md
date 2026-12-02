@@ -97,7 +97,23 @@ CI also replays the 20 published MCOPY state tests from ethereum/tests v14.1. It
 
 The [revision 7 design](DESIGN.md) describes a broader contract language. An entry can make several ordered `Tx.send` payments with events between them. Batch recipients, amounts, and event arguments may use entry arguments and captured locals. The runtime continues with the balance and storage returned by each recipient. A later refusal rolls back the whole entry. The [distributor example](examples/batch-payments) proves the payment and event order. An entry can also sequence typed calls, static queries, sends and raw replies. Each call captures its own arguments, reply type, and continuation. The [router example](examples/composed-calls) obtains a quote, tries a payment, records the result through another contract, and resumes with the returned storage. Interfaces take U256, address, and byte-string arguments and return U256, address, bytes, or unit. Raw replies require an immediate word-valued match. The reference guard theorem and source-built flash-loan example cover the single-call lending pattern.
 
-`tenet replay FILE.json` executes the Cancun cases in an Ethereum GeneralStateTests fixture through the pinned Ethereum execution specification. It checks post-state roots, logs hashes and transaction acceptance, and reports gas used. `tenet execute TRANSITION.json` runs a Cancun block transition from an initial account allocation (`alloc`), block environment (`env`), and transactions (`txs`) in the Ethereum `t8n` JSON format. An optional `chainId` defaults to 1. It writes the final allocation, receipts, rejected transaction indexes, roots, gas and encoded body to stdout. Both commands use the full fork instruction set and exact gas accounting. The native frame interpreter supports all ten Cancun precompiles. Running `tenet frame CODE.bin INPUT.bin --gas N` returns JSON with the frame status, remaining gas, uncapped refund counter, and return data. It meters arithmetic, memory expansion and copying, warm and cold storage, logs, calls to empty accounts, nested calls back into the code account, and precompiles. The frame starts with an empty allocation around its code account. Use the block runner for account creation and transactions over a supplied allocation. SHA-256, RIPEMD-160 and identity run in Silk. The other seven use the pinned specification as their cryptographic implementation. Provider or host-resource failures propagate separately from EVM call failure. `tenet frame CODE.bin INPUT.bin --output` runs a zero-context native frame and emits its return bytes.
+`tenet replay FILE.json` executes the Cancun cases in an Ethereum GeneralStateTests fixture through the pinned Ethereum execution specification. It checks post-state roots, logs hashes and transaction acceptance, and reports gas used. `tenet execute TRANSITION.json` runs a Cancun block transition from an initial account allocation (`alloc`), block environment (`env`), and transactions (`txs`) in the Ethereum `t8n` JSON format. An optional `chainId` defaults to 1. It writes the final allocation, receipts, rejected transaction indexes, roots, gas and encoded body to stdout. Both commands use the full fork instruction set and exact gas accounting. The native frame interpreter supports all ten Cancun precompiles. Running `tenet frame CODE.bin INPUT.bin --gas N` returns JSON with the frame status, remaining gas, uncapped refund counter, and return data. It meters arithmetic, memory expansion and copying, warm and cold storage, logs, calls to empty accounts, nested calls back into the code account, and precompiles. The frame starts with an empty allocation around its code account. Use the block runner for contract creation and signed transactions. SHA-256, RIPEMD-160 and identity run in Silk. The other seven use the pinned specification as their cryptographic implementation. Provider or host-resource failures propagate separately from EVM call failure. `tenet frame CODE.bin INPUT.bin --output` runs a zero-context native frame and emits its return bytes.
+
+Use `tenet frame --world FRAME.json` to execute one Cancun message against preloaded accounts in Silk. For example, this frame calls an existing account, stores 1 in slot 0 and returns 31 bytes of zeroes followed by 1.
+
+```json
+{
+  "to": "0x100",
+  "caller": "0x123",
+  "gas": 100000,
+  "alloc": {
+    "0x100": {"code": "0x60015f555f545f5260205ff3"},
+    "0x123": {"balance": "0x10", "nonce": "0x01", "storage": {}}
+  }
+}
+```
+
+Accounts accept `balance`, `nonce`, `code` and `storage`. Optional message fields are `caller`, `value`, `data`, `static`, `number`, `timestamp` and `chainId`. Numeric fields accept hexadecimal strings or unsigned JSON integers through 64 bits. The gas limit applies to message execution. The frame transfers the entry value from the caller, executes nested calls against the supplied code and reports balances, persistent and transient storage, logs and return bytes after commit or rollback. Each invocation starts a fresh transaction context for access warmth, refunds and transient storage.
 
 ### Reproduce the checks
 
@@ -112,6 +128,7 @@ python3 -m venv /tmp/tenet-cancun
 export TENET_PYTHON=/tmp/tenet-cancun/bin/python
 python3 tools/check-precompiles.py
 python3 tools/check-frame-gas.py
+python3 tools/check-frame-world.py
 python3 tools/check-state-tests.py
 python3 tools/check-vault.py --compare-model --release
 python3 tools/check-cli.py

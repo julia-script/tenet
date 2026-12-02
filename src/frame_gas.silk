@@ -8,21 +8,30 @@ import silk.num.usize
 
 pub enum VmError { OutOfGas, StackUnderflow, StackOverflow, BadJump, WriteInStaticFrame, InvalidInstruction, UnsupportedInstruction, ResourceLimit, MissingReply, InvalidSchedule, ReturnDataBounds, UnsupportedPrecompile }
 
-struct AccountBalance {address:Word,amount:Word}
+pub struct AccountBalance {pub address:Word,pub amount:Word}
 impl Copy for AccountBalance {}
 
+pub struct ChangedSlot {pub address:Word,pub key:Word,pub value:Word,pub transient:bool}
+impl Copy for ChangedSlot {}
+struct AccessedSlot {address:Word,key:Word}
+impl Copy for AccessedSlot {}
+
 pub struct Meter {
+  pub origin:Word,
+  pub writes:List<ChangedSlot>,
   pub enabled:bool,
   pub left:u64,
   pub refund:u64,
-  warm:List<Word>, accounts:List<Word>,balances:List<AccountBalance>,
+  warm:List<AccessedSlot>, accounts:List<Word>,pub balances:List<AccountBalance>,
 }
 impl Meter {
   pub fn make(enabled:bool,gas:u64) -> Meter {
-    return Meter{enabled:enabled,left:gas,refund:0,warm:List<Word>.make(),accounts:List<Word>.make(),balances:List<AccountBalance>.make()}
+    return Meter{enabled:enabled,left:gas,refund:0,origin:Word.zero(),writes:List<ChangedSlot>.make(),warm:List<AccessedSlot>.make(),accounts:List<Word>.make(),balances:List<AccountBalance>.make()}
   }
   pub effect fn child(self:&Self,gas:u64) -> Meter ! OutOfMemoryError ? &mut Allocator {
     let mut next=Meter.make(true,gas)
+    next.origin=self.origin
+    run next.writes.appendSlice(self.writes.asSlice())
     next.refund=self.refund
     run next.warm.appendSlice(self.warm.asSlice())
     run next.accounts.appendSlice(self.accounts.asSlice())
@@ -38,13 +47,19 @@ impl Meter {
     }
     return Word.zero()
   }
-  pub effect fn deposit(self:&mut Self,address:Word,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  pub effect fn deposit(self:&mut Self,address:Word,value:Word) -> () ! VmError | OutOfMemoryError ? &mut Allocator {
     if value.byteLength()==0 {return}
+    let current=self.balance(address)
+    let increased=current.wrappingAdd(value)
+    if increased.compare(current)<0 {fail VmError.InvalidSchedule}
+    run self.setBalance(address,increased)
+  }
+  pub effect fn setBalance(self:&mut Self,address:Word,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
     let mut i:usize=0
     while i<self.balances.length() {
       let item=self.balances.get(i)
       if item.address.compare(address)==0 {
-        self.balances.set(i,AccountBalance{address:address,amount:item.amount.wrappingAdd(value)})
+        self.balances.set(i,AccountBalance{address:address,amount:value})
         return
       }
       i=i+1
@@ -61,6 +76,7 @@ impl Meter {
     } else {run self.charge(warmCost)}
   }
   pub effect fn begin(self:&mut Self,caller:Word,account:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+    self.origin=caller
     run self.accounts.append(caller)
     run self.accounts.append(account)
     let mut precompile:u64=0
@@ -93,15 +109,28 @@ impl Meter {
     if delta.byteLength()>8 {fail VmError.OutOfGas}
     run self.charge(delta.limbs[0])
   }
-  pub effect fn storage(self:&mut Self,key:Word,original:Word,current:Word,value:Word,write:bool) -> ()
+  pub effect fn remember(self:&mut Self,address:Word,key:Word,value:Word,transient:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+    let change=ChangedSlot{address:address,key:key,value:value,transient:transient}
+    let mut i:usize=0
+    while i<self.writes.length() {
+      let old=self.writes.get(i)
+      if old.address.compare(address)==0 && old.key.compare(key)==0 && old.transient==transient {
+        self.writes.set(i,change)
+        return
+      }
+      i=i+1
+    }
+    run self.writes.append(change)
+  }
+  pub effect fn storage(self:&mut Self,address:Word,key:Word,original:Word,current:Word,value:Word,write:bool) -> ()
     ! OutOfMemoryError | VmError ? &mut Allocator {
     if !self.enabled {return}
     if write && self.left<=2300 {fail VmError.OutOfGas}
     let mut i:usize=0
-    while i<self.warm.length() && self.warm.get(i).compare(key)!=0 {i=i+1}
+    while i<self.warm.length() && (self.warm.get(i).key.compare(key)!=0 || self.warm.get(i).address.compare(address)!=0) {i=i+1}
     let cold=i==self.warm.length()
     if cold {
-      run self.warm.append(key)
+      run self.warm.append(AccessedSlot{address:address,key:key})
       run self.charge(2100)
     }
     if !write {
