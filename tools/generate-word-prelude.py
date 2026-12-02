@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import library_instances
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE_SHA256 = "88187bc8e1154f7db5687acf91d93394371470155417732a02aef5c5b8313d18"
@@ -91,6 +92,7 @@ def main():
     library_shapes = []
     public_names = []
     templates = library_templates()
+    instances = []
 
     def export(roots, stateful=False, public_modules=(), extra_symbols=()):
         with tempfile.TemporaryDirectory() as temp:
@@ -99,10 +101,14 @@ def main():
                 for path in (ROOT / "base").iterdir():
                     if path.suffix in (".bend", ".tenet"):
                         (work / (path.stem + ".bend")).write_bytes(path.read_bytes().replace(b".tenet as", b".bend as"))
+            originals, counts = library_instances.add_probes(work) if public_modules else ({}, {})
             (work / "roots.bend").write_text("\n".join(roots) + "\n")
             subprocess.run(["bun", frontend / "main.ts", "roots.bend", "-o", "roots.bendtt"], cwd=work, check=True)
             text = (work / "roots.bendtt").read_text()
             if public_modules:
+                instances.extend(library_instances.recipes(text.strip().split("\n\n"), counts))
+                for path, source in originals.items():
+                    path.write_text(source)
                 shapes = subprocess.check_output(["bun", ROOT / "tools/library-shapes.mjs", frontend,
                                                   work / "roots.bend", work / "names.txt"], cwd=work, text=True).splitlines()
                 public_names.extend((work / "names.txt").read_text().splitlines())
@@ -112,7 +118,7 @@ def main():
         if stateful:
             names = {block.split(" : ", 1)[0].removeprefix("opaque "): block for block in blocks}
             prefixes = tuple(module.replace("_", "__") + "_3a_" for module in public_modules)
-            live = {name for name in names if name.startswith(("tenetProbe", *prefixes))}
+            live = {name for name in names if name.startswith(("tenetProbe", *prefixes)) and "_3a_tenetSlot" not in name}
             for symbol in extra_symbols:
                 if symbol not in names:
                     raise SystemExit(f"missing checked template body {symbol}")
@@ -179,7 +185,7 @@ def main():
         "def tenetProbeEnd(-T: Data,h: List<&2,Word(256n)>,yes: T,no: T) -> T: R.end_words(T,h,yes,no)",
     ]
     entry = export(frame_roots, stateful=True, extra_symbols=[h for _, h, _ in templates if h.startswith("runtime_3a_")])
-    proof_modules = ["segments", "observations", "algebra", "cancel", "debits", "checked_words", "word_exact", "word_map",
+    proof_modules = ["segments", "observations", "affine_segments", "algebra", "cancel", "debits", "checked_words", "word_exact", "word_map",
                      "storage", "sums", "surface", "shifts", "boolean_abi", "reply_bounds"]
     proof_imports = [f"import ./{name}.bend as Library{i}" for i, name in enumerate(proof_modules)]
     proof = export([frame_roots[0], *proof_imports, *frame_roots[1:]], stateful=True,
@@ -199,6 +205,7 @@ def main():
     ], text=True)
     for filename, content in (
         ("words.bendtt", result), ("stateful.bendtt", entry), ("stateful-sources.txt", fingerprint_text),
+        ("library-instances.txt", "\n".join(instances) + "\n"),
         ("library-templates.txt", "".join(f"{public} {helper} {count}\n" for public, helper, count in templates)),
         ("library.bendtt", proof), ("library-sources.txt", proof_versions),
         ("library-patterns.txt", "\n".join(library_shapes) + "\n"),

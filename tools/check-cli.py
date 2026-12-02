@@ -124,6 +124,17 @@ def check_templates(run, project, no_tools):
     altered.write_text("import Base\nimport Tenet.Segments as S\ndef generated() -> Type: S.MoveRule.qvvvvvv\n")
     assert "invalid or unfilled native declaration" in run("prove", "--check-only", altered, env=no_tools, success=False)
 
+    trace_instances = ROOT / "tools/fixtures/trace-instances.tenet"
+    run("prove", "--check-only", trace_instances, env=no_tools)
+    altered.write_text(trace_instances.read_text().replace("ctorTrue(),ctor,p", "ctorFalse(),ctor,p"))
+    assert "native type check rejected" in run("prove", "--check-only", altered, env=no_tools, success=False)
+
+    vault = project / "wrong-trace-evidence"
+    shutil.copytree(ROOT / "examples/vault", vault)
+    trace = vault / "TRACE.tenet"
+    trace.write_text(trace.read_text().replace("L.Vault.moves.pays_its_caller()", "L.Vault.moves.only_you_withdraw()"))
+    assert "native type check rejected" in run("prove", "--check-only", trace, env=no_tools, success=False)
+
     families = project / "recursive-families.tenet"
     families.write_text("""import Base
 import Tenet.Frame as F
@@ -3188,6 +3199,11 @@ def main():
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
         verdict_only = {"PATH": str(bin_dir), "HOME": str(home), "TENET_BENDTT": kernel}
         check_imported_law_order(run, project, no_tools, verified_env)
+        run("prove", "--verdict", ROOT / "tools/fixtures/trace-instances.tenet", "-o", "trace.bendtt", env=verified_env)
+        trace_defs = {block.split(" : ", 1)[0].removeprefix("opaque ")
+                      for block in (project / "trace.bendtt").read_text().strip().split("\n\n")}
+        for row in (ROOT / "base/kernel/library-instances.txt").read_text().splitlines():
+            assert trace_defs.isdisjoint(row.split("|")[2].split())
         run("prove", "--verdict", ROOT / "examples/templates/PROOF.tenet", "-o", "templates.bendtt", env=verdict_only)
         exported = (project / "templates.bendtt").read_text()
         assert ".parameter0" in exported and ".arg0" in exported and ".generic0" in exported
