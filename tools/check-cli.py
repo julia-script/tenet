@@ -836,6 +836,19 @@ def check_branch_raw_replies(artifact):
     assert state.get_balance(target)==0 and state.get_balance(other)==0
 
 
+    from eth_abi import encode
+    for n in (0,1,31,32,33,97):
+        info = bytes(range(n))
+        data = keccak(b"blob(bool,address,bytes)")[:4] + encode(["bool","address","bytes"], [True,target,info])
+        state.set_code(target,bytes.fromhex("60035ff3"))
+        result = vm.apply_message(state,Message(1_000_000,account,sender,0,data,runtime),tx)
+        assert not result.is_error and state.get_storage(account,0) == 3
+        assert result.children[0].msg.data_as_bytes == keccak(b"record(bytes)")[:4] + encode(["bytes"],[info])
+    state.set_code(target,bytes.fromhex("60435f5260205ffd"))
+    rejected = vm.apply_message(state,Message(1_000_000,account,sender,0,data,runtime),tx)
+    assert not rejected.is_error and rejected.children[0].is_error and state.get_storage(account,0) == 67
+
+
 def check_reply_helpers(artifact):
     check_raw_replies(artifact)
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
