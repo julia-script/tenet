@@ -22,24 +22,27 @@ def Law(S: Data) -> Type: C.Env -> F.Bytes -> S -> S -> F.Out -> Type
 
 # The conclusion for each possible focus. The arguments introduced along
 # the walk are ordinary operational premises (C.Valid, fits, can pay).
-def At(~S: Data,~R: Law(S),~entry: C.Entry(S),p: Focus<S>,s: S,+b: N.U256,job: C.Job<S>,e: C.Env,d: F.Bytes,a: S) -> Type:
+def At_body(-S: Data,R: Law(S),-entry: C.Entry(S),p: Focus<S>,s: S,+b: N.U256,job: C.Job<S>,e: C.Env,d: F.Bytes,a: S) -> Type:
   match p job:
     case Later{done,+mid,+bal,rest} C.Batch{}:
-      C.Valid(S,entry,done,s,b,C.Batch{},mid,bal) -> At(S,R,entry,rest,mid,bal,C.Batch{},e,d,a)
+      C.Valid_body(S,entry,done,s,b,C.Batch{},mid,bal) -> At_body(S,R,entry,rest,mid,bal,C.Batch{},e,d,a)
     case Enter{+env,+bytes,rest} C.Batch{}:
-      N.U256.Fits(b,C.pay(env)) -> At(S,R,entry,rest,s,N.U256.add_wrap(b,C.pay(env)),C.Frame{entry(s,N.U256.add_wrap(b,C.pay(env)),env,bytes)},env,bytes,s)
+      N.U256.Fits(b,C.pay(env)) -> At_body(S,R,entry,rest,s,N.U256.add_wrap(b,C.pay(env)),C.Frame{entry(s,N.U256.add_wrap(b,C.pay(env)),env,bytes)},env,bytes,s)
     case End{} C.Frame{F.Over{st,bytes}}: R(e,d,a,st,F.Ended{})
-    case Log{rest} C.Frame{F.Logged{log,next}}: At(S,R,entry,rest,s,b,C.Frame{next},e,d,a)
+    case Log{rest} C.Frame{F.Logged{log,next}}: At_body(S,R,entry,rest,s,b,C.Frame{next},e,d,a)
     case Call{} C.Frame{F.Yield{st,+req,next}}: F.CanPay(req,b) -> R(e,d,a,st,F.Called{req})
     case Below{rest} C.Frame{F.Yield{st,+req,next}}:
-      F.CanPay(req,b) -> At(S,R,entry,rest,st,Word.sub(256n,b,F.Request.pay(req)),C.Batch{},e,d,a)
+      F.CanPay(req,b) -> At_body(S,R,entry,rest,st,Word.sub(256n,b,F.Request.pay(req)),C.Batch{},e,d,a)
     case Resume{done,+mid,+bal,+gift,bytes,rest} C.Frame{F.Yield{st,+req,next}}:
-      F.CanPay(req,b) -> C.Valid(S,entry,done,st,Word.sub(256n,b,F.Request.pay(req)),C.Batch{},mid,bal) ->
-      N.U256.Fits(bal,gift) -> At(S,R,entry,rest,mid,N.U256.add_wrap(bal,gift),C.Frame{next(mid,N.U256.add_wrap(bal,gift),F.Good{bytes})},e,d,mid)
-    case Failed{+bytes,rest} C.Frame{F.Yield{+st,req,next}}: At(S,R,entry,rest,st,b,C.Frame{next(st,b,F.Bad{bytes})},e,d,a)
+      F.CanPay(req,b) -> C.Valid_body(S,entry,done,st,Word.sub(256n,b,F.Request.pay(req)),C.Batch{},mid,bal) ->
+      N.U256.Fits(bal,gift) -> At_body(S,R,entry,rest,mid,N.U256.add_wrap(bal,gift),C.Frame{next(mid,N.U256.add_wrap(bal,gift),F.Good{bytes})},e,d,mid)
+    case Failed{+bytes,rest} C.Frame{F.Yield{+st,req,next}}: At_body(S,R,entry,rest,st,b,C.Frame{next(st,b,F.Bad{bytes})},e,d,a)
     case Read{} C.Frame{F.Ask{st,q,next}}: R(e,d,a,st,F.Asked{q})
-    case Reply{+r,rest} C.Frame{F.Ask{+st,q,next}}: At(S,R,entry,rest,st,b,C.Frame{next(st,b,r)},e,d,st)
+    case Reply{+r,rest} C.Frame{F.Ask{+st,q,next}}: At_body(S,R,entry,rest,st,b,C.Frame{next(st,b,r)},e,d,st)
     case any work: Unit
+
+def At(~S: Data,~R: Law(S),~entry: C.Entry(S),p: Focus<S>,s: S,+b: N.U256,job: C.Job<S>,e: C.Env,d: F.Bytes,a: S) -> Type:
+  At_body(S,R,entry,p,s,b,job,e,d,a)
 
 def MoveRule_body(-S: Data,-T: Data,-I: S -> N.U256 -> Type,-tr: S -> T,-R: Law(S),-entry: C.Entry(S)) -> Type:
   @s: S -> @b: N.U256 -> @e: C.Env -> @d: F.Bytes -> N.U256.Fits(b,C.pay(e)) -> I(s,b) ->
@@ -48,10 +51,13 @@ def MoveRule_body(-S: Data,-T: Data,-I: S -> N.U256 -> Type,-tr: S -> T,-R: Law(
 def MoveRule(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~R: Law(S),~entry: C.Entry(S)) -> Type:
   MoveRule_body(S,T,I,tr,R,entry)
 
-def Ready(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~R: Law(S),s: S,b: N.U256,job: C.Job<S>,t0: T,e: C.Env,d: F.Bytes,a: S) -> Type:
+def Ready_body(-S: Data,-T: Data,I: S -> N.U256 -> Type,-tr: S -> T,-R: Law(S),s: S,b: N.U256,job: C.Job<S>,t0: T,e: C.Env,d: F.Bytes,a: S) -> Type:
   match job:
     case C.Batch{}: I(s,b)
     case C.Frame{tree}: (F.Keeps(S,T,I,tr,t0,b,tree) & F.Moves(S,T,I,tr,R(e,d),a,b,tree))
+
+def Ready(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~R: Law(S),s: S,b: N.U256,job: C.Job<S>,t0: T,e: C.Env,d: F.Bytes,a: S) -> Type:
+  Ready_body(S,T,I,tr,R,s,b,job,t0,e,d,a)
 
 def use_pair(-A: Type,-P: Type,h: A & A,f: A -> A -> P) -> P:
   (x,y) = h

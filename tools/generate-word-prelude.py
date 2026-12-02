@@ -15,7 +15,8 @@ def library_templates():
     """Authenticate the source-level forwarders of template arguments to checked core helpers."""
     rows = []
     for module, ext, public in [
-        ("segments", "bend", "MoveRule"), ("runtime", "tenet", "construct_clear"),
+        ("chain", "bend", "Valid"), ("segments", "bend", "At"), ("segments", "bend", "Ready"),
+        ("observations", "bend", "Located"), ("segments", "bend", "MoveRule"), ("runtime", "tenet", "construct_clear"),
         ("runtime", "tenet", "initial_clear"), ("runtime", "tenet", "initial"),
     ]:
         source = (ROOT / "base" / f"{module}.{ext}").read_text()
@@ -48,7 +49,9 @@ def library_templates():
             raise SystemExit(f"unsupported forwarding signature {module}.{public}")
         count = sum(x[1] == "~" for x in names)
         if (not 0 < count < 10 or any(x[1] != "~" for x in names[:count])
-                or helper_binders != [x.replace("~", "-") for x in binders] or helper_result != result
+                or len(helper_binders) != len(binders)
+                or any(h not in ([v.replace("~","-",1),v[1:]] if v.startswith("~") else [v])
+                       for h,v in zip(helper_binders,binders)) or helper_result != result
                 or body.strip() != f"{helper}({','.join(x[2] for x in names)})"):
             raise SystemExit(f"{module}.{public} must forward its full signature and all arguments to {helper}")
         prefix = module + "_3a_"
@@ -176,7 +179,7 @@ def main():
         "def tenetProbeEnd(-T: Data,h: List<&2,Word(256n)>,yes: T,no: T) -> T: R.end_words(T,h,yes,no)",
     ]
     entry = export(frame_roots, stateful=True, extra_symbols=[h for _, h, _ in templates if h.startswith("runtime_3a_")])
-    proof_modules = ["segments", "algebra", "cancel", "debits", "checked_words", "word_exact", "word_map",
+    proof_modules = ["segments", "observations", "algebra", "cancel", "debits", "checked_words", "word_exact", "word_map",
                      "storage", "sums", "surface", "shifts", "boolean_abi", "reply_bounds"]
     proof_imports = [f"import ./{name}.bend as Library{i}" for i, name in enumerate(proof_modules)]
     proof = export([frame_roots[0], *proof_imports, *frame_roots[1:]], stateful=True,

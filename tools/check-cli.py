@@ -124,6 +124,33 @@ def check_templates(run, project, no_tools):
     altered.write_text("import Base\nimport Tenet.Segments as S\ndef generated() -> Type: S.MoveRule.qvvvvvv\n")
     assert "invalid or unfilled native declaration" in run("prove", "--check-only", altered, env=no_tools, success=False)
 
+    families = project / "recursive-families.tenet"
+    families.write_text("""import Base
+import Tenet.Frame as F
+import Tenet.Chain as C
+import Tenet.Segments as M
+import Tenet.Observations as O
+import Tenet.Numbers as N
+
+def entry(s: Unit,b: N.U256,e: C.Env,d: F.Bytes) -> F.Run<Unit>:
+  F.Over{s,d}
+def law_at(e: C.Env,d: F.Bytes,a: Unit,b: Unit,o: F.Out) -> Type: {a == b : Unit}
+def invariant_at(s: Unit,b: N.U256) -> Type: Unit
+def projection(s: Unit) -> Unit: s
+def valid(sc: C.Script<Unit>,s: Unit,b: N.U256,job: C.Job<Unit>,t: Unit,v: N.U256) -> Data:
+  C.Valid(Unit,entry,sc,s,b,job,t,v)
+def located(p: O.Point<Unit>,s: Unit,b: N.U256,job: C.Job<Unit>,t: Unit,v: N.U256) -> Type:
+  O.Located(Unit,entry,p,s,b,job,t,v)
+def at(p: M.Focus<Unit>,s: Unit,b: N.U256,job: C.Job<Unit>,e: C.Env,d: F.Bytes,a: Unit) -> Type:
+  M.At(Unit,law_at,entry,p,s,b,job,e,d,a)
+def ready(s: Unit,b: N.U256,job: C.Job<Unit>,u: Unit,e: C.Env,d: F.Bytes,a: Unit) -> Type:
+  M.Ready(Unit,Unit,invariant_at,projection,law_at,s,b,job,u,e,d,a)
+""")
+    run("prove","--check-only",families.name,env=no_tools)
+    with families.open("a") as out:
+        out.write("def impossible(b: N.U256) -> valid(C.EndBatch{},Unit{},b,C.Frame{F.Stop{Nil{}}},Unit{},b): Unit{}\n")
+    run("prove","--check-only",families.name,env=no_tools,success=False)
+
     checker = Path(os.environ["TENET_BEND"]) / "bend2/main.ts"
     path = project / "template-parity.bend"
     recursive = ("def repeat(~v: Bool,n: Nat) -> Bool:\n  match n:\n"

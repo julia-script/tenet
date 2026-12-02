@@ -21,25 +21,28 @@ type Point<-S: Data> is Data:
 # A successful payment is already debited at the beginning of InsideCall.
 # Between selects this state itself. Descend further to select a nested
 # invocation. AtRead selects the exact account shown to a static callee.
-def Located(~S: Data, ~entry: C.Entry(S), p: Point<S>, s: S, +b: N.U256, job: C.Job<S>, t: S, v: N.U256) -> Type:
+def Located_body(-S: Data, -entry: C.Entry(S), p: Point<S>, s: S, +b: N.U256, job: C.Job<S>, t: S, v: N.U256) -> Type:
   match p job:
     case Between{} C.Batch{}: C.Ends(S,s,b,t,v)
     case After{done,+mid,+bal,rest} C.Batch{}:
-      (C.Valid(S,entry,done,s,b,C.Batch{},mid,bal) & Located(S,entry,rest,mid,bal,C.Batch{},t,v))
+      (C.Valid_body(S,entry,done,s,b,C.Batch{},mid,bal) & Located_body(S,entry,rest,mid,bal,C.Batch{},t,v))
     case Enter{+env,data,rest} C.Batch{}:
-      (N.U256.Fits(b,C.pay(env)) & Located(S,entry,rest,s,N.U256.add_wrap(b,C.pay(env)),C.Frame{entry(s,N.U256.add_wrap(b,C.pay(env)),env,data)},t,v))
+      (N.U256.Fits(b,C.pay(env)) & Located_body(S,entry,rest,s,N.U256.add_wrap(b,C.pay(env)),C.Frame{entry(s,N.U256.add_wrap(b,C.pay(env)),env,data)},t,v))
     case AtReturn{} C.Frame{F.Over{state,bytes}}: C.Ends(S,state,b,t,v)
-    case AfterLog{rest} C.Frame{F.Logged{log,next}}: Located(S,entry,rest,s,b,C.Frame{next},t,v)
+    case AfterLog{rest} C.Frame{F.Logged{log,next}}: Located_body(S,entry,rest,s,b,C.Frame{next},t,v)
     case InsideCall{rest} C.Frame{F.Yield{st,+req,next}}:
-      (F.CanPay(req,b) & Located(S,entry,rest,st,Word.sub(256n,b,F.Request.pay(req)),C.Batch{},t,v))
+      (F.CanPay(req,b) & Located_body(S,entry,rest,st,Word.sub(256n,b,F.Request.pay(req)),C.Batch{},t,v))
     case AfterCall{inner,+mid,+bal,+gift,data,rest} C.Frame{F.Yield{st,+req,next}}:
       (F.CanPay(req,b)
-       & (C.Valid(S,entry,inner,st,Word.sub(256n,b,F.Request.pay(req)),C.Batch{},mid,bal)
-       & (N.U256.Fits(bal,gift) & Located(S,entry,rest,mid,N.U256.add_wrap(bal,gift),C.Frame{next(mid,N.U256.add_wrap(bal,gift),F.Good{data})},t,v))))
-    case AfterFailure{bytes,rest} C.Frame{F.Yield{+st,req,next}}: Located(S,entry,rest,st,b,C.Frame{next(st,b,F.Bad{bytes})},t,v)
+       & (C.Valid_body(S,entry,inner,st,Word.sub(256n,b,F.Request.pay(req)),C.Batch{},mid,bal)
+       & (N.U256.Fits(bal,gift) & Located_body(S,entry,rest,mid,N.U256.add_wrap(bal,gift),C.Frame{next(mid,N.U256.add_wrap(bal,gift),F.Good{data})},t,v))))
+    case AfterFailure{bytes,rest} C.Frame{F.Yield{+st,req,next}}: Located_body(S,entry,rest,st,b,C.Frame{next(st,b,F.Bad{bytes})},t,v)
     case AtRead{} C.Frame{F.Ask{st,query,next}}: C.Ends(S,st,b,t,v)
-    case AfterRead{r,rest} C.Frame{F.Ask{+st,query,next}}: Located(S,entry,rest,st,b,C.Frame{next(st,b,r)},t,v)
+    case AfterRead{r,rest} C.Frame{F.Ask{+st,query,next}}: Located_body(S,entry,rest,st,b,C.Frame{next(st,b,r)},t,v)
     case any work: Empty
+
+def Located(~S: Data, ~entry: C.Entry(S), p: Point<S>, s: S, +b: N.U256, job: C.Job<S>, t: S, v: N.U256) -> Type:
+  Located_body(S,entry,p,s,b,job,t,v)
 
 def move_inv(-S: Data,-I: S -> N.U256 -> Type,-s: S,-b: N.U256,-t: S,-v: N.U256,h: I(s,b),ends: C.Ends(S,s,b,t,v)) -> I(t,v):
   (es,eb) = ends
