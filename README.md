@@ -53,7 +53,7 @@ Configure an LSP client for `*.tenet` with the command `tenet lsp` and stdio tra
 | [Silk backend](src/evm.silk) and [interpreter](src/machine.silk) | Four-limb words, Ethereum Keccak-256, fixed-point label layout, creation code, stack and memory, persistent and transient storage, logs, scripted calls, and revert restoration. The interpreter distinguishes unsupported instructions and host limits from EVM outcomes |
 | [Hand-assembled vault](src/vault.silk) | The native interpreter checks the state visible at a payment. An independent Cancun VM checks deployment, deposits, withdrawals, indexed logs, strict calldata, mapping slots, custom errors, overflow, and rollback |
 
-The [revision 7 design](DESIGN.md) is the original handoff. Connecting the original vault source and its four laws to general effectful compilation, transition proofs over every nested trace, the full Cancun interpreter, the native kernel checker, and translation validation for calls and logs remain open. The hand-assembled vault exercises the backend independently of the source compiler.
+The [revision 7 design](DESIGN.md) is the original handoff. Connecting the original vault source and its four laws to general effectful compilation, transition proofs over every nested trace, the full Cancun interpreter, the native kernel checker, and translation validation for calls and logs remain open. The vault integration test takes account, log, return-data and call-time observations directly from py-evm and checks them against the Bend ABI model with the Lean-built kernel.
 
 ### Reproduce the checks
 
@@ -62,7 +62,7 @@ python3 tools/check-proofs.py --bend "$TENET_BEND"
 silk check
 silk test --root src/tests.silk
 python3 -m pip install py-evm==0.12.1b1 'eth-hash[pycryptodome]'
-python3 tools/check-vault.py
+python3 tools/check-vault.py --compare-model
 python3 tools/check-cli.py
 ```
 
