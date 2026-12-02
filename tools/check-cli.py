@@ -87,6 +87,42 @@ def check_precompile_views(artifact):
             assert rejected.is_error and not rejected.children
 
 
+def check_templates(run, project, no_tools):
+    proof = ROOT / "examples/templates/PROOF.tenet"
+    run("prove", "--check-only", proof, env=no_tools)
+    run("build", proof, "-o", "templates.json", env=no_tools)
+    artifact = json.loads((project / "templates.json").read_bytes())
+    assert artifact["manifest"]["kernels"] == ["silk"]
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    for x in [0, 1, (1 << 255) + 11, (1 << 256) - 1]:
+        word = x.to_bytes(32, "big")
+        payload = keccak(b"mirror(uint256)")[:4] + word
+        result = vm.apply_message(state, Message(500_000, account, sender, 0, payload, runtime, is_static=True), tx)
+        assert not result.is_error and result.output == word
+
+    checker = Path(os.environ["TENET_BEND"]) / "bend2/main.ts"
+    path = project / "template-parity.bend"
+    recursive = ("def repeat(~v: Bool,n: Nat) -> Bool:\n  match n:\n"
+                 "    case 0n: v\n    case 1n+p: repeat(v,p)\n")
+    wrappers = "def direct(~f: Bool -> Bool,x: Bool) -> Bool: f(f(x))\n"
+    # The generic body must stand for every parameter, including unused ones.
+    for body, valid in [
+        (recursive + "def law_ok() -> {repeat(True{},2n) == True{} : Bool}: {==}", True),
+        (recursive.replace("repeat(v,p)", "repeat(v,1n+p)") + "def bad() -> Bool: repeat(True{},2n)", False),
+        (wrappers + "def bad(f: Bool -> Bool,x: Bool) -> Bool: direct(f,x)", False),
+        ("def lie(~v: Bool) -> {v == True{} : Bool}: {==}\n"
+         "def yes() -> {True{} == True{} : Bool}: lie(True{})", False),
+        ("def unused(~v: Bool) -> Nat: False{}", False),
+        ("def keep(~a: Nat,~b: Nat) -> Nat: a\ndef bad() -> Nat: keep(1n,False{})", False),
+        ("def late(b: Bool,~a: Nat) -> Nat: a", False),
+        ("def missing_type(~a) -> Nat: 0n", False),
+    ]:
+        path.write_text("import Base\n" + body + "\n")
+        run("prove", "--check-only", path.name, env=no_tools, success=valid)
+        pinned = subprocess.run(["bun", checker, path, "--check-only"], capture_output=True)
+        assert (pinned.returncode == 0) == valid, pinned.stderr.decode()
+
+
 def check_frame_context(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     state.set_balance(account, 7)
@@ -2104,6 +2140,7 @@ def main():
         image = artifact.read_bytes()
         # A native word module and its comparison laws need only the Tenet binary.
         no_tools = {"HOME": str(home), "PATH": str(home / "empty-path")}
+        check_templates(run, project, no_tools)
         run("build", "-o", "native.json", env=no_tools)
         assert (project / "native.json").read_bytes() == image
         run("prove", "--check-only", "PROOF.tenet", env=no_tools)
@@ -2348,6 +2385,12 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        verdict_only = {"PATH": str(bin_dir), "HOME": str(home), "TENET_BENDTT": kernel}
+        run("prove", "--verdict", ROOT / "examples/templates/PROOF.tenet", "-o", "templates.bendtt", env=verdict_only)
+        exported = (project / "templates.bendtt").read_text()
+        assert ".parameter0" in exported and ".arg0" in exported and ".generic0" in exported
+        run("build", "--release", ROOT / "examples/templates/PROOF.tenet", "-o", "templates-release.json", env=verdict_only)
+        assert json.loads((project / "templates-release.json").read_bytes())["manifest"]["kernels"] == ["silk", "lean-bendtt"]
         run("build", "--release", scalars / "PROOF.tenet", "-o", scalar_image, env=verified_env)
         release_scalars = json.loads(scalar_image.read_bytes())
         assert release_scalars["manifest"]["kernels"] == ["silk", "lean-bendtt"]
