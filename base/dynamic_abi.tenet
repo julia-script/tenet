@@ -99,3 +99,49 @@ def decode(+kinds: List<&2,KindOfArg>,data: F.Bytes) -> Maybe<&2,List<&2,Value>>
 def encode_blob(+data: F.Bytes) -> F.Bytes:
   +n = R.byte_length(data)
   R.bytes(size_word(),R.bytes(n,List.append(&2,Word(8n),data,A.Abi.zeros(padding(n)))))
+
+# The head has one slot per argument. Each byte-string tail contains its
+# length followed by data and zero padding. Offsets start after the selector.
+def slots(vs: List<&2,Value>) -> N.U256:
+  match vs:
+    case Nil{}: Word.zero(256n)
+    case Con{v,rest}: advance(slots(rest))
+def encode_heads(vs: List<&2,Value>,p: N.U256) -> F.Bytes:
+  match vs:
+    case Nil{}: Nil{}
+    case Con{ScalarValue{v},rest}: R.bytes(v,encode_heads(rest,p))
+    case Con{AccountValue{a},rest}: R.bytes(R.wide(a),encode_heads(rest,p))
+    case Con{BlobValue{d},rest}:
+      +i = p
+      R.bytes(i,encode_heads(rest,Word.add(256n,advance(i),padded(R.byte_length(d)))))
+def encode_tails(vs: List<&2,Value>) -> F.Bytes:
+  match vs:
+    case Nil{}: Nil{}
+    case Con{BlobValue{+d},rest}:
+      +n = R.byte_length(d)
+      R.bytes(n,List.append(&2,Word(8n),d,List.append(&2,Word(8n),A.Abi.zeros(padding(n)),encode_tails(rest))))
+    case Con{other,rest}: encode_tails(rest)
+def encode(+vs: List<&2,Value>) -> F.Bytes:
+  List.append(&2,Word(8n),encode_heads(vs,slots(vs)),encode_tails(vs))
+
+def only_blob(vs: Maybe<&2,List<&2,Value>>) -> Maybe<&2,F.Bytes>:
+  match vs:
+    case Some{Con{BlobValue{d},Nil{}}}: Some{d}
+    case other: None{}
+def decoded_blob(data: F.Bytes) -> Maybe<&2,F.Bytes>:
+  only_blob(decode(Con{Blob{},Nil{}},data))
+def strict_blob(-S: Data,reply: F.Reply,k: F.Reply -> F.Run<S>) -> F.Run<S>:
+  match reply:
+    case F.Bad{reason}: F.Stop{reason}
+    case F.Good{+data}: R.gate(S,R.present(F.Bytes,decoded_blob(data)),k(F.Good{data}))
+def perform_blob(-S: Data,query: Bool,static: Bool,st: S,balance: N.U256,to: F.Address,v: N.U256,input: F.Bytes,
+                  k: S -> N.U256 -> F.Reply -> F.Run<S>) -> F.Run<S>:
+  R.perform(S,R.RawOutput{},query,static,st,balance,to,v,input,back => liquid => reply => strict_blob(S,reply,k(back,liquid)))
+def blob_or_empty(d: Maybe<&2,F.Bytes>) -> F.Bytes:
+  match d:
+    case None{}: Nil{}
+    case Some{xs}: xs
+def reply_blob(reply: F.Reply) -> F.Bytes:
+  match reply:
+    case F.Good{d}: blob_or_empty(decoded_blob(d))
+    case F.Bad{d}: Nil{}

@@ -17,7 +17,7 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
+enum Op { LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
 struct Expr { witness:usize, address:bool, op: Op, a: usize, b: usize }
 impl Copy for Expr {}
 
@@ -85,6 +85,7 @@ pub effect fn finishHelpers(m:&mut Method,root:usize) -> () ! OutOfMemoryError ?
 struct Statement { send:bool,witness:usize, guarded:bool, emission:usize, key:usize, local: bool, copyable: bool, slot: usize, expr: usize }
 impl Copy for Statement {}
 pub struct CallSite {
+  pub dynamicArgs:bool, pub bytesResult:bool,
   pub to:usize, pub value:usize, pub logs:usize, pub typed:bool, pub query:bool, pub raw:bool,
   pub unit:bool, pub address:bool, pub result:usize, pub selector:u64, pub args:usize, pub count:usize,
 }
@@ -118,7 +119,48 @@ impl Method {
   pub fn observationBudget(self:&Self) -> usize {return 1+self.transferCount()+self.emissions.length()}
   pub fn transferCount(self:&Self) -> usize {return self.transfers.length()}
   pub fn batch(self:&Self) -> bool {return self.transfers.length()>1 && !self.resumes && !self.orderedGuards}
-  pub fn composed(self:&Self) -> bool {return self.orderedGuards || (self.transfers.length()>1 && self.resumes)}
+  pub fn dynamicCalls(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.transferCount() {
+      let site=self.site(i)
+      if site.dynamicArgs || site.bytesResult {return true}
+      i=i+1
+    }
+    return false
+  }
+  fn byteLocal(self:&Self,slot:usize) -> bool {
+    let mut i:usize=0
+    while i<self.transferCount() {
+      let site=self.site(i)
+      if site.bytesResult && site.result==slot {return true}
+      i=i+1
+    }
+    return false
+  }
+  pub fn siteBlob(self:&Self,site:CallSite,i:usize) -> bool {
+    let op=self.expr.get(self.foreignArgs.get(site.args+i)).op
+    return op==Op.BlobArg || op==Op.BlobLocal
+  }
+  pub fn siteMemory(self:&Self,site:CallSite,i:usize) -> bool {
+    return self.expr.get(self.foreignArgs.get(site.args+i)).op==Op.BlobLocal
+  }
+  pub fn reserve(self:&Self,contract:&Contract) -> usize {
+    let mut slots:usize=0
+    let mut i:usize=0
+    while i<self.transferCount() {
+      let site=self.site(i)
+      if site.count>slots {slots=site.count}
+      i=i+1
+    }
+    i=0
+    while i<contract.events.length() {
+      let fields=contract.events.asSlice()[i].fields.length()
+      if fields>slots {slots=fields}
+      i=i+1
+    }
+    return self.calldataBuffer()+32*slots
+  }
+  pub fn composed(self:&Self) -> bool {return self.dynamicCalls() || self.orderedGuards || (self.transfers.length()>1 && self.resumes)}
   pub fn site(self:&Self,i:usize) -> CallSite {return self.transfers.get(i)}
   pub fn siteAddress(self:&Self,site:CallSite,i:usize) -> bool {return self.expr.get(self.foreignArgs.get(site.args+i)).address}
   pub fn needsBalance(self:&Self) -> bool {return self.composed() || self.raw || self.transfers.length()>1 || self.environment[FrameInputs.BALANCE]}
@@ -164,7 +206,7 @@ impl Contract {
     let mut i:usize=0
     while i<self.methods.length() {
       let m=&self.methods.asSlice()[i]
-      if m.dynamic() || m.returnsBytes {return true}
+      if m.dynamic() || m.returnsBytes || m.dynamicCalls() {return true}
       i=i+1
     }
     return false
@@ -274,34 +316,44 @@ effect fn end(c: &mut Cursor<'_>) -> () ! SourceError {
   if c.at != c.text.length { fail SourceError.ExpectedToken }
 }
 
+effect fn blob(name:&[u8],m:&Method) -> Expr ! SourceError {
+  let mut i:usize=0
+  while i<m.args.length() {
+    if Syntax.equal(m.args.asSlice()[i].asSlice(),name) {
+      if !m.argBytes.get(i) {fail SourceError.UnsupportedExpression}
+      return Expr{op:Op.BlobArg,a:i,b:0,address:false,witness:Syntax.ROOT}
+    }
+    i=i+1
+  }
+  let slot=run fieldIndex(m.locals.asSlice(),name)
+  if !m.byteLocal(slot) {fail SourceError.UnsupportedExpression}
+  return Expr{op:Op.BlobLocal,a:slot,b:0,address:false,witness:Syntax.ROOT}
+}
+
 effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&List<bool>, depth: usize) -> usize
   ! OutOfMemoryError | SourceError ? &mut Allocator {
   if depth > 128 { fail SourceError.UnsupportedExpression }
   let id = run ident(&mut c.*)
   let mut node = Expr { witness:Syntax.ROOT,address:false, op: Op.Argument, a: 0, b: 0 }
-  if Syntax.equal(id.asSlice(),b"Bytes") && m.armName.length()!=0 {
+  if Syntax.equal(id.asSlice(),b"Bytes") {
     run need(&mut c.*,b".")
     let decode=take(&mut c.*,b"word_or")
     if !decode {run need(&mut c.*,b"length")}
     run need(&mut c.*,b"(")
     let name=run ident(&mut c.*)
-    if !Syntax.equal(name.asSlice(),m.armName.asSlice()) {fail SourceError.UnsupportedExpression}
+    if !Syntax.equal(name.asSlice(),m.armName.asSlice()) {
+      if decode {fail SourceError.UnsupportedExpression}
+      node=run blob(name.asSlice(),&m.*)
+      node.op=if node.op==Op.BlobLocal {Op.LocalLength} else {Op.BlobLength}
+    } else {
     if decode {
       run need(&mut c.*,b",")
       node.a=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
       if m.expr.get(node.a).address {fail SourceError.UnsupportedExpression}
     }
-    run need(&mut c.*,b")")
     node.op=if decode {Op.ReplyWord} else {Op.ReplySize}
     node.witness=m.transfers.length()-1
-  } else if Syntax.equal(id.asSlice(),b"Bytes") {
-    run need(&mut c.*,b".")
-    run need(&mut c.*,b"length")
-    run need(&mut c.*,b"(")
-    let name=run ident(&mut c.*)
-    node.a=run fieldIndex(m.args.asSlice(),name.asSlice())
-    if !m.argBytes.get(node.a) {fail SourceError.UnsupportedExpression}
-    node.op=Op.BlobLength
+    }
     run need(&mut c.*,b")")
   } else if Syntax.equal(id.asSlice(), b"U256") && take(&mut c.*, b".") {
     let op = run ident(&mut c.*)
@@ -390,6 +442,7 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
         if m.site(site).raw && m.site(site).result==i {fail SourceError.UnsupportedExpression}
         site=site+1
       }
+      if m.byteLocal(i) {fail SourceError.UnsupportedExpression}
       node.op = Op.Local
       node.address=m.localAddresses.get(i)
     } else if m.argBytes.get(i) {
@@ -636,7 +689,7 @@ fn callName(c:&mut Cursor<'_>,name:&[u8]) -> bool {
   return false
 }
 
-effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fields:&[Bytes],maps:&List<bool>,query:bool,unit:bool,address:bool,copyable:bool,raw:bool) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fields:&[Bytes],maps:&List<bool>,query:bool,unit:bool,address:bool,copyable:bool,raw:bool,bytesResult:bool) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
   m.raw=raw
   m.matched=false
   let first=m.foreignArgs.length()
@@ -652,13 +705,19 @@ effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fi
   while i<signatures.length() && !Syntax.equal(signatures.asSlice()[i].name.asSlice(),name.asSlice()) {i=i+1}
   if i==signatures.length() {fail SourceError.UnsupportedExpression}
   let sig=&signatures.asSlice()[i]
-  if sig.dynamic() || sig.returnsBytes {fail SourceError.UnsupportedExpression}
+  if !raw && sig.returnsBytes!=bytesResult {fail SourceError.UnsupportedExpression}
   if (query && sig.writes) || (!m.raw && (unit!=sig.returnsUnit || address!=sig.returnsAddress)) {fail SourceError.UnsupportedExpression}
   run need(&mut c.*,b"(")
   i=0
   while i<sig.args.length() {
     if i!=0 {run need(&mut c.*,b",")}
-    let arg=run expression(&mut c.*,&mut m.*,fields,maps,0)
+    let arg=if sig.argBytes.get(i) {
+      let id=run ident(&mut c.*)
+      let value=run blob(id.asSlice(),&m.*)
+      let index=m.expr.length()
+      run m.expr.append(value)
+      index
+    } else {run expression(&mut c.*,&mut m.*,fields,maps,0)}
     if m.expr.get(arg).address!=sig.argAddresses.get(i) {fail SourceError.UnsupportedExpression}
     run m.foreignArgs.append(arg)
     i=i+1
@@ -689,7 +748,7 @@ effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fi
   m.fallible=true
   m.cut=m.emissions.length()
   let site=m.transfers.length()
-  run m.transfers.append(CallSite{to:m.recipient,value:m.payment,logs:m.cut,typed:true,query:query,raw:raw,unit:unit,address:address,result:m.replySlot,selector:sig.selector,args:first,count:sig.args.length()})
+  run m.transfers.append(CallSite{dynamicArgs:sig.dynamic(),bytesResult:!raw && sig.returnsBytes,to:m.recipient,value:m.payment,logs:m.cut,typed:true,query:query,raw:raw,unit:unit,address:address,result:m.replySlot,selector:sig.selector,args:first,count:sig.args.length()})
   run m.statements.append(Statement{send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:copyable,slot:site,expr:0})
 }
 
@@ -858,6 +917,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         let mut key=Syntax.ROOT
         let mut field: usize = 0
         let mut address=method.returnsAddress
+        let mut bytesResult=false
         let mut local = false
         let mut copyable = false
         let mut binding = Bytes.make()
@@ -883,7 +943,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
               if !method.sends {method.changedBeforeSend=method.mutates
                 method.cut=method.emissions.length()}
               let transfer=method.transfers.length()
-              run method.transfers.append(CallSite{to:to,value:value,logs:method.emissions.length(),typed:false,query:false,raw:false,unit:true,address:false,result:0,selector:0,args:0,count:0})
+              run method.transfers.append(CallSite{dynamicArgs:false,bytesResult:false,to:to,value:value,logs:method.emissions.length(),typed:false,query:false,raw:false,unit:true,address:false,result:0,selector:0,args:0,count:0})
               method.sends=true
               method.fallible=true
               method.recipient=to
@@ -895,7 +955,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             if take(&mut term,b".") {
               let query=callName(&mut term,b"ask")
               if query || callName(&mut term,b"call") {
-                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,true,false,false,false)
+                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,true,false,false,false,false)
                 continue
               }
             }
@@ -947,7 +1007,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
               method.raw=true
               method.matched=false
               if callName(&mut term,b"try_call") {
-                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,false,true,false,false,true)
+                run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,false,true,false,false,true,false)
               } else {
                 run need(&mut term,b"try_send")
                 run need(&mut term,b"(")
@@ -968,7 +1028,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
                 method.query=false
                 method.replyAddress=false
                 let site=method.transfers.length()
-                run method.transfers.append(CallSite{to:method.recipient,value:method.payment,logs:method.cut,typed:false,query:false,raw:true,unit:true,address:false,result:method.replySlot,selector:0,args:0,count:0})
+                run method.transfers.append(CallSite{dynamicArgs:false,bytesResult:false,to:method.recipient,value:method.payment,logs:method.cut,typed:false,query:false,raw:true,unit:true,address:false,result:method.replySlot,selector:0,args:0,count:0})
                 run method.statements.append(Statement{send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:false,slot:site,expr:0})
               }
               run method.locals.append(move binding)
@@ -983,7 +1043,8 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
               continue
             }
             term.at=ty
-            address=run addressType(&mut term)
+            bytesResult=take(&mut term,b"Bytes")
+            if !bytesResult {address=run addressType(&mut term)}
             run need(&mut term,b"<-")
           }
         } else if method.expr.length() != 0 { fail SourceError.UnsupportedContract }
@@ -1026,12 +1087,13 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         if local && take(&mut term,b"Tx") && take(&mut term,b".") {
           let query=callName(&mut term,b"ask")
           if query || callName(&mut term,b"call") {
-            run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,false,address,copyable,false)
+            run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,false,address,copyable,false,bytesResult)
             run method.locals.append(move binding)
             run method.localAddresses.append(address)
             continue
           }
         }
+        if bytesResult {fail SourceError.UnsupportedExpression}
         term.at=start
         let guarded=local && take(&mut term,b"Tx") && take(&mut term,b".") && take(&mut term,b"fit")
         let expr=if guarded {
@@ -1118,6 +1180,12 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
   if e.op == Op.ReturnedBalance {run out.append(b"returnedBalance")
     if view.composed() {run number(&mut out.*,e.witness)}
     return}
+  if e.op==Op.LocalLength || e.op==Op.BlobLocal {
+    if e.op==Op.LocalLength {run out.append(b"RT.byte_length(")}
+    run indexed(&mut out.*,b"local",e.a)
+    if e.op==Op.LocalLength {run out.append(b")")}
+    return
+  }
   if e.op==Op.BlobLength {
     run indexed(&mut out.*,b"RT.byte_length(arg",e.a)
     return run out.append(b")")
@@ -1177,10 +1245,10 @@ effect fn flowState(out:&mut Bytes,c:&Contract,bindings:&List<usize>) -> () ! Ou
 
 effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize>,index:usize,depth:usize,copyable:bool) -> () ! OutOfMemoryError ? &mut Allocator {
   let site=m.site(index)
-  run out.append(b"RT.perform(")
+  run out.append(if site.bytesResult {b"DABI.perform_blob("} else {b"RT.perform("})
   run out.append(c.name.asSlice())
-  run out.append(b",")
-  run out.append(site.output())
+  if !site.bytesResult {run out.append(b",")
+    run out.append(site.output())}
   run out.append(if site.query {b",True{},static,"} else {b",False{},static,"})
   run flowState(&mut out.*,c,&bindings.*)
   if index==0 {run out.append(b",entryBalance")} else {run indexed(&mut out.*,b",returnedBalance",index-1)}
@@ -1194,17 +1262,24 @@ effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize
     run number(&mut out.*,u64.toUsize(site.selector))
     run out.append(b",")
     let mut k:usize=0
+    if site.dynamicArgs {run out.append(b"DABI.encode(")}
     while k<site.count {
-      run out.append(b"RT.bytes(")
-      if m.siteAddress(site,k) {run out.append(b"RT.wide(")}
+      let address=m.siteAddress(site,k)
+      if site.dynamicArgs {
+        run out.append(if m.siteBlob(site,k) {b"Con{DABI.BlobValue{"} else if address {b"Con{DABI.AccountValue{"} else {b"Con{DABI.ScalarValue{"})
+      } else {
+        run out.append(b"RT.bytes(")
+        if address {run out.append(b"RT.wide(")}
+      }
       run term(m,m.foreignArgs.get(site.args+k),&bindings.*,&mut out.*)
-      if m.siteAddress(site,k) {run out.append(b")")}
+      if site.dynamicArgs {run out.append(b"}")} else if address {run out.append(b")")}
       run out.append(b",")
       k=k+1
     }
     run out.append(b"Nil{}")
-    while k>0 {run out.append(b")")
+    while k>0 {run out.append(if site.dynamicArgs {b"}"} else {b")"})
       k=k-1}
+    if site.dynamicArgs {run out.append(b")")}
     run out.append(b")")
   } else {run out.append(b"Nil{}")}
   run out.append(b",+back => ")
@@ -1225,8 +1300,8 @@ effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize
   }
   if site.typed && !site.raw && !site.unit {
     run indexed(&mut out.*,if copyable {b"+local"} else {b"local"},site.result)
-    run indexed(&mut out.*,if site.address {b" = RT.reply_address(rawReply"} else {b" = RT.reply_word_or(rawReply"},index)
-    run out.append(if site.address {b")"} else {b",Word.zero(256n))"})
+    run indexed(&mut out.*,if site.bytesResult {b" = DABI.reply_blob(rawReply"} else if site.address {b" = RT.reply_address(rawReply"} else {b" = RT.reply_word_or(rawReply"},index)
+    run out.append(if site.address || site.bytesResult {b")"} else {b",Word.zero(256n))"})
     run newLine(&mut out.*,depth+1)
   }
 }
@@ -1805,6 +1880,12 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
     run push(&mut code.*, usize.toU64(contract.slots.get(e.a)))
     return run op(&mut code.*, if contract.transients.get(e.a) {Opcode.Tload} else {Opcode.Sload})
   }
+  if e.op==Op.LocalLength || e.op==Op.BlobLocal {
+    run push(&mut code.*,usize.toU64(64+32*e.a))
+    run op(&mut code.*,Opcode.Mload)
+    if e.op==Op.LocalLength {run op(&mut code.*,Opcode.Mload)}
+    return
+  }
   if e.op==Op.BlobLength || e.op==Op.BlobArg {
     run push(&mut code.*,usize.toU64(4+32*e.a))
     run op(&mut code.*,Opcode.Calldataload)
@@ -2017,6 +2098,118 @@ effect fn returnBlob(code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mu
   run op(&mut code.*,Opcode.Return)
 }
 
+// The fixed argument slots hold scalar values or a validated pointer to a length
+// word. Build the outbound payload in fresh memory so prior replies stay live.
+effect fn packCall(m:&Method,site:CallSite,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let buffer=m.calldataBuffer()
+  run op(&mut code.*,Opcode.Msize)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mstore)
+  run push(&mut code.*,usize.toU64(32*site.count))
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Mstore)
+  run push(&mut code.*,usize.toU64(32*(site.count+1)))
+  run push(&mut code.*,usize.toU64(buffer))
+  run loadMemory(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mcopy)
+  let mut i:usize=0
+  while i<site.count {
+    if m.siteBlob(site,i) {
+      let head=32*(i+1)
+      run loadMemory(&mut code.*,32)
+      run loadMemory(&mut code.*,0)
+      run push(&mut code.*,usize.toU64(head))
+      run op(&mut code.*,Opcode.Add)
+      run op(&mut code.*,Opcode.Mstore)
+      run loadMemory(&mut code.*,buffer+head)
+      run code.append(Instruction.Dup{depth:1})
+      let memory=m.siteMemory(site,i)
+      run op(&mut code.*,if memory {Opcode.Mload} else {Opcode.Calldataload})
+      run roundUp(&mut code.*)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Add)
+      run code.append(Instruction.Dup{depth:1})
+      run code.append(Instruction.Swap{depth:2})
+      run loadMemory(&mut code.*,32)
+      run loadMemory(&mut code.*,0)
+      run op(&mut code.*,Opcode.Add)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Add)
+      run op(&mut code.*,if memory {Opcode.Mcopy} else {Opcode.Calldatacopy})
+      run loadMemory(&mut code.*,32)
+      run op(&mut code.*,Opcode.Add)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Mstore)
+    }
+    i=i+1
+  }
+}
+
+effect fn loadMemory(code:&mut List<Instruction>,offset:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run push(&mut code.*,usize.toU64(offset))
+  run op(&mut code.*,Opcode.Mload)
+}
+
+effect fn roundUp(code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  run push(&mut code.*,31)
+  run op(&mut code.*,Opcode.Add)
+  run push(&mut code.*,31)
+  run op(&mut code.*,Opcode.Not)
+  run op(&mut code.*,Opcode.And)
+}
+
+// Validate the entire return buffer before the continuation can use the local.
+// Bytes after MSIZE start at zero, so a word load at the logical end checks all padding.
+effect fn captureBlob(site:CallSite,bad:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  run push(&mut code.*,64)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run op(&mut code.*,Opcode.Lt)
+  run jumpIf(&mut code.*,bad)
+  run op(&mut code.*,Opcode.Msize)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mstore)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run push(&mut code.*,0)
+  run loadMemory(&mut code.*,0)
+  run op(&mut code.*,Opcode.Returndatacopy)
+  run loadMemory(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mload)
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Eq)
+  run op(&mut code.*,Opcode.Iszero)
+  run jumpIf(&mut code.*,bad)
+  run loadMemory(&mut code.*,0)
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Add)
+  run code.append(Instruction.Dup{depth:1})
+  run push(&mut code.*,usize.toU64(64+32*site.result))
+  run op(&mut code.*,Opcode.Mstore)
+  run op(&mut code.*,Opcode.Mload)
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Mstore)
+  run push(&mut code.*,64)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run op(&mut code.*,Opcode.Sub)
+  run loadMemory(&mut code.*,32)
+  run op(&mut code.*,Opcode.Gt)
+  run jumpIf(&mut code.*,bad)
+  run loadMemory(&mut code.*,32)
+  run roundUp(&mut code.*)
+  run push(&mut code.*,64)
+  run op(&mut code.*,Opcode.Add)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run op(&mut code.*,Opcode.Eq)
+  run op(&mut code.*,Opcode.Iszero)
+  run jumpIf(&mut code.*,bad)
+  run loadMemory(&mut code.*,0)
+  run push(&mut code.*,64)
+  run op(&mut code.*,Opcode.Add)
+  run loadMemory(&mut code.*,32)
+  run op(&mut code.*,Opcode.Add)
+  run op(&mut code.*,Opcode.Mload)
+  run jumpIf(&mut code.*,bad)
+}
+
 pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let mut check:usize=0
   while check<contract.methods.length() {
@@ -2083,6 +2276,11 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
       }
       arg=arg+1
     }
+    if view.dynamicCalls() {
+      run push(&mut code,0)
+      run push(&mut code,usize.toU64(view.reserve(contract)))
+      run op(&mut code,Opcode.Mstore)
+    }
     if view.writes {
       let mut j: usize = 0
       while j < view.statements.length() {
@@ -2102,10 +2300,20 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
               k=k+1
             }
           }
+          if site.dynamicArgs {run packCall(view,site,&mut code)}
           run push(&mut code,0)
           run push(&mut code,0)
-          run push(&mut code,if site.typed {usize.toU64(4+32*site.count)} else {0})
-          run push(&mut code,if site.typed {usize.toU64(buffer+28)} else {0})
+          if site.dynamicArgs {
+            run loadMemory(&mut code,32)
+            run push(&mut code,4)
+            run op(&mut code,Opcode.Add)
+            run loadMemory(&mut code,0)
+            run push(&mut code,28)
+            run op(&mut code,Opcode.Add)
+          } else {
+            run push(&mut code,if site.typed {usize.toU64(4+32*site.count)} else {0})
+            run push(&mut code,if site.typed {usize.toU64(buffer+28)} else {0})
+          }
           if !site.query {run emit(contract,view,site.value,&mut code)}
           run emit(contract,view,site.to,&mut code)
           run op(&mut code,Opcode.Gas)
@@ -2126,7 +2334,7 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
           run op(&mut code,Opcode.Revert)
           run mark(&mut code,nextLabel)
           nextLabel=nextLabel+1
-          if site.typed {
+          if site.bytesResult {run captureBlob(site,reject,&mut code)} else if site.typed {
             run op(&mut code,Opcode.Returndatasize)
             run push(&mut code,if site.unit {0} else {32})
             run op(&mut code,Opcode.Eq)

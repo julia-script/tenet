@@ -197,6 +197,72 @@ def check_bytes(artifact):
     assert next(f for f in artifact["abi"] if f.get("name")=="echo")["outputs"][0]["type"]=="bytes"
 
 
+def check_bytes_interface(artifact):
+    from eth_abi import encode
+
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    peer = (0x5261).to_bytes(20, "big")
+    selector = lambda s: keccak(s.encode())[:4]
+
+    def responder(first, second, fail_save=False):
+        # A fetch has a 0 or 1 tag. The first word of save is a dynamic offset.
+        code = bytearray()
+        fixups = []
+        labels = {}
+
+        def label_address(name):
+            code.append(0x61)
+            fixups.append((len(code), name))
+            code.extend(bytes(2))
+
+        for tag, name in [(1, "first"), (0, "second")]:
+            code.extend(bytes.fromhex("60043560") + bytes([tag, 0x14]))
+            label_address(name)
+            code.append(0x57)
+        code.extend(bytes.fromhex("63decafbad5f526004601cfd") if fail_save else b"\x00")
+        for name, payload in [("first", first), ("second", second)]:
+            labels[name] = len(code)
+            size = bytes([0x61]) + len(payload).to_bytes(2, "big")
+            code.extend(b"\x5b" + size)
+            label_address(name + "_data")
+            code.extend(bytes.fromhex("5f39") + size + bytes.fromhex("5ff3"))
+            labels[name + "_data"] = len(code)
+            code.extend(payload)
+        for offset, name in fixups:
+            code[offset:offset + 2] = labels[name].to_bytes(2, "big")
+        return bytes(code)
+
+    def invoke(data):
+        calldata = selector("forward(address,bytes)") + encode(["address", "bytes"], [peer, data])
+        return vm.apply_message(state, Message(4_000_000, account, sender, 0, calldata, runtime), tx)
+
+    for n in (0, 1, 31, 32, 33, 257):
+        data = bytes(i % 256 for i in range(n))
+        a, b = data + b"A", bytes(reversed(data)) + b"BC"
+        state.set_code(peer, responder(encode(["bytes"], [a]), encode(["bytes"], [b])))
+        result = invoke(data)
+        assert not result.is_error and len(result.children) == 3
+        fetch = selector("fetch(uint256,bytes)")
+        assert result.children[0].msg.data_as_bytes == fetch + encode(["uint256", "bytes"], [1, data])
+        assert result.children[1].msg.data_as_bytes == fetch + encode(["uint256", "bytes"], [0, a])
+        save = selector("save(bytes,address,bytes)") + encode(["bytes", "address", "bytes"], [a, peer, b])
+        assert result.children[2].msg.data_as_bytes == save
+        assert state.get_storage(account, 0) == len(a) + len(b)
+    before = state.get_storage(account, 0)
+    good = encode(["bytes"], [b"ok"])
+    for bad in (b"", good[:-1], good + bytes(32), bytes(32) + good[32:],
+                good[:32] + b"\xff" * 32 + good[64:], good[:-1] + b"\x01"):
+        for i in (0, 1):
+            state.set_code(peer, responder(bad if i == 0 else good, bad if i == 1 else good))
+            result = invoke(b"input")
+            assert result.is_error and result.output == b"" and len(result.children) == i + 1
+            assert state.get_storage(account, 0) == before
+    state.set_code(peer, responder(good, good, fail_save=True))
+    result = invoke(b"failure")
+    assert result.is_error and result.output == bytes.fromhex("decafbad")
+    assert state.get_storage(account, 0) == before
+
+
 def check_composed(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     oracle, recipient = [(0xcc00 + n).to_bytes(20, "big") for n in range(2)]
@@ -788,6 +854,10 @@ def main():
         source.write_text(source.read_text().replace("    second\n", "    first\n"))
         run("build", success=False)
         assert checked.read_bytes() == image
+        project = work / "bytes-interface"
+        shutil.copytree(ROOT / "examples/bytes-interface", project)
+        run("build", "--release")
+        check_bytes_interface(json.loads((project / "tenet-artifact.json").read_bytes()))
         project = work / "composed-calls"
         shutil.copytree(ROOT / "examples/composed-calls", project)
         run("build", "--release")
