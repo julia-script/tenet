@@ -28,14 +28,14 @@ def replay(path):
 
 
 def native_tool(options, source, scratch, require_native):
-    """Use the usual t8n parser, system operations and trie/receipt serialization."""
+    """Use the usual t8n parser and trie/receipt serialization."""
     import os
     import subprocess
     from ethereum.exceptions import EthereumException
     from ethereum.forks.cancun import fork
     from ethereum.forks.cancun.blocks import Log
     from ethereum.forks.cancun.fork_types import Account, Address
-    from ethereum.forks.cancun.state import destroy_account, set_account, set_storage
+    from ethereum.forks.cancun.state import destroy_account, set_account, set_account_balance, set_storage
     from ethereum.forks.cancun.vm.exceptions import ExceptionalHalt
     from ethereum_rlp import rlp
     from ethereum_spec_tools.evm_tools.loaders.fork_loader import ForkLoad
@@ -49,7 +49,7 @@ def native_tool(options, source, scratch, require_native):
     def raw(x):
         return bytes.fromhex(x[2:])
 
-    def install(state, before, after, coinbase):
+    def install(state, before, after, coinbase=None):
         # Commit changed accounts and slots only. Transient storage and warmth
         # have transaction lifetime and are absent from the persistent trie.
         for key in before.keys() - after.keys():
@@ -70,7 +70,46 @@ def native_tool(options, source, scratch, require_native):
                 if value != int(prev.get(slot, "0"), 16):
                     set_storage(state, addr, Bytes32(raw(slot)), U256(value))
 
+    def block_context(env):
+        return dict(timestamp=hex(env.time), number=hex(env.number), coinbase=hx(env.coinbase),
+                    gasLimit=hex(env.block_gas_limit), baseFee=hex(env.base_fee_per_gas),
+                    prevRandao=hx(env.prev_randao), chainId=hex(env.chain_id),
+                    blobBaseFee=hex(fork.calculate_blob_gas_price(env.excess_blob_gas)),
+                    blockHashes=[hx(x or bytes(32)) for x in env.block_hashes])
+
+    def native_frame(frame):
+        message_file = Path(scratch) / "native-message.json"
+        message_file.write_text(json.dumps(frame))
+        execution = subprocess.run([sys.argv[3], "frame", "--world", str(message_file)], capture_output=True,
+                                   env=dict(os.environ, TENET_PYTHON=sys.executable))
+        if execution.returncode:
+            if require_native:
+                raise ValueError("native execution failed: " + execution.stderr.decode(errors="replace"))
+            return None
+        return json.loads(execution.stdout)
+
     class NativeFork(ForkLoad):
+        def process_unchecked_system_transaction(self, block_env, target_address, data):
+            if target_address != fork.BEACON_ROOTS_ADDRESS:
+                raise ValueError("unexpected Cancun system contract")
+            before = tool.alloc.to_json()
+            result = native_frame(dict(alloc=before, parentBeaconBlockRoot=hx(data), **block_context(block_env)))
+            if result is None:
+                return super().process_unchecked_system_transaction(block_env, target_address, data)
+            # This unchecked system operation has no block receipt, logs or gas charge.
+            install(block_env.state, before, result["accounts"])
+
+        def process_withdrawals(self, block_env, block_output, withdrawals):
+            if not withdrawals:
+                return
+            payout = [dict(address=hx(wd.address), amount=hex(wd.amount)) for wd in withdrawals]
+            balances = native_frame(dict(alloc=tool.alloc.to_json(), withdrawals=payout))
+            if balances is None:
+                return super().process_withdrawals(block_env, block_output, withdrawals)
+            for index, (withdrawal, balance) in enumerate(zip(withdrawals, balances, strict=True)):
+                fork.trie_set(block_output.withdrawals_trie, rlp.encode(Uint(index)), rlp.encode(withdrawal))
+                set_account_balance(block_env.state, withdrawal.address, U256(int(balance, 16)))
+
         def process_transaction(self, block_env, block_output, tx, index):
             env, out = block_env, block_output
             if int(tx.gas) >= 2**64 or int(env.block_gas_limit) >= 2**64:
@@ -92,11 +131,7 @@ def native_tool(options, source, scratch, require_native):
             if not tx.to:
                 envelope["create"] = True
             frame = dict(transaction=envelope, alloc=before, to=hx(tx.to or bytes(20)), caller=hx(sender), gas=hex(tx.gas),
-                         value=hex(tx.value), data=hx(tx.data), timestamp=hex(env.time), number=hex(env.number),
-                         coinbase=hx(env.coinbase), gasLimit=hex(env.block_gas_limit), baseFee=hex(env.base_fee_per_gas),
-                         prevRandao=hx(env.prev_randao), chainId=hex(env.chain_id),
-                         blobBaseFee=hex(fork.calculate_blob_gas_price(env.excess_blob_gas)),
-                         blockHashes=[hx(x or bytes(32)) for x in env.block_hashes])
+                         value=hex(tx.value), data=hx(tx.data), **block_context(env))
             if isinstance(tx, (fork.FeeMarketTransaction, fork.BlobTransaction)):
                 envelope.update(maxFeePerGas=hex(tx.max_fee_per_gas), maxPriorityFeePerGas=hex(tx.max_priority_fee_per_gas))
             else:
@@ -108,17 +143,9 @@ def native_tool(options, source, scratch, require_native):
             if hasattr(tx, "access_list"):
                 frame["accessList"] = [dict(address=hx(x.account), storageKeys=[hx(k) for k in x.slots])
                                        for x in tx.access_list]
-            message_file = Path(scratch) / "native-message.json"
-            message_file.write_text(json.dumps(frame))
-            execution = subprocess.run([sys.argv[3], "frame", "--world", str(message_file)], capture_output=True,
-                                       env=dict(os.environ, TENET_PYTHON=sys.executable))
-            if execution.returncode:
-                # Host resource limits are outside Cancun semantics. The
-                # reference path still executes those messages for ordinary t8n users.
-                if require_native:
-                    raise ValueError("native message failed: " + execution.stderr.decode(errors="replace"))
+            native = native_frame(frame)
+            if native is None:
                 return super().process_transaction(env, out, tx, index)
-            native = json.loads(execution.stdout)
             if "rejected" in native:
                 # Preserve the exact pinned t8n diagnostic for the rejected index.
                 fork.validate_transaction(tx)

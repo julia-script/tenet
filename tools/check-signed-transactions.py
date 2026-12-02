@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 
 from eth.vm.forks.cancun import CancunVM
+from eth.vm.forks.cancun.constants import BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CONTRACT_CODE, HISTORY_BUFFER_LENGTH
 from eth._utils.address import generate_contract_address
 from eth_keys import keys
 import rlp
@@ -113,6 +114,50 @@ def main():
         compare([tx(3, 0, hashes=[]), tx(3, 0, hashes=[bytes(32)]), tx(3, 0, blob_fee=0),
                  tx(3, 0, blob_fee=2**240), tx(3, 0, hashes=hashes), tx(3, 0, to=b""),
                  tx(3, 0, hashes=hashes[:1])])
+        # Observe the system call through the canonical deployed beacon contract.
+        # The signed transaction reads this block's root and a pre-withdrawal balance.
+        timestamp = HISTORY_BUFFER_LENGTH * 2 + 17
+        beacon = hx(BEACON_ROOTS_ADDRESS)
+        root = hx(bytes(range(32, 64)))
+        untouched = bytes.fromhex("44"*20)
+        fresh = bytes.fromhex("66"*20)
+        def wd(index, recipient, amount):
+            return dict(index=hex(index), validatorIndex=hex(411 + index), address=hx(recipient), amount=hex(amount))
+
+        env.update(currentTimestamp=hex(timestamp), parentBeaconBlockRoot=root,
+                   withdrawals=[wd(8, EMPTY, 2), wd(9, untouched, 0), wd(10, EMPTY, 3), wd(11, TARGET, 7), wd(12, fresh, 6)])
+        ring = {hx((17).to_bytes(32, "big")): "0x01", hx((HISTORY_BUFFER_LENGTH+17).to_bytes(32, "big")): "0xff"}
+        alloc = {beacon: {"nonce": "0x1", "code": hx(BEACON_ROOTS_CONTRACT_CODE), "storage": ring},
+                 hx(EMPTY): {"balance": "0x7b"}}
+        query = "425f5260205f60205f73" + BEACON_ROOTS_ADDRESS.hex() + "5afa505f515f5573" + EMPTY.hex() + "31600155"
+        combined = compare([tx(2, 0)], code=query, alloc=alloc)
+        state, consensus = combined["alloc"], combined["result"]
+        def slot(account, key):
+            return int(state[account]["storage"][hx(key.to_bytes(32,"big"))],16)
+        assert slot(beacon, 17) == timestamp and slot(beacon, HISTORY_BUFFER_LENGTH+17) == int(root,16)
+        assert slot(hx(TARGET), 0) == int(root,16) and slot(hx(TARGET), 1) == 123
+        assert int(state[hx(EMPTY)]["balance"],16) == 123 + 5*10**9 and hx(untouched) not in state
+        assert int(state[hx(TARGET)]["balance"],16) == 9 + 7*10**9
+        assert int(state[hx(fresh)]["balance"],16) == 6*10**9
+        assert len(consensus["receipts"]) == 1 and not consensus["rejected"]
+        assert consensus["stateRoot"] == "0x9436d37279befede22911d6d602a516e5237c3e21d7d50314b18552b24d668f1"
+        assert consensus["withdrawalsRoot"] == "0x63e9bc140e8c80ce302c383fa762294d5f8ebb5a33da72964e02a60b00ac36de"
+        print("Beacon-root/withdrawal block state root", consensus["stateRoot"], "withdrawals root", consensus["withdrawalsRoot"])
+
+        # Arbitrary preloaded system code sees the 30M gas budget, base fee,
+        # system origin/caller and cold account access. Its LOGs never enter receipts.
+        env["withdrawals"] = []
+        probe = "5a5f553a60015532600255336003555a4131505a90036004555f5fa0"
+        checked = compare([], alloc={beacon: {"nonce": "0x1", "code": "0x"+probe}})
+        assert checked["result"]["gasUsed"] == "0x0" and not checked["result"]["receipts"]
+        assert int(checked["alloc"][beacon]["storage"][hx(bytes(32))],16) == 30_000_000-2
+        failed = compare([], alloc={beacon: {"nonce": "0x1", "code": "0x60015f555f5ffd"}})
+        assert "storage" not in failed["alloc"][beacon]
+        # An unchecked system message does not run signed-transaction finalization.
+        init = "73" + MINER.hex() + "ff"
+        system_create = "75" + init + "5f526016600a5ff000"
+        created = compare([], alloc={beacon: {"nonce": "0x1", "code": "0x"+system_create}})
+        assert created["alloc"][hx(generate_contract_address(BEACON_ROOTS_ADDRESS, 1))]["nonce"] == "0x1"
         env["currentExcessBlobGas"] = hex(40_000_000)
         compare([tx(3, 0), tx(3, 0, blob_fee=10**9)], code="4a5f555f495f52")
     print(f"Compared {count} signed Cancun transactions with EELS, including mixed blocks and rejected indexes.")
