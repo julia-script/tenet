@@ -1,6 +1,7 @@
 //! Reduce a checked, infallible state transformer on a symbolic pre-state.
 //! Every residual field is a word expression over the original storage and ABI
-//! inputs. There are no call or log observations between these writes.
+//! inputs. Event lists retain their own evaluated payloads. This stage handles
+//! entries that make no external handoffs.
 import kernel { Book, NameId }
 import kernel_core as K { Core, CheckError }
 import kernel_eval as Eval
@@ -13,7 +14,49 @@ import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
 import silk.num.usize
 
-pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool) -> Program
+/// The ABI specifies the indexed positions. Constructor tags identify events
+/// in the checked result independently of which Tx.emit statements were parsed.
+pub struct Event {pub tag:usize,pub signature:Word,pub indexed:List<bool>,pub supported:bool}
+pub struct Events<'a> {pub emitted:usize,pub declarations:&'a [Event]}
+
+effect fn lowerLogs(book:&Book,c:&mut Core,labels:&Model.Labels,list:usize,events:&[Event],inputs:usize,width:usize,budget:&mut usize,
+                    program:&mut Program,effects:&mut List<Flat>) -> () ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let nil=Words.nameId(book,b"Nil")
+  let cons=Words.nameId(book,b"Con")
+  let mut rest=list
+  while true {
+    let mut row=run Model.tagged(&mut c.*,rest,&mut budget.*)
+    if row.tag==nil {return run Model.end(&mut c.*,labels,row.fields,&mut budget.*)}
+    if row.tag!=cons || effects.length()>=256 {fail CheckError.Mismatch}
+    let head=run Model.take(&mut c.*,&mut row.fields,&mut budget.*)
+    rest=run Model.take(&mut c.*,&mut row.fields,&mut budget.*)
+    run Model.end(&mut c.*,labels,row.fields,&mut budget.*)
+    let mut ev=run Model.tagged(&mut c.*,head,&mut budget.*)
+    let mut i:usize=0
+    while i<events.length && events[i].tag!=ev.tag {i=i+1}
+    if i==events.length || !events[i].supported {fail CheckError.Mismatch}
+    let schema=&events[i]
+    let mut topics=List<u32>.make()
+    let signature=run program.add(Flat.Constant{value:schema.signature})
+    run topics.append(signature)
+    let mut data=List<u32>.make()
+    i=0
+    while i<schema.indexed.length() {
+      let field=run Model.take(&mut c.*,&mut ev.fields,&mut budget.*)
+      let value=run Words.wordTerm(&mut c.*,book,field,inputs,width,&mut budget.*,&mut program.*)
+      if schema.indexed.get(i) {run topics.append(value)} else {run data.append(value)}
+      i=i+1
+    }
+    run Model.end(&mut c.*,labels,ev.fields,&mut budget.*)
+    let start=usize.toU32(program.operands.length())
+    run program.operands.appendSlice(topics.asSlice())
+    let payload=usize.toU32(program.operands.length())
+    run program.operands.appendSlice(data.asSlice())
+    run effects.append(Flat.Log{topics:start,count:usize.toU32(topics.length()),data:payload,words:usize.toU32(data.length())})
+  }
+}
+
+pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool,events:Events<'_>) -> Program
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   if slots.length==0 || slots.length>64 || transient.length!=slots.length {fail CheckError.Mismatch}
   let id=u32.toUsize(method.index)
@@ -47,10 +90,19 @@ pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slot
     i=i+1
   }
   let mut result=run Model.tagged(&mut c.*,term,&mut budget)
-  if result.tag!=tag {fail CheckError.Mismatch}
   let inputs=arguments+slots.length+paid
   let width=run Words.natural(&mut c.*,book,256,&mut budget)
-  let mut writes=List<Flat>.make()
+  let mut effects=List<Flat>.make()
+  if events.emitted!=K.NONE {
+    if result.tag!=events.emitted {fail CheckError.Mismatch}
+    let state=run Model.take(&mut c.*,&mut result.fields,&mut budget)
+    let logs=run Model.take(&mut c.*,&mut result.fields,&mut budget)
+    run Model.end(&mut c.*,&labels,result.fields,&mut budget)
+    run lowerLogs(book,&mut c.*,&labels,logs,events.declarations,inputs,width,&mut budget,&mut program,&mut effects)
+    if effects.length()==0 {fail CheckError.Mismatch}
+    result=run Model.tagged(&mut c.*,state,&mut budget)
+  }
+  if result.tag!=tag {fail CheckError.Mismatch}
   i=0
   while i<slots.length {
     let field=run Model.take(&mut c.*,&mut result.fields,&mut budget)
@@ -61,14 +113,14 @@ pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slot
     }
     if !prior {
       let slot=usize.toU32(i)
-      run writes.append(if transient[i] {Flat.TransientStore{slot:slot,value:id}} else {Flat.Store{slot:slot,value:id}})
+      run effects.append(if transient[i] {Flat.TransientStore{slot:slot,value:id}} else {Flat.Store{slot:slot,value:id}})
     }
     i=i+1
   }
   run Model.end(&mut c.*,&labels,result.fields,&mut budget)
   // A syntactic write can fault in a static frame even when its final value
   // is identical. Let the ordinary validated path retain that write.
-  if writes.length()==0 {fail CheckError.Mismatch}
+  if effects.length()==0 {fail CheckError.Mismatch}
   i=slots.length
   while i<program.nodes.length() {
     if let Flat.Parameter{index}=program.nodes.get(i) {
@@ -83,7 +135,7 @@ pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slot
     }
     i=i+1
   }
-  run program.nodes.appendSlice(writes.asSlice())
+  run program.nodes.appendSlice(effects.asSlice())
   program.parameters=arguments
   return move program
 }

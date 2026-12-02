@@ -438,6 +438,49 @@ def check_signed(artifact):
         assert result.is_error
 
 
+def check_event_history(artifact):
+    # Both logs and storage are lowered from record's checked Emitted value.
+    code = bytes.fromhex(artifact["deployedBytecode"][2:])
+    ops = [code[pc] for pc in instructions(code)]
+    assert [op for op in ops if op in (0xa1, 0xa4, 0x55)] == [0xa4, 0xa1, 0xa4, 0x55, 0xa1]
+    reference = check_solc_layout(artifact, """
+        uint256 value;
+        event Changed(uint256 indexed previous, uint256 current, uint256 indexed increment, uint256 total, uint256 indexed payment);
+        event Checkpoint();
+        function checkpoint() external { emit Checkpoint(); }
+        function record(uint256 delta) external payable { unchecked {
+            uint256 before_ = value;
+            value += delta;
+            emit Changed(before_, value, delta, before_, msg.value);
+            emit Checkpoint();
+            value += msg.value;
+            emit Changed(delta, value, before_, value, msg.value);
+        } }
+    """, bytecode=True)
+    changed = int.from_bytes(keccak(b"Changed(uint256,uint256,uint256,uint256,uint256)"), "big")
+    checkpoint = int.from_bytes(keccak(b"Checkpoint()"), "big")
+    for image in [artifact] + ([reference] if reference else []):
+        state, contract, sender, tx, vm, runtime = deploy_cancun(image, reject_trailing=image is artifact)
+        ping = keccak(b"checkpoint()")[:4]
+        assert vm.apply_message(state, Message(500_000, contract, sender, 0, ping, runtime, is_static=True), tx).is_error
+        assert vm.apply_message(state, Message(500_000, contract, sender, 0, ping, runtime), tx).get_log_entries() == ((contract, (checkpoint,), b""),)
+        state.set_balance(sender, 100)
+        for before, delta, value in ((7, 3, 11), ((1 << 256) - 2, 1, 5), (0, 0, 0)):
+            state.set_storage(contract, 0, before)
+            calldata = keccak(b"record(uint256)")[:4] + delta.to_bytes(32, "big")
+            static = vm.apply_message(state, Message(500_000, contract, sender, 0, calldata, runtime, is_static=True), tx)
+            assert static.is_error and not static.get_log_entries() and state.get_storage(contract, 0) == before
+            result = vm.apply_message(state, Message(500_000, contract, sender, value, calldata, runtime), tx)
+            mid = (before + delta) % (1 << 256)
+            final = (mid + value) % (1 << 256)
+            assert not result.is_error and state.get_storage(contract, 0) == final
+            assert result.get_log_entries() == (
+                (contract, (changed, before, delta, value), mid.to_bytes(32,"big") + before.to_bytes(32,"big")),
+                (contract, (checkpoint,), b""),
+                (contract, (changed, delta, before, value), final.to_bytes(32,"big") * 2),
+            )
+
+
 def check_typed_events(artifact):
     from eth_abi import encode
 
@@ -3598,6 +3641,19 @@ def L.initialized(payment): {==}
             ("Bool.to_word(flag)", "Bytes32.to_word(flag)"),
         ]:
             source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
+        project = work / "event-history"
+        shutil.copytree(ROOT / "examples/event-history", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_event_history(json.loads(image))
+        source = project / "journal.tenet"
+        original = source.read_text()
+        for before, after in (("Changed{before, self.value", "Changed{delta, self.value"),
+                              ("      Tx.emit(Checkpoint{})\n", "")):
+            source.write_text(original.replace(before, after, 1))
             run("build", success=False)
             assert artifact.read_bytes() == image
         project = work / "typed-events"

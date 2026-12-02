@@ -7,6 +7,9 @@ import evm { AssemblyError }
 import kernel { Book, NameId }
 import kernel_core as K { Core, CheckError }
 import pipeline as Pipeline
+import kernel_state as State
+import scalar { ScalarKind }
+import silk.collections.list { List }
 import kernel_words as Words
 import kernel_text as Text { FormatError }
 import views as Views { Contract, Method }
@@ -14,6 +17,7 @@ import syntax { equal }
 import silk.collections.bytes { Bytes }
 import silk.collections.slice { Slice }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
 import silk.num.usize
 
 fn white(ch:u8) -> bool {return ch==32 || ch==9}
@@ -77,6 +81,27 @@ effect fn lower(c:&mut Core,book:&Book,module:&[u8],imports:&[u8],method:&mut Me
   if !(run Views.installHelper(&mut method.*,site,&program)) {fail CheckError.Mismatch}
 }
 
+effect fn events(book:&Book,module:&[u8],contract:&Contract) -> List<State.Event> ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut result=List<State.Event>.make()
+  let mut i:usize=0
+  while i<contract.events.length() {
+    let event=&contract.events.asSlice()[i]
+    let id=run symbol(book,module,event.name.asSlice())
+    let mut indexed=List<bool>.make()
+    let mut supported=true
+    let mut j:usize=0
+    while j<event.fields.length() {
+      let field=&event.fields.asSlice()[j]
+      if field.address || field.kind!=ScalarKind.Word {supported=false}
+      run indexed.append(field.indexed)
+      j=j+1
+    }
+    run result.append(State.Event{tag:u32.toUsize(id.index),signature:event.signature,indexed:move indexed,supported:supported})
+    i=i+1
+  }
+  return move result
+}
+
 pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
   ! CheckError | FormatError | OutOfMemoryError ? &mut Allocator {
   let mut first:usize=0
@@ -90,8 +115,14 @@ pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
   let mut offset:usize=0
   let book=run Text.parse(text,&mut offset)
   let mut c=run Words.prepare(&book)
+  let mut declarations=List<State.Event>.make()
   while first<contract.methods.length() {
     let imports=contract.imports.asSlice()
+    let emitted=if words && contract.methods.asSlice()[first].simpleWrites() && contract.methods.asSlice()[first].emits {
+      if declarations.length()==0 {declarations=run events(&book,module,&contract.*)}
+      let wrapper=run symbol(&book,module,b"Emitted")
+      u32.toUsize(wrapper.index)
+    } else {K.NONE}
     let method=&mut contract.methods.asMutSlice()[first]
     if method.helpers.length()!=0 {
       let root=Views.viewRoot(&method.*)
@@ -105,7 +136,7 @@ pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
     if words && method.simpleWrites() {
       let entry=run symbol(&book,module,method.name.asSlice())
       let ctor=run symbol(&book,module,contract.name.asSlice())
-      let result=run Effect.result(Pipeline.lowerState(&book,&mut c,entry,ctor,contract.slots.asSlice(),contract.transients.asSlice(),method.args.length(),method.payable))
+      let result=run Effect.result(Pipeline.lowerState(&book,&mut c,entry,ctor,contract.slots.asSlice(),contract.transients.asSlice(),method.args.length(),method.payable,State.Events{emitted:emitted,declarations:declarations.asSlice()}))
       match move result {
         Result<Program,CheckError | OutOfMemoryError>.Success{value} => {
           let selected=run Effect.result(Pipeline.selectState(&value,&mut method.checkedWrites))
