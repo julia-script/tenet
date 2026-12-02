@@ -1,8 +1,13 @@
 //! Differential checks for bootstrap view contracts. Each result obtained by
 //! running bytecode becomes a concrete equality against a checked Bend def.
 import initializer as Init
+import projection as Projection
+import pipeline as Pipeline
+import kernel { NameId }
+import kernel_core as Core { CheckError }
+import kernel_text as KernelText { FormatError }
+import kernel_words as Words
 import frame_inputs as FrameInputs
-import keccak { keccak256 }
 import decimal { number }
 import silk.core.effect { Effect }
 import silk.core.result { Result }
@@ -24,7 +29,39 @@ import silk.num.u64
 import silk.num.usize
 
 pub enum BackendError { OutcomeMismatch, CodeTooLarge, InvalidTranslation }
-pub struct TestedBuild { pub bundle: Bytes, pub obligations: Bytes }
+pub struct ProjectionCase { pub name: &'static [u8], pub storage: List<Slot>, pub transient: List<Slot> }
+pub struct TestedBuild { pub bundle: Bytes, pub obligations: Bytes, pub projections: List<ProjectionCase> }
+
+effect fn projectionCase(name:&'static [u8],storage:&[Slot],transient:&[Slot]) -> ProjectionCase
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut saved=List<Slot>.make()
+  let mut temporary=List<Slot>.make()
+  run saved.appendSlice(storage)
+  run temporary.appendSlice(transient)
+  return ProjectionCase{name:name,storage:move saved,transient:move temporary}
+}
+
+pub effect fn checkProjection(text:&[u8],contract:&Contract,cases:&[ProjectionCase]) -> bool
+  ! FormatError | CheckError | OutOfMemoryError ? &mut Allocator {
+  if contract.fields.length()==0 {return cases.length==0}
+  let mut offset:usize=0
+  let book=run KernelText.parse(text,&mut offset)
+  let mut core=run Core.read(&book)
+  let layout=Projection.Layout{slots:contract.slots.asSlice(),maps:contract.maps.asSlice(),transients:contract.transients.asSlice()}
+  let mut i:usize=0
+  while i<cases.length {
+    let id=Words.nameId(&book,cases[i].name)
+    if id==Core.NONE || core.indices.get(id)==Core.NONE {fail CheckError.UnknownName}
+    let def=core.defs.get(core.indices.get(id))
+    let ty=core.nodes.get(def.ty)
+    if ty.op!=Core.REF {fail CheckError.ExpectedType}
+    let state=run Pipeline.project(&book,&mut core,def.body,NameId{index:usize.toU32(ty.a)},&layout)
+    if !sameSlots(state.storage.asSlice(),cases[i].storage.asSlice()) ||
+       !sameSlots(state.transient.asSlice(),cases[i].transient.asSlice()) {return false}
+    i=i+1
+  }
+  return cases.length!=0
+}
 
 pub effect fn hex(out: &mut Bytes, bytes: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
   let digits = b"0123456789abcdef"
@@ -101,18 +138,6 @@ effect fn mustRevert(code: &[u8], data: &[u8], ctx: &Context, slots: &[Slot], tr
   }
 }
 
-fn mappingStorage(field:usize,address:Word) -> Word {
-  let base=Word.fromU64(usize.toU64(field))
-  let mut preimage:[u8;64]=[0;64]
-  let mut i:usize=0
-  while i<32 {
-    preimage[31-i]=address.lowByte(i)
-    preimage[63-i]=base.lowByte(i)
-    i=i+1
-  }
-  let hash=keccak256(&preimage)
-  return Word.fromBytes(&hash)
-}
 effect fn includeKey(keys:&mut List<Word>,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
   let mut i:usize=0
   while i<keys.length() {
@@ -125,11 +150,11 @@ effect fn mapLiteral(out:&mut Bytes,field:usize,keys:&[Word],slots:&[Slot]) -> (
   let mut i=keys.length
   while i>0 {
     i=i-1
-    if VM.load(slots,mappingStorage(field,keys[i])).byteLength()!=0 {run out.append(b"V.map_put(")}
+    if VM.load(slots,Projection.mappingSlot(field,keys[i])).byteLength()!=0 {run out.append(b"V.map_put(")}
   }
   run out.append(b"V.map_empty()")
   while i<keys.length {
-    let value=VM.load(slots,mappingStorage(field,keys[i]))
+    let value=VM.load(slots,Projection.mappingSlot(field,keys[i]))
     if value.byteLength()!=0 {
       run out.append(b", ")
       run wordLiteral(&mut out.*,keys[i],160)
@@ -149,7 +174,7 @@ fn declaredSlot(contract:&Contract,keys:&[Word],slot:Word,transient:bool) -> boo
     if contract.maps.get(i) {
       let mut j:usize=0
       while j<keys.length {
-        if mappingStorage(physical,keys[j]).compare(slot)==0 {return true}
+        if Projection.mappingSlot(physical,keys[j]).compare(slot)==0 {return true}
         j=j+1
       }
     } else if Word.fromU64(usize.toU64(physical)).compare(slot)==0 {return true}
@@ -482,7 +507,7 @@ effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,keys:&[Word],co
   run out.append(b">}:\n  {==}\n")
 }
 
-effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut Bytes) -> ()
+effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut Bytes, projectionDefs:&mut Bytes, projections:&mut List<ProjectionCase>) -> ()
   ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
   let view = &contract.methods.asSlice()[index]
   let mut ctx = Context.empty()
@@ -530,7 +555,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
         let mut k:usize=0
         while k<keys.length() {
           let cell=if which==0 {Word.zero()} else {Word.fromU64(usize.toU64(2+k+j))}
-          if cell.byteLength()!=0 {run slots.append(Slot {key:mappingStorage(contract.slots.get(j),keys.get(k)),value:cell})}
+          if cell.byteLength()!=0 {run slots.append(Slot {key:Projection.mappingSlot(contract.slots.get(j),keys.get(k)),value:cell})}
           k=k+1
         }
       } else if value.byteLength()!=0 {
@@ -538,6 +563,16 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
         if contract.transients.get(j) {run transient.append(slot)} else {run slots.append(slot)}
       }
       j = j + 1
+    }
+    if index==0 && which==1 && (contract.hasMaps() || contract.transientCount!=0) {
+      // Exercise populated map paths and transient storage from a concrete VM
+      // input as well as projecting the closed result of the constructor.
+      run projectionDefs.append(b"\ndef projectedSample() -> V.")
+      run projectionDefs.append(contract.name.asSlice())
+      run projectionDefs.append(b": ")
+      run stateLiteral(&mut projectionDefs.*,contract,keys.asSlice(),slots.asSlice(),transient.asSlice())
+      run projectionDefs.append(b"\n")
+      run projections.append(run projectionCase(b"projectedSample",slots.asSlice(),transient.asSlice()))
     }
     if contract.fields.length() != 0 { run stateLiteral(&mut goals.*,contract,keys.asSlice(),slots.asSlice(),transient.asSlice()) }
     j = 0
@@ -949,6 +984,26 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   if contract.hasComposed() {run goals.append(b"import ./checked_words.bend as CheckedWords\n")}
   let mut starts = List<usize>.make()
   if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals, &mut starts)) { fail BackendError.InvalidTranslation }
+  let mut projections=List<ProjectionCase>.make()
+  if contract.fields.length()==0 {
+    if created.storage.length()!=0 || created.transient.length()!=0 {fail BackendError.OutcomeMismatch}
+  } else {
+    run goals.append(b"\ndef projectedInitial() -> V.")
+    run goals.append(contract.name.asSlice())
+    run goals.append(b": ")
+    if contract.init.custom() {
+      run goals.append(b"V.initial_state(")
+      run literal(&mut goals,Word.fromU64(if contract.init.payable {9} else {0}))
+      i=0
+      while i<contract.init.args.length() {
+        run goals.append(b",")
+        run literal(&mut goals,Word.fromU64(usize.toU64(17+i)))
+        i=i+1
+      }
+      run goals.append(b")\n")
+    } else {run goals.append(b"V.empty_state()\n")}
+    run projections.append(run projectionCase(b"projectedInitial",created.storage.asSlice(),created.transient.asSlice()))
+  }
   if contract.init.custom() {
     let keys=List<Word>.make()
     let samplePayment=Word.fromU64(if contract.init.payable {9} else {0})
@@ -959,25 +1014,19 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
     }
     if created.logs.length()!=0 || created.calls.length()!=0 || created.transient.length()!=0 ||
        created.balance.compare(samplePayment)!=0 {fail BackendError.OutcomeMismatch}
-    run goals.append(b"\ndef deployed_image() -> {V.initial_state(")
-    run literal(&mut goals,samplePayment)
-    i=0
-    while i<contract.init.args.length() {
-      run goals.append(b",")
-      run literal(&mut goals,Word.fromU64(usize.toU64(17+i)))
-      i=i+1
-    }
-    run goals.append(b") == ")
+    run goals.append(b"\ndef deployed_image() -> {projectedInitial() == ")
     run stateLiteral(&mut goals,contract,keys.asSlice(),created.storage.asSlice(),created.transient.asSlice())
     run goals.append(b" : V.")
     run goals.append(contract.name.asSlice())
     run goals.append(b"}: {==}\n")
   }
+  let mut projectionDefs=Bytes.make()
   i = 0
   while i < contract.methods.length() {
-    run testMethod(code.asSlice(),contract,i,&mut goals)
+    run testMethod(code.asSlice(),contract,i,&mut goals,&mut projectionDefs,&mut projections)
     i = i + 1
   }
+  run goals.append(projectionDefs.asSlice())
   let mut out = run Bytes.copy(b"{\"contractName\":\"")
   run out.append(contract.name.asSlice())
   run out.append(b"\",\"abi\":[")
@@ -1027,5 +1076,5 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run out.append(b"\",\"laws\":[")
   run out.append(laws)
   run out.append(b"]}}\n")
-  return TestedBuild { bundle: move out, obligations: move goals }
+  return TestedBuild { bundle: move out, obligations: move goals, projections:move projections }
 }
