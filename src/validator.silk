@@ -475,6 +475,43 @@ effect fn batchSteps(out:&mut Bytes,transfers:&List<Transfer>,logs:usize) -> boo
   return true
 }
 
+fn sameValue(a:Value,b:Value) -> bool {return a.kind==b.kind && a.n==b.n}
+
+fn sameLocals(a:&List<Value>,b:&List<Value>) -> bool {
+  if a.length()!=b.length() {return false}
+  let mut i:usize=0
+  while i<a.length() {if !sameValue(a.get(i),b.get(i)) {return false}
+    i=i+1}
+  return true
+}
+
+// At the bytecode join, turn the two decoded stores into one logical state.
+// Both targets and both instruction regions were read from the deployed image.
+effect fn joinWrites(c:&Contract,out:&mut Bytes,positive:&List<Value>,fields:&mut List<Value>,temp:&mut usize)
+  -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<fields.length() {
+    let yes=positive.get(i)
+    let no=fields.get(i)
+    if !sameValue(yes,no) {
+      let boolean=c.packing.get(i).width==1
+      run out.append(b"+v")
+      run number(&mut out.*,temp.*)
+      run out.append(b" = Bool.pick(")
+      run out.append(if c.maps.get(i)==2 {b"V.NestedMap"} else if c.maps.get(i)==1 {b"V.AddressMap"} else {c.fieldType(i)})
+      run out.append(b",condition,")
+      if boolean {if !(run printBool(&mut out.*,yes)) {return false}} else if !(run printValue(&mut out.*,yes)) {return false}
+      run out.append(b",")
+      if boolean {if !(run printBool(&mut out.*,no)) {return false}} else if !(run printValue(&mut out.*,no)) {return false}
+      run out.append(b")\n  ")
+      fields.set(i,Value{kind:if boolean {Kind.Boolean} else {Kind.Temp},n:temp.*})
+      temp.*=temp.*+1
+    }
+    i=i+1
+  }
+  return true
+}
+
 // The symbolic stack holds references to shared Bend bindings, so repeated
 // storage updates never expand an expression tree exponentially.
 effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, index: usize,bad:usize, out: &mut Bytes) -> bool
@@ -526,8 +563,57 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   let mut cut:usize=0
   let mut recipient=Value {kind:Kind.Constant,n:0}
   let mut payment=recipient
+  let mut falseTarget=INVALID
+  let mut joinTarget=INVALID
+  let mut joined=false
+  let mut armWrites:usize=0
+  let mut branchLocals=List<Value>.make()
+  let mut original=List<Value>.make()
+  let mut positive=List<Value>.make()
   while r.pc < r.code.length && !finished {
     let op = r.code[r.pc]
+    if method.branching() && !joined {
+      if falseTarget==INVALID && op==0x15 {
+        let mut at=Reader{code:r.code,pc:r.pc+1}
+        let dest=immediate(&mut at)
+        if dest!=INVALID && byte(&mut at,0x57) {
+          if stack.length()!=1 || dest<=at.pc || dest>=r.code.length || r.code[dest]!=0x5b {return false}
+          run out.append(b"+condition: Bool = ")
+          if !(run printBool(&mut out.*,stack.get(0))) {return false}
+          run out.append(b"\n  ")
+          stack.clear()
+          run original.appendSlice(fields.asSlice())
+          run branchLocals.appendSlice(locals.asSlice())
+          falseTarget=dest
+          r.pc=at.pc
+          continue
+        }
+      } else if falseTarget!=INVALID {
+        if joinTarget==INVALID && op==0x56 {
+          if stack.length()!=1 || stack.get(0).kind!=Kind.Constant || armWrites==0 ||
+             r.pc+1!=falseTarget || !sameLocals(&branchLocals,&locals) {return false}
+          let dest=stack.get(0).n
+          if dest<=falseTarget || dest>=r.code.length || r.code[dest]!=0x5b {return false}
+          stack.clear()
+          run positive.appendSlice(fields.asSlice())
+          fields.clear()
+          run fields.appendSlice(original.asSlice())
+          armWrites=0
+          joinTarget=dest
+          r.pc=falseTarget+1
+          continue
+        }
+        if r.pc==joinTarget {
+          if stack.length()!=0 || armWrites==0 || !sameLocals(&branchLocals,&locals) ||
+             !(run joinWrites(contract,&mut out.*,&positive,&mut fields,&mut temp)) {return false}
+          joined=true
+          r.pc=r.pc+1
+          continue
+        }
+        if (joinTarget==INVALID && r.pc>=falseTarget) || (joinTarget!=INVALID && r.pc>joinTarget) {return false}
+        if op==0x55 || op==0x5d {armWrites=armWrites+1}
+      }
+    }
     let mut peek=Reader{code:r.code,pc:r.pc}
     let flagSelect=op==0x5f && sequence(&mut peek,b"\x5f\x03\x90\x82\x18\x16\x18")
     if !flagSelect && op >= 0x5f && op <= 0x63 {
@@ -1118,7 +1204,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   }
   if siteIndex!=method.transferCount() {return false}
   if method.batch() && method.transferCount()!=transfers.length() {return false}
-  if !finished || method.sends!=paid || method.mutates!=mutates || method.writesAfter!=writesAfter || (paid && !method.batch() && !method.composed() && method.hasTrailingLogs()!=(logs>cut)) { return false }
+  if joined!=method.branching() || !finished || method.sends!=paid || method.mutates!=mutates || method.writesAfter!=writesAfter || (paid && !method.batch() && !method.composed() && method.hasTrailingLogs()!=(logs>cut)) { return false }
   run out.append(b"\n\ndef refinement")
   run number(&mut out.*, index)
   run out.append(b"(")
