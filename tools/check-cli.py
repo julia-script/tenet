@@ -2355,6 +2355,25 @@ def main():
         # A native word module and its comparison laws need only the Tenet binary.
         no_tools = {"HOME": str(home), "PATH": str(home / "empty-path")}
         check_templates(run, project, no_tools)
+        register_proof = ROOT / "examples/register/PROOF.tenet"
+        run("prove", "--check-only", register_proof, env=no_tools)
+        run("build", register_proof, "-o", "offline-register.json", env=no_tools)
+        native_register = json.loads((project / "offline-register.json").read_bytes())
+        assert native_register["manifest"]["kernels"] == ["silk"]
+        check_register(native_register)
+        modified_register = project / "modified-register"
+        shutil.copytree(register_proof.parent, modified_register)
+        implementation = modified_register / "register.tenet"
+        implementation.write_text(implementation.read_text().replace("U256.add_wrap(old, delta)", "delta"))
+        old_image = (project / "offline-register.json").read_bytes()
+        assert "native type check rejected" in run("build", modified_register / "PROOF.tenet", "-o",
+                                                   "offline-register.json", env=no_tools, success=False)
+        assert (project / "offline-register.json").read_bytes() == old_image
+        frame_proof = ROOT / "examples/frame-context/PROOF.tenet"
+        run("build", frame_proof, "-o", "offline-frame.json", env=no_tools)
+        native_frame = json.loads((project / "offline-frame.json").read_bytes())
+        assert native_frame["manifest"]["kernels"] == ["silk"]
+        check_frame_context(native_frame)
         run("build", "-o", "native.json", env=no_tools)
         assert (project / "native.json").read_bytes() == image
         run("prove", "--check-only", "PROOF.tenet", env=no_tools)
@@ -2605,6 +2624,12 @@ def main():
         assert ".parameter0" in exported and ".arg0" in exported and ".generic0" in exported
         run("build", "--release", ROOT / "examples/templates/PROOF.tenet", "-o", "templates-release.json", env=verdict_only)
         assert json.loads((project / "templates-release.json").read_bytes())["manifest"]["kernels"] == ["silk", "lean-bendtt"]
+        run("prove", "--verdict", register_proof, "-o", "register.bendtt", env=verdict_only)
+        run("build", "--release", register_proof, "-o", "release-register.json", env=verdict_only)
+        release_register = json.loads((project / "release-register.json").read_bytes())
+        assert release_register["manifest"]["kernels"] == ["silk", "lean-bendtt"]
+        assert release_register["bytecode"] == native_register["bytecode"]
+        assert release_register["deployedBytecode"] == native_register["deployedBytecode"]
         run("build", "--release", scalars / "PROOF.tenet", "-o", scalar_image, env=verified_env)
         release_scalars = json.loads(scalar_image.read_bytes())
         assert release_scalars["manifest"]["kernels"] == ["silk", "lean-bendtt"]

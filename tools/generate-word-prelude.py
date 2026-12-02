@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce the checked BendTT dependencies of the native word-source elaborator."""
+"""Reproduce the checked BendTT dependencies of the native word and stateful source elaborators."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -40,16 +40,73 @@ def main():
         "def tenetProbeShiftLeft(n: Nat,x: Word(n)) -> Word(n): Word.shl(n,x)",
         "def tenetProbeShiftRight(n: Nat,x: Word(n)) -> Word(n): Word.shr(n,x)",
     ])
-    with tempfile.TemporaryDirectory() as temp:
-        work = Path(temp)
-        (work / "roots.bend").write_text("\n".join(source) + "\n")
-        subprocess.run(["bun", frontend / "main.ts", "roots.bend", "-o", "roots.bendtt"], cwd=work, check=True)
-        text = (work / "roots.bendtt").read_text()
-    # The exporter writes one top-level definition per blank-line-delimited block.
-    blocks = [block for block in text.strip().split("\n\n") if not re.match(r"^tenetProbe\w+ :", block)]
-    result = "\n\n".join(blocks) + "\n"
-    if "tenetProbe" in result or "Word.add :" not in result:
-        raise SystemExit("unexpected BendTT export")
+    def export(roots, stateful=False):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            if stateful:
+                for path in (ROOT / "base").iterdir():
+                    if path.suffix in (".bend", ".tenet"):
+                        (work / (path.stem + ".bend")).write_bytes(path.read_bytes().replace(b".tenet as", b".bend as"))
+            (work / "roots.bend").write_text("\n".join(roots) + "\n")
+            subprocess.run(["bun", frontend / "main.ts", "roots.bend", "-o", "roots.bendtt"], cwd=work, check=True)
+            text = (work / "roots.bendtt").read_text()
+        # Each blank-line-delimited block defines one externally checked symbol.
+        blocks = text.strip().split("\n\n")
+        if stateful:
+            names = {block.split(" : ", 1)[0].removeprefix("opaque "): block for block in blocks}
+            live = {name for name in names if name.startswith("tenetProbe")}
+            pending = list(live)
+            while pending:
+                body = names[pending.pop()].split(" : ", 1)[1]
+                for token in re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", body):
+                    if token in names and token not in live:
+                        live.add(token)
+                        pending.append(token)
+            blocks = [block for name, block in names.items() if name in live]
+        blocks = [block for block in blocks if not re.match(r"^tenetProbe\w+ :", block)]
+        result = "\n\n".join(blocks) + "\n"
+        if "tenetProbe" in result or "Word.add :" not in result:
+            raise SystemExit("unexpected BendTT export")
+        return result
+
+    pending = ["runtime", "trace", "abi", "chain", "numbers"]
+    fingerprints = {}
+    while pending:
+        module = pending.pop()
+        if module in fingerprints:
+            continue
+        candidates = list((ROOT / "base").glob(module + ".*"))
+        if len(candidates) != 1:
+            raise SystemExit("ambiguous or missing library source for " + module)
+        body = candidates[0].read_bytes().replace(b".tenet as", b".bend as")
+        fingerprints[module] = hashlib.sha256(body).hexdigest()
+        pending.extend(re.findall(r"^import \./([^./]+)\.bend as", body.decode(), re.MULTILINE))
+    fingerprint_text = "".join(f"{digest} {name}.bend\n" for name, digest in sorted(fingerprints.items()))
+    result = export(source)
+    imports = ["import ./runtime.bend as R", "import ./abi.bend as A", "import ./trace.bend as F",
+               "import ./chain.bend as C"]
+    entry = export([source[0], *imports, *source[1:],
+        "def tenetProbeRun(-S: Data,t: F.Run<S>) -> F.Run<S>: t",
+        "def tenetProbePay(e: C.Env) -> Word(256n): C.pay(e)",
+        "def tenetProbeFrozen(e: C.Env) -> Bool: R.frozen(e)",
+        "def tenetProbeCaller(e: C.Env) -> F.Address: R.caller(e)",
+        "def tenetProbeTimestamp(e: C.Env) -> Word(256n): R.timestamp(e)",
+        "def tenetProbeHeight(e: C.Env) -> Word(256n): R.height(e)",
+        "def tenetProbeSelf(e: C.Env) -> F.Address: R.address_of(e)",
+        "def tenetProbeChain(e: C.Env) -> Word(256n): R.chain(e)",
+        "def tenetProbeValueZero(w: Word(256n)) -> Bool: R.zero(w)",
+        "def tenetProbeAddress(w: Word(256n)) -> Maybe<&2,F.Address>: R.address(w)",
+        "def tenetProbeWide(w: F.Address) -> Word(256n): R.wide(w)",
+        "def tenetProbeGate(-S: Data,ok: Bool,t: F.Run<S>) -> F.Run<S>: R.gate(S,ok,t)",
+        "def tenetProbeResult(-S: Data,s: S,w: Word(256n)) -> F.Run<S>: R.result(S,s,w)",
+        "def tenetProbeWords(n: Nat,x: F.Bytes) -> Maybe<&2,List<&2,Word(256n)>>: R.words(n,x)",
+        "def tenetProbeTake(n: Nat,x: F.Bytes) -> Maybe<&2,A.Decoded<n>>: A.Abi.take(n,x)",
+        "def tenetProbeEqual(a: U32,b: U32) -> Bool: U32.is_eq(a,b)",
+        "def tenetProbeSelector(-T: Data,h: Maybe<&2,A.Decoded<4n>>,k: @+id: Word(32n) -> @+data: F.Bytes -> T,v: T) -> T: R.selector(T,h,k,v)",
+        "def tenetProbeUnpack(-T: Data,h: Maybe<&2,List<&2,Word(256n)>>,k: List<&2,Word(256n)> -> T,v: T) -> T: R.unpack_words(T,h,k,v)",
+        "def tenetProbeNext(-T: Data,h: List<&2,Word(256n)>,k: Word(256n) -> List<&2,Word(256n)> -> T,v: T) -> T: R.next_word(T,h,k,v)",
+        "def tenetProbeEnd(-T: Data,h: List<&2,Word(256n)>,yes: T,no: T) -> T: R.end_words(T,h,yes,no)",
+    ], stateful=True)
     # The core dependency slice omits unused Base declarations. The surface
     # parser still reserves their names, with separate tables for constructors
     # and top-level functions, laws and datatypes.
@@ -61,7 +118,7 @@ def main():
         "for(const name of Object.keys(table).sort()) console.log(tag+' '+name);",
         str(frontend / "bend.ts"), str(frontend / "base.bend"),
     ], text=True)
-    for filename, content in (("words.bendtt", result), ("base-names.txt", symbols)):
+    for filename, content in (("words.bendtt", result), ("stateful.bendtt", entry), ("stateful-sources.txt", fingerprint_text), ("base-names.txt", symbols)):
         target = ROOT / "base/kernel" / filename
         if args.check:
             if target.read_text() != content:
