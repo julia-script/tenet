@@ -803,7 +803,8 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
       let mut i:usize=0
       while i<FrameInputs.COUNT && !Syntax.equal(fact.asSlice(),FrameInputs.input(i).name) {i=i+1}
       if i==FrameInputs.COUNT {fail SourceError.UnsupportedExpression}
-      if i==FrameInputs.BALANCE && m.sends && !m.branchPayment {
+      if i==FrameInputs.BALANCE && m.sends {
+        if m.branchPayment {m.environment[i]=true}
         m.resumes=true
         node.op=Op.ReturnedBalance
         node.witness=m.transfers.length()-1
@@ -950,14 +951,15 @@ effect fn plainSend(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<S
   run m.statements.append(Statement {send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:false,slot:transfer,expr:0})
 }
 
-// A conditional send returns directly to the caller. Verify terminality on
-// every actual path and determine whether the selected path mutated before it.
+// Track whether a path has handed control to its recipient. Merged paths
+// retain the possibility of a callback changing any storage field.
 struct Progress {dirty:bool,sent:bool}
 impl Copy for Progress {}
 struct Effects {before:Progress,positive:Progress}
 impl Copy for Effects {}
-effect fn terminalPayment(m:&mut Method) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
-  if m.transferCount()!=1 || m.resumes || m.witnesses.length()!=0 {fail SourceError.UnsupportedContract}
+effect fn conditionalPayment(m:&mut Method) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+  if m.transferCount()!=1 || m.orderedGuards || m.postCheck {fail SourceError.UnsupportedContract}
+  m.writesAfter=false
   let mut path=Progress{dirty:false,sent:false}
   let mut stack=List<Effects>.make()
   let mut mark:usize=0
@@ -966,7 +968,6 @@ effect fn terminalPayment(m:&mut Method) -> () ! SourceError | OutOfMemoryError 
     while mark<m.branches.length() && m.branches.get(mark).at==j {
       let kind=m.branches.get(mark).kind
       if kind==Boundary.If {
-        if path.sent {fail SourceError.UnsupportedContract}
         run stack.append(Effects{before:path,positive:path})
       } else {
         let top=stack.length()-1
@@ -981,12 +982,22 @@ effect fn terminalPayment(m:&mut Method) -> () ! SourceError | OutOfMemoryError 
     }
     if j==m.statements.length() {break}
     let stmt=m.statements.get(j)
-    if path.sent || stmt.guarded || stmt.witness!=Syntax.ROOT {fail SourceError.UnsupportedContract}
+    if stmt.witness!=Syntax.ROOT || stmt.guarded {
+      if path.dirty || mark!=0 {fail SourceError.UnsupportedContract}
+      j=j+1
+      continue
+    }
     if stmt.send {
       if stack.length()==0 {fail SourceError.UnsupportedContract}
       m.changedBeforeSend=path.dirty
       path.sent=true
-    } else if !stmt.local {path.dirty=true}
+    } else {
+      if path.sent {
+        m.resumes=true
+        if !stmt.local {m.writesAfter=true}
+      }
+      if !stmt.local {path.dirty=true}
+    }
     j=j+1
   }
 }
@@ -1978,7 +1989,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       if method.raw && !method.matched {fail SourceError.UnsupportedContract}
       method.end = tree.nodes.get(i).end
       if method.expr.length() == 0 && !method.emits { fail SourceError.UnsupportedContract }
-      if method.branchPayment {run terminalPayment(&mut method)}
+      if method.branchPayment {run conditionalPayment(&mut method)}
       else if method.branching() && (method.sends || method.fallible) {fail SourceError.UnsupportedContract}
       if method.branching() {run branchAliases(&mut method)}
       run methods.append(move method)
@@ -2096,7 +2107,9 @@ pub effect fn renderTerm(view:&Method,index:usize,bindings:&List<usize>,actuals:
     run renderTerm(view,e.b,bindings,actuals,&mut out.*)
     return run out.append(b")")
   }
-  if e.op == Op.ReturnedBalance {run out.append(b"returnedBalance")
+  if e.op == Op.ReturnedBalance {
+    if view.branchPayment {return run out.append(b"Bool.pick(Word(256n),issued,returnedBalance,frameBalance)")}
+    run out.append(b"returnedBalance")
     if view.composed() {run number(&mut out.*,e.witness)}
     return}
   if e.op==Op.LocalLength || e.op==Op.BlobLocal {
@@ -2573,7 +2586,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
             let mut k:usize=0
             while k<count {
               if arm.positive.get(k)!=bindings.get(k) {
-                let id=count+view.statements.length()+count*branch.id+k
+                let id=count+view.statements.length()+count*(branch.id+1)+k
                 run indexed(&mut out,b"+field",id)
                 let kind=contract.packing.get(k).kind
                 run out.append(b" = ")
@@ -2661,6 +2674,12 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
               run out.append(b" = replyValue")
               run newLine(&mut out,guards)
             }
+          }
+          if view.branchPayment && view.resumes && view.emits {
+            run out.append(b"+prior = ")
+            run history.ordered(&mut out,b"TenetEvent")
+            run newLine(&mut out,guards)
+            history.current=0
           }
           if view.resumes {
             run newLine(&mut out,guards)
@@ -2821,13 +2840,19 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         continue
       }
       if view.branchPayment {
-        run out.append(b"Bool.pick(Checked,issued,Payment{")
-        run flowState(&mut out,contract,&bindings)
-        run out.append(b",target,amount")
+        run out.append(b"Bool.pick(Checked,issued,")
+        if view.resumes {
+          run out.append(b"Continued{handoff,target,amount,")
+          run flowState(&mut out,contract,&bindings)
+        } else {
+          run out.append(b"Payment{")
+          run flowState(&mut out,contract,&bindings)
+          run out.append(b",target,amount")
+        }
         if contract.events.length()!=0 {
-          run out.append(b",")
+          run out.append(if view.resumes && view.emits {b",prior,"} else if view.resumes {b",Nil{},"} else {b","})
           if view.emits {run history.ordered(&mut out,b"TenetEvent")} else {run out.append(b"Nil{}")}
-          run out.append(b",Nil{}")
+          if !view.resumes {run out.append(b",Nil{}")}
         }
         run out.append(b"},Succeeded{")
         run flowState(&mut out,contract,&bindings)
@@ -2835,7 +2860,12 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
           run out.append(b",")
           if view.emits {run history.ordered(&mut out,b"TenetEvent")} else {run out.append(b"Nil{}")}
         }
-        run out.append(b"})\n")
+        run out.append(b"})")
+        while guards>0 {
+          run out.append(b")")
+          guards=guards-1
+        }
+        run out.append(b"\n")
         i=i+1
         continue
       }

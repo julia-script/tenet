@@ -973,6 +973,46 @@ def check_conditional_writes(artifact):
     assert transfer(selected, 0, address, 0, static=True).is_error and not observed
 
 
+    settle = "settle(bool,address,uint256)"
+    state.set_code(recipient, copy_calldata + relay + callback_data)
+    observed.clear()
+    before_right = state.get_storage(account, 1)
+    completed = transfer(settle, 1, address, 4)
+    assert not completed.is_error and not completed.children[0].children[0].is_error
+    assert observed == [(4, b"", 14, 0, [event(1, 4)])]
+    assert state.get_storage(account, 0) == 81 and state.get_storage(account, 2) == 81 + before_right
+    assert list(completed.get_log_entries()) == [event(1, 4), event(0, 81 + before_right)]
+    observed.clear()
+    skipped = transfer(settle, 0, address, 6)
+    assert not skipped.is_error and not skipped.children and not observed
+    assert state.get_storage(account, 2) == 87 and list(skipped.get_log_entries()) == [event(0, 87)]
+    state.set_code(recipient, bytes.fromhex("63deadbeef5f526004601cfd"))
+    refused = transfer(settle, 1, address, 2)
+    assert refused.is_error and refused.output == bytes.fromhex("deadbeef") and not refused.get_log_entries()
+    assert state.get_storage(account, 0) == 81 and state.get_storage(account, 2) == 87
+
+
+    budgeted = "guarded(bool,address,uint256,uint256)"
+    observed.clear()
+    refused = transfer(budgeted, 1, address, 12, 8)
+    assert refused.is_error and not refused.children and not observed
+    assert refused.output == keccak(b"TooMuch(uint256,uint256)")[:4] + (8).to_bytes(32,"big") + (12).to_bytes(32,"big")
+    state.set_code(recipient, copy_calldata + relay + callback_data)
+    guarded = transfer(budgeted, 1, address, 3, 9)
+    assert not guarded.is_error and not guarded.children[0].children[0].is_error
+    assert state.get_storage(account, 1) == 6 and state.get_storage(account, 2) == 87
+    assert state.get_balance(account) == 11
+    state.set_code(recipient, b"\x00")
+    observed.clear()
+    balance = "liquid(bool,address,uint256)"
+    assert not transfer(balance, 1, address, 2).is_error and state.get_storage(account, 2) == 9
+    assert not transfer(balance, 0, address, 5).is_error and state.get_storage(account, 2) == 9
+    observed.clear()
+    frozen = transfer(balance, 1, address, 0, static=True)
+    assert frozen.is_error and len(frozen.children) == 1 and len(observed) == 1
+    assert state.get_storage(account, 2) == 9
+
+
 def check_nominal_storage(artifact, transient=False):
     declarations = """
         bytes32 observed; int256 signed; bytes32 transient digest; int256 transient delta;
@@ -1923,6 +1963,8 @@ def main():
         original = router.read_text()
         for source in (
             original.replace("if on:", "if amount:"),
+            original.replace("self.total := U256.add_wrap(self.left,self.right)", "self.total := self.right", 1),
+            original.replace("U256.sub(budget,value,bound)", "U256.sub(value,budget,bound)"),
             original.replace("Tx.send(to, value)\n", "Tx.send(to, value)\n        self.total := value\n", 1),
             original.replace("Tx.send(to, value)\n", "Tx.send(to, U256.zero())\n", 1),
             original.replace("self.left := value", "self.left := U256.add_wrap(value, value)"),
