@@ -323,9 +323,36 @@ effect fn corruptTranslation() -> () ! SourceError | AssertionError<'static> | O
 
 }
 
+effect fn corruptEntryBranch() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let contract=run Views.parse(b"import Base\ncontract Branch:\n  state:\n    value: U256\n  entry set(on: Bool):\n    do Tx<Branch, Unit>:\n      if on:\n        self.value := U256.one()\n      else:\n        self.value := U256.zero()\n")
+  let mut runtime=run Views.runtime(&contract)
+  let mut init=run creationForViews(runtime.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&contract,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts),"accept conditional state writes")
+  let mut i:usize=0
+  while i+4<runtime.length() {
+    // The true arm must jump over the false arm to their common join.
+    if runtime.get(i)==0x55 && runtime.get(i+1)==0x60 && runtime.get(i+3)==0x56 && runtime.get(i+4)==0x5b {
+      let dest=runtime.get(i+2)
+      runtime.set(i+2,dest-1)
+      init=run creationForViews(runtime.asSlice())
+      run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)),"reject a control-flow join inside an instruction")
+      runtime.set(i+2,dest)
+      runtime.set(i+4,0x00)
+      init=run creationForViews(runtime.asSlice())
+      run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)),"reject an else target that does not execute a JUMPDEST")
+      return
+    }
+    i=i+1
+  }
+  run Testing.expect(false,"find the conditional store in the runtime image")
+}
+
 test effect fn translationValidation() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError {
   let mut allocator = Allocator.systemAllocatorProvider()
   run corruptTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptEntryBranch() |> Effect.provideMut<Allocator>(&mut allocator)
 }
 
 effect fn nestedFrames() -> () ! VmError | AssemblyError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {

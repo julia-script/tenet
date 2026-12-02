@@ -480,6 +480,116 @@ effect fn batchSteps(out:&mut Bytes,transfers:&List<Transfer>,logs:usize) -> boo
   return true
 }
 
+fn sameValue(a:Value,b:Value) -> bool {return a.kind==b.kind && a.n==b.n}
+
+fn sameLocals(a:&List<Value>,b:&List<Value>) -> bool {
+  if a.length()!=b.length() {return false}
+  let mut i:usize=0
+  while i<a.length() {if !sameValue(a.get(i),b.get(i)) {return false}
+    i=i+1}
+  return true
+}
+
+// At the bytecode join, turn the two decoded stores into one logical state.
+// Both targets and both instruction regions were read from the deployed image.
+effect fn joinWrites(c:&Contract,out:&mut Bytes,positive:&List<Value>,fields:&mut List<Value>,temp:&mut usize,id:usize)
+  -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<fields.length() {
+    let yes=positive.get(i)
+    let no=fields.get(i)
+    if !sameValue(yes,no) {
+      let boolean=c.packing.get(i).width==1
+      run out.append(b"+v")
+      run number(&mut out.*,temp.*)
+      run out.append(b" = Bool.pick(")
+      run out.append(if c.maps.get(i)==2 {b"V.NestedMap"} else if c.maps.get(i)==1 {b"V.AddressMap"} else {c.fieldType(i)})
+      run out.append(b",condition")
+      run number(&mut out.*,id)
+      run out.append(b",")
+      if boolean {if !(run printBool(&mut out.*,yes)) {return false}} else if !(run printValue(&mut out.*,yes)) {return false}
+      run out.append(b",")
+      if boolean {if !(run printBool(&mut out.*,no)) {return false}} else if !(run printValue(&mut out.*,no)) {return false}
+      run out.append(b")\n  ")
+      fields.set(i,Value{kind:if boolean {Kind.Boolean} else {Kind.Temp},n:temp.*})
+      temp.*=temp.*+1
+    }
+    i=i+1
+  }
+  return true
+}
+
+struct WriteArm {
+  falseTarget:usize,joinTarget:usize,writes:usize,id:usize,
+  locals:List<Value>,original:List<Value>,positive:List<Value>,
+}
+enum Step {Invalid, Ordinary, Consumed}
+struct WritePaths {open:List<WriteArm>,count:usize}
+impl WritePaths {
+  effect fn advance(self:&mut Self,r:&mut Reader<'_>,c:&Contract,limit:usize,stack:&mut List<Value>,
+                    locals:&List<Value>,fields:&mut List<Value>,out:&mut Bytes,temp:&mut usize)
+    -> Step ! OutOfMemoryError ? &mut Allocator {
+    let op=r.code[r.pc]
+    let depth=self.open.length()
+    let mut bound=r.code.length
+    if depth!=0 {
+      let outer=if depth>1 {
+        let parent=&self.open.asSlice()[depth-2]
+        if parent.joinTarget==INVALID {parent.falseTarget} else {parent.joinTarget}
+      } else {r.code.length}
+      let branch=&mut self.open.asMutSlice()[depth-1]
+      bound=if branch.joinTarget==INVALID {branch.falseTarget} else {branch.joinTarget}
+      if r.pc>bound {return Step.Invalid}
+      if r.pc==bound {
+        if branch.joinTarget==INVALID || stack.length()!=0 || branch.writes==0 || !sameLocals(&branch.locals,locals) {return Step.Invalid}
+        if !(run joinWrites(c,&mut out.*,&branch.positive,&mut fields.*,&mut temp.*,branch.id)) {return Step.Invalid}
+        drop self.open.remove(depth-1)
+        if depth>1 {
+          let parent=&mut self.open.asMutSlice()[depth-2]
+          parent.writes=parent.writes+1
+        }
+        r.pc=r.pc+1
+        return Step.Consumed
+      }
+      if op==0x56 {
+        if branch.joinTarget!=INVALID || stack.length()!=1 || stack.get(0).kind!=Kind.Constant || branch.writes==0 ||
+           r.pc+1!=branch.falseTarget || !sameLocals(&branch.locals,locals) {return Step.Invalid}
+        let dest=stack.get(0).n
+        if dest<=branch.falseTarget || dest>=r.code.length || r.code[dest]!=0x5b {return Step.Invalid}
+        if dest>=outer {return Step.Invalid}
+        stack.clear()
+        run branch.positive.appendSlice(fields.asSlice())
+        fields.clear()
+        run fields.appendSlice(branch.original.asSlice())
+        branch.writes=0
+        branch.joinTarget=dest
+        r.pc=branch.falseTarget+1
+        return Step.Consumed
+      }
+      if op==0x55 || op==0x5d {branch.writes=branch.writes+1}
+    }
+    if op!=0x15 {return Step.Ordinary}
+    let mut at=Reader{code:r.code,pc:r.pc+1}
+    let dest=immediate(&mut at)
+    if dest==INVALID || !byte(&mut at,0x57) {return Step.Ordinary}
+    if self.count>=limit || stack.length()!=1 || dest<=at.pc || dest>=bound || r.code[dest]!=0x5b {return Step.Invalid}
+    run out.append(b"+condition")
+    run number(&mut out.*,self.count)
+    run out.append(b": Bool = ")
+    if !(run printBool(&mut out.*,stack.get(0))) {return Step.Invalid}
+    run out.append(b"\n  ")
+    stack.clear()
+    let mut arm=WriteArm{falseTarget:dest,joinTarget:INVALID,id:self.count,writes:0,
+      original:List<Value>.make(),positive:List<Value>.make(),locals:List<Value>.make()}
+    run arm.original.appendSlice(fields.asSlice())
+    run arm.locals.appendSlice(locals.asSlice())
+    run self.open.append(move arm)
+    self.count=self.count+1
+    r.pc=at.pc
+    return Step.Consumed
+  }
+}
+
 // The symbolic stack holds references to shared Bend bindings, so repeated
 // storage updates never expand an expression tree exponentially.
 effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, index: usize,bad:usize, out: &mut Bytes) -> bool
@@ -531,8 +641,16 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   let mut cut:usize=0
   let mut recipient=Value {kind:Kind.Constant,n:0}
   let mut payment=recipient
+  let mut paths=WritePaths{open:List<WriteArm>.make(),count:0}
   while r.pc < r.code.length && !finished {
     let op = r.code[r.pc]
+    if method.branching() {
+      match run paths.advance(&mut r.*,contract,method.branchCount,&mut stack,&locals,&mut fields,&mut out.*,&mut temp) {
+        Step.Invalid => {return false}
+        Step.Consumed => {continue}
+        Step.Ordinary => {}
+      }
+    }
     let mut peek=Reader{code:r.code,pc:r.pc}
     let flagSelect=op==0x5f && sequence(&mut peek,b"\x5f\x03\x90\x82\x18\x16\x18")
     if !flagSelect && op >= 0x5f && op <= 0x63 {
@@ -1123,7 +1241,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   }
   if siteIndex!=method.transferCount() {return false}
   if method.batch() && method.transferCount()!=transfers.length() {return false}
-  if !finished || method.sends!=paid || method.mutates!=mutates || method.writesAfter!=writesAfter || (paid && !method.batch() && !method.composed() && method.hasTrailingLogs()!=(logs>cut)) { return false }
+  if paths.count!=method.branchCount || paths.open.length()!=0 || !finished || method.sends!=paid || method.mutates!=mutates || method.writesAfter!=writesAfter || (paid && !method.batch() && !method.composed() && method.hasTrailingLogs()!=(logs>cut)) { return false }
   if !(run HelperProofs.helperEquality(method,index,&mut out.*)) {return false}
   run out.append(b"\n\ndef refinement")
   run number(&mut out.*, index)
