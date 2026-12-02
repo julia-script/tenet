@@ -37,11 +37,16 @@ def main():
     compare = parser.parse_args().compare_model
     if compare and not os.environ.get("TENET_BEND"):
         parser.error("--compare-model needs TENET_BEND")
-    comparison = Comparison()
     with tempfile.TemporaryDirectory() as directory:
         generator = Path(directory) / "vault-image"
         subprocess.run(["silk", "build", "src/vault_image.silk", "-o", generator], cwd=ROOT, check=True)
-        creation = subprocess.check_output([generator])
+        for label, inputs in [("assembler", []), ("source", [ROOT / "examples/vault/vault.tenet"])]:
+            creation = subprocess.check_output([generator, *inputs])
+            exercise(label, creation, compare)
+
+
+def exercise(label, creation, compare):
+    comparison = Comparison()
     context = ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0)
     state = CancunVM.get_state_class()(AtomicDB(), context, BLANK_ROOT_HASH)
     calls = []
@@ -129,7 +134,7 @@ def main():
     assert snapshot() == before
     if compare:
         comparison.verify(ROOT)
-    print(f"Cancun vault fixture passed ({len(creation)} creation bytes, {len(created.output)} runtime bytes)")
+    print(f"Cancun vault {label} passed ({len(creation)} creation bytes, {len(created.output)} runtime bytes)")
 
 
 if __name__ == "__main__":

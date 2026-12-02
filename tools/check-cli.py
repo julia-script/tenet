@@ -92,7 +92,7 @@ def check_deposits(artifact):
     state, account, first, tx, vm, runtime = deploy_cancun(artifact)
     second = (0x123456).to_bytes(20, "big")
     manifest = artifact["manifest"]
-    assert manifest["validationScope"] == "checked-word-storage-events-v5"
+    assert manifest["validationScope"] == "terminal-payment-storage-v6"
     field, = artifact["storageLayout"]["storage"]
     assert field["slot"] == "0"
     mapping = artifact["storageLayout"]["types"][field["type"]]
@@ -119,6 +119,12 @@ def check_deposits(artifact):
         assert not state.get_storage(account, 0)
     slot = int.from_bytes(keccak(first.rjust(32,b"\0") + bytes(32)),"big")
     selector = keccak(b"debit(uint256)")[:4]
+    state.set_code(first,bytes.fromhex("60ab5f5360015ffd"))
+    paid_before=state.get_balance(first),state.get_balance(account),state.get_storage(account,slot)
+    refused=vm.apply_message(state,Message(500_000,account,first,0,selector+(1).to_bytes(32,"big"),runtime),tx)
+    assert refused.is_error and refused.output==b"\xab" and not refused.get_log_entries()
+    assert paid_before==(state.get_balance(first),state.get_balance(account),state.get_storage(account,slot))
+    state.set_code(first,b"")
     for amount in [22, 20, 1]:
         data = selector + amount.to_bytes(32,"big")
         result = vm.apply_message(state, Message(500_000,account,first,0,data,runtime),tx)

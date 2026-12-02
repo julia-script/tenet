@@ -1,24 +1,40 @@
-//! Writes the hand-assembled fixture's creation code to stdout for external EVM tests.
+//! Internal generator for Cancun tests. An optional source path compiles the
+//! contract through the frontend. With no arguments it assembles the fixture.
 import silk.core.result { Result }
+import views as Views { SourceError }
+import silk.system.filesystem { FileSystem, FileError, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
 import vault
-import evm { creation, AssemblyError }
+import evm { creation, creationForViews, AssemblyError }
 import silk.core.effect { Effect }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.io.writer { Writer, WriterError }
 import silk.io.writer_native { StdoutWriter }
 
-effect fn writeImage() -> () ! AssemblyError | OutOfMemoryError | WriterError ? &mut Allocator {
-  let runtime = run vault.runtime()
-  let init = run creation(runtime.asSlice())
+effect fn writeImage() -> () ! AssemblyError | SourceError | FileError | HostInputError | OutOfMemoryError | WriterError ? &mut Allocator | &mut HostInput {
+  let args=run HostInput.arguments()
+  let init=if args.length()==1 {
+    let code=run vault.runtime()
+    run creation(code.asSlice())
+  } else {
+    if args.length()!=2 {fail SourceError.ExpectedToken}
+    let path=run Path.fromBytes(args.asSlice()[1].asSlice())
+    let mut fs=run MachineFileSystem.make()
+    let source=run FileSystem.readFile(&path) |> Effect.provideMut<FileSystem>(&mut fs)
+    let contract=run Views.parse(source.asSlice())
+    let code=run Views.runtime(&contract)
+    run creationForViews(code.asSlice())
+  }
   let mut stdout = StdoutWriter.make()
   run Writer.writeAll(init.asSlice()) |> Effect.provideMut<Writer>(&mut stdout)
 }
 
-pub effect fn main() -> i32 {
+pub effect fn main() -> i32 ? &mut HostInput {
   let mut allocator = Allocator.systemAllocatorProvider()
   return match move run Effect.result(writeImage() |> Effect.provideMut<Allocator>(&mut allocator)) {
-    Result<(), AssemblyError | OutOfMemoryError | WriterError>.Success { .. } => 0
-    Result<(), AssemblyError | OutOfMemoryError | WriterError>.Failure { error } => { drop error
+    Result<(), AssemblyError | SourceError | FileError | HostInputError | OutOfMemoryError | WriterError>.Success { .. } => 0
+    Result<(), AssemblyError | SourceError | FileError | HostInputError | OutOfMemoryError | WriterError>.Failure { error } => { drop error
       return 1 }
   }
 }
