@@ -7,6 +7,7 @@ import flat { Flat, Operator, Program }
 import word { Word }
 import syntax { equal }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.collections.list { List }
 import silk.num.usize
 import silk.num.u32
 import silk.core.ownership { Copy }
@@ -14,6 +15,8 @@ import silk.core.ownership { Copy }
 /// Compile-time arguments instantiate the checked definition before erasure.
 pub union Argument {
   Runtime { pub expression: usize },
+  Flag { pub expression: usize },
+  KnownFlag { pub value: bool },
   Natural { pub value: usize },
   WordType { pub width: usize },
 }
@@ -182,7 +185,8 @@ pub effect fn prepare(book:&Book) -> Core ! CheckError | OutOfMemoryError ? &mut
   while id<book.names.length() {
     let ix=c.indices.get(id)
     let name=book.names.asSlice()[id].asSlice()
-    if ix!=K.NONE && (primitive(name)!=Primitive.Other || equal(name,b"Word")) {
+    let p=primitive(name)
+    if ix!=K.NONE && ((p!=Primitive.Other && p!=Primitive.Pick) || equal(name,b"Word")) {
       let mut d=c.defs.get(ix)
       d.opaque=true
       c.defs.set(ix,d)
@@ -221,6 +225,38 @@ effect fn natural(c:&mut Core,book:&Book,size:usize,budget:&mut usize) -> usize
   return result
 }
 
+// A checked tagged value can flow through arbitrary transparent constructors
+// and eliminators. Specialize their kernel case trees at each Boolean choice
+// while keeping all word inputs symbolic.
+effect fn boolean(c:&mut Core,book:&Book,value:bool) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let tag=nameId(book,if value {b"True"} else {b"False"})
+  let unit=nameId(book,b"()")
+  if tag==K.NONE || unit==K.NONE {fail CheckError.UnknownName}
+  let label=run c.put(K.LAB,1,tag,0,0)
+  let fields=run c.put(K.LAB,1,unit,0,0)
+  return run c.put(K.TUP,1,label,fields,0)
+}
+
+pub const MAX_FLAGS:usize=8
+
+effect fn selectCases(c:&mut Core,book:&Book,term:usize,inputs:usize,wordBits:usize,budget:&mut usize,
+                      flags:&[usize],at:usize,env:&mut List<usize>,code:&mut Program) -> u32
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if at==flags.length {
+    let leaf=run Eval.sub(&mut c.*,term,env.asSlice(),0,K.NONE,0)
+    return run select(&mut c.*,book,leaf,inputs,wordBits,&mut budget.*,0,&mut code.*)
+  }
+  let index=flags[at]
+  let position=inputs-1-index
+  env.set(position,run boolean(&mut c.*,book,true))
+  let yes=run selectCases(&mut c.*,book,term,inputs,wordBits,&mut budget.*,flags,at+1,&mut env.*,&mut code.*)
+  env.set(position,run boolean(&mut c.*,book,false))
+  let no=run selectCases(&mut c.*,book,term,inputs,wordBits,&mut budget.*,flags,at+1,&mut env.*,&mut code.*)
+  env.set(position,K.NONE)
+  let test=run code.add(Flat.Parameter{index:usize.toU32(index)})
+  return run code.add(Flat.Pick{condition:test,then:yes,otherwise:no})
+}
+
 effect fn residual(book:&Book,c:&mut Core,entry:NameId,arguments:&[Argument],atCall:bool) -> Program
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   let id=u32.toUsize(entry.index)
@@ -233,6 +269,7 @@ effect fn residual(book:&Book,c:&mut Core,entry:NameId,arguments:&[Argument],atC
   let word=run reference(&mut c.*,book,b"Word")
   let abiWord=run c.put(K.APP,1,word,wordBits,0)
   let mut inputs:usize=0
+  let mut flags=List<usize>.make()
   let mut i:usize=0
   while true {
     ty=run Eval.head(&mut c.*,mode,&mut budget,ty)
@@ -246,6 +283,20 @@ effect fn residual(book:&Book,c:&mut Core,entry:NameId,arguments:&[Argument],atC
         let index=inputs
         inputs=inputs+1
         run c.put(K.VAR,1,index,0,0)
+      }
+      Argument.Flag{expression:_} => {
+        let flag=run reference(&mut c.*,book,b"Bool")
+        if !(run Eval.compare(&mut c.*,mode,&mut budget,binder.a,flag,Relation.Equal)) {fail CheckError.ExpectedType}
+        if flags.length()>=MAX_FLAGS {fail CheckError.OutOfFuel}
+        run flags.append(inputs)
+        let index=inputs
+        inputs=inputs+1
+        run c.put(K.VAR,1,index,0,0)
+      }
+      Argument.KnownFlag{value} => {
+        let flag=run reference(&mut c.*,book,b"Bool")
+        if !(run Eval.compare(&mut c.*,mode,&mut budget,binder.a,flag,Relation.Equal)) {fail CheckError.ExpectedType}
+        run boolean(&mut c.*,book,value)
       }
       Argument.Natural{value} => {
         let nat=run reference(&mut c.*,book,b"Nat")
@@ -265,7 +316,11 @@ effect fn residual(book:&Book,c:&mut Core,entry:NameId,arguments:&[Argument],atC
   }
   if (atCall && i!=arguments.length) || !(run Eval.compare(&mut c.*,mode,&mut budget,ty,abiWord,Relation.Equal)) {fail CheckError.ExpectedType}
   let mut program=Program.make()
-  drop run select(&mut c.*,book,term,inputs,wordBits,&mut budget,0,&mut program)
+  if flags.length()==0 {drop run select(&mut c.*,book,term,inputs,wordBits,&mut budget,0,&mut program)} else {
+    let mut env=List<usize>.make()
+    run env.appendRepeated(K.NONE,inputs)
+    drop run selectCases(&mut c.*,book,term,inputs,wordBits,&mut budget,flags.asSlice(),0,&mut env,&mut program)
+  }
   program.parameters=inputs
   return move program
 }

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -153,6 +154,46 @@ def check_batch(artifact):
     assert call(static=True).is_error and balances() == (10, 4, 4) and state.get_storage(account, 0) == 91
 
 
+def check_typed_constructor(artifact):
+    from eth_abi import encode
+
+    kinds = ["address", "bool", "bytes32", "int256", "uint256", "bool"]
+    ctor, = (item for item in artifact["abi"] if item["type"] == "constructor")
+    assert ctor["stateMutability"] == "payable"
+    assert [p["type"] for p in ctor["inputs"]] == kinds
+    assert [p["name"] for p in ctor["inputs"]] == ["who", "on", "digest", "offset", "n", "unused"]
+    solidity = check_solc_layout(artifact, """
+        address owner; bool enabled; bool neighbor; uint256 bits; uint256 signed; uint256 amount; uint256 flag_word;
+        constructor(address who, bool on, bytes32 digest, int256 offset, uint256 n, bool) payable {
+            neighbor = true;
+            owner = who;
+            enabled = on;
+            bits = uint256(digest);
+            signed = uint256(offset);
+            amount = n;
+            flag_word = on ? 1 : 0;
+        }
+    """, bytecode=True)
+    for who, flag, signed, n in ((bytes(20), False, 0, 0), (bytes(range(20)), True, -1, 7),
+                                 (b"\xff"*20, False, -(2**255), 2**256-1),
+                                 (b"\x80"+bytes(19), True, 2**255-1, 2**255)):
+        digest = bytes((i+n) % 256 for i in range(32))
+        data = encode(kinds, [who, flag, digest, signed, n, not flag])
+        expected = [int.from_bytes(who, "big") | (int(flag) << 160) | (1 << 168),
+                    int.from_bytes(digest, "big"), signed % 2**256, n, int(flag)]
+        for image in (artifact, solidity) if solidity else (artifact,):
+            state, account, sender, tx, vm, _ = deploy_cancun(image, data, 17, reject_trailing=image is artifact)
+            assert [state.get_storage(account, i) for i in range(len(expected))] == expected
+            assert state.get_balance(account) == 17
+            for i, invalid in ((0, 1 << 160), (0, 2**256-1), (1, 2), (5, 1 << 255)):
+                dirty = data[:32*i] + invalid.to_bytes(32, "big") + data[32*i+32:]
+                code = bytes.fromhex(image["bytecode"][2:]) + dirty
+                target = (0xDEAD).to_bytes(20, "big")
+                failed = vm.apply_create_message(state, Message(5_000_000, b"", sender, 0, b"", code,
+                                                                 create_address=target), tx)
+                assert failed.is_error and not state.get_code(target) and state.get_storage(target, 0) == 0
+
+
 def check_constructor(artifact, payable):
     from eth_abi import encode
 
@@ -212,6 +253,29 @@ def check_helpers(artifact):
         assert invoke("adjust(uint256)", [x]) == b""
         expected = (expected - 4 * x) % modulus
         assert state.get_storage(account, 0) == expected
+
+
+def check_tagged(artifact):
+    from eth_abi import encode
+
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    modulus = 1 << 256
+    for a, b in [(0, 0), (1, 3), (3, 1), (1 << 255, 1 << 255), (modulus - 1, 3)]:
+        for flag in (False, True):
+            data = keccak(b"evaluate(bool,uint256,uint256)")[:4] + encode(["bool", "uint256", "uint256"], [flag, a, b])
+            message = Message(500_000, account, sender, 0, data, runtime, is_static=True)
+            result = vm.apply_message(state, message, tx)
+            expected = a + b if flag else ~a
+            assert not result.is_error and int.from_bytes(result.output, "big") == expected % modulus
+        data = keccak(b"ordered(uint256,uint256)")[:4] + encode(["uint256", "uint256"], [a, b])
+        result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
+        expected = a + b if a < b else ~a
+        assert not result.is_error and int.from_bytes(result.output, "big") == expected % modulus
+        for pivot in (b, (b + 1) % modulus):
+            data = keccak(b"nested(uint256,uint256,uint256)")[:4] + encode(["uint256"] * 3, [a, b, pivot])
+            result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
+            expected = a + b if pivot == b else ~(a if a < b else b)
+            assert not result.is_error and int.from_bytes(result.output, "big") == expected % modulus
 
 
 def check_signed(artifact):
@@ -503,6 +567,14 @@ def check_interfaces(artifact):
         return Observer.apply_message(state, msg, tx)
 
     target = int.from_bytes(oracle, "big")
+    digest = (1 << 255) + 37
+    for flag, signed in ((0, 1 << 255), (1, (1 << 256) - 1)):
+        args = [target, flag, signed, digest]
+        assert not call("record(address,bool,int256,bytes32)", args, b"\x00").is_error
+        expected = keccak(b"record(bool,int256,bytes32)")[:4] + b"".join(n.to_bytes(32, "big") for n in args[1:])
+        assert seen == [(False, 0, expected)]
+    assert call("record(address,bool,int256,bytes32)", [target, 2, 0, digest], b"\x00").is_error
+    assert seen == []
     # Return the amount at calldata offset 36. The caller sees the exact ABI request.
     assert not call("refresh(address,uint256)", [target, 19], bytes.fromhex("6024355f5260205ff3")).is_error
     assert state.get_storage(account, 0) == 19
@@ -604,9 +676,21 @@ def check_solc_layout(artifact, declarations, *, bytecode=False):
             assert not reference[key]["storage"]
             continue
         actual = artifact[key]
-        fields = [{k: f[k] for k in ("label", "slot", "offset", "type")} for f in reference[key]["storage"]]
-        assert actual["storage"] == fields
-        assert actual["types"] == (reference[key]["types"] or {})
+        # solc appends a source-specific AST id to internal struct type keys.
+        # Compare canonical Solidity names, storage coordinates and nested member types.
+        def type_id(value):
+            return re.sub(r"(t_struct\([^)]*\))\d+_storage", r"\1_storage", value)
+
+        def member(field):
+            return {"label": field["label"], "slot": field["slot"], "offset": field["offset"], "type": type_id(field["type"])}
+
+        assert actual["storage"] == [member(field) for field in reference[key]["storage"]]
+        types = {}
+        for tag, definition in (reference[key]["types"] or {}).items():
+            if "members" in definition:
+                definition = {**definition, "members": [member(field) for field in definition["members"]]}
+            types[type_id(tag)] = definition
+        assert actual["types"] == types
     if bytecode:
         image = reference["evm"]
         return {"bytecode": "0x" + image["bytecode"]["object"],
@@ -668,6 +752,50 @@ def check_conditional_writes(artifact):
     assert current == (12, 17, 8, 0)
     assert call("route(bool,uint256)", 2, 99, fail=True) == current
     assert call("route(bool,uint256)", 1, 99, static=True, fail=True) == current
+
+def check_records(artifact):
+    reference = check_solc_layout(artifact, """
+        struct Position { uint256 credits; address owner; bool live; }
+        bool enabled; Position current; bool locked; Position previous;
+        constructor() { current.live = true; current.credits = 13; }
+        function update(address account, bool flag, uint256 amount) external {
+            current.owner=account; current.live=flag; current.credits=amount;
+        }
+        function owner() external view returns(address) { return current.owner; }
+        function live() external view returns(bool) { return current.live; }
+        function credits() external view returns(uint256) { return current.credits; }
+    """, bytecode=True)
+    assert artifact["manifest"]["validationScope"] == "record-storage-v1"
+    assert [(f["label"], f["slot"]) for f in artifact["storageLayout"]["storage"]] == [
+        ("enabled", "0"), ("current", "1"), ("locked", "3"), ("previous", "4")]
+    members = artifact["storageLayout"]["types"]["t_struct(Position)_storage"]["members"]
+    assert [(m["label"],m["slot"],m["offset"]) for m in members] == [
+        ("credits","0",0), ("owner","1",0), ("live","1",20)]
+
+    def observations(image):
+        state, address, sender, tx, vm, runtime = deploy_cancun(image, reject_trailing=False)
+        def call(signature, args=(), static=False):
+            data = keccak(signature)[:4] + b"".join(v.to_bytes(32,"big") for v in args)
+            return vm.apply_message(state, Message(500_000,address,sender,0,data,runtime,is_static=static),tx)
+        assert state.get_storage(address,1) == 13 and state.get_storage(address,2) == 1 << 160
+        for key, value in [(0,1), (3,1), (4,2**159+3), (5,31337)]:
+            state.set_storage(address,key,value)
+        results = []
+        for args in [(2**160-1,0,2**255+7),(0,1,0)]:
+            assert call(b"update(address,bool,uint256)",args,static=True).is_error
+            assert not call(b"update(address,bool,uint256)",args).is_error
+            for sig, word in zip([b"owner()",b"live()",b"credits()"],args):
+                returned=call(sig,static=True)
+                assert not returned.is_error and returned.output==word.to_bytes(32,"big")
+            slots=[state.get_storage(address,i) for i in range(6)]
+            assert slots == [1,args[2],args[0] | (args[1]<<160),1,2**159+3,31337]
+            results.append(slots)
+        for args in [(2**160,0,0),(0,2,0)]:
+            assert call(b"update(address,bool,uint256)",args).is_error
+        return results
+    actual=observations(artifact)
+    if reference:
+        assert observations(reference)==actual
 
 
 def check_packed_fields(artifact):
@@ -1255,11 +1383,78 @@ def main():
             router.write_text(source)
             run("build", success=False)
             assert image.read_bytes() == verified
+
+        project = work / "record-fields"
+        shutil.copytree(ROOT / "examples/records", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_records(json.loads(image))
+        source = project / "ledger.tenet"
+        original = source.read_text()
+        for before, after in [("self.current.owner := owner","self.previous.owner := owner"),
+                              ("self.current.live := live","self.current.live := credits"),
+                              ("self.current.credits := credits","self.current.missing := credits")]:
+            source.write_text(original.replace(before,after))
+            run("build",success=False)
+            assert artifact.read_bytes()==image
         project = work / "packed-fields"
         shutil.copytree(ROOT / "examples/packed-fields", project)
         run("build", "--release")
         check_packed_fields(json.loads((project / "tenet-artifact.json").read_bytes()))
 
+        project = work / "typed-constructor"
+        shutil.copytree(ROOT / "examples/typed-constructor", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        native = json.loads(artifact.read_bytes())
+        check_typed_constructor(native)
+        run("build", "--release")
+        image = artifact.read_bytes()
+        released = json.loads(image)
+        assert released["bytecode"] == native["bytecode"]
+        assert released["manifest"]["kernels"] == ["silk", "lean-bendtt"]
+        source = project / "main.tenet"
+        original = source.read_text()
+        for before, after in [
+            ("self.owner := who", "self.owner := n"),
+            ("self.enabled := on", "self.enabled := n"),
+            ("Bytes32.to_word(digest)", "digest"),
+            ("I256.to_word(offset)", "Bytes32.to_word(offset)"),
+            ("self.amount := n", "self.amount := on"),
+            ("unused: Bool", "unused: Bytes"),
+            ("self.neighbor := True{}", "self.neighbor := on"),
+            ("+on: Bool", "on: Bool"),
+        ]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
+        project = work / "empty-constructor"
+        project.mkdir()
+        (project / "main.tenet").write_text("""import Base
+contract DeployedFlag:
+  init(unused: Bool):
+    do Tx<DeployedFlag, Unit>:
+      return Unit{}
+
+  view one() -> U256:
+    U256.one()
+""")
+        (project / "LAWS.tenet").write_text("""import Base
+import ./main.tenet as V
+law returns_one:
+  {V.one() == Word.inc(256n,Word.zero(256n)) : Word(256n)}
+""")
+        (project / "PROOF.tenet").write_text("""import Base
+import ./LAWS.tenet as L
+def L.returns_one(): {==}
+""")
+        run("build", "--release")
+        stateless = json.loads((project / "tenet-artifact.json").read_bytes())
+        state, _, sender, tx, vm, _ = deploy_cancun(stateless, bytes(32))
+        code = bytes.fromhex(stateless["bytecode"][2:])
+        assert vm.apply_create_message(state, Message(500_000, b"", sender, 0, b"", code + (2).to_bytes(32, "big"),
+                                                      create_address=bytes(20)), tx).is_error
         project = work / "packed-constructor"
         project.mkdir()
         source = project / "boot.tenet"
@@ -1394,6 +1589,34 @@ def L.initialized(payment): {==}
         library.write_text(library.read_text().replace("a,Word.zero(256n)", "a,a"))
         run("build", success=False)
         assert artifact.read_bytes() == previous
+        project = work / "tagged"
+        shutil.copytree(ROOT / "examples/tagged", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        native = json.loads(artifact.read_bytes())
+        check_tagged(native)
+        run("build", "--release")
+        certified = artifact.read_bytes()
+        assert json.loads(certified)["deployedBytecode"] == native["deployedBytecode"]
+        source = project / "effects.tenet"
+        original = source.read_text()
+        for invalid in [
+            original.replace("Word.add(256n,before,delta)", "Word.sub(256n,before,delta)"),
+            original.replace("apply(operation(raise,a,b))", "operation(raise,a,b)"),
+        ]:
+            source.write_text(invalid)
+            run("build", success=False)
+            assert artifact.read_bytes() == certified
+        source.write_text(original)
+        source = project / "calc.tenet"
+        original = source.read_text()
+        for invalid in [
+            original.replace("U256.lt(a,b)", "U256.eq(a,b)"),
+            original.replace("Ops.evaluate(raise,a,b)", "Ops.evaluate(a,a,b)"),
+        ]:
+            source.write_text(invalid)
+            run("build", success=False)
+            assert artifact.read_bytes() == certified
         project = work / "signed"
         shutil.copytree(ROOT / "examples/signed", project)
         run("build")
@@ -1438,7 +1661,6 @@ def L.initialized(payment): {==}
             ("    if flag:", "    if self.stored:"),
             ("      False{}", "      U256.zero()"),
             ("contract Flags:", "event Enabled{flag: Bool}\n\ncontract Flags:"),
-            ("contract Flags:", "interface Remote:\n  view echo(x: Bool) -> U256\n\ncontract Flags:"),
             ("contract Flags:", "interface Remote:\n  view echo() -> Bool\n\ncontract Flags:"),
         ]:
             source.write_text(original.replace(before, after))
@@ -1467,7 +1689,6 @@ def L.initialized(payment): {==}
             ("view echo(value: Bytes32) -> Bytes32", "view echo(value: Bytes32) -> U256"),
             ("contract Digest:", "event Announced{value: Bytes32}\n\ncontract Digest:"),
             ("contract Digest:", "interface Remote:\n  view get() -> Bytes32\n\ncontract Digest:"),
-            ("contract Digest:", "interface Remote:\n  view get(x: Bytes32) -> U256\n\ncontract Digest:"),
         ]:
             source.write_text(original.replace(before, after))
             run("build", success=False)
@@ -1504,6 +1725,10 @@ def L.initialized(payment): {==}
         check_interfaces(json.loads(checked.read_bytes()))
         source = project / "oracle.tenet"
         original = source.read_text()
+        for wrong_call in ("Oracle.record(Bool.to_word(flag),delta,digest)",
+                           "Oracle.record(flag,digest,delta)"):
+            source.write_text(original.replace("Oracle.record(flag,delta,digest)", wrong_call))
+            run("build", success=False)
         source.write_text(original.replace("self.last := quote", "self.last := amount"))
         run("build", success=False)
         source.write_text(original.replace("Tx.call(Oracle.route(amount), oracle, U256.zero())", "Tx.ask(Oracle.route(amount), oracle)"))

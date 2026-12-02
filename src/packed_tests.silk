@@ -1,4 +1,5 @@
 import storage_layout { StorageCursor }
+import initializer as Init
 import views as Views { SourceError }
 import validator as Validator
 import silk.collections.bytes { Bytes }
@@ -84,8 +85,34 @@ effect fn corruptedMasks() -> () ! SourceError | AssemblyError | AssertionError<
   run Testing.expect(corruptedStore && corruptedLoad,"exercise actual store mask and load shift in emitted bytecode")
 }
 
+effect fn corruptedConstructor() -> () ! SourceError | AssemblyError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let source=b"import Base\ncontract Flags:\n  state:\n    owner: Address\n  init(who: Address,unused: Bool):\n    do Tx<Flags, Unit>:\n      self.owner := who\n  view current() -> Address:\n    self.owner\n"
+  let contract=run Views.parse(source)
+  let code=run Views.runtime(&contract)
+  let mut init=run Init.creation(&contract.init,&contract.slots,&contract.packing,code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"verify original constructor guards")
+  let mut checked:usize=0
+  let mut i:usize=2
+  while i+2<init.length()-code.length() {
+    if init.get(i-2)==0x51 && init.get(i-1)==0x60 && init.get(i+1)==0x1c && init.get(i+2)==0x15 {
+      let width=init.get(i)
+      init.set(i,width+1)
+      let mut badGoals=Bytes.make()
+      let mut badStarts=List<usize>.make()
+      run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut badGoals,&mut badStarts)),"refuse constructor guard with an extra accepted bit")
+      init.set(i,width)
+      checked=checked+1
+    }
+    i=i+1
+  }
+  run Testing.expect(checked==2,"verify both the used address and unused Bool guards")
+}
+
 pub effect fn packedFields() -> () ! SourceError | VmError | AssemblyError | AssertionError<'static> | OutOfMemoryError {
   let mut allocator=Allocator.systemAllocatorProvider()
   run exercise() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptedMasks() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptedConstructor() |> Effect.provideMut<Allocator>(&mut allocator)
 }

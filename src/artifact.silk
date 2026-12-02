@@ -1,5 +1,6 @@
 //! Differential checks for bootstrap view contracts. Each result obtained by
 //! running bytecode becomes a concrete equality against a checked Bend def.
+import records as Records
 import initializer as Init
 import projection as Projection
 import pipeline as Pipeline
@@ -13,7 +14,9 @@ import silk.core.effect { Effect }
 import silk.core.result { Result }
 import validator
 import syntax as Syntax
-import views { abiType, Contract, Method, runtime }
+import helper_proofs as HelperProofs
+import scalar { abiType, Scalar, ScalarKind }
+import views { Contract, Method, runtime }
 import machine as VM { Context, Slot, VmError }
 import pipeline as Pipeline { Outcome }
 import evm { AssemblyError }
@@ -49,7 +52,7 @@ pub effect fn checkProjection(text:&[u8],contract:&Contract,cases:&[ProjectionCa
   let book=run KernelText.parse(text,&mut offset)
   let mut core=run Core.read(&book)
   core.memoizeClosedHeads=true
-  let layout=Projection.Layout{packing:contract.packing.asSlice(),slots:contract.slots.asSlice(),maps:contract.maps.asSlice(),transients:contract.transients.asSlice()}
+  let layout=Projection.Layout{groups:contract.groups.asSlice(),packing:contract.packing.asSlice(),slots:contract.slots.asSlice(),maps:contract.maps.asSlice(),transients:contract.transients.asSlice()}
   let mut i:usize=0
   while i<cases.length {
     let id=Words.nameId(&book,cases[i].name)
@@ -209,6 +212,7 @@ effect fn stateLiteral(out: &mut Bytes, contract: &Contract, keys:&[Word],slots:
   let mut i: usize = 0
   while i < contract.fields.length() {
     if i != 0 { run out.append(b", ") }
+    run Records.openMember(contract.groups.asSlice(),i,b"V.",&mut out.*)
     let physical=contract.slots.get(i)
     if contract.maps.get(i)!=0 {run mapLiteral(&mut out.*,physical,contract.maps.get(i),keys,slots)}
     else {
@@ -218,6 +222,7 @@ effect fn stateLiteral(out: &mut Bytes, contract: &Contract, keys:&[Word],slots:
       if member.width==1 {run out.append(if value.byteLength()==0 {b"False{}"} else {b"True{}"})}
       else {run wordLiteral(&mut out.*,value,member.width*8)}
     }
+    run Records.closeMember(contract.groups.asSlice(),i,&mut out.*)
     i = i + 1
   }
   run out.append(b"}")
@@ -425,6 +430,12 @@ effect fn batchResult(out:&mut Bytes,contract:&Contract,keys:&[Word],frame:&Outc
   run out.append(b"} : V.Checked")
 }
 
+fn initSample(arg:Scalar,i:usize) -> Word {
+  if arg.kind==ScalarKind.Flag {return Word.fromU64(1)}
+  let value=Word.fromU64(usize.toU64(17+i))
+  if arg.kind.nominal() {return value.bitNot()}
+  return value
+}
 effect fn appendWord(out:&mut Bytes,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
   let mut i:usize=32
   while i>0 {
@@ -870,7 +881,10 @@ effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &
       if i!=0 {run out.append(b",")}
       run out.append(b"{\"name\":\"")
       run out.append(contract.init.args.asSlice()[i].asSlice())
-      run out.append(b"\",\"type\":\"uint256\"}")
+      run out.append(b"\",\"type\":\"")
+      let arg=contract.init.types.get(i)
+      run out.append(arg.kind.abi(arg.address))
+      run out.append(b"\"}")
       i=i+1
     }
     run out.append(b"]}")
@@ -981,11 +995,32 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
   let mut hasAddress=false
   let mut hasBool=false
   let hasMap=!transient && contract.hasMaps()
+  let mut recordGroups=List<usize>.make()
+  run recordGroups.appendRepeated(contract.groups.length(),contract.records.length())
   while i < contract.fields.length() {
     if contract.transients.get(i)!=transient {i=i+1
       continue}
     if !first {run out.append(b",")}
     first=false
+    let g=Records.start(contract.groups.asSlice(),i)
+    if g<contract.groups.length() {
+      let group=&contract.groups.asSlice()[g]
+      recordGroups.set(group.definition,g)
+      run out.append(b"{\"label\":\"")
+      run out.append(group.field.asSlice())
+      run out.append(b"\",\"slot\":\"")
+      run number(&mut out.*,contract.slots.get(i))
+      run out.append(b"\",\"offset\":0,\"type\":\"")
+      run Records.typeKey(group.typeName.asSlice(),&mut out.*)
+      run out.append(b"\"}")
+      let end=i+group.count
+      while i<end {
+        let width=contract.packing.get(i).width
+        if width==20 {hasAddress=true} else if width==1 {hasBool=true} else {hasWord=true}
+        i=i+1
+      }
+      continue
+    }
     let member=contract.packing.get(i)
     run out.append(b"{\"label\":\"")
     run out.append(contract.fields.asSlice()[i].asSlice())
@@ -1021,8 +1056,40 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
   if !transient && contract.mapDepth()==2 {
     run out.append(b",\"t_mapping(t_address,t_mapping(t_address,t_uint256))\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_mapping(t_address,t_uint256)\",\"label\":\"mapping(address => mapping(address => uint256))\",\"numberOfBytes\":\"32\"}")
   }
-  if !transient && contract.mapDepth()==2 {
-    run out.append(b",\"t_mapping(t_address,t_mapping(t_address,t_uint256))\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_mapping(t_address,t_uint256)\",\"label\":\"mapping(address => mapping(address => uint256))\",\"numberOfBytes\":\"32\"}")
+  i=0
+  while i<recordGroups.length() {
+    let id=recordGroups.get(i)
+    if id<contract.groups.length() {
+      let group=&contract.groups.asSlice()[id]
+      let def=&contract.records.asSlice()[i]
+      run out.append(b",\"")
+      run Records.typeKey(def.name.asSlice(),&mut out.*)
+      run out.append(b"\":{\"encoding\":\"inplace\",\"label\":\"struct ")
+      run out.append(contract.name.asSlice())
+      run out.append(b".")
+      run out.append(def.name.asSlice())
+      run out.append(b"\",\"numberOfBytes\":\"")
+      let base=contract.slots.get(group.first)
+      run number(&mut out.*,32*(contract.slots.get(group.first+group.count-1)-base+1))
+      run out.append(b"\",\"members\":[")
+      let mut j:usize=0
+      while j<group.count {
+        if j!=0 {run out.append(b",")}
+        let member=contract.packing.get(group.first+j)
+        run out.append(b"{\"label\":\"")
+        run out.append(def.members.asSlice()[j].asSlice())
+        run out.append(b"\",\"slot\":\"")
+        run number(&mut out.*,contract.slots.get(group.first+j)-base)
+        run out.append(b"\",\"offset\":")
+        run number(&mut out.*,member.offset)
+        run out.append(b",\"type\":\"")
+        run out.append(if member.width==20 {b"t_address"} else if member.width==1 {b"t_bool"} else {b"t_uint256"})
+        run out.append(b"\"}")
+        j=j+1
+      }
+      run out.append(b"]}")
+    }
+    i=i+1
   }
   run out.append(b"}}")
 }
@@ -1038,7 +1105,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run image.append(init.asSlice())
   let mut arg:usize=0
   while arg<contract.init.args.length() {
-    run appendWord(&mut image,Word.fromU64(usize.toU64(17+arg)))
+    run appendWord(&mut image,initSample(contract.init.types.get(arg),arg))
     arg=arg+1
   }
   let slots = List<Slot>.make()
@@ -1051,6 +1118,18 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   while i < code.length() {
     if code.get(i) != created.data.get(i) { fail BackendError.OutcomeMismatch }
     i = i + 1
+  }
+  arg=0
+  while arg<contract.init.types.length() {
+    if contract.init.types.get(arg).bits()<256 {
+      let offset=init.length()+32*arg
+      let mut malformed=Bytes.make()
+      run malformed.append(Slice.view(image.asSlice(),0,offset))
+      run malformed.append(b"\x80")
+      run malformed.append(Slice.view(image.asSlice(),offset+1,image.length()-offset-1))
+      run mustRevert(malformed.asSlice(),b"",&ctx,slots.asSlice(),slots.asSlice())
+    }
+    arg=arg+1
   }
   ctx.value = Word.fromU64(1)
   ctx.balance = ctx.value
@@ -1066,6 +1145,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run goals.append(moduleName)
   run goals.append(b" as V\n")
   if contract.hasSigned() {run goals.append(b"import ./signed.bend as Signed\n")}
+  run HelperProofs.helperImports(contract,&mut goals)
   if contract.hasBool() {run goals.append(b"import ./boolean_abi.bend as BABI\n")}
   if contract.hasBytes32() {run goals.append(b"import ./bytes32.bend as B32\n")}
   if contract.hasDivision() {run goals.append(b"import ./division.bend as TenetDivision\n")}
@@ -1076,9 +1156,8 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   let mut starts = List<usize>.make()
   if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals, &mut starts)) { fail BackendError.InvalidTranslation }
   let mut projections=List<ProjectionCase>.make()
-  if contract.fields.length()==0 {
-    if created.storage.length()!=0 || created.transient.length()!=0 {fail BackendError.OutcomeMismatch}
-  } else {
+  if contract.fields.length()==0 && (created.storage.length()!=0 || created.transient.length()!=0) {fail BackendError.OutcomeMismatch}
+  if contract.fields.length()!=0 || contract.init.custom() {
     run goals.append(b"\ndef projectedInitial() -> V.")
     run goals.append(contract.name.asSlice())
     run goals.append(b": ")
@@ -1088,12 +1167,18 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
       i=0
       while i<contract.init.args.length() {
         run goals.append(b",")
-        run literal(&mut goals,Word.fromU64(usize.toU64(17+i)))
+        let arg=contract.init.types.get(i)
+        let value=initSample(arg,i)
+        if arg.kind==ScalarKind.Flag {run goals.append(b"True{}")} else {
+          if arg.kind.nominal() {run goals.append(arg.kind.fromWord())}
+          run wordLiteral(&mut goals,value,arg.bits())
+          if arg.kind.nominal() {run goals.append(b")")}
+        }
         i=i+1
       }
       run goals.append(b")\n")
     } else {run goals.append(b"V.empty_state()\n")}
-    run projections.append(run projectionCase(b"projectedInitial",created.storage.asSlice(),created.transient.asSlice()))
+    if contract.fields.length()!=0 {run projections.append(run projectionCase(b"projectedInitial",created.storage.asSlice(),created.transient.asSlice()))}
   }
   if contract.init.custom() {
     let keys=List<Word>.make()
@@ -1142,7 +1227,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"kernels\":[")
   run out.append(if verdict {b"\"silk\",\"lean-bendtt\""} else {b"\"silk\""})
   run out.append(b"],\"validationScope\":\"")
-  run out.append(if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.mapDepth()==2 {b"nested-address-mapping-storage-v1"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
+  run out.append(if contract.groups.length()!=0 {b"record-storage-v1"} else if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.mapDepth()==2 {b"nested-address-mapping-storage-v1"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
   run out.append(if verdict {b"\",\"verifier\":\"BendTT\""} else {b"\",\"verifier\":\"Silk\""})
   run out.append(b",\"unsafe\":[],\"lawsFileSha256\":\"")
   run hex(&mut out, lawsHash)

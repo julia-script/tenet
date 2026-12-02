@@ -8,12 +8,17 @@ import word { Word }
 import storage_layout { Member }
 import silk.collections.list { List }
 import silk.core.option { Option }
+import records as Records
+import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
+import syntax { equal }
 import machine { Slot }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
 import silk.num.usize
 
 pub struct Layout<'a> {
+  pub groups: &'a [Records.Group],
   pub packing: &'a [Member],
   pub slots: &'a [usize],
   pub maps: &'a [u8],
@@ -140,6 +145,25 @@ effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: Word, levels:u8,
   }
 }
 
+// Bend qualifies constructors inside a staged module and doubles literal underscores.
+effect fn recordTag(book:&Book,parent:NameId,local:&[u8]) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let encoded=book.names.asSlice()[u32.toUsize(parent.index)].asSlice()
+  let mut tag=Bytes.make()
+  let mut i:usize=0
+  while i+4<=encoded.length {
+    if equal(Slice.view(encoded,i,4),b"_3a_") {run tag.append(Slice.view(encoded,0,i+4))
+      break}
+    i=i+1
+  }
+  if tag.length()==0 {return Words.nameId(book,local)}
+  i=0
+  while i<local.length {
+    if local[i]==95 {run tag.append(b"__")} else {run tag.append(&[local[i]])}
+    i=i+1
+  }
+  return Words.nameId(book,tag.asSlice())
+}
+
 pub effect fn project(book: &Book, c: &mut Core, term: usize, constructor: NameId, layout: &Layout<'_>) -> State
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   let count = layout.slots.length
@@ -151,9 +175,24 @@ pub effect fn project(book: &Book, c: &mut Core, term: usize, constructor: NameI
   let mut state = State { storage: List<Slot>.make(), transient: List<Slot>.make() }
   let unit = Words.nameId(book, b"()")
   let mut tail = value.fields
+  let mut recordTail=unit
+  let mut endRecord:usize=0
+  let mut g:usize=0
   let mut i: usize = 0
   while i < count {
-    let member = run field(&mut c.*, &mut tail, &mut fuel)
+    if g<layout.groups.length && layout.groups[g].first==i {
+      let group=&layout.groups[g]
+      if i<endRecord || group.count==0 || group.count>count-i {fail CheckError.Mismatch}
+      let record=run field(&mut c.*,&mut tail,&mut fuel)
+      let data=run unpack(&mut c.*,record,&mut fuel)
+      if data.tag!=(run recordTag(book,constructor,group.typeName.asSlice())) {fail CheckError.InvalidLabel}
+      recordTail=data.fields
+      endRecord=i+group.count
+      g=g+1
+    }
+    let member=if i<endRecord {run field(&mut c.*,&mut recordTail,&mut fuel)}
+      else {run field(&mut c.*,&mut tail,&mut fuel)}
+    if i+1==endRecord {run end(&mut c.*,recordTail,unit,&mut fuel)}
     let slot = layout.slots[i]
     if layout.maps[i]!=0 {
       if layout.maps[i]>2 || layout.transients[i] || layout.packing[i].width!=32 || layout.packing[i].offset!=0 { fail CheckError.Mismatch }
@@ -173,6 +212,7 @@ pub effect fn project(book: &Book, c: &mut Core, term: usize, constructor: NameI
     }
     i = i+1
   }
+  if g!=layout.groups.length {fail CheckError.Mismatch}
   run end(&mut c.*, tail, unit, &mut fuel)
   return move state
 }

@@ -1,6 +1,8 @@
 //! Straight-line contracts with word storage, nonpayable entries, and views. The same
 //! expression tree supplies a transparent Bend definition and EVM instructions.
+import scalar { Scalar, ScalarKind, abiType, wordType }
 import initializer as Init { Plan, Source, Store }
+import records as Records
 import pipeline as Pipeline
 import kernel_words { Argument }
 import flat { Flat, Program, Operator, Fact }
@@ -11,7 +13,7 @@ import evm { Instruction, Label, Opcode, AssemblyError, assemble }
 import word { Word }
 import storage_codegen as PackedCode
 import storage_layout as Packed { StorageCursor }
-import decimal { number }
+import decimal { indexed, number }
 import word_text { wordLiteral }
 import keccak { keccak256 }
 import silk.collections.bytes { Bytes }
@@ -24,42 +26,6 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-pub enum ScalarKind { Word, Bytes32, Signed, Flag }
-impl ScalarKind {
-  pub fn nominal(self:Self) -> bool {return self==ScalarKind.Bytes32 || self==ScalarKind.Signed}
-  pub fn fromWord(self:Self) -> &'static [u8] {
-    return match self {
-      ScalarKind.Word => b""
-      ScalarKind.Flag => b""
-      ScalarKind.Bytes32 => b"B32.from_word("
-      ScalarKind.Signed => b"Signed.from_word("
-    }
-  }
-  pub fn toWord(self:Self) -> &'static [u8] {
-    return match self {
-      ScalarKind.Word => b""
-      ScalarKind.Flag => b"BABI.word("
-      ScalarKind.Bytes32 => b"B32.to_word("
-      ScalarKind.Signed => b"Signed.to_word("
-    }
-  }
-  fn ty(self:Self,address:bool) -> &'static [u8] {
-    return match self {
-      ScalarKind.Word => wordType(address)
-      ScalarKind.Flag => b"Bool"
-      ScalarKind.Bytes32 => b"B32.Bytes32"
-      ScalarKind.Signed => b"Signed.I256"
-    }
-  }
-  fn abi(self:Self,address:bool) -> &'static [u8] {
-    return match self {
-      ScalarKind.Word => abiType(address)
-      ScalarKind.Flag => b"bool"
-      ScalarKind.Bytes32 => b"bytes32"
-      ScalarKind.Signed => b"int256"
-    }
-  }
-}
 enum Op { TrueFlag, FalseFlag, BoolWord, LessBool, EqualBool, SignedLessBool, SignedGreaterBool, PickFlag, FromWord, ToWord, FromSignedWord, ToSignedWord, PickSignedLess, PickSignedGreater, Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, MapKeys, Div, ProvenDiv, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
 fn conversion(op:Op) -> bool {return op==Op.BoolWord || op==Op.FromWord || op==Op.ToWord || op==Op.FromSignedWord || op==Op.ToSignedWord}
 fn comparison(op:Op) -> bool {return op==Op.LessBool || op==Op.EqualBool || op==Op.SignedLessBool || op==Op.SignedGreaterBool}
@@ -77,7 +43,11 @@ pub effect fn installHelper(m:&mut Method,index:usize,program:&Program) -> bool
   let mut actuals=List<usize>.make()
   let mut j:usize=0
   while j<helper.args.length() {
-    if let Argument.Runtime{expression} = helper.args.get(j) {run actuals.append(expression)}
+    match helper.args.get(j) {
+      Argument.Runtime{expression} => {run actuals.append(expression)}
+      Argument.Flag{expression} => {run actuals.append(expression)}
+      _ => {}
+    }
     j=j+1
   }
   if program.parameters!=actuals.length() || program.nodes.length()==0 {return false}
@@ -133,11 +103,13 @@ pub effect fn installHelper(m:&mut Method,index:usize,program:&Program) -> bool
           Flat.Primitive{operator,arguments:_,count:_} => {
             if operator==Operator.Less {Op.PickLess} else if operator==Operator.Equal {Op.PickEqual} else {return false}
           }
+          Flat.Parameter{index:_} => {if !m.boolExpr(ids.get(test)) {return false}
+            Op.PickFlag}
           _ => {return false}
         }
         let comparison=m.expr.get(ids.get(test))
-        expr.a=comparison.a
-        expr.b=comparison.b
+        expr.a=if expr.op==Op.PickFlag {ids.get(test)} else {comparison.a}
+        expr.b=if expr.op==Op.PickFlag {ids.get(test)} else {comparison.b}
         expr.witness=m.expr.length()
         run m.expr.append(Expr{op:Op.Alternatives,a:ids.get(u32.toUsize(yes)),b:ids.get(u32.toUsize(no)),address:false,witness:Syntax.ROOT})
       }
@@ -173,8 +145,24 @@ fn fitsExpression(m:&Method,index:usize,depth:usize,remaining:&mut usize) -> boo
 
 pub fn viewRoot(m:&Method) -> usize {return m.expr.length()-1}
 pub effect fn finishHelpers(m:&mut Method,root:usize) -> () ! OutOfMemoryError ? &mut Allocator {
-  if !m.writes {let result=m.expr.get(root)
-    run m.expr.append(result)}
+  if !m.writes {
+    let result=m.expr.get(root)
+    run m.expr.append(result)
+    let mut i:usize=0
+    while i<m.helpers.length() {
+      let h=&m.helpers.asSlice()[i]
+      if h.result==root {
+        let mut j:usize=0
+        while j<h.args.length() {
+          if let Argument.Flag{expression:_}=h.args.get(j) {m.proofSite=i
+            break}
+          j=j+1
+        }
+        break
+      }
+      i=i+1
+    }
+  }
   m.lowered=true
 }
 enum Boundary {If, Else, End}
@@ -195,14 +183,14 @@ impl CallSite {
   }
 }
 struct Interface {name:Bytes, methods:List<Method>}
-pub struct Helper {pub name:Bytes,pub args:List<Argument>,pub result:usize}
-pub struct Method {aliases:List<bool>,branches:List<WriteBranch>,pub branchCount:usize, fieldWidths:List<usize>,localBools:List<bool>,literals:List<Word>,pub helpers:List<Helper>,pub lowered:bool,orderedGuards:bool,pub receive:bool,transfers:List<CallSite>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub resultScalar:ScalarKind,pub argScalars:List<ScalarKind>, pub argBytes:List<bool>,pub returnsBytes:bool,pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
+pub struct Helper {pub owner:Bytes,pub name:Bytes,pub args:List<Argument>,pub result:usize}
+pub struct Method {aliases:List<bool>,branches:List<WriteBranch>,pub branchCount:usize,fieldWidths:List<usize>,localBools:List<bool>, pub proofSite:usize,literals:List<Word>,pub helpers:List<Helper>,pub lowered:bool,orderedGuards:bool,pub receive:bool,transfers:List<CallSite>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub resultScalar:ScalarKind,pub argScalars:List<ScalarKind>, pub argBytes:List<bool>,pub returnsBytes:bool,pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
 struct Witness {sum:bool,name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
 struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
 pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
 pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pub signature:Word}
-pub struct Contract { pub imports:Bytes,pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub packing:List<Packed.Member>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<u8>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
+pub struct Contract { pub records:List<Records.Definition>,pub groups:List<Records.Group>,pub imports:Bytes,pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub packing:List<Packed.Member>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<u8>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 impl Method {
   fn aliased(self:&Self,i:usize) -> bool {return i<self.aliases.length() && self.aliases.get(i)}
@@ -236,6 +224,23 @@ impl Method {
   fn nominalExpr(self:&Self,i:usize) -> bool {return self.scalarExpr(i)!=ScalarKind.Word}
   fn boolExpr(self:&Self,i:usize) -> bool {return self.scalarExpr(i)==ScalarKind.Flag}
   pub fn flagArgument(self:&Self,i:usize) -> bool {return self.argScalars.get(i)==ScalarKind.Flag}
+  pub fn splitsFlag(self:&Self,arg:usize) -> bool {
+    if !self.flagArgument(arg) {return false}
+    let mut i:usize=0
+    while i<self.helpers.length() {
+      let args=self.helpers.asSlice()[i].args.asSlice()
+      let mut j:usize=0
+      while j<args.length {
+        if let Argument.Flag{expression} = args[j] {
+          let e=self.expr.get(expression)
+          if e.op==Op.Argument && e.a==arg {return true}
+        }
+        j=j+1
+      }
+      i=i+1
+    }
+    return false
+  }
   pub fn flagResult(self:&Self) -> bool {return self.resultScalar==ScalarKind.Flag}
   fn unsignedExpr(self:&Self,i:usize) -> bool {
     let e=self.expr.get(i)
@@ -367,6 +372,11 @@ impl Contract {
   pub fn hasSigned(self:&Self) -> bool {return self.usesOperation(Op.FromSignedWord,Op.ToSignedWord) || self.usesOperation(Op.PickSignedLess,Op.PickSignedGreater) || self.usesOperation(Op.SignedLessBool,Op.SignedGreaterBool) || self.hasScalar(ScalarKind.Signed)}
   fn hasScalar(self:&Self,kind:ScalarKind) -> bool {
     let mut i:usize=0
+    while i<self.init.types.length() {
+      if self.init.types.get(i).kind==kind {return true}
+      i=i+1
+    }
+    i=0
     while i<self.methods.length() {
       let m=&self.methods.asSlice()[i]
       if m.resultScalar==kind {return true}
@@ -701,7 +711,7 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     run need(&mut c.*,b")")
   } else if Syntax.equal(id.asSlice(), b"self") && take(&mut c.*, b".") {
     if m.sends {m.resumes=true}
-    let name = run ident(&mut c.*)
+    let name = run storageName(&mut c.*)
     node.op = Op.Field
     node.a = run fieldIndex(fields, name.asSlice())
     node.address=m.fieldWidths.get(node.a)==20
@@ -731,15 +741,18 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
         } else {
           c.at=start
           let arg=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
-          if !m.unsignedExpr(arg) {fail SourceError.UnsupportedExpression}
-          run args.append(Argument.Runtime{expression:arg})
+          let e=m.expr.get(arg)
+          if e.op==Op.TrueFlag || e.op==Op.FalseFlag {run args.append(Argument.KnownFlag{value:e.op==Op.TrueFlag})}
+          else if m.boolExpr(arg) {run args.append(Argument.Flag{expression:arg})}
+          else if m.unsignedExpr(arg) {run args.append(Argument.Runtime{expression:arg})}
+          else {fail SourceError.UnsupportedExpression}
         }
         if take(&mut c.*,b")") {break}
         run need(&mut c.*,b",")
       }
     }
     node.a=m.helpers.length()
-    run m.helpers.append(Helper{name:move id,args:move args,result:m.expr.length()})
+    run m.helpers.append(Helper{owner:Bytes.make(),name:move id,args:move args,result:m.expr.length()})
   } else {
     if m.armName.length()!=0 && Syntax.equal(id.asSlice(),m.armName.asSlice()) {fail SourceError.UnsupportedExpression}
     let mut i: usize = 0
@@ -822,7 +835,7 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
     let mut c=Cursor{text:Slice.view(source,line.start,line.end-line.start),at:0}
     run need(&mut c,b"self")
     run need(&mut c,b".")
-    let name=run ident(&mut c)
+    let name=run storageName(&mut c)
     let field=run fieldIndex(fields,name.asSlice())
     let key=if maps.get(field)==0 {Syntax.ROOT} else {run mapKeys(&mut c,&mut m.*,fields,maps,maps.get(field),0)}
     run need(&mut c,b":=")
@@ -966,6 +979,41 @@ effect fn guardedWord(c:&mut Cursor<'_>,method:&mut Method,fields:&[Bytes],maps:
   return result
 }
 
+effect fn storageName(c:&mut Cursor<'_>) -> Bytes ! SourceError | OutOfMemoryError ? &mut Allocator {
+  let mut name=run ident(&mut c.*)
+  if take(&mut c.*,b".") {
+    let member=run ident(&mut c.*)
+    run name.append(b".")
+    run name.append(member.asSlice())
+  }
+  return move name
+}
+
+effect fn recordHeader(c:&mut Cursor<'_>) -> Records.Definition ! SourceError | OutOfMemoryError ? &mut Allocator {
+  run need(&mut c.*,b"record")
+  let mut d=Records.Definition{name:run ident(&mut c.*),members:List<Bytes>.make(),widths:List<usize>.make()}
+  let typeName=d.name.asSlice()
+  if Syntax.equal(typeName,b"Bool") || Syntax.equal(typeName,b"U256") || Syntax.equal(typeName,b"Address") || Syntax.equal(typeName,b"Map") {fail SourceError.DuplicateName}
+  run need(&mut c.*,b"{")
+  while true {
+    let name=run ident(&mut c.*)
+    let mut j:usize=0
+    while j<d.members.length() {
+      if Syntax.equal(name.asSlice(),d.members.asSlice()[j].asSlice()) {fail SourceError.DuplicateName}
+      j=j+1
+    }
+    run need(&mut c.*,b":")
+    let width:usize=if take(&mut c.*,b"Address") {20} else if take(&mut c.*,b"Bool") {1} else {run need(&mut c.*,b"U256")
+      32}
+    run d.members.append(move name)
+    run d.widths.append(width)
+    if take(&mut c.*,b"}") {break}
+    run need(&mut c.*,b",")
+  }
+  run end(&mut c.*)
+  return move d
+}
+
 effect fn fieldIndex(fields: &[Bytes], name: &[u8]) -> usize ! SourceError {
   let mut i: usize = 0
   while i < fields.length {
@@ -987,8 +1035,7 @@ effect fn addressType(c:&mut Cursor<'_>) -> bool ! SourceError | OutOfMemoryErro
   if Syntax.equal(ty.asSlice(),b"U256") {return false}
   fail SourceError.UnsupportedContract
 }
-pub fn wordType(address:bool) -> &'static [u8] {return if address {b"Word(160n)"} else {b"Word(256n)"}}
-pub fn abiType(address:bool) -> &'static [u8] {return if address {b"address"} else {b"uint256"}}
+
 
 effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method ! OutOfMemoryError | SourceError ? &mut Allocator {
   let mut c = Cursor { text: header, at: 0 }
@@ -1017,7 +1064,6 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
       run need(&mut c, b":")
       let scalar=scalarType(&mut c)
       let fixed=scalar!=ScalarKind.Word
-      if fixed && signatureOnly {fail SourceError.UnsupportedContract}
       let blob=!fixed && take(&mut c,b"Bytes")
       let address=!fixed && !blob && (run addressType(&mut c))
       run argScalars.append(scalar)
@@ -1052,7 +1098,7 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
   let mut i: usize = 0
   while i < 4 { selector = selector * 256 + u8.toU64(hash[i])
     i = i + 1 }
-  return Method { aliases:List<bool>.make(),branches:List<WriteBranch>.make(),branchCount:0,fieldWidths:List<usize>.make(),localBools:List<bool>.make(),literals:List<Word>.make(),helpers:List<Helper>.make(),lowered:false,orderedGuards:false,receive:receive,transfers:List<CallSite>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,resultScalar:resultScalar,argScalars:move argScalars,argBytes:move argBytes,returnsBytes:returnsBytes,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable || receive, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
+  return Method { aliases:List<bool>.make(),branches:List<WriteBranch>.make(),branchCount:0,fieldWidths:List<usize>.make(),localBools:List<bool>.make(), proofSite:Syntax.ROOT,literals:List<Word>.make(),helpers:List<Helper>.make(),lowered:false,orderedGuards:false,receive:receive,transfers:List<CallSite>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,resultScalar:resultScalar,argScalars:move argScalars,argBytes:move argBytes,returnsBytes:returnsBytes,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable || receive, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
 }
 
 effect fn txBlock(text: &[u8], contract: &[u8]) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
@@ -1172,7 +1218,7 @@ effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fi
       run m.expr.append(value)
       index
     } else {run expression(&mut c.*,&mut m.*,fields,maps,0)}
-    if m.nominalExpr(arg) || m.expr.get(arg).address!=sig.argAddresses.get(i) {fail SourceError.UnsupportedExpression}
+    if m.scalarExpr(arg)!=sig.argScalars.get(i) || m.expr.get(arg).address!=sig.argAddresses.get(i) {fail SourceError.UnsupportedExpression}
     run m.foreignArgs.append(arg)
     i=i+1
   }
@@ -1238,6 +1284,8 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
   let mut interfaces=List<Interface>.make()
   let mut root = Syntax.ROOT
   let mut methods = List<Method>.make()
+  let mut records=List<Records.Definition>.make()
+  let mut groups=List<Records.Group>.make()
   let mut fields = List<Bytes>.make()
   let mut maps=List<u8>.make()
   let mut transients=List<bool>.make()
@@ -1289,6 +1337,15 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       }
       run interfaces.append(Interface{name:move interfaceName,methods:move signatures})
     }
+    else if n.form==Form.Record && root==Syntax.ROOT && n.parent==Syntax.ROOT {
+      let record=run recordHeader(&mut c)
+      let mut j:usize=0
+      while j<records.length() {
+        if Syntax.equal(records.asSlice()[j].name.asSlice(),record.name.asSlice()) {fail SourceError.DuplicateName}
+        j=j+1
+      }
+      run records.append(move record)
+    }
     else if n.form==Form.Error && root==Syntax.ROOT && n.parent==Syntax.ROOT {
       let decl=run eventHeader(text,true)
       let id=decl.signature.shiftRight(Word.fromU64(224))
@@ -1312,6 +1369,11 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     else if n.form == Form.Contract && root == Syntax.ROOT && n.parent == Syntax.ROOT {
       run need(&mut c, b"contract")
       name = run ident(&mut c)
+      let mut t:usize=0
+      while t<records.length() {
+        if Syntax.equal(records.asSlice()[t].name.asSlice(),name.asSlice()) {fail SourceError.DuplicateName}
+        t=t+1
+      }
       run need(&mut c, b":")
       run end(&mut c)
       root = i
@@ -1327,10 +1389,48 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       transientBlock=i
     } else if n.parent!=Syntax.ROOT && (n.parent==state || n.parent==transientBlock) && n.form==Form.Statement {
       let transient=n.parent==transientBlock
+      let field = run ident(&mut c)
+      let mut j:usize=0
+      while j<fields.length() {
+        if Syntax.equal(fields.asSlice()[j].asSlice(),field.asSlice()) {fail SourceError.DuplicateName}
+        j=j+1
+      }
+      j=0
+      while j<groups.length() {
+        if Syntax.equal(groups.asSlice()[j].field.asSlice(),field.asSlice()) {fail SourceError.DuplicateName}
+        j=j+1
+      }
+      run need(&mut c,b":")
+      let saved=c.at
+      let typeName=run ident(&mut c)
+      j=0
+      while j<records.length() && !Syntax.equal(records.asSlice()[j].name.asSlice(),typeName.asSlice()) {j=j+1}
+      if j<records.length() {
+        if transient {fail SourceError.UnsupportedContract}
+        run end(&mut c)
+        let def=&records.asSlice()[j]
+        run groups.append(Records.Group{first:fields.length(),count:def.members.length(),definition:j,field:run Bytes.copy(field.asSlice()),typeName:move typeName})
+        storageCursor.align()
+        let mut k:usize=0
+        while k<def.members.length() {
+          let mut path=run Bytes.copy(field.asSlice())
+          run path.append(b".")
+          run path.append(def.members.asSlice()[k].asSlice())
+          let placed=storageCursor.place(def.widths.get(k))
+          run fields.append(move path)
+          run slots.append(placed.slot)
+          run packing.append(placed.member)
+          run transients.append(false)
+          run maps.append(0)
+          k=k+1
+        }
+        storageCursor.align()
+        i=i+1
+        continue
+      }
+      c.at=saved
       run transients.append(transient)
       if transient {transientCount=transientCount+1}
-      let field = run ident(&mut c)
-      run need(&mut c, b":")
       let mut levels:u8=0
       while take(&mut c,b"Map") {
         if transient || levels==2 {fail SourceError.UnsupportedContract}
@@ -1350,11 +1450,6 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       run packing.append(placed.member)
       run maps.append(levels)
       run end(&mut c)
-      let mut j: usize = 0
-      while j < fields.length() {
-        if Syntax.equal(fields.asSlice()[j].asSlice(), field.asSlice()) { fail SourceError.DuplicateName }
-        j = j + 1
-      }
       run fields.append(move field)
     } else if n.form == Form.Init && n.parent == root && root != Syntax.ROOT && !explicitInit {
       init.payable=take(&mut c,b"payable")
@@ -1370,7 +1465,9 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             k=k+1
           }
           run need(&mut c,b":")
-          run need(&mut c,b"U256")
+          let kind=scalarType(&mut c)
+          let address=kind==ScalarKind.Word && (run addressType(&mut c))
+          run init.types.append(Scalar{kind:kind,address:address})
           run init.args.append(move arg)
           run init.copies.append(copy)
           if take(&mut c,b")") {break}
@@ -1402,24 +1499,28 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         } else {
           run need(&mut stmt,b"self")
           run need(&mut stmt,b".")
-          let field=run ident(&mut stmt)
+          let field=run storageName(&mut stmt)
           let slot=run fieldIndex(fields.asSlice(),field.asSlice())
-          if maps.get(slot)!=0 || transients.get(slot) || packing.get(slot).width==20 {fail SourceError.UnsupportedExpression}
+          if maps.get(slot)!=0 || transients.get(slot) {fail SourceError.UnsupportedExpression}
           run need(&mut stmt,b":=")
           ws(&mut stmt)
           let mut src=Source.Arg
           let mut index:usize=0
           let mut literal=Word.zero()
-          if packing.get(slot).width==1 {
+          let width=packing.get(slot).width
+          let truth=take(&mut stmt,b"True{}")
+          if truth || take(&mut stmt,b"False{}") {
+            if width!=1 {fail SourceError.UnsupportedExpression}
             src=Source.Literal
-            if take(&mut stmt,b"True{}") {literal=Word.fromU64(1)} else {run need(&mut stmt,b"False{}")}
+            literal=if truth {Word.fromU64(1)} else {Word.zero()}
           } else if startsNumber(&stmt) {
+            if width!=32 {fail SourceError.UnsupportedExpression}
             literal=run readNumber(&mut stmt)
             src=Source.Literal
           } else {
             let val=run ident(&mut stmt)
-            if Syntax.equal(val.asSlice(),b"Tx") || Syntax.equal(val.asSlice(),b"U256") {
-              run need(&mut stmt,b".")
+            if (Syntax.equal(val.asSlice(),b"Tx") || Syntax.equal(val.asSlice(),b"U256")) && take(&mut stmt,b".") {
+              if width!=32 {fail SourceError.UnsupportedExpression}
               if Syntax.equal(val.asSlice(),b"Tx") {
                 run need(&mut stmt,b"value")
                 src=Source.Payment
@@ -1430,7 +1531,23 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
               run need(&mut stmt,b"(")
               run need(&mut stmt,b")")
             } else {
-              index=run fieldIndex(init.args.asSlice(),val.asSlice())
+              let cast=take(&mut stmt,b".")
+              if cast {
+                if width!=32 {fail SourceError.UnsupportedExpression}
+                run need(&mut stmt,b"to_word(")
+                let name=run ident(&mut stmt)
+                index=run fieldIndex(init.args.asSlice(),name.asSlice())
+                let kind=init.types.get(index).kind
+                if !((kind==ScalarKind.Signed && Syntax.equal(val.asSlice(),b"I256")) ||
+                  (kind==ScalarKind.Bytes32 && Syntax.equal(val.asSlice(),b"Bytes32")) ||
+                  (kind==ScalarKind.Flag && Syntax.equal(val.asSlice(),b"Bool"))) {fail SourceError.UnsupportedExpression}
+                run need(&mut stmt,b")")
+              } else {
+                index=run fieldIndex(init.args.asSlice(),val.asSlice())
+                let arg=init.types.get(index)
+                if (width==1 && arg.kind!=ScalarKind.Flag) || (width==20 && !arg.address) ||
+                   (width==32 && (arg.kind!=ScalarKind.Word || arg.address)) {fail SourceError.UnsupportedExpression}
+              }
               if used.get(index) && !init.copies.get(index) {fail SourceError.UnsupportedExpression}
               used.set(index,true)
             }
@@ -1439,7 +1556,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         }
         run end(&mut stmt)
       }
-      if owner==i || (init.custom() && fields.length()==0) {fail SourceError.UnsupportedContract}
+      if owner==i {fail SourceError.UnsupportedContract}
       explicitInit=true
     } else if (n.form == Form.View || n.form == Form.Entry || n.form == Form.Receive) && n.parent == root && root != Syntax.ROOT {
       let writes = n.form != Form.View
@@ -1536,7 +1653,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             if method.sends {method.writesAfter=true}
             if copyable {fail SourceError.ExpectedToken}
             run need(&mut term,b".")
-            let dest=run ident(&mut term)
+            let dest=run storageName(&mut term)
             field=run fieldIndex(fields.asSlice(),dest.asSlice())
             address=packing.get(field).width==20
             expected=if packing.get(field).width==1 {ScalarKind.Flag} else {ScalarKind.Word}
@@ -1693,28 +1810,25 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     i = i + 1
   }
   if root == Syntax.ROOT || methods.length() == 0 { fail SourceError.UnsupportedContract }
-  return Contract {imports:run importsOf(source),init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,packing:move packing,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
-}
-
-effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMemoryError ? &mut Allocator {
-  run out.append(prefix)
-  let mut digits: [u8; 20] = [0; 20]
-  let mut i: usize = 20
-  let mut value = index
-  while true {
-    i = i - 1
-    digits[i] = 48 + usize.toU8(value % 10)
-    value = value / 10
-    if value == 0 { break }
-  }
-  run out.append(Slice.view(&digits, i, 20 - i))
+  return Contract {records:move records,groups:move groups,imports:run importsOf(source),init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,packing:move packing,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
 }
 
 effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  return run renderTerm(view,index,bindings,&[],&mut out.*)
+}
+
+// Parameterize the selected word graph at its actual arguments. Substituting
+// those arguments back must recover the independently decoded bytecode term.
+pub effect fn renderTerm(view:&Method,index:usize,bindings:&List<usize>,actuals:&[usize],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut parameter:usize=0
+  while parameter<actuals.length {
+    if actuals[parameter]==index {return run indexed(&mut out.*,b"t",parameter)}
+    parameter=parameter+1
+  }
   let e = view.expr.get(index)
   if conversion(e.op) {
     run out.append(if e.op==Op.BoolWord {ScalarKind.Flag.toWord()} else if e.op==Op.FromSignedWord {ScalarKind.Signed.fromWord()} else if e.op==Op.ToSignedWord {ScalarKind.Signed.toWord()} else if e.op==Op.FromWord {ScalarKind.Bytes32.fromWord()} else {ScalarKind.Bytes32.toWord()})
-    run term(view,e.a,bindings,&mut out.*)
+    run renderTerm(view,e.a,bindings,actuals,&mut out.*)
     return run out.append(b")")
   }
   if e.op==Op.Literal {return run wordLiteral(&mut out.*,view.literals.get(e.a),256)}
@@ -1725,24 +1839,24 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
       run out.append(scalar.fromWord())
       run out.append(if scalar==ScalarKind.Flag {b"Bool.pick(Bool,"} else {b"Bool.pick(Word(256n),"})
     }
-    if e.op==Op.PickFlag {run term(view,e.a,bindings,&mut out.*)} else {
+    if e.op==Op.PickFlag {run renderTerm(view,e.a,bindings,actuals,&mut out.*)} else {
       run out.append(if e.op==Op.SignedLessBool || e.op==Op.PickSignedLess {b"Signed.lt("}
         else if e.op==Op.SignedGreaterBool || e.op==Op.PickSignedGreater {b"Signed.gt("}
         else if e.op==Op.LessBool || e.op==Op.PickLess {b"Cmp.is_lt(Word.cmp(256n,"}
         else {b"Cmp.is_eq(Word.cmp(256n,"})
-      run term(view,e.a,bindings,&mut out.*)
+      run renderTerm(view,e.a,bindings,actuals,&mut out.*)
       run out.append(b",")
-      run term(view,e.b,bindings,&mut out.*)
+      run renderTerm(view,e.b,bindings,actuals,&mut out.*)
       run out.append(if signedComparison(e.op) {b")"} else {b"))"})
     }
     if selecting {
       let arms=view.expr.get(e.witness)
       run out.append(b",")
       if scalar.nominal() {run out.append(scalar.toWord())}
-      run term(view,arms.a,bindings,&mut out.*)
+      run renderTerm(view,arms.a,bindings,actuals,&mut out.*)
       run out.append(if scalar.nominal() {b"),"} else {b","})
       if scalar.nominal() {run out.append(scalar.toWord())}
-      run term(view,arms.b,bindings,&mut out.*)
+      run renderTerm(view,arms.b,bindings,actuals,&mut out.*)
       run out.append(if scalar.nominal() {b")))"} else {b")"})
     }
     return
@@ -1756,7 +1870,9 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
     while i<helper.args.length() {
       if i!=0 {run out.append(b",")}
       match helper.args.get(i) {
-        Argument.Runtime{expression} => {run term(view,expression,bindings,&mut out.*)}
+        Argument.Runtime{expression} => {run renderTerm(view,expression,bindings,actuals,&mut out.*)}
+        Argument.Flag{expression} => {run renderTerm(view,expression,bindings,actuals,&mut out.*)}
+        Argument.KnownFlag{value} => {run out.append(if value {b"True{}"} else {b"False{}"})}
         Argument.Natural{value} => {
           run number(&mut out.*,value)
           run out.append(b"n")
@@ -1773,9 +1889,9 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
   }
   if e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ProvenDiv {
     run out.append(if e.op==Op.ProvenDiv {b"CheckedWords.quotient("} else if e.op==Op.ProvenAdd {b"CheckedWords.sum("} else {b"CheckedWords.subtract("})
-    run term(view,e.a,bindings,&mut out.*)
+    run renderTerm(view,e.a,bindings,actuals,&mut out.*)
     run out.append(b", ")
-    run term(view,e.b,bindings,&mut out.*)
+    run renderTerm(view,e.b,bindings,actuals,&mut out.*)
     run out.append(b", ")
     run indexed(&mut out.*,b"bound",e.witness)
     return run out.append(b")")
@@ -1784,7 +1900,7 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
     run out.append(b"RT.reply_word_or(rawReply")
     if view.composed() {run number(&mut out.*,e.witness)}
     run out.append(b",")
-    run term(view,e.a,bindings,&mut out.*)
+    run renderTerm(view,e.a,bindings,actuals,&mut out.*)
     return run out.append(b")")
   }
   if e.op==Op.ReplySize {run out.append(b"RT.reply_size(rawReply")
@@ -1794,9 +1910,9 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
     run out.append(b"RT.pick_reply(rawReply")
     if view.composed() {run number(&mut out.*,e.witness)}
     run out.append(b",")
-    run term(view,e.a,bindings,&mut out.*)
+    run renderTerm(view,e.a,bindings,actuals,&mut out.*)
     run out.append(b",")
-    run term(view,e.b,bindings,&mut out.*)
+    run renderTerm(view,e.b,bindings,actuals,&mut out.*)
     return run out.append(b")")
   }
   if e.op == Op.ReturnedBalance {run out.append(b"returnedBalance")
@@ -1827,17 +1943,17 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
     run out.append(if view.expr.get(e.b).op==Op.MapKeys {b"nested_get("} else {b"map_get("})
     run indexed(&mut out.*,b"field",bindings.get(e.a))
     run out.append(b", ")
-    run term(view,e.b,bindings,&mut out.*)
+    run renderTerm(view,e.b,bindings,actuals,&mut out.*)
     return run out.append(b")")
   }
   if e.op == Op.Field { return run indexed(&mut out.*, b"field", bindings.get(e.a)) }
   if e.op == Op.Zero { return run out.append(b"Word.zero(256n)") }
   if e.op == Op.One { return run out.append(b"Word.inc(256n, Word.zero(256n))") }
   run out.append(if e.op == Op.Add { b"Word.add(256n, " } else if e.op == Op.Sub { b"Word.sub(256n, " } else if e.op==Op.Div {b"TenetDivision.quotient("} else if e.op==Op.ShiftLeft {b"TenetShifts.left("} else if e.op==Op.ShiftRight {b"TenetShifts.right("} else if e.op==Op.And {b"Word.and(256n, "} else if e.op==Op.Or {b"Word.or(256n, "} else if e.op==Op.Xor {b"Word.xor(256n, "} else if e.op==Op.Not {b"Word.not(256n, "} else { b"Word.mul(256n, " })
-  run term(view, e.a, bindings, &mut out.*)
+  run renderTerm(view, e.a, bindings, actuals, &mut out.*)
   if e.op==Op.Not {return run out.append(b")")}
   run out.append(b", ")
-  run term(view, e.b, bindings, &mut out.*)
+  run renderTerm(view, e.b, bindings, actuals, &mut out.*)
   run out.append(b")")
 }
 
@@ -1866,7 +1982,9 @@ effect fn flowState(out:&mut Bytes,c:&Contract,bindings:&List<usize>) -> () ! Ou
   let mut i:usize=0
   while i<bindings.length() {
     if i!=0 {run out.append(b",")}
+    run Records.openMember(c.groups.asSlice(),i,b"",&mut out.*)
     run indexed(&mut out.*,b"field",bindings.get(i))
+    run Records.closeMember(c.groups.asSlice(),i,&mut out.*)
     i=i+1
   }
   run out.append(b"}")
@@ -1900,7 +2018,11 @@ effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize
         run out.append(b"RT.bytes(")
         if address {run out.append(b"RT.wide(")}
       }
-      run term(m,m.foreignArgs.get(site.args+k),&bindings.*,&mut out.*)
+      let arg=m.foreignArgs.get(site.args+k)
+      let scalar=m.scalarExpr(arg)
+      run out.append(scalar.toWord())
+      run term(m,arg,&bindings.*,&mut out.*)
+      if scalar!=ScalarKind.Word {run out.append(b")")}
       if site.dynamicArgs {run out.append(b"}")} else if address {run out.append(b")")}
       run out.append(b",")
       k=k+1
@@ -1943,8 +2065,8 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
   if contract.hasBytes32() {run out.append(b"import ./bytes32.bend as B32\n")}
   if contract.hasDivision() {run out.append(b"import ./division.bend as TenetDivision\n")}
   if contract.hasShifts() {run out.append(b"import ./shifts.bend as TenetShifts\n")}
-  if contract.hasBytes() {run out.append(b"import ./dynamic_abi.bend as DABI\n")}
-  if contract.fields.length()!=0 || contract.hasBytes() {run out.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\nimport ./chain.bend as C\nimport ./abi.bend as A\n")}
+  if contract.hasBytes() || contract.init.typed() {run out.append(b"import ./dynamic_abi.bend as DABI\n")}
+  if contract.fields.length()!=0 || contract.hasBytes() || contract.init.custom() {run out.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\nimport ./chain.bend as C\nimport ./abi.bend as A\n")}
   if contract.hasChecks() {run out.append(b"import ./checked_words.bend as CheckedWords\n")}
   if contract.hasMaps() {
     run out.append(b"import ./map_words.bend as Maps\n")
@@ -1956,9 +2078,10 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
   if contract.mapDepth()==2 {
     run out.append(b"def NestedMap() -> Data: Maps.NestedTable\ndef nested_empty() -> NestedMap: None{}\ndef nested_get(m: NestedMap,a: Word(160n),b: Word(160n)) -> Word(256n): Maps.nested_get(m,a,b)\ndef nested_put(m: NestedMap,a: Word(160n),b: Word(160n),v: Word(256n)) -> NestedMap: Maps.nested_put(m,a,b,v)\n")
   }
+  run Records.emitTypes(contract.records.asSlice(),&mut out)
   run out.append(contract.helpers.asSlice())
   let count = contract.fields.length()
-  if count != 0 {
+  if count != 0 || contract.init.custom() {
     run out.append(b"\ntype ")
     run out.append(contract.name.asSlice())
     run out.append(b" is Data:\n  ")
@@ -1967,6 +2090,15 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
     let mut k: usize = 0
     while k < count {
       if k != 0 { run out.append(b", ") }
+      let g=Records.start(contract.groups.asSlice(),k)
+      if g<contract.groups.length() {
+        let group=&contract.groups.asSlice()[g]
+        run out.append(group.field.asSlice())
+        run out.append(b": ")
+        run out.append(group.typeName.asSlice())
+        k=k+group.count
+        continue
+      }
       run out.append(contract.fields.asSlice()[k].asSlice())
       run out.append(b": ")
       run out.append(if contract.maps.get(k)==2 {b"NestedMap"} else if contract.maps.get(k)==1 {b"AddressMap"} else {contract.fieldType(k)})
@@ -2093,7 +2225,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
       let mut k:usize=0
       while k<count {
         if k!=0 {run out.append(b",")}
+        run Records.openMember(contract.groups.asSlice(),k,b"",&mut out)
         run indexed(&mut out,b"f",k)
+        run Records.closeMember(contract.groups.asSlice(),k,&mut out)
         k=k+1
       }
       run indexed(&mut out,b"}: f",field)
@@ -2162,7 +2296,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
       j = 0
       while j < count {
         if j != 0 { run out.append(b", ") }
+        run Records.openMember(contract.groups.asSlice(),j,b"",&mut out)
         run indexed(&mut out, b"+field", j)
+        run Records.closeMember(contract.groups.asSlice(),j,&mut out)
         run bindings.append(j)
         j = j + 1
       }
@@ -2173,7 +2309,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         j=0
         while j<count {
           if j!=0 {run out.append(b",")}
+          run Records.openMember(contract.groups.asSlice(),j,b"",&mut out)
           run indexed(&mut out,b"+field",count+view.statements.length()+j)
+          run Records.closeMember(contract.groups.asSlice(),j,&mut out)
           j=j+1
         }
       }
@@ -2273,7 +2411,10 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
               let arg=view.foreignArgs.get(n)
               run out.append(b"RT.bytes(")
               if view.expr.get(arg).address {run out.append(b"RT.wide(")}
+              let scalar=view.scalarExpr(arg)
+              run out.append(scalar.toWord())
               run term(view,arg,&bindings,&mut out)
+              if scalar!=ScalarKind.Word {run out.append(b")")}
               if view.expr.get(arg).address {run out.append(b")")}
               run out.append(b",")
               n=n+1
@@ -2299,7 +2440,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
             let mut k:usize=0
             while k<count {
               if k!=0 {run out.append(b",")}
+              run Records.openMember(contract.groups.asSlice(),k,b"",&mut out)
               run indexed(&mut out,b"field",bindings.get(k))
+              run Records.closeMember(contract.groups.asSlice(),k,&mut out)
               k=k+1
             }
             run out.append(b"}")
@@ -2445,7 +2588,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
       j = 0
       while j < count {
         if j != 0 { run out.append(b", ") }
+        run Records.openMember(contract.groups.asSlice(),j,b"",&mut out)
         run indexed(&mut out, b"field", bindings.get(j))
+        run Records.closeMember(contract.groups.asSlice(),j,&mut out)
         j = j + 1
       }
       run out.append(b"}")

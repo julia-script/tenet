@@ -1,6 +1,6 @@
 //! Native Cancun message execution against an Ethereum-style allocation.
 import machine as Machine { Account, Context, FrameResult, Slot, VmError }
-import frame_gas { Meter }
+import frame_gas { BlockHash, Meter }
 import word { Word }
 import decimal { number }
 import syntax { equal }
@@ -164,7 +164,7 @@ effect fn receipt(result:&FrameResult,accounts:&[Account]) -> Bytes ! OutOfMemor
   let mut first=true
   while i<result.meter.balances.length() {
     let item=result.meter.balances.get(i)
-    if result.meter.deleted(item.address) {i=i+1
+    if !result.meter.system && result.meter.deleted(item.address) {i=i+1
       continue}
     if !first {run out.append(b",")}
     first=false
@@ -230,7 +230,18 @@ effect fn configure(value:&Value,meter:&mut Meter) -> u64 ! VmError | OutOfMemor
   meter.header.prevRandao=run scalar(Json.field(value,"prevRandao"),32)
   meter.header.baseFee=run scalar(Json.field(value,"baseFee"),32)
   if Json.field(value,"blobBaseFee").isSome() {meter.header.blobBaseFee=run scalar(Json.field(value,"blobBaseFee"),32)}
-  run words(Json.field(value,"blockHashes"),&mut meter.history,256)
+  let hashes=run array(Json.field(value,"blockHashes"))
+  if hashes.length>256 {fail VmError.InvalidSchedule}
+  let mut n:usize=0
+  while n<hashes.length {
+    let entry=&hashes[n]
+    let hash=match &entry.* {
+      Value.Null => BlockHash{known:false,hash:Word.zero()}
+      _ => BlockHash{known:true,hash:run scalar(Option<&Value>.some(entry),32)}
+    }
+    run meter.history.append(hash)
+    n=n+1
+  }
   run words(Json.field(value,"blobHashes"),&mut meter.blobs,if Json.field(value,"transaction").isSome() {usize.MAX} else {6})
   let accesses=run array(Json.field(value,"accessList"))
   let mut cost:u64=0
@@ -351,17 +362,68 @@ effect fn transaction(tx:&Value,accounts:&mut List<Account>,data:&[u8],ctx:&Cont
   return move answer
 }
 
+// Withdrawals credit Gwei after all transactions. Repeated recipients see
+// prior credits. The host commits these balances and encodes the ordered trie.
+effect fn withdrawals(value:&Value,accounts:&[Account]) -> Bytes
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  run fields(value,&[b"alloc",b"withdrawals"])
+  let records=run array(Json.field(value,"withdrawals"))
+  let mut balances=Meter.make(false,0)
+  let mut i:usize=0
+  while i<accounts.length {run balances.setBalance(accounts[i].address,accounts[i].balance)
+    i=i+1}
+  let mut out=run Bytes.copy(b"[")
+  let gwei=Word.fromU64(1000000000)
+  let maxGwei=Word.zero().bitNot().divMod(gwei).quotient
+  i=0
+  while i<records.length {
+    let item=&records[i]
+    run fields(item,&[b"address",b"amount"])
+    if !Json.field(item,"address").isSome() || !Json.field(item,"amount").isSome() {fail VmError.InvalidSchedule}
+    let address=run scalar(Json.field(item,"address"),20)
+    let amount=run scalar(Json.field(item,"amount"),32)
+    if amount.compare(maxGwei)>0 {fail VmError.InvalidSchedule}
+    run balances.deposit(address,amount.wrappingMul(gwei))
+    if i!=0 {run out.append(b",")}
+    run word(&mut out,balances.balance(address),32)
+    i=i+1
+  }
+  run out.append(b"]\n")
+  return move out
+}
+
+effect fn beaconRoot(value:&Value,accounts:&[Account]) -> Bytes
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  run fields(value,&[b"alloc",b"parentBeaconBlockRoot",b"timestamp",b"number",b"chainId",b"coinbase",b"gasLimit",b"prevRandao",b"baseFee",b"blobBaseFee",b"blockHashes"])
+  let root=run binary(Json.field(value,"parentBeaconBlockRoot"))
+  if root.length()!=32 {fail VmError.InvalidSchedule}
+  let mut ctx=Context.empty()
+  ctx.caller=run quantity(b"0xfffffffffffffffffffffffffffffffffffffffe",20)
+  ctx.address=run quantity(b"0x000f3df6d732807ef1319fb7b8bb8522d0beac02",20)
+  ctx.timestamp=run scalar(Json.field(value,"timestamp"),32)
+  ctx.number=run scalar(Json.field(value,"number"),32)
+  ctx.chain=run scalar(Json.field(value,"chainId"),32)
+  let mut meter=Meter.make(true,30000000)
+  drop run configure(value,&mut meter)
+  meter.system=true
+  meter.header.gasPrice=meter.header.baseFee
+  let result=run Machine.allocated(accounts,root.asSlice(),&ctx,move meter,false,false)
+  return run receipt(&result,accounts)
+}
+
 pub effect fn execute(input:&[u8]) -> Bytes ! JsonError | VmError | OutOfMemoryError ? &mut Allocator {
   let value=run Json.parse(input)
-  run fields(&value,&[b"alloc",b"to",b"gas",b"caller",b"value",b"data",b"timestamp",b"number",b"chainId",b"static",b"coinbase",b"gasPrice",b"gasLimit",b"prevRandao",b"baseFee",b"blobBaseFee",b"blockHashes",b"blobHashes",b"accessList",b"transaction"])
   let accountField=Json.field(&value,"alloc")
-  let to=Json.field(&value,"to")
-  let limit=Json.field(&value,"gas")
-  if !to.isSome() || !limit.isSome() {fail VmError.InvalidSchedule}
   let mut accounts=match accountField {
     Option<&Value>.Some{value:a} => run allocation(a)
     Option<&Value>.None => {fail VmError.InvalidSchedule}
   }
+  if Json.field(&value,"withdrawals").isSome() {return run withdrawals(&value,accounts.asSlice())}
+  if Json.field(&value,"parentBeaconBlockRoot").isSome() {return run beaconRoot(&value,accounts.asSlice())}
+  run fields(&value,&[b"alloc",b"to",b"gas",b"caller",b"value",b"data",b"timestamp",b"number",b"chainId",b"static",b"coinbase",b"gasPrice",b"gasLimit",b"prevRandao",b"baseFee",b"blobBaseFee",b"blockHashes",b"blobHashes",b"accessList",b"transaction"])
+  let to=Json.field(&value,"to")
+  let limit=Json.field(&value,"gas")
+  if !to.isSome() || !limit.isSome() {fail VmError.InvalidSchedule}
   let mut context=Context.empty()
   if let Option<&Value>.Some{value:flag}=Json.field(&value,"static") {
     context.readOnly=match &flag.* {Value.Bool{value:b} => b

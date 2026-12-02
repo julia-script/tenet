@@ -800,7 +800,8 @@ effect fn frame(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slo
                 replies: &[Reply<'_>], plan: &[CallPlan<'_>], scripted: bool, depth: usize, meter:Meter,original:&[Slot],accounts:&[Account],observeFault:bool) -> FrameResult
   ! VmError | OutOfMemoryError ? &mut Allocator {
   if depth > 1024 { fail VmError.ResourceLimit }
-  if ctx.readOnly && ctx.value.byteLength() != 0 { fail VmError.InvalidSchedule }
+  // Static CALLCODE can supply a call value without transferring funds.
+  if !meter.enabled && ctx.readOnly && ctx.value.byteLength() != 0 { fail VmError.InvalidSchedule }
   let metered=meter.enabled
   let mut exceptional=false
   let mut m = Machine { meter:move meter, pc: 0, balance: ctx.balance, returnData: List<u8>.make(), replyIndex: 0,
@@ -974,8 +975,11 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
       if op==0x40 {
         let wanted=run pop(&mut m.*)
         let age=ctx.number.wrappingSub(wanted)
-        if wanted.compare(ctx.number)<0 && age.compare(Word.fromU64(usize.toU64(m.meter.history.length())))<=0 {
-          fact=m.meter.history.get(m.meter.history.length()-u64.toUsize(age.limbs[0]))
+        if wanted.compare(ctx.number)<0 && age.compare(Word.fromU64(256))<=0 {
+          if age.compare(Word.fromU64(usize.toU64(m.meter.history.length())))>0 {fail VmError.MissingBlockHash}
+          let record=m.meter.history.get(m.meter.history.length()-u64.toUsize(age.limbs[0]))
+          if !record.known {fail VmError.MissingBlockHash}
+          fact=record.hash
         }
       } else if op==0x49 {
         let index=run pop(&mut m.*)
@@ -1059,7 +1063,7 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
         0x5b => {}
         0xfe => { fail VmError.InvalidInstruction }
         _ => {
-          if m.meter.enabled && op!=0xf0 && op!=0xf2 && op!=0xf4 && op!=0xf5 && op!=0xff {fail VmError.InvalidInstruction}
+          if m.meter.enabled {fail VmError.InvalidInstruction}
           fail VmError.UnsupportedInstruction
         }
       }
