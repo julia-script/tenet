@@ -500,6 +500,32 @@ effect fn corruptConditionalPayment() -> () ! SourceError | AssertionError<'stat
   run Testing.expect(false,"find the conditional CALL")
 }
 
+effect fn corruptFlowJoin() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let c=run Views.parse(b"contract Branches:\n  state:\n    n: U256\n  entry choose(on: Bool,peer: Address):\n    do Tx<Branches, Unit>:\n      if on:\n        Tx.send(peer,U256.zero())\n      else:\n        Tx.send(peer,U256.one())\n      self.n := Tx.balance()\n")
+  let mut code=run Views.runtime(&c)
+  let mut init=run creationForViews(code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"accept both external sites and their joined state")
+  let mut pc:usize=0
+  let mut sites:usize=0
+  while pc<code.length() {
+    let op=code.get(pc)
+    if op==0xf1 {
+      sites=sites+1
+      if sites==2 {
+        code.set(pc,0xfa)
+        init=run creationForViews(code.asSlice())
+        run Testing.expect(!(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject a different second request in the decoded control flow")
+        return
+      }
+    }
+    pc=pc+1
+    if op>=0x60 && op<=0x7f {pc=pc+u8.toUsize(op-0x5f)}
+  }
+  run Testing.expect(false,"find the branch-local request instructions")
+}
+
 test effect fn translationValidation() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError {
   let mut allocator = Allocator.systemAllocatorProvider()
   run corruptTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
@@ -508,6 +534,7 @@ test effect fn translationValidation() -> () ! SourceError | AssertionError<'sta
   run corruptEntryBranch() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptConditionalEvent() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptConditionalPayment() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptFlowJoin() |> Effect.provideMut<Allocator>(&mut allocator)
 }
 
 effect fn nestedFrames() -> () ! VmError | AssemblyError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {

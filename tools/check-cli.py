@@ -897,6 +897,108 @@ def check_addition(artifact):
                 assert result.is_error and result.output == expected and state.get_storage(account, 0) == value
 
 
+def check_conditional_calls(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    peer = (0xcafe).to_bytes(20,"big")
+    peer_word = int.from_bytes(peer,"big")
+    stage = int.from_bytes(keccak(b"Stage(uint256,uint256)"),"big")
+    update = keccak(b"update(uint256)")[:4]
+    observations = []
+
+    def event(step, value):
+        return (account,(stage,step),value.to_bytes(32,"big"))
+
+    class Observer(vm):
+        @classmethod
+        def apply_computation(cls, state, message, transaction_context, parent_computation=None):
+            if message.to == peer:
+                observations.append((message.data_as_bytes, message.value, state.get_balance(account),
+                                     state.get_storage(account,0), list(parent_computation.get_log_entries())))
+            return super().apply_computation(state,message,transaction_context,parent_computation)
+
+    def send(signature, *args, static=False):
+        payload = keccak(signature.encode())[:4] + b"".join(x.to_bytes(32,"big") for x in args)
+        return Observer.apply_message(state,Message(2_000_000,account,sender,0,payload,runtime,is_static=static),tx)
+
+    def callback(new_value, ret, fail):
+        # update(new_value) on the router, then return our own reply or revert.
+        start = b"\x63"+update+bytes.fromhex("60e01b5f52")+b"\x60"+bytes([new_value])+bytes.fromhex("600452")
+        invoke = bytes.fromhex("5f5f60245f5f")+b"\x73"+account+bytes.fromhex("5af150")
+        result = bytes.fromhex("63deadbeef5f526004601cfd") if fail else b"\x60"+bytes([ret])+bytes.fromhex("5f5260205ff3")
+        return start+invoke+result
+
+    def script(fail_second):
+        first = callback(31,5,False)
+        second = callback(7,11,fail_second)
+        test = bytes.fromhex("600435602814")
+        target = len(test)+4+len(second)
+        return test+b"\x61"+target.to_bytes(2,"big")+b"\x57"+second+b"\x5b"+first
+
+    def reset(fail_second=False):
+        state.set_balance(account,30)
+        state.set_balance(peer,0)
+        for i,val in enumerate((9,70,91)):
+            state.set_storage(account,i,val)
+        state.set_code(peer,script(fail_second))
+        observations.clear()
+
+    def run(first,second):
+        return send("route(bool,bool,address,uint256)",first,second,peer_word,40)
+
+    first = (update+(40).to_bytes(32,"big"),1,29,40,[event(1,40)])
+    second = (update+(36).to_bytes(32,"big"),1,28,36,[event(1,40),event(2,36)])
+    reset()
+    both = run(1,1)
+    assert not both.is_error and len(both.children) == 2
+    assert all(not child.is_error and not child.children[0].is_error for child in both.children)
+    assert observations == [first,second]
+    assert list(both.get_log_entries()) == [event(1,40),event(2,36)]
+    assert tuple(state.get_storage(account,i) for i in range(3)) == (7,18,28)
+    assert state.get_balance(peer) == 2
+
+    reset(True)
+    refused = run(1,1)
+    assert refused.is_error and refused.output == bytes.fromhex("deadbeef") and not refused.get_log_entries()
+    assert len(refused.children) == 2 and not refused.children[0].is_error and refused.children[1].is_error
+    assert observations == [first,second]
+    assert tuple(state.get_storage(account,i) for i in range(3)) == (9,70,91)
+    assert state.get_balance(peer) == 0 and state.get_balance(account) == 30
+
+    for choices,expected,calls in [((0,0),(10,10,30),0),((1,0),(36,36,29),1),((0,1),(7,18,29),1)]:
+        reset()
+        frame = run(*choices)
+        assert not frame.is_error and len(frame.children) == calls
+        assert tuple(state.get_storage(account,i) for i in range(3)) == expected
+
+    reset()
+    state.set_code(peer,bytes.fromhex("60215f5260205ff3"))
+    alt = "alternatives(bool,bool,address,uint256)"
+    queried = send(alt,1,1,peer_word,6)
+    assert not queried.is_error and len(queried.children) == 1 and queried.children[0].msg.is_static
+    assert observations[0][:2] == (keccak(b"inspect(uint256)")[:4]+(6).to_bytes(32,"big"),0)
+    assert state.get_storage(account,1) == 33 and state.get_storage(account,2) == 30
+    observations.clear()
+    paid = send(alt,1,0,peer_word,6)
+    assert not paid.is_error and observations[0][:3] == (b"",6,24)
+    assert state.get_storage(account,2) == 24
+    observations.clear()
+    dry = send(alt,0,1,peer_word,12)
+    assert not dry.is_error and not observations and state.get_storage(account,0) == 12
+    frozen = send(alt,1,1,peer_word,5,static=True)
+    assert frozen.is_error and len(frozen.children) == 1 and not frozen.children[0].is_error
+
+
+    # The prefix and suffix are outside the branch. The true arm calls twice.
+    for enabled in (0,1):
+        reset()
+        state.set_code(peer,bytes.fromhex("60215f5260205ff3"))
+        frame = send("chain(bool,address)",enabled,peer_word)
+        assert not frame.is_error and len(frame.children) == (4 if enabled else 2)
+        assert [child.msg.value for child in frame.children] == ([1,1,0,1] if enabled else [1,1])
+        assert state.get_storage(account,1) == (33 if enabled else 0)
+        assert state.get_storage(account,2) == 28 - enabled
+
+
 def check_conditional_writes(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     maximum=2**256-1
@@ -2331,6 +2433,18 @@ def main():
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project = work / "conditional-calls"
+        shutil.copytree(ROOT / "examples/conditional-calls", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_conditional_calls(json.loads(image))
+        contract = project / "router.tenet"
+        original = contract.read_text()
+        contract.write_text(original.replace("self.current := U256.add_wrap(self.current,U256.one())","self.current := U256.zero()"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image
+
         project = work / "conditional-writes"
         shutil.copytree(ROOT / "examples/conditional-writes", project)
         run("build", "--release")

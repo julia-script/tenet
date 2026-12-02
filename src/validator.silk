@@ -597,8 +597,41 @@ effect fn joinWrites(c:&Contract,out:&mut Bytes,positive:&List<Value>,fields:&mu
   return true
 }
 
+effect fn resumedFields(out:&mut Bytes,contract:&Contract,fields:&mut List<Value>,temp:&mut usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut k:usize=0
+  while k<contract.fields.length() {
+    run out.append(b"+v")
+    run number(&mut out.*,temp.*)
+    let kind=contract.packing.get(k).kind
+    run out.append(b" = ")
+    if kind.nominal() {run out.append(kind.toWord())}
+    run out.append(b"V.resumed_field")
+    run number(&mut out.*,k)
+    run out.append(b"(back)")
+    if kind.nominal() {run out.append(b")")}
+    run out.append(b"\n  ")
+    fields.set(k,Value{kind:if contract.packing.get(k).width==1 {Kind.Boolean} else {Kind.Temp},n:temp.*})
+    temp.*=temp.*+1
+    k=k+1
+  }
+}
+
+effect fn continueArm(out:&mut Bytes,c:&Contract,fields:&List<Value>,branch:&WriteArm,nested:&mut usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"next")
+  run number(&mut out.*,branch.id)
+  run out.append(b"(")
+  if !(run record(&mut out.*,c,fields)) {return false}
+  run out.append(b",funds)")
+  if nested.*<branch.scope+1 {return false}
+  while nested.*>branch.scope+1 {
+    run out.append(b")")
+    nested.*=nested.*-1
+  }
+  return true
+}
+
 struct WriteArm {
-  falseTarget:usize,joinTarget:usize,writes:usize,id:usize,
+  falseTarget:usize,joinTarget:usize,writes:usize,id:usize,scope:usize,
   locals:List<Value>,positiveLocals:List<Value>,original:List<Value>,positive:List<Value>,touched:List<bool>,
   beforeLogs:usize,positiveLogs:usize,
   beforeDirty:bool,positiveDirty:bool,beforeSent:bool,positiveSent:bool,
@@ -616,7 +649,7 @@ impl WritePaths {
   }
 
   effect fn advance(self:&mut Self,r:&mut Reader<'_>,c:&Contract,limit:usize,stack:&mut List<Value>,
-                    locals:&mut List<Value>,fields:&mut List<Value>,out:&mut Bytes,temp:&mut usize,history:&mut History)
+                    locals:&mut List<Value>,fields:&mut List<Value>,out:&mut Bytes,temp:&mut usize,history:&mut History,flow:bool,nested:&mut usize)
     -> Step ! OutOfMemoryError ? &mut Allocator {
     let op=r.code[r.pc]
     let depth=self.open.length()
@@ -638,7 +671,11 @@ impl WritePaths {
           run history.join(&mut out.*,b"V.TenetEvent",branch.id,branch.positiveLogs)
           run out.append(b"\n  ")
         }
-        if !(run joinWrites(c,&mut out.*,&branch.positive,&mut fields.*,&branch.touched,&mut temp.*,branch.id)) {return Step.Invalid}
+        if flow {
+          if !(run continueArm(&mut out.*,c,&fields.*,&branch.*,&mut nested.*)) {return Step.Invalid}
+          run out.append(b",+back => +funds =>\n  ")
+          run resumedFields(&mut out.*,c,&mut fields.*,&mut temp.*)
+        } else if !(run joinWrites(c,&mut out.*,&branch.positive,&mut fields.*,&branch.touched,&mut temp.*,branch.id)) {return Step.Invalid}
         drop self.open.remove(depth-1)
         if depth>1 {
           let parent=&mut self.open.asMutSlice()[depth-2]
@@ -653,6 +690,12 @@ impl WritePaths {
         let dest=stack.get(0).n
         if dest<=branch.falseTarget || dest>=r.code.length || r.code[dest]!=0x5b {return Step.Invalid}
         if dest>=outer {return Step.Invalid}
+        if flow {
+          if !(run continueArm(&mut out.*,c,&fields.*,&branch.*,&mut nested.*)) {return Step.Invalid}
+          run out.append(b",next")
+          run number(&mut out.*,branch.id)
+          run out.append(b" =>\n  ")
+        }
         stack.clear()
         run branch.positive.appendSlice(fields.asSlice())
         run branch.positiveLocals.appendSlice(locals.asSlice())
@@ -681,13 +724,24 @@ impl WritePaths {
     // A structured if skips an arm ending in an unconditional jump to the join.
     if dest>0 && dest<r.code.length && r.code[dest-1]==0xfd {return Step.Ordinary}
     if self.count>=limit || stack.length()!=1 || dest<=at.pc || dest>=bound || r.code[dest]!=0x5b {return Step.Invalid}
-    run out.append(b"+condition")
-    run number(&mut out.*,self.count)
-    run out.append(b": Bool = ")
+    if flow {
+      run out.append(b"RT.branch(V.")
+      run out.append(c.name.asSlice())
+      run out.append(b",")
+    } else {
+      run out.append(b"+condition")
+      run number(&mut out.*,self.count)
+      run out.append(b": Bool = ")
+    }
     if !(run printBool(&mut out.*,stack.get(0))) {return Step.Invalid}
+    if flow {
+      run out.append(b",next")
+      run number(&mut out.*,self.count)
+      run out.append(b" =>")
+    }
     run out.append(b"\n  ")
     stack.clear()
-    let mut arm=WriteArm{falseTarget:dest,joinTarget:INVALID,id:self.count,writes:0,
+    let mut arm=WriteArm{falseTarget:dest,joinTarget:INVALID,id:self.count,writes:0,scope:nested.*,
       original:List<Value>.make(),positive:List<Value>.make(),locals:List<Value>.make(),positiveLocals:List<Value>.make(),
       beforeDirty:self.dirty,positiveDirty:false,beforeSent:self.sent,positiveSent:false,
       beforeLogs:history.current,positiveLogs:0,touched:List<bool>.make()}
@@ -695,6 +749,7 @@ impl WritePaths {
     run arm.original.appendSlice(fields.asSlice())
     run arm.locals.appendSlice(locals.asSlice())
     run self.open.append(move arm)
+    if flow {nested.*=nested.*+1}
     self.count=self.count+1
     r.pc=at.pc
     return Step.Consumed
@@ -793,7 +848,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   let mut recipient=Value {kind:Kind.Constant,n:0}
   let mut payment=recipient
   let mut history=History.make()
-  if method.branching() && method.emits {
+  if method.flowBranches() {run out.append(b"+funds = entryBalance\n  ")}
+  if method.branching() && !method.flowBranches() && method.emits {
     run history.start(&mut out.*,b"V.TenetEvent")
     run out.append(b"\n  ")
   }
@@ -801,7 +857,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   while r.pc < r.code.length && !finished {
     let op = r.code[r.pc]
     if method.branching() {
-      match run paths.advance(&mut r.*,contract,method.branchCount,&mut stack,&mut locals,&mut fields,&mut out.*,&mut temp,&mut history) {
+      match run paths.advance(&mut r.*,contract,method.branchCount,&mut stack,&mut locals,&mut fields,&mut out.*,&mut temp,&mut history,method.flowBranches(),&mut nested) {
         Step.Invalid => {return false}
         Step.Consumed => {continue}
         Step.Ordinary => {}
@@ -1161,6 +1217,12 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
           run out.append(b"\n  ")
           history.current=0
         }
+      } else if method.flowBranches() {
+        let depth=paths.open.length()
+        if depth!=0 {
+          let arm=&mut paths.open.asMutSlice()[depth-1]
+          arm.writes=arm.writes+1
+        }
       } else if !paid && mutates!=method.changedBeforeSend {return false}
       if method.batch() {run transfers.append(Transfer{to:recipient,value:payment,logs:logs})}
       if method.composed() {
@@ -1170,34 +1232,19 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
           run out.append(site.output())}
         run out.append(if site.query {b",True{},static,"} else {b",False{},static,"})
         if !(run record(&mut out.*,contract,&fields)) {return false}
-        run out.append(if paid {b",liquid,"} else {b",entryBalance,"})
+        run out.append(if method.flowBranches() {b",funds,"} else if paid {b",liquid,"} else {b",entryBalance,"})
         if !(run printValue(&mut out.*,recipient)) {return false}
         run out.append(b",")
         if !(run printValue(&mut out.*,payment)) {return false}
         run out.append(if site.typed {b",payload,"} else {b",Nil{},"})
-        run out.append(b"+back => +liquid => +rawReply =>\n  ")
+        run out.append(if method.flowBranches() {b"+back => +funds => +rawReply =>\n  "} else {b"+back => +liquid => +rawReply =>\n  "})
         if site.typed && !site.raw && !site.unit {
           run out.append(b"+v")
           run number(&mut out.*,temp)
           run out.append(if site.bytesResult {b" = DABI.reply_blob(rawReply)\n  "} else if site.address {b" = RT.reply_address(rawReply)\n  "} else if site.flag() {b" = RT.reply_flag(rawReply)\n  "} else {b" = RT.reply_word_or(rawReply,Word.zero(256n))\n  "})
           temp=temp+1
         }
-        let mut k:usize=0
-        while k<fieldCount {
-          run out.append(b"+v")
-          run number(&mut out.*,temp)
-          let kind=contract.packing.get(k).kind
-          run out.append(b" = ")
-          if kind.nominal() {run out.append(kind.toWord())}
-          run out.append(b"V.resumed_field")
-          run number(&mut out.*,k)
-          run out.append(b"(back)")
-          if kind.nominal() {run out.append(b")")}
-          run out.append(b"\n  ")
-          fields.set(k,Value{kind:if contract.packing.get(k).width==1 {Kind.Boolean} else {Kind.Temp},n:temp})
-          temp=temp+1
-          k=k+1
-        }
+        run resumedFields(&mut out.*,contract,&mut fields,&mut temp)
         nested=nested+1
       } else if method.resumes {
         run handoff.appendSlice(fields.asSlice())
@@ -1264,7 +1311,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         run out.append(b"),_ =>\n  ")
         nested=nested+1
       }
-      if method.branching() {
+      if method.branching() && !method.flowBranches() {
         run history.prepend(&mut out.*,b"V.TenetEvent",b"log",logs)
         run out.append(b"\n  ")
       }
@@ -1275,6 +1322,14 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       let mut env:usize=0
       while env<FrameInputs.COUNT && FrameInputs.input(env).byte!=op {env=env+1}
       if env==FrameInputs.COUNT || size>=1024 {return false}
+      if method.flowBranches() && env==FrameInputs.BALANCE {
+        run out.append(b"+v")
+        run number(&mut out.*,temp)
+        run out.append(b" = funds\n  ")
+        run stack.append(Value{kind:Kind.Temp,n:temp})
+        temp=temp+1
+        continue
+      }
       if method.branchPayment && paid && env==FrameInputs.BALANCE {
         if !method.resumes || !method.environment[env] {return false}
         run out.append(b"+v")
@@ -1541,7 +1596,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   }
   if siteIndex!=method.transferCount() {return false}
   if method.batch() && method.transferCount()!=transfers.length() {return false}
-  if paths.count!=method.branchCount || paths.open.length()!=0 || !finished || method.sends!=paid || method.mutates!=mutates || method.writesAfter!=writesAfter || (paid && !method.branchPayment && !method.batch() && !method.composed() && method.hasTrailingLogs()!=(logs>cut)) { return false }
+  if paths.count!=method.branchCount || paths.open.length()!=0 || !finished || method.sends!=paid || method.mutates!=mutates || (!method.flowBranches() && method.writesAfter!=writesAfter) || (paid && !method.branchPayment && !method.batch() && !method.composed() && method.hasTrailingLogs()!=(logs>cut)) { return false }
   if !(run HelperProofs.helperEquality(method,index,&mut out.*)) {return false}
   run out.append(b"\n\ndef refinement")
   run number(&mut out.*, index)

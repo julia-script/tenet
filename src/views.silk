@@ -293,7 +293,8 @@ impl Method {
   pub fn calldataSize(self:&Self) -> usize {return if self.receive {0} else {4+32*self.args.length()}}
   pub fn observationBudget(self:&Self) -> usize {return 1+self.transferCount()+self.emissions.length()}
   pub fn transferCount(self:&Self) -> usize {return self.transfers.length()}
-  pub fn batch(self:&Self) -> bool {return self.transfers.length()>1 && !self.resumes && !self.orderedGuards}
+  pub fn flowBranches(self:&Self) -> bool {return self.branching() && self.transferCount()>1}
+  pub fn batch(self:&Self) -> bool {return !self.flowBranches() && self.transfers.length()>1 && !self.resumes && !self.orderedGuards}
   pub fn dynamicCalls(self:&Self) -> bool {
     let mut i:usize=0
     while i<self.transferCount() {
@@ -336,6 +337,7 @@ impl Method {
     return self.calldataBuffer()+32*slots
   }
   pub fn composed(self:&Self) -> bool {
+    if self.flowBranches() {return true}
     if (self.dynamicCalls() && !self.branchPayment) || self.orderedGuards || (self.transfers.length()>1 && self.resumes) {return true}
     let mut i:usize=0
     while i<self.transfers.length() {
@@ -2113,7 +2115,17 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       if method.raw && !method.matched {fail SourceError.UnsupportedContract}
       method.end = tree.nodes.get(i).end
       if method.expr.length() == 0 && !method.emits { fail SourceError.UnsupportedContract }
-      if method.branchPayment {run conditionalPayment(&mut method)}
+      if method.flowBranches() {
+        method.branchPayment=false
+        method.resumes=true
+        method.mutates=false
+        let mut j:usize=0
+        while j<method.statements.length() {
+          let item=method.statements.get(j)
+          if !item.local && !item.send && item.witness==Syntax.ROOT {method.mutates=true}
+          j=j+1
+        }
+      } else if method.branchPayment {run conditionalPayment(&mut method)}
       else if method.branching() && (method.sends || method.fallible) {fail SourceError.UnsupportedContract}
       if method.branching() {run branchAliases(&mut method)}
       run methods.append(move method)
@@ -2232,6 +2244,7 @@ pub effect fn renderTerm(view:&Method,index:usize,bindings:&List<usize>,actuals:
     return run out.append(b")")
   }
   if e.op == Op.ReturnedBalance {
+    if view.flowBranches() {return run out.append(b"funds")}
     if view.branchPayment {return run out.append(b"Bool.pick(Word(256n),issued,returnedBalance,frameBalance)")}
     run out.append(b"returnedBalance")
     if view.composed() {run number(&mut out.*,e.witness)}
@@ -2254,9 +2267,12 @@ pub effect fn renderTerm(view:&Method,index:usize,bindings:&List<usize>,actuals:
     run indexed(&mut out.*,if e.op==Op.Identity {b"tenet_identity(arg"} else if e.op==Op.Sha256 {b"SHA.digest(arg"} else {b"RIPEMD.digest(arg"},e.a)
     return run out.append(b")")
   }
-  if e.op==Op.Argument && view.aliased(e.a) {return run indexed(&mut out.*,b"sharedArg",e.a)}
+  if (e.op==Op.Argument || e.op==Op.BlobArg) && view.aliased(e.a) {return run indexed(&mut out.*,b"sharedArg",e.a)}
   if e.op == Op.BlobArg || e.op == Op.Argument { return run indexed(&mut out.*, b"arg", e.a) }
-  if e.op==Op.Environment {return run out.append(FrameInputs.input(e.a).parameter)}
+  if e.op==Op.Environment {
+    if e.a==FrameInputs.BALANCE && view.flowBranches() {return run out.append(b"funds")}
+    return run out.append(FrameInputs.input(e.a).parameter)
+  }
   if e.op == Op.Caller {return run out.append(b"frameCaller")}
   if e.op == Op.CallValue {return run out.append(if view.payable {b"callValue"} else {b"Word.zero(256n)"})}
   if e.op == Op.Local { return run indexed(&mut out.*, b"local", e.a) }
@@ -2282,6 +2298,53 @@ pub effect fn renderTerm(view:&Method,index:usize,bindings:&List<usize>,actuals:
   run out.append(b", ")
   run renderTerm(view, e.b, bindings, actuals, &mut out.*)
   run out.append(b")")
+}
+
+struct FlowArm {depth:usize,original:List<usize>}
+
+// Emit a shared continuation for the join. Each arm can suspend at requests
+// and resumes the suffix exactly once after it has completed its own effects.
+effect fn flowBoundary(out:&mut Bytes,c:&Contract,m:&Method,branch:WriteBranch,arms:&mut List<FlowArm>,
+                       bindings:&mut List<usize>,depth:&mut usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let id=branch.id
+  if branch.kind==Boundary.If {
+    run out.append(b"RT.branch(")
+    run out.append(c.name.asSlice())
+    run out.append(b",")
+    run term(m,branch.predicate,&bindings.*,&mut out.*)
+    run indexed(&mut out.*,b",next",id)
+    run out.append(b" =>")
+    let mut original=List<usize>.make()
+    run original.appendSlice(bindings.asSlice())
+    run arms.append(FlowArm{depth:depth.*,original:move original})
+  } else {
+    let arm=&arms.asSlice()[arms.length()-1]
+    run indexed(&mut out.*,b"next",id)
+    run out.append(b"(")
+    run flowState(&mut out.*,c,&bindings.*)
+    run out.append(b",funds)")
+    while depth.*>arm.depth+1 {
+      run out.append(b")")
+      depth.*=depth.*-1
+    }
+    depth.*=arm.depth
+    if branch.kind==Boundary.Else {
+      bindings.clear()
+      run bindings.appendSlice(arm.original.asSlice())
+      run indexed(&mut out.*,b",next",id)
+      run out.append(b" =>")
+    } else {
+      drop arms.pop()
+      run out.append(b",+back => +funds =>")
+      depth.*=depth.*+1
+      run newLine(&mut out.*,depth.*)
+      let count=c.fields.length()
+      run resumedFields(&mut out.*,c,&mut bindings.*,count+m.statements.length()+count*(m.transferCount()+id),depth.*)
+      return
+    }
+  }
+  depth.*=depth.*+1
+  run newLine(&mut out.*,depth.*)
 }
 
 effect fn newLine(out:&mut Bytes,nesting:usize) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -2349,30 +2412,11 @@ effect fn payload(out:&mut Bytes,m:&Method,site:CallSite,bindings:&List<usize>) 
   } else {run out.append(b"Nil{}")}
 }
 
-effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize>,index:usize,depth:usize,copyable:bool) -> () ! OutOfMemoryError ? &mut Allocator {
-  let site=m.site(index)
-  run out.append(if site.bytesResult {b"DABI.perform_blob("} else {b"RT.perform("})
-  run out.append(c.name.asSlice())
-  if !site.bytesResult {run out.append(b",")
-    run out.append(site.output())}
-  run out.append(if site.query {b",True{},static,"} else {b",False{},static,"})
-  run flowState(&mut out.*,c,&bindings.*)
-  if index==0 {run out.append(b",entryBalance")} else {run indexed(&mut out.*,b",returnedBalance",index-1)}
-  run out.append(b",")
-  run term(m,site.to,&bindings.*,&mut out.*)
-  run out.append(b",")
-  run term(m,site.value,&bindings.*,&mut out.*)
-  run out.append(b",")
-  run payload(&mut out.*,m,site,&bindings.*)
-  run out.append(b",+back => ")
-  run indexed(&mut out.*,b"+returnedBalance",index)
-  run indexed(&mut out.*,b" => +rawReply",index)
-  run out.append(b" =>")
-  run newLine(&mut out.*,depth+1)
+effect fn resumedFields(out:&mut Bytes,c:&Contract,bindings:&mut List<usize>,first:usize,depth:usize) -> () ! OutOfMemoryError ? &mut Allocator {
   let count=c.fields.length()
   let mut k:usize=0
   while k<count {
-    let id=count+m.statements.length()+count*index+k
+    let id=first+k
     run indexed(&mut out.*,b"+field",id)
     let kind=c.packing.get(k).kind
     run out.append(b" = ")
@@ -2382,11 +2426,34 @@ effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize
     run out.append(b"(back)")
     if kind.nominal() {run out.append(b"))")}
     bindings.set(k,id)
-    run newLine(&mut out.*,depth+1)
+    run newLine(&mut out.*,depth)
     k=k+1
   }
+}
+
+effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize>,index:usize,depth:usize,copyable:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let site=m.site(index)
+  run out.append(if site.bytesResult {b"DABI.perform_blob("} else {b"RT.perform("})
+  run out.append(c.name.asSlice())
+  if !site.bytesResult {run out.append(b",")
+    run out.append(site.output())}
+  run out.append(if site.query {b",True{},static,"} else {b",False{},static,"})
+  run flowState(&mut out.*,c,&bindings.*)
+  if m.flowBranches() {run out.append(b",funds")} else if index==0 {run out.append(b",entryBalance")} else {run indexed(&mut out.*,b",returnedBalance",index-1)}
+  run out.append(b",")
+  run term(m,site.to,&bindings.*,&mut out.*)
+  run out.append(b",")
+  run term(m,site.value,&bindings.*,&mut out.*)
+  run out.append(b",")
+  run payload(&mut out.*,m,site,&bindings.*)
+  run out.append(b",+back => ")
+  if m.flowBranches() {run out.append(b"+funds")} else {run indexed(&mut out.*,b"+returnedBalance",index)}
+  run indexed(&mut out.*,b" => +rawReply",index)
+  run out.append(b" =>")
+  run newLine(&mut out.*,depth+1)
+  run resumedFields(&mut out.*,c,&mut bindings.*,c.fields.length()+m.statements.length()+c.fields.length()*index,depth+1)
   if site.typed && !site.raw && !site.unit {
-    run indexed(&mut out.*,if copyable {b"+local"} else {b"local"},site.result)
+    run indexed(&mut out.*,if copyable || m.aliased(m.args.length()+site.result) {b"+local"} else {b"local"},site.result)
     run out.append(b" = ")
     run out.append(site.scalar.fromWord())
     run indexed(&mut out.*,if site.bytesResult {b"DABI.reply_blob(rawReply"} else if site.address {b"RT.reply_address(rawReply"} else if site.flag() {b"RT.reply_flag(rawReply"} else {b"RT.reply_word_or(rawReply"},index)
@@ -2694,15 +2761,23 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         arg=arg+1
       }
       let mut history=History.make()
-      if view.branching() && view.emits {
+      if view.flowBranches() {run out.append(b"+funds = entryBalance")
+        run newLine(&mut out,guards)}
+      if view.branching() && !view.flowBranches() && view.emits {
         run history.start(&mut out,b"TenetEvent")
         run newLine(&mut out,guards)
       }
       let mut mark:usize=0
       let mut arms=List<ArmBindings>.make()
+      let mut flows=List<FlowArm>.make()
       while j<=view.statements.length() {
         while mark<view.branches.length() && view.branches.get(mark).at==j {
           let branch=view.branches.get(mark)
+          if view.flowBranches() {
+            run flowBoundary(&mut out,contract,view,branch,&mut flows,&mut bindings,&mut guards)
+            mark=mark+1
+            continue
+          }
           if branch.kind==Boundary.If {
             run indexed(&mut out,b"+condition",branch.id)
             run out.append(b": Bool = ")
@@ -2897,7 +2972,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
             guards=guards+1
             run newLine(&mut out,guards)
           }
-          if view.branching() {
+          if view.branching() && !view.flowBranches() {
             run history.prepend(&mut out,b"TenetEvent",b"event",store.emission)
             run newLine(&mut out,guards)
           }
