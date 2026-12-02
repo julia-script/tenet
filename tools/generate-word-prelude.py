@@ -86,6 +86,8 @@ def main():
     imports = ["import ./runtime.bend as R", "import ./abi.bend as A", "import ./trace.bend as F",
                "import ./chain.bend as C"]
     entry = export([source[0], *imports, *source[1:],
+        "def tenetProbeEmptyArgs(-S: Data,x: Maybe<&2,List<&2,Word(256n)>>,ok: Bool,s: S) -> C.Tx(S,F.Bytes): R.empty_args(S,x,ok,s)",
+        "def tenetProbeEmptyInit(-S: Data,d: F.Bytes,ok: Bool,f: @+v: Word(256n) -> S) -> C.Tx(S,F.Bytes): R.empty_constructor(S,d,ok,f)",
         "def tenetProbeRun(-S: Data,t: F.Run<S>) -> F.Run<S>: t",
         "def tenetProbePay(e: C.Env) -> Word(256n): C.pay(e)",
         "def tenetProbeFrozen(e: C.Env) -> Bool: R.frozen(e)",

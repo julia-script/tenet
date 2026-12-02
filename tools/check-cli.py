@@ -2624,6 +2624,15 @@ def main():
         native_frame = json.loads((project / "offline-frame.json").read_bytes())
         assert native_frame["manifest"]["kernels"] == ["silk"]
         check_frame_context(native_frame)
+        records_proof = ROOT / "examples/records/PROOF.tenet"
+        run("build", records_proof, "-o", "offline-records.json", env=no_tools)
+        check_records(json.loads((project / "offline-records.json").read_bytes()))
+        arrows = project / "arrows.bend"
+        arrows.write_text("import Base\ndef choose() ->\n    Bool -> Bool -> Bool:\n  x => y =>\n"
+                          "    keep = x\n    keep\ndef first() -> {choose(True{},False{}) == True{} : Bool}: {==}\n")
+        run("prove", "--check-only", arrows.name, env=no_tools)
+        arrows.write_text(arrows.read_text() + "def unfinished() ->\n")
+        run("prove", "--check-only", arrows.name, env=no_tools, success=False)
         run("build", "-o", "native.json", env=no_tools)
         assert (project / "native.json").read_bytes() == image
         run("prove", "--check-only", "PROOF.tenet", env=no_tools)

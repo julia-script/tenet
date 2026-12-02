@@ -794,7 +794,10 @@ effect fn register(st:&mut State,key:&[u8],ty:TermId,body:TermId,law:bool) -> ()
   run st.book.defs.append(Def{name:name,annotation:ty,body:body,opaque:false,emission:Emission.None})
   run st.pending.append(law)
 }
-struct Pattern { ctor:usize, fields:List<Quantity> }
+enum PatternAction { Project, Bind, Match }
+struct PatternStep { action:PatternAction, quantity:Quantity, tag:NameId }
+impl Copy for PatternStep {}
+struct Pattern { ctor:usize, steps:List<PatternStep> }
 struct CaseRow { patterns:List<Pattern>, term:TermId }
 
 effect fn datatypeHead(st:&mut State,paramType:TermId) -> NameId ! ElabError | OutOfMemoryError ? &mut Allocator {
@@ -835,8 +838,9 @@ effect fn datatypeHead(st:&mut State,paramType:TermId) -> NameId ! ElabError | O
   return parent
 }
 
-effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scope:&mut List<Binding>,inputs:&[Binding]) -> Pattern
+effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scope:&mut List<Binding>,inputs:&[Binding],steps:&mut List<PatternStep>,depth:usize) -> usize
   ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if depth>64 {fail ElabError.Unsupported}
   let zero=take(&mut arm.*,b"0n")
   let natural=zero || take(&mut arm.*,b"1n+")
   let alias=if natural {run Bytes.copy(if zero {b"Zero"} else {b"Succ"})} else {run ident(&mut arm.*)}
@@ -849,16 +853,39 @@ effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scop
     else {run qualified(&st.*,m.name.asSlice(),alias.asSlice())}
   let index=ctorIndex(&st.*,key.asSlice())
   if index==usize.MAX {fail ElabError.Unsupported}
-  let spec=&st.ctors.asSlice()[index]
-  if spec.parent.index!=parent.index {fail ElabError.Unsupported}
+  if st.ctors.asSlice()[index].parent.index!=parent.index {fail ElabError.Unsupported}
 
-  let mut fields=List<Quantity>.make()
+  let unit=run intern(&mut st.book,b"()")
+  let project=PatternStep{action:PatternAction.Project,quantity:Quantity.Affine,tag:unit}
+  if depth>0 {
+    // A nested constructor is irrefutable only when it is the sole arm.
+    let mut k:usize=0
+    while k<st.ctors.length() {
+      if k!=index && st.ctors.asSlice()[k].parent.index==parent.index {fail ElabError.Unsupported}
+      k=k+1
+    }
+    run steps.append(project)
+    run steps.append(PatternStep{action:PatternAction.Match,quantity:Quantity.Affine,tag:st.ctors.asSlice()[index].tag})
+  }
   if !natural {run need(&mut arm.*,b"{")}
   let mut j:usize=0
-  while j<spec.fields.length() {
+  while j<st.ctors.asSlice()[index].fields.length() {
     if j!=0 {run need(&mut arm.*,b",")}
+    run steps.append(project)
+    let saved=arm.at
     let quantity=q(&mut arm.*)
     let name=run symbolName(&mut arm.*)
+    ws(&mut arm.*)
+    let nested=arm.at<arm.text.length && (arm.text[arm.at]==123 || arm.text[arm.at]==46)
+    if nested {
+      let field=st.ctors.asSlice()[index].fields.get(j)
+      if quantity!=Quantity.Affine || field.typeId.index==u32.MAX {fail ElabError.Unsupported}
+      arm.at=saved
+      let owner=run datatypeHead(&mut st.*,field.typeId)
+      drop run pattern(&mut st.*,m,&mut arm.*,owner,&mut scope.*,inputs,&mut steps.*,depth+1)
+      j=j+1
+      continue
+    }
     if equal(name.asSlice(),b"_") {fail ElabError.Unsupported}
     let mut k:usize=0
     while k<inputs.length {
@@ -866,12 +893,13 @@ effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scop
       k=k+1
     }
     run fresh(&scope.*,name.asSlice())
-    run scope.append(Binding{name:move name,q:quantity,typeId:spec.fields.get(j).typeId})
-    run fields.append(quantity)
+    run scope.append(Binding{name:move name,q:quantity,typeId:st.ctors.asSlice()[index].fields.get(j).typeId})
+    run steps.append(PatternStep{action:PatternAction.Bind,quantity:quantity,tag:unit})
     j=j+1
   }
   if !natural {run need(&mut arm.*,b"}")}
-  return Pattern{ctor:index,fields:move fields}
+  run steps.append(PatternStep{action:PatternAction.Match,quantity:Quantity.Affine,tag:unit})
+  return index
 }
 
 // Group rows by the next discriminant. Every declared constructor needs an
@@ -882,7 +910,6 @@ effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&
     if selected.length!=1 {fail ElabError.Invalid}
     return rows.asSlice()[selected[0]].term
   }
-  let unit=run intern(&mut st.book,b"()")
   let impossible=run add(&mut st.book,Term.Efq)
   let mut dispatch=impossible
   let mut found=false
@@ -900,23 +927,29 @@ effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&
       i=i+1
     }
     if group.length()==0 {fail ElabError.Invalid}
-    let fields=&rows.asSlice()[group.get(0)].patterns.asSlice()[column].fields
+    let steps=&rows.asSlice()[group.get(0)].patterns.asSlice()[column].steps
     i=1
     while i<group.length() {
-      let other=&rows.asSlice()[group.get(i)].patterns.asSlice()[column].fields
+      let other=&rows.asSlice()[group.get(i)].patterns.asSlice()[column].steps
+      if steps.length()!=other.length() {fail ElabError.Unsupported}
       let mut j:usize=0
-      while j<fields.length() {
-        if fields.get(j)!=other.get(j) {fail ElabError.Unsupported}
+      while j<steps.length() {
+        let a=steps.get(j)
+        let b=other.get(j)
+        if a.action!=b.action || a.quantity!=b.quantity || a.tag.index!=b.tag.index {fail ElabError.Unsupported}
         j=j+1
       }
       i=i+1
     }
-    let branch=run caseTree(&mut st.*,rows,group.asSlice(),parents,column+1)
-    let mut handler=run add(&mut st.book,Term.Mat{label:unit,handler:branch,otherwise:impossible})
-    i=fields.length()
+    let mut handler=run caseTree(&mut st.*,rows,group.asSlice(),parents,column+1)
+    i=steps.length()
     while i>0 {i=i-1
-      let bound=run add(&mut st.book,Term.Lam{quantity:fields.get(i),body:handler})
-      handler=run add(&mut st.book,Term.Prj{handler:bound})
+      let step=steps.get(i)
+      handler=run add(&mut st.book,match step.action {
+        PatternAction.Project => Term.Prj{handler:handler}
+        PatternAction.Bind => Term.Lam{quantity:step.quantity,body:handler}
+        PatternAction.Match => Term.Mat{label:step.tag,handler:handler,otherwise:impossible}
+      })
     }
     dispatch=run add(&mut st.book,Term.Mat{label:tag,handler:handler,otherwise:dispatch})
   }
@@ -937,24 +970,25 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut header=Cursor{text:line(m,start),at:0}
   run keyword(&mut header,b"match")
-  let mut first:usize=0
+  let mut at:usize=0
+  let mut positions=List<usize>.make()
   let mut parents=List<NameId>.make()
   while true {
     let input=run ident(&mut header)
-    if parents.length()==0 {
-      while first<scope.length() && !equal(scope.asSlice()[first].name.asSlice(),input.asSlice()) {first=first+1}
-    }
-    let at=first+parents.length()
-    if at>=scope.length() || !equal(scope.asSlice()[at].name.asSlice(),input.asSlice()) {fail ElabError.Unsupported}
+    while at<scope.length() && !equal(scope.asSlice()[at].name.asSlice(),input.asSlice()) {at=at+1}
+    if at>=scope.length() {fail ElabError.Unsupported}
+    run positions.append(at)
     let binding=&scope.asSlice()[at]
     if binding.q==Quantity.Erased || parents.length()>=64 {fail ElabError.Unsupported}
     let global=run qualified(&st.*,m.name.asSlice(),input.asSlice())
     if baseName(input.asSlice()) || owner(m,input.asSlice()).length!=0 || lookupName(&st.book,global.asSlice())!=usize.MAX {fail ElabError.Unsupported}
     run parents.append(run datatypeHead(&mut st.*,binding.typeId))
+    at=at+1
     if take(&mut header,b":") {break}
   }
   run end(&mut header)
-  let inputs=Slice.view(scope.asSlice(),first,parents.length())
+  let first=positions.get(0)
+  let inputs=Slice.view(scope.asSlice(),first,at-first)
   let mut rows=List<CaseRow>.make()
   let mut selected=List<usize>.make()
   let mut i=start+1
@@ -969,13 +1003,25 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
     let mut patterns=List<Pattern>.make()
     j=0
     while j<parents.length() {
-      run patterns.append(run pattern(&mut st.*,m,&mut arm,parents.get(j),&mut locals,inputs))
+      let mut steps=List<PatternStep>.make()
+      let ctor=run pattern(&mut st.*,m,&mut arm,parents.get(j),&mut locals,inputs,&mut steps,0)
+      if j+1<positions.length() {
+        let mut between=positions.get(j)+1
+        while between<positions.get(j+1) {
+          let binder=&scope.asSlice()[between]
+          run fresh(&locals,binder.name.asSlice())
+          run pushBinding(&mut locals,binder)
+          run steps.append(PatternStep{action:PatternAction.Bind,quantity:binder.q,tag:NameId{index:0}})
+          between=between+1
+        }
+      }
+      run patterns.append(Pattern{ctor:ctor,steps:move steps})
       j=j+1
     }
     run need(&mut arm,b":")
     let mut armEnd=i+1
     while armEnd<last && m.tree.nodes.get(armEnd).parent!=start {armEnd=armEnd+1}
-    let suffix=first+parents.length()
+    let suffix=at
     j=suffix
     while j<scope.length() {
       let binding=&scope.asSlice()[j]
@@ -1013,6 +1059,27 @@ effect fn blockBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
       if take(&mut block,b"match") {
         if params!=scope.length() {fail ElabError.Unsupported}
         return run matchBody(&mut st.*,m,&mut scope.*,i,last)}
+      let text=block.text
+      if text.length>=2 && text[text.length-2]==61 && text[text.length-1]==62 {
+        let before=scope.length()
+        block.at=0
+        while block.at<text.length {
+          if scope.length()>=512 {fail ElabError.Unsupported}
+          let quantity=q(&mut block)
+          let name=run symbolName(&mut block)
+          run fresh(&scope.*,name.asSlice())
+          run need(&mut block,b"=>")
+          run scope.append(Binding{name:move name,q:quantity,typeId:TermId{index:u32.MAX}})
+          ws(&mut block)
+        }
+        let mut binder=scope.length()
+        let mut term=run blockBody(&mut st.*,m,&mut block,&mut scope.*,i+1,last,0)
+        while binder>before {
+          binder=binder-1
+          term=run add(&mut st.book,Term.Lam{quantity:scope.asSlice()[binder].q,body:term})
+        }
+        return run lambdas(&mut st.book,&scope.*,params,term)
+      }
     }
     if i==last {fail ElabError.Unsupported}
     while i+1<last {
