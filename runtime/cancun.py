@@ -71,6 +71,7 @@ def precompile(path):
         return 3
     except (MemoryError, OverflowError):
         return 4
+    sys.stdout.buffer.write((int(gas) - int(frame.gas_left)).to_bytes(32, "big"))
     sys.stdout.buffer.write(frame.output)
     return 0
 
