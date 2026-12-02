@@ -932,11 +932,23 @@ def check_conditional_writes(artifact):
     assert state.get_balance(recipient) == 7
     state.set_code(recipient, b"\x00")
     observed.clear()
+    # A successful recipient calls back into the router. No pre-call snapshot
+    # may overwrite the callback's write after the transfer returns.
+    callback_data = keccak(b"assign(bool,uint256)")[:4] + (1).to_bytes(32, "big") + (81).to_bytes(32, "big")
+    relay = bytes.fromhex("5f5f60445f5f") + b"\x73" + account + bytes.fromhex("5af15000")
+    copy_calldata = b"\x60\x44\x60" + bytes([6 + len(relay)]) + b"\x5f\x39"
+    state.set_code(recipient, copy_calldata + relay + callback_data)
+    reentered = transfer(selected, 1, address, 0)
+    assert not reentered.is_error and len(reentered.children[0].children) == 1
+    assert not reentered.children[0].children[0].is_error and state.get_storage(account, 0) == 81
+    assert observed == [(0, b"", 18, 0, [event(1, 0)])]
+    state.set_code(recipient, b"\x00")
+    observed.clear()
     # Only the nested else path issues a call. A mutation-free zero-value call is static-safe.
     assert not transfer(nested, 1, 0, address, 9).is_error and not observed
     assert not transfer(nested, 0, 1, address, 8).is_error and not observed
     static_call = transfer(nested, 0, 0, address, 0, static=True)
-    assert not static_call.is_error and observed == [(0, b"", 18, 7, [])]
+    assert not static_call.is_error and observed == [(0, b"", 18, 0, [])]
     observed.clear()
     assert transfer(nested, 0, 0, address, 1, static=True).is_error and not observed
     assert transfer(nested, 0, 1, address, 0, static=True).is_error and not observed
