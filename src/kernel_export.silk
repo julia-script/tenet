@@ -5,6 +5,9 @@ import decimal { number }
 import syntax { equal }
 import silk.collections.bytes { Bytes }
 import silk.collections.slice { Slice }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
 
@@ -26,23 +29,33 @@ effect fn label(w: &mut Output<'_>, id: NameId, dot: bool) -> () ! FormatError |
   run w.bytes.append(text)
 }
 
-effect fn pair(w: &mut Output<'_>, a: TermId, sep: &[u8], b: TermId, level: usize, depth: usize) -> () ! FormatError | OutOfMemoryError ? &mut Allocator {
-  run put(&mut w.*,a,level,depth)
-  run w.bytes.append(sep)
-  run put(&mut w.*,b,level,depth)
+union Print {
+  Node { term:TermId, level:usize, depth:usize },
+  Token { text:&'static [u8] },
+  MotiveBinders { level:usize },
+}
+impl Copy for Print {}
+
+// The pending nodes are popped in output order. Each child retains its own
+// binding level, including the two extra binders of a rewrite motive.
+effect fn pair(steps:&mut List<Print>,a:TermId,sep:&'static [u8],b:TermId,level:usize,next:usize,depth:usize) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+  run steps.append(Print.Node{term:b,level:next,depth:depth})
+  run steps.append(Print.Token{text:sep})
+  run steps.append(Print.Node{term:a,level:level,depth:depth})
 }
 
-effect fn quantified(w: &mut Output<'_>, first: &[u8], q: Quantity, a: TermId, b: TermId, level: usize, depth: usize) -> () ! FormatError | OutOfMemoryError ? &mut Allocator {
+effect fn quantified(w:&mut Output<'_>,steps:&mut List<Print>,first:&[u8],q:Quantity,a:TermId,b:TermId,level:usize,depth:usize) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
   run w.bytes.append(first)
   run w.bytes.append(marker(q))
   run binder(&mut w.*,level)
   run w.bytes.append(b":")
-  run put(&mut w.*,a,level,depth)
-  run w.bytes.append(b" -> ")
-  run put(&mut w.*,b,level+1,depth)
+  run pair(&mut steps.*,a,b" -> ",b,level,level+1,depth)
 }
 
-effect fn put(w: &mut Output<'_>, id: TermId, level: usize, depth: usize) -> () ! FormatError | OutOfMemoryError ? &mut Allocator {
+effect fn node(w:&mut Output<'_>,steps:&mut List<Print>,id:TermId,level:usize,depth:usize) -> ()
+  ! FormatError | OutOfMemoryError ? &mut Allocator {
   if depth > 4096 || u32.toUsize(id.index) >= w.book.terms.length() { fail FormatError.Limit }
   let d = depth + 1
   match w.book.terms.get(u32.toUsize(id.index)) {
@@ -53,55 +66,51 @@ effect fn put(w: &mut Output<'_>, id: TermId, level: usize, depth: usize) -> () 
     Term.Ref {name} => { run label(&mut w.*,name,false) }
     Term.Ann {term,annotation} => {
       run w.bytes.append(b"{")
-      run pair(&mut w.*,term,b":",annotation,level,d)
-      run w.bytes.append(b"}")
+      run steps.append(Print.Token{text:b"}"})
+      run pair(&mut steps.*,term,b":",annotation,level,level,d)
     }
     Term.Let {quantity,value,body} => {
       run w.bytes.append(b"!")
       run w.bytes.append(marker(quantity))
       run binder(&mut w.*,level)
       run w.bytes.append(b"=")
-      run put(&mut w.*,value,level,d)
-      run w.bytes.append(b"; ")
-      run put(&mut w.*,body,level+1,d)
+      run pair(&mut steps.*,value,b"; ",body,level,level+1,d)
     }
     Term.Kind {quantity} => {
       run w.bytes.append(b"*(")
-      run put(&mut w.*,quantity,level,d)
-      run w.bytes.append(b")")
+      run steps.append(Print.Token{text:b")"})
+      run steps.append(Print.Node{term:quantity,level:level,depth:d})
     }
     Term.Meet {left,right} => {
       run w.bytes.append(b"(")
-      run pair(&mut w.*,left,b" <&> ",right,level,d)
-      run w.bytes.append(b")")
+      run steps.append(Print.Token{text:b")"})
+      run pair(&mut steps.*,left,b" <&> ",right,level,level,d)
     }
-    Term.All {quantity,domain,codomain} => { run quantified(&mut w.*,b"∀",quantity,domain,codomain,level,d) }
-    Term.Sig {quantity,first,second} => { run quantified(&mut w.*,b"Σ",quantity,first,second,level,d) }
+    Term.All {quantity,domain,codomain} => { run quantified(&mut w.*,&mut steps.*,b"∀",quantity,domain,codomain,level,d) }
+    Term.Sig {quantity,first,second} => { run quantified(&mut w.*,&mut steps.*,b"Σ",quantity,first,second,level,d) }
     Term.Lam {quantity,body} => {
       run w.bytes.append(b"λ")
       run w.bytes.append(marker(quantity))
       run binder(&mut w.*,level)
       run w.bytes.append(b" => ")
-      run put(&mut w.*,body,level+1,d)
+      run steps.append(Print.Node{term:body,level:level+1,depth:d})
     }
     Term.App {quantity,function,argument} => {
       run w.bytes.append(b"(")
-      run put(&mut w.*,function,level,d)
-      run w.bytes.append(b" ")
-      run w.bytes.append(marker(quantity))
-      run put(&mut w.*,argument,level,d)
-      run w.bytes.append(b")")
+      let sep=if quantity==Quantity.Erased {b" -"} else if quantity==Quantity.Copyable {b" +"} else {b" "}
+      run steps.append(Print.Token{text:b")"})
+      run pair(&mut steps.*,function,sep,argument,level,level,d)
     }
     Term.Tup {quantity,first,second} => {
       run w.bytes.append(b"(")
       run w.bytes.append(marker(quantity))
-      run pair(&mut w.*,first,b",",second,level,d)
-      run w.bytes.append(b")")
+      run steps.append(Print.Token{text:b")"})
+      run pair(&mut steps.*,first,b",",second,level,level,d)
     }
     Term.Prj {handler} => {
       run w.bytes.append(b"λ{(,):")
-      run put(&mut w.*,handler,level,d)
-      run w.bytes.append(b"}")
+      run steps.append(Print.Token{text:b"}"})
+      run steps.append(Print.Node{term:handler,level:level,depth:d})
     }
     Term.Enu {labels,count} => {
       run w.bytes.append(b"<")
@@ -122,29 +131,41 @@ effect fn put(w: &mut Output<'_>, id: TermId, level: usize, depth: usize) -> () 
       run w.bytes.append(b"λ{")
       run label(&mut w.*,k,true)
       run w.bytes.append(b":")
-      run pair(&mut w.*,handler,b"; ",otherwise,level,d)
-      run w.bytes.append(b"}")
+      run steps.append(Print.Token{text:b"}"})
+      run pair(&mut steps.*,handler,b"; ",otherwise,level,level,d)
     }
     Term.Efq => { run w.bytes.append(b"λ{}") }
     Term.Eql {left,right,annotation} => {
       run w.bytes.append(b"{")
-      run pair(&mut w.*,left,b" == ",right,level,d)
-      run w.bytes.append(b":")
-      run put(&mut w.*,annotation,level,d)
-      run w.bytes.append(b"}")
+      run steps.append(Print.Token{text:b"}"})
+      run steps.append(Print.Node{term:annotation,level:level,depth:d})
+      run steps.append(Print.Token{text:b":"})
+      run pair(&mut steps.*,left,b" == ",right,level,level,d)
     }
     Term.Rfl => { run w.bytes.append(b"{==}") }
     Term.Rwt {proof,motive,body} => {
       run w.bytes.append(b"%")
-      run put(&mut w.*,proof,level,d)
-      run w.bytes.append(b":")
-      run binder(&mut w.*,level)
-      run w.bytes.append(b",")
-      run binder(&mut w.*,level+1)
-      run w.bytes.append(b" => ")
-      run put(&mut w.*,motive,level+2,d)
-      run w.bytes.append(b"; ")
-      run put(&mut w.*,body,level,d)
+      run pair(&mut steps.*,motive,b"; ",body,level+2,level,d)
+      run steps.append(Print.MotiveBinders{level:level})
+      run steps.append(Print.Node{term:proof,level:level,depth:d})
+    }
+  }
+}
+
+effect fn put(w:&mut Output<'_>,id:TermId) -> () ! FormatError | OutOfMemoryError ? &mut Allocator {
+  let mut steps=List<Print>.make()
+  run node(&mut w.*,&mut steps,id,0,0)
+  while let Option<Print>.Some{value}=steps.pop() {
+    match value {
+      Print.Node{term,level,depth} => {run node(&mut w.*,&mut steps,term,level,depth)}
+      Print.Token{text} => {run w.bytes.append(text)}
+      Print.MotiveBinders{level} => {
+        run w.bytes.append(b":")
+        run binder(&mut w.*,level)
+        run w.bytes.append(b",")
+        run binder(&mut w.*,level+1)
+        run w.bytes.append(b" => ")
+      }
     }
   }
 }
@@ -153,7 +174,7 @@ effect fn put(w: &mut Output<'_>, id: TermId, level: usize, depth: usize) -> () 
 // prefix cannot occur in a source or exported declaration name.
 pub effect fn closedKey(book:&Book,t:TermId) -> Bytes ! FormatError | OutOfMemoryError ? &mut Allocator {
   let mut output=Output{book:book,bytes:Bytes.make(),prefix:run Bytes.copy(b"#")}
-  run put(&mut output,t,0,0)
+  run put(&mut output,t)
   return move output.bytes
 }
 
@@ -173,9 +194,9 @@ pub effect fn encode(book: &Book) -> Bytes ! FormatError | OutOfMemoryError ? &m
     if def.opaque { run w.bytes.append(b"opaque ") }
     run label(&mut w,def.name,false)
     run w.bytes.append(b" : ")
-    run put(&mut w,def.annotation,0,0)
+    run put(&mut w,def.annotation)
     run w.bytes.append(b" =\n  ")
-    run put(&mut w,def.body,0,0)
+    run put(&mut w,def.body)
     run w.bytes.append(b"\n\n")
     i = i + 1
   }
