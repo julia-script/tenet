@@ -4,7 +4,7 @@ Tenet is a proof language for EVM contracts. This bootstrap compiler, written in
 
 ## Try the compiler
 
-Build Tenet with Silk `0.1.0-dev.109+17bfab96ada9`. The resulting executable can build the word-views example offline on its own. Its native frontend handles word functions, polymorphic helpers, curried functions, local bindings, imports, dependent functions, existential witnesses, tuple types and values, equality laws with dependent rewrites, and data declarations with direct recursive fields. Functions can match a parameter exhaustively and recur on the fields of each constructor. Contract features beyond that subset use Bun `1.4.5` and the pinned Bend source frontend to elaborate the whole project. The native Silk kernel checks the resulting book in both cases. The Linux CI workflow includes the Silk download and archive digest. [Linux CI](.github/workflows/check.yml)
+Build Tenet with Silk `0.1.0-dev.109+17bfab96ada9`. The resulting executable can build the word-views example offline on its own. Its native frontend handles word functions, polymorphic helpers, curried functions, local bindings, imports, dependent functions, existential witnesses, tuple types and values, equality laws with dependent rewrites, and data declarations with erased parameters and direct recursive fields. Functions can match a parameter exhaustively and recur on the fields of each constructor. Contract features beyond that subset use Bun `1.4.5` and the pinned Bend source frontend to elaborate the whole project. The native Silk kernel checks the resulting book in both cases. The Linux CI workflow includes the Silk download and archive digest. [Linux CI](.github/workflows/check.yml)
 
 ```sh
 git clone https://github.com/bendlang/bend ../tenet-bend

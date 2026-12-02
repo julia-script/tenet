@@ -1350,6 +1350,19 @@ def main():
         rewrite.write_text(rewrites.replace("%q : {a == _ : Bool}", "%q : {c == _ : Bool}"))
         run("prove", "--check-only", rewrite.name, env=no_tools, success=False)
         rewrite.write_text(rewrites)
+        family = project / "family.bend"
+        generic = (
+            "import Base\n"
+            "type Chain<-A: Data> is Data:\n  Last{value: A}\n  Next{rest: Chain<A>}\n"
+            "def last(-A: Data,x: Chain<A>) -> A:\n  match x:\n"
+            "    case Last{v}: v\n    case Next{rest}: last(A,rest)\n"
+            "def keeps() -> {last(Bool,Next{Last{True{}}}) == True{} : Bool}: {==}\n"
+        )
+        family.write_text(generic)
+        run("prove", "--check-only", family.name, env=no_tools)
+        family.write_text(generic.replace("Next{Last{True{}}}", "Next{Last{0n}}"))
+        run("prove", "--check-only", family.name, env=no_tools, success=False)
+        family.write_text(generic)
         products = project / "products.bend"
         terms = (
             "import Base\n"
@@ -1401,6 +1414,7 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        run("prove", "--verdict", family.name, env=verified_env)
         run("prove", "--verdict", products.name, env=verified_env)
         run("prove", "--verdict", rewrite.name, env=verified_env)
         run("prove", "--verdict", recursive.name, env=verified_env)

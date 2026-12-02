@@ -20,7 +20,9 @@ struct Cursor<'a> { text:&'a [u8], at:usize }
 struct Alias { name:Bytes, module:Bytes }
 struct Module { name:Bytes, source:Bytes, tree:Syntax, aliases:List<Alias> }
 struct Ctor { parent:NameId, tag:NameId, fields:List<Quantity> }
-struct State { ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
+struct Family { name:NameId, arity:usize }
+impl Copy for Family {}
+struct State { families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
 struct Binding { name:Bytes, typeId:TermId, q:Quantity }
 union Local { Let { q:Quantity, value:TermId }, Rewrite { proof:TermId, motive:TermId } }
 impl Copy for Local {}
@@ -337,6 +339,24 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
   if d==usize.MAX {fail ElabError.Unsupported}
   let ty=st.book.defs.asSlice()[d].annotation
   let value=run add(&mut st.book,Term.Ref{name:ref})
+  let mut k:usize=0
+  while k<st.families.length() {
+    let family=st.families.asSlice()[k]
+    if family.name.index==ref.index {
+      run need(&mut c.*,b"<")
+      let mut term=value
+      let mut j:usize=0
+      while j<family.arity {
+        if j!=0 {run need(&mut c.*,b",")}
+        let argument=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+        term=run add(&mut st.book,Term.App{quantity:Quantity.Erased,function:term,argument:argument})
+        j=j+1
+      }
+      run need(&mut c.*,b">")
+      return term
+    }
+    k=k+1
+  }
   return run applyArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,value,ty)
 }
 effect fn applyArgs(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,value:TermId,domain:TermId) -> TermId
@@ -461,7 +481,9 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
   if scope.length()==0 {fail ElabError.Unsupported}
   let paramType=scope.asSlice()[scope.length()-1].typeId
   if scope.asSlice()[scope.length()-1].q==Quantity.Erased {fail ElabError.Unsupported}
-  let parent=match get(&st.book,paramType) {
+  let mut head=paramType
+  while let Term.App{quantity:_,function,argument:_}=get(&st.book,head) {head=function}
+  let parent=match get(&st.book,head) {
     Term.Ref{name} => name
     _ => {fail ElabError.Unsupported}
   }
@@ -610,7 +632,7 @@ effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding
 
 // A data declaration is a tagged dependent pair. Its field types are
 // selected by a total match on the constructor tag, as in Bend's exporter.
-effect fn dataField(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,selfName:&[u8],selfId:NameId) -> ()
+effect fn dataField(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,selfName:&[u8],selfId:NameId,parameters:usize) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   // A direct recursive field is strictly positive. A recurrence under any
   // other type former goes through the full surface front end.
@@ -622,9 +644,24 @@ effect fn dataField(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
   if c.at<c.text.length && letter(c.text[c.at]) {
     let ty=run ident(&mut c.*)
     ws(&mut c.*)
-    if equal(ty.asSlice(),selfName) && c.at<c.text.length && (c.text[c.at]==44 || c.text[c.at]==125) {
+    if equal(ty.asSlice(),selfName) {
+      let mut ref=run add(&mut st.book,Term.Ref{name:selfId})
+      if parameters!=0 {
+        run need(&mut c.*,b"<")
+        let mut i:usize=0
+        while i<parameters {
+          if i!=0 {run need(&mut c.*,b",")}
+          let arg=run ident(&mut c.*)
+          if !equal(arg.asSlice(),scope.asSlice()[i].name.asSlice()) {fail ElabError.Unsupported}
+          let value=run add(&mut st.book,Term.Var{index:usize.toU32(scope.length()-1-i)})
+          ref=run add(&mut st.book,Term.App{quantity:Quantity.Erased,function:ref,argument:value})
+          i=i+1
+        }
+        run need(&mut c.*,b">")
+      }
+      ws(&mut c.*)
+      if c.at>=c.text.length || (c.text[c.at]!=44 && c.text[c.at]!=125) {fail ElabError.Unsupported}
       run fresh(&scope.*,name.asSlice())
-      let ref=run add(&mut st.book,Term.Ref{name:selfId})
       run scope.append(Binding{name:move name,q:quantity,typeId:ref})
       return
     }
@@ -637,6 +674,15 @@ effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabE
   run keyword(&mut header,b"type")
   let name=run symbolName(&mut header)
   if baseName(name.asSlice()) || owner(m,name.asSlice()).length!=0 {fail ElabError.Unsupported}
+  let mut params=List<Binding>.make()
+  if take(&mut header,b"<") {
+    while true {
+      run bind(&mut st.*,m,&mut header,&mut params)
+      if params.asSlice()[params.length()-1].q!=Quantity.Erased {fail ElabError.Unsupported}
+      if take(&mut header,b">") {break}
+      run need(&mut header,b",")
+    }
+  }
   run keyword(&mut header,b"is")
   let k=run ident(&mut header)
   let quantity=if equal(k.asSlice(),b"Data") {b"Q2"} else if equal(k.asSlice(),b"Type") {b"Q1"} else {fail ElabError.Unsupported}
@@ -664,10 +710,16 @@ effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabE
     let tag=run intern(&mut st.book,ctorKey.asSlice())
     run need(&mut c,b"{")
     let mut scope=List<Binding>.make()
+    let mut j:usize=0
+    while j<params.length() {
+      let binding=&params.asSlice()[j]
+      run scope.append(Binding{name:run Bytes.copy(binding.name.asSlice()),q:binding.q,typeId:binding.typeId})
+      j=j+1
+    }
     let mut quantities=List<Quantity>.make()
     if !take(&mut c,b"}") {
       while true {
-        run dataField(&mut st.*,m,&mut c,&mut scope,name.asSlice(),parent)
+        run dataField(&mut st.*,m,&mut c,&mut scope,name.asSlice(),parent,params.length())
         run quantities.append(scope.asSlice()[scope.length()-1].q)
         if take(&mut c,b"}") {break}
         run need(&mut c,b",")
@@ -676,7 +728,7 @@ effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabE
     run end(&mut c)
     let mut ty=endType
     let mut n=scope.length()
-    while n>0 {n=n-1
+    while n>params.length() {n=n-1
       let field=&scope.asSlice()[n]
       ty=run add(&mut st.book,Term.Sig{quantity:field.q,first:field.typeId,second:ty})
     }
@@ -695,13 +747,25 @@ effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabE
   i=tags.length()
   while i>0 {i=i-1
     cases=run add(&mut st.book,Term.Mat{label:tags.get(i),handler:fields.get(i),otherwise:cases})}
-  run register(&mut st.*,arms.asSlice(),signature,cases,false)
+  let armsType=run all(&mut st.book,&params,signature)
+  let armsBody=run lambdas(&mut st.book,&params,params.length(),cases)
+  run register(&mut st.*,arms.asSlice(),armsType,armsBody,false)
   let armsId=run intern(&mut st.book,arms.asSlice())
-  let function=run add(&mut st.book,Term.Ref{name:armsId})
+  let mut function=run add(&mut st.book,Term.Ref{name:armsId})
+  i=0
+  while i<params.length() {
+    // The constructor tag is bound inside this type's parameter list.
+    let arg=run add(&mut st.book,Term.Var{index:usize.toU32(params.length()-i)})
+    function=run add(&mut st.book,Term.App{quantity:Quantity.Erased,function:function,argument:arg})
+    i=i+1
+  }
   let tagVar=run add(&mut st.book,Term.Var{index:0})
   let selected=run add(&mut st.book,Term.App{quantity:Quantity.Affine,function:function,argument:tagVar})
   let ty=run add(&mut st.book,Term.Sig{quantity:Quantity.Affine,first:choices,second:selected})
-  run register(&mut st.*,key.asSlice(),kind,ty,false)
+  let familyType=run all(&mut st.book,&params,kind)
+  let familyBody=run lambdas(&mut st.book,&params,params.length(),ty)
+  run register(&mut st.*,key.asSlice(),familyType,familyBody,false)
+  if params.length()!=0 {run st.families.append(Family{name:parent,arity:params.length()})}
 }
 effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut c=Cursor{text:line(m,i),at:0}
@@ -857,7 +921,7 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
   let mut offset:usize=0
   let prelude=run Text.parse(Source.read("base/kernel/words.bendtt"),&mut offset)
   let baseCount=prelude.defs.length()
-  let mut state=State{ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
+  let mut state=State{families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
   run state.pending.appendRepeated(false,state.book.defs.length())
   run basePattern(&mut state,b"Unit",b"Unit",0)
   run basePattern(&mut state,b"Bool",b"True",0)
