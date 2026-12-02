@@ -949,18 +949,44 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
     run need(&mut c,b":")
     run end(&mut c)
     if i+1>=last {fail ElabError.Invalid}
+    let mut universal=List<bool>.make()
     let mut j=i+1
     while j+1<last {
-      let mut binderLine=Cursor{text:line(m,j),at:0}
-      run keyword(&mut binderLine,b"for")
-      run bind(&mut st.*,m,&mut binderLine,&mut scope)
-      run end(&mut binderLine)
+      let mut clause=Cursor{text:line(m,j),at:0}
+      let quantified=take(&mut clause,b"for")
+      clause.at=0
+      run keyword(&mut clause,if quantified {b"for"} else {b"exs"})
+      let quantity=if quantified {q(&mut clause)} else {Quantity.Erased}
+      let name=run symbolName(&mut clause)
+      run fresh(&scope,name.asSlice())
+      run need(&mut clause,b":")
+      let mut domain=run typeExpr(&mut st.*,m,&mut clause,&mut scope,0)
+      ws(&mut clause)
+      if clause.at!=clause.text.length {
+        run keyword(&mut clause,b"where")
+        run scope.append(Binding{name:run Bytes.copy(name.asSlice()),typeId:domain,q:Quantity.Erased})
+        let predicate=run typeExpr(&mut st.*,m,&mut clause,&mut scope,0)
+        drop scope.pop()
+        let refinement=run add(&mut st.book,Term.Lam{quantity:Quantity.Erased,body:predicate})
+        domain=run typePair(&mut st.book,b"Exists",domain,refinement)
+      }
+      run end(&mut clause)
+      run scope.append(Binding{name:move name,typeId:domain,q:quantity})
+      run universal.append(quantified)
       j=j+1
     }
     let mut claim=Cursor{text:line(m,j),at:0}
-    let result=run expression(&mut st.*,m,&mut claim,&mut scope,0)
+    let mut ty=run typeExpr(&mut st.*,m,&mut claim,&mut scope,0)
     run end(&mut claim)
-    let ty=run all(&mut st.book,&scope,result)
+    j=scope.length()
+    while j>0 {j=j-1
+      let binder=&scope.asSlice()[j]
+      if universal.get(j) {ty=run add(&mut st.book,Term.All{quantity:binder.q,domain:binder.typeId,codomain:ty})}
+      else {
+        let witness=run add(&mut st.book,Term.Lam{quantity:Quantity.Erased,body:ty})
+        ty=run typePair(&mut st.book,b"Exists",binder.typeId,witness)
+      }
+    }
     // The placeholder is inaccessible outside this stage. Every pending law
     // must receive exactly one proof before the book is returned.
     let pending=run add(&mut st.book,Term.Rfl)

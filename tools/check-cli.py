@@ -1842,6 +1842,19 @@ def main():
         run("build", proof, "-o", scalar_image, env=no_tools)
         native_scalars = json.loads(scalar_image.read_bytes())
         assert native_scalars["manifest"]["kernels"] == ["silk"]
+        clauses = project / "clauses.bend"
+        clauses.write_text(
+            "import Base\nlaw choose:\n  for +x: Bool\n  exs y: Bool\n  {y == x : Bool}\n"
+            "law refined:\n  for row: Bool where {row == True{} : Bool}\n  exs proof: Unit\n  Unit\n"
+        )
+        witnesses = project / "witnesses.bend"
+        witnesses.write_text("import Base\nimport ./clauses.bend as L\n"
+                             "def L.choose(x): (x,{==})\ndef L.refined(row): (Unit{},Unit{})\n")
+        run("prove", "--check-only", witnesses.name, env=no_tools)
+        valid = witnesses.read_text()
+        witnesses.write_text(valid.replace("(x,{==})", "(True{},{==})"))
+        run("prove", "--check-only", witnesses.name, env=no_tools, success=False)
+        witnesses.write_text(valid)
         quantities = project / "quantity-families.bend"
         quantities.write_text(
             "import Base\ntype Parcel<q,-A: Kind(q)> is Kind(q):\n  Wrapped{item: A}\n"
@@ -1981,6 +1994,7 @@ def main():
         release_scalars = json.loads(scalar_image.read_bytes())
         assert release_scalars["manifest"]["kernels"] == ["silk", "lean-bendtt"]
         assert release_scalars["deployedBytecode"] == native_scalars["deployedBytecode"]
+        run("prove", "--verdict", witnesses.name, env=verified_env)
         run("prove", "--verdict", quantities.name, env=verified_env)
         run("prove", "--verdict", closures.name, env=verified_env)
         run("prove", "--verdict", continuation.name, env=verified_env)
