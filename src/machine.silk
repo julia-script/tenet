@@ -242,10 +242,10 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], origi
   let stipend:u64=if value.byteLength()!=0 {2300} else {0}
   let mut childGas:u64=0
   if metered {
-    run m.meter.account(target)
+    run m.meter.account(target,100)
     if stipend!=0 {
       run m.meter.charge(9000)
-      if opcode==0xf1 && target.compare(ctx.address)!=0 && !isPrecompile {run m.meter.charge(25000)}
+      if opcode==0xf1 && target.compare(ctx.address)!=0 && m.meter.balance(target).byteLength()==0 {run m.meter.charge(25000)}
     }
     let cap=m.meter.left-m.meter.left/64
     if requestedGas.compare(Word.fromU64(cap))>0 {requestedGas=Word.fromU64(cap)}
@@ -332,9 +332,6 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], origi
       }
       run m.calls.appendList(move receipt.calls)
       m.returnData=move receipt.data
-    } else if opcode==0xf1 && value.byteLength()!=0 {
-      // Funded foreign accounts need the allocation provided by the block runner.
-      fail VmError.UnsupportedInstruction
     }
   } else if scripted {
     if m.replyIndex >= foreign.length { fail VmError.MissingReply }
@@ -377,7 +374,10 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], origi
     if (!succeeded || staticContext) && gift.byteLength() != 0 { fail VmError.InvalidSchedule }
     run m.returnData.appendBytes(answer.data)
   }
-  if metered {m.meter.left=m.meter.left+childGas}
+  if metered {
+    m.meter.left=m.meter.left+childGas
+    if succeeded && opcode==0xf1 && target.compare(ctx.address)!=0 {run m.meter.deposit(target,value)}
+  }
   if succeeded {
     let base = if (scripted || (metered && target.compare(ctx.address)==0)) && !isPrecompile { m.balance } else { afterPayment }
     m.balance = base.wrappingAdd(gift)
@@ -590,10 +590,23 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
         while i < r.size { m.memory.set(r.start + i, at(source, src, i))
           i = i + 1 }
       }
+    } else if m.meter.enabled && op==0xff {
+      // EIP-6780 preserves this previously deployed code account. Only its
+      // balance moves, and a self-beneficiary retains that balance.
+      if ctx.readOnly {fail VmError.WriteInStaticFrame}
+      let beneficiary=(run pop(&mut m.*)).bitAnd(Word{limbs:[18446744073709551615,18446744073709551615,4294967295,0]})
+      run m.meter.charge(5000)
+      run m.meter.account(beneficiary,0)
+      if beneficiary.compare(ctx.address)!=0 && m.balance.byteLength()!=0 {
+        if m.meter.balance(beneficiary).byteLength()==0 {run m.meter.charge(25000)}
+        run m.meter.deposit(beneficiary,m.balance)
+        m.balance=Word.zero()
+      }
+      break
     } else if m.meter.enabled && (op==0x31 || op==0x3b || op==0x3c || op==0x3f) {
       // The standalone frame has its own code account and an empty surrounding allocation.
       let addr=(run pop(&mut m.*)).bitAnd(Word{limbs:[18446744073709551615,18446744073709551615,4294967295,0]})
-      run m.meter.account(addr)
+      run m.meter.account(addr,100)
       let own=addr.compare(ctx.address)==0
       if op==0x3c {
         let dest=run pop(&mut m.*)
@@ -605,7 +618,13 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
         while i<r.size {m.memory.set(r.start+i,if own {at(code,source,i)} else {0})
           i=i+1}
       } else {
+        let foreignBalance=m.meter.balance(addr)
         let mut observed=Word.zero()
+        if !own && op==0x31 {observed=foreignBalance}
+        if !own && op==0x3f && foreignBalance.byteLength()!=0 {
+          let hash=keccak256(b"")
+          observed=Word.fromBytes(&hash)
+        }
         if own {
           if op==0x31 {observed=m.balance}
           else if op==0x3b {observed=Word.fromU64(usize.toU64(code.length))}

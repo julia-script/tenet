@@ -1,37 +1,64 @@
 //! Cancun frame charges. Refunds accumulate separately from the remaining gas.
 import word { Word }
 import silk.collections.list { List }
+import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u8
 import silk.num.usize
 
 pub enum VmError { OutOfGas, StackUnderflow, StackOverflow, BadJump, WriteInStaticFrame, InvalidInstruction, UnsupportedInstruction, ResourceLimit, MissingReply, InvalidSchedule, ReturnDataBounds, UnsupportedPrecompile }
 
+struct AccountBalance {address:Word,amount:Word}
+impl Copy for AccountBalance {}
+
 pub struct Meter {
   pub enabled:bool,
   pub left:u64,
   pub refund:u64,
-  warm:List<Word>, accounts:List<Word>,
+  warm:List<Word>, accounts:List<Word>,balances:List<AccountBalance>,
 }
 impl Meter {
   pub fn make(enabled:bool,gas:u64) -> Meter {
-    return Meter{enabled:enabled,left:gas,refund:0,warm:List<Word>.make(),accounts:List<Word>.make()}
+    return Meter{enabled:enabled,left:gas,refund:0,warm:List<Word>.make(),accounts:List<Word>.make(),balances:List<AccountBalance>.make()}
   }
   pub effect fn child(self:&Self,gas:u64) -> Meter ! OutOfMemoryError ? &mut Allocator {
     let mut next=Meter.make(true,gas)
     next.refund=self.refund
     run next.warm.appendSlice(self.warm.asSlice())
     run next.accounts.appendSlice(self.accounts.asSlice())
+    run next.balances.appendSlice(self.balances.asSlice())
     return move next
   }
-  pub effect fn account(self:&mut Self,address:Word) -> () ! VmError | OutOfMemoryError ? &mut Allocator {
+  pub fn balance(self:&Self,address:Word) -> Word {
+    let mut i:usize=0
+    while i<self.balances.length() {
+      let item=self.balances.get(i)
+      if item.address.compare(address)==0 {return item.amount}
+      i=i+1
+    }
+    return Word.zero()
+  }
+  pub effect fn deposit(self:&mut Self,address:Word,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+    if value.byteLength()==0 {return}
+    let mut i:usize=0
+    while i<self.balances.length() {
+      let item=self.balances.get(i)
+      if item.address.compare(address)==0 {
+        self.balances.set(i,AccountBalance{address:address,amount:item.amount.wrappingAdd(value)})
+        return
+      }
+      i=i+1
+    }
+    run self.balances.append(AccountBalance{address:address,amount:value})
+  }
+  pub effect fn account(self:&mut Self,address:Word,warmCost:u64) -> () ! VmError | OutOfMemoryError ? &mut Allocator {
     if !self.enabled {return}
     let mut i:usize=0
     while i<self.accounts.length() && self.accounts.get(i).compare(address)!=0 {i=i+1}
     if i==self.accounts.length() {
       run self.accounts.append(address)
       run self.charge(2600)
-    } else {run self.charge(100)}
+    } else {run self.charge(warmCost)}
   }
   pub effect fn begin(self:&mut Self,caller:Word,account:Word) -> () ! OutOfMemoryError ? &mut Allocator {
     run self.accounts.append(caller)
