@@ -97,6 +97,46 @@ def check_continuation(artifact):
     assert notify(static=True).is_error and state.get_storage(account, 0) == 15
 
 
+def check_interfaces(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    oracle = (0xcafe).to_bytes(20, "big")
+    seen = []
+
+    class Observer(vm):
+        @classmethod
+        def apply_computation(cls, state, message, transaction_context, parent_computation=None):
+            if message.to == oracle:
+                seen.append((message.is_static, message.value, message.data_as_bytes))
+            return super().apply_computation(state, message, transaction_context, parent_computation)
+
+    def call(name, args, response):
+        seen.clear()
+        state.set_code(oracle, response)
+        payload = keccak(name.encode())[:4] + b"".join(n.to_bytes(32, "big") for n in args)
+        msg = Message(1_000_000, account, sender, 0, payload, runtime)
+        return Observer.apply_message(state, msg, tx)
+
+    target = int.from_bytes(oracle, "big")
+    # Return the amount at calldata offset 36. The caller sees the exact ABI request.
+    assert not call("refresh(address,uint256)", [target, 19], bytes.fromhex("6024355f5260205ff3")).is_error
+    assert state.get_storage(account, 0) == 19
+    assert seen == [(True, 0, keccak(b"quote(address,uint256)")[:4] + sender.rjust(32, b"\0") + (19).to_bytes(32, "big"))]
+    for length in [0, 31, 33]:
+        assert call("refresh(address,uint256)", [target, 32], bytes([0x60,length,0x5f,0xf3])).is_error
+    assert state.get_storage(account, 0) == 19
+
+    # A canonical address is accepted, and addresses with nonzero high padding revert.
+    result = call("forward(address,uint256)", [target, 37], bytes.fromhex("60ab5f5260205ff3"))
+    assert not result.is_error
+    assert seen == [(False, 0, keccak(b"route(uint256)")[:4] + (37).to_bytes(32,"big"))]
+    assert result.get_log_entries()[0][1][-1] == 0xab
+    assert call("forward(address,uint256)", [target, 37], bytes.fromhex("600160a01b5f5260205ff3")).is_error
+    assert not call("acknowledge(address)", [target], b"\x00").is_error
+    assert seen == [(False, 0, keccak(b"ack()")[:4])]
+    assert call("acknowledge(address)", [target], bytes.fromhex("60015ff3")).is_error
+    assert call("acknowledge(address)", [target], bytes.fromhex("60ab5f5360015ffd")).output == b"\xab"
+
+
 def check_solc_layout(artifact, declarations):
     compiler = os.environ.get("TENET_SOLC")
     if not compiler:
@@ -458,6 +498,17 @@ def main():
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project = work / "interfaces"
+        shutil.copytree(ROOT / "examples/interfaces", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        check_interfaces(json.loads(checked.read_bytes()))
+        source = project / "oracle.tenet"
+        original = source.read_text()
+        source.write_text(original.replace("self.last := quote", "self.last := amount"))
+        run("build", success=False)
+        source.write_text(original.replace("Tx.call(Oracle.route(amount), oracle, U256.zero())", "Tx.ask(Oracle.route(amount), oracle)"))
+        run("build", success=False)
         project = work / "continuation"
         shutil.copytree(ROOT / "examples/continuation", project)
         run("build", "--release")

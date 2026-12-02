@@ -29,6 +29,8 @@ The [deposits example](examples/deposits) accumulates ETH per caller in a Solidi
 
 The [vault release](examples/vault) records the hashes of all four original declarations in its manifest. The CI artifact `tenet-vault-cancun` contains its ABI, layout, creation and runtime bytecode, and source maps.
 
+The [interface example](examples/interfaces) defines the external contract’s argument and reply types. `Tx.ask` uses a static call and accepts view signatures. `Tx.call` forwards the specified payment. The compiler checks the selector, canonical word and address arguments, exact reply length and address padding. An unsuccessful call propagates its revert bytes. The example proves that the consumer stores the returned quote.
+
 The [payment continuation example](examples/continuation) proves that a resumed entry adds a saved local to the count returned by the recipient. The independent Cancun test calls back into the contract and deposits one wei while the parent is suspended.
 
 The [transient storage example](examples/transient) writes and restores a scratch word in a payable entry. Its step proof covers arbitrary incoming transient values. The compiler checks restoration even in projects that declare only plain laws. CI compares the persistent, mapping and transient layouts to Solidity 0.8.30.
@@ -72,7 +74,7 @@ The [original vault law file](examples/vault/LAWS.tenet) elaborates to five obli
 
 CI also replays the 20 published MCOPY state tests from ethereum/tests v14.1. It replaces the recipient storage from an independent transaction replay with the complete output from the Silk frame and compares the resulting Cancun state root to the fixture.
 
-The [revision 7 design](DESIGN.md) describes a broader contract language. The surface compiler supports one ETH send per entry and straight-line code on either side. Typed interface calls and multiple or branching external calls still require further elaboration. The guard and flash-loan theorems are available in the reference model.
+The [revision 7 design](DESIGN.md) describes a broader contract language. The surface compiler supports one external operation per entry and straight-line code on either side. Use `Tx.send`, `Tx.call`, or `Tx.ask`. Interface declarations accept U256 and address arguments, with U256, address or unit replies. Multiple external calls and branching on raw `Tx.try_call` replies still require further elaboration. The guard and flash-loan theorems are available in the reference model.
 
 `tenet replay FILE.json` executes the Cancun cases in an Ethereum GeneralStateTests fixture through the pinned Ethereum execution specification. It checks post-state roots, logs hashes and transaction acceptance, and reports gas used. This path includes the full fork instruction set and exact gas accounting. The native frame interpreter retains its instruction budget and supports all ten Cancun precompiles. SHA-256, RIPEMD-160 and identity run in Silk. The other seven use the pinned specification as their cryptographic implementation. Provider or host-resource failures propagate separately from EVM call failure. `tenet frame CODE.bin INPUT.bin --output` runs a zero-context native frame and emits its return bytes.
 

@@ -268,6 +268,28 @@ effect fn failedPayment(code:&[u8],data:&[u8],slots:&[Slot],transient:&[Slot],ct
   if !r.reverted || !Syntax.equal(r.data.asSlice(),reason) || r.logs.length()!=0 || r.calls.length()!=1 ||
     !sameSlots(r.storage.asSlice(),slots) || !sameSlots(r.transient.asSlice(),transient) || r.balance.compare(ctx.balance)!=0 {fail BackendError.OutcomeMismatch}
 }
+effect fn callLiteral(out:&mut Bytes,data:&[u8]) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+  if data.length<4 || (data.length-4)%32!=0 {fail BackendError.OutcomeMismatch}
+  let mut selector:usize=0
+  let mut i:usize=0
+  while i<4 {selector=selector*256+u8.toUsize(data[i])
+    i=i+1}
+  run out.append(b"RT.prefix(")
+  run number(&mut out.*,selector)
+  run out.append(b",")
+  while i<data.length {
+    let mut bytes:[u8;32]=[0;32]
+    Slice.copyInto(&mut bytes,0,Slice.view(data,i,32))
+    run out.append(b"RT.bytes(")
+    run literal(&mut out.*,Word.fromBytes(&bytes))
+    run out.append(b",")
+    i=i+32
+  }
+  run out.append(b"Nil{}")
+  while i>4 {run out.append(b")")
+    i=i-32}
+  run out.append(b")")
+}
 effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut Bytes) -> ()
   ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
   let view = &contract.methods.asSlice()[index]
@@ -354,7 +376,10 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       env=env+1
     }
     ctx.readOnly = !view.writes && which % 2 == 0
-    let accepted=VM.Reply {ok:true,data:b"",gift:Word.zero()}
+    let replyWord=Word.fromU64(usize.toU64(which+17))
+    let mut replyData:[u8;32]=[0;32]
+    replyData[31]=replyWord.lowByte(0)
+    let accepted=VM.Reply {ok:true,data:Slice.view(&replyData,0,if view.typed && !view.unit {32} else {0}),gift:Word.zero()}
     let actual=run VM.executeWithReplies(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,100000,&[move accepted])
     if view.resumes {
       run goals.append(b",")
@@ -368,6 +393,8 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
         run goals.append(b",Word.zero(256n)")
       }
     }
+    if view.typed && !view.unit {run goals.append(b",")
+      run wordLiteral(&mut goals.*,replyWord,if view.replyAddress {160} else {256})}
     run goals.append(b") == ")
     if actual.reverted {
       if !view.fallible || actual.logs.length()!=0 || actual.calls.length()!=0 ||
@@ -390,7 +417,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       if actual.calls.length()!=1 {fail BackendError.OutcomeMismatch}
       let call=&actual.calls.asSlice()[0]
       cut=call.logCount
-      if call.readOnly || call.data.length()!=0 || cut>actual.logs.length() ||
+      if call.readOnly!=view.query || (!view.typed && call.data.length()!=0) || cut>actual.logs.length() ||
          (!view.resumes && (!sameSlots(call.storage.asSlice(),actual.storage.asSlice()) || !sameSlots(call.transient.asSlice(),actual.transient.asSlice()))) || call.balance.compare(ctx.balance.wrappingSub(call.value))!=0 ||
          actual.balance.compare(call.balance)!=0 {fail BackendError.OutcomeMismatch}
       run failedPayment(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx)
@@ -408,7 +435,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     }
     if view.writes {
       if actual.data.length() != 0 { fail BackendError.OutcomeMismatch }
-      if view.resumes {run goals.append(b"V.Continued{")} else if view.sends {run goals.append(b"V.Payment{")} else if view.fallible {run goals.append(b"V.Succeeded{")} else if view.emits {run goals.append(b"V.Emitted{")}
+      if view.typed {run goals.append(b"V.Foreign{")} else if view.resumes {run goals.append(b"V.Continued{")} else if view.sends {run goals.append(b"V.Payment{")} else if view.fallible {run goals.append(b"V.Succeeded{")} else if view.emits {run goals.append(b"V.Emitted{")}
       if view.resumes {
         let call=&actual.calls.asSlice()[0]
         run stateLiteral(&mut goals.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
@@ -419,6 +446,8 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
         run wordLiteral(&mut goals.*,call.target,160)
         run goals.append(b", ")
         run literal(&mut goals.*,call.value)
+        if view.typed {run goals.append(b",")
+          run callLiteral(&mut goals.*,call.data.asSlice())}
         if view.resumes {
           run goals.append(b",")
           run stateLiteral(&mut goals.*,contract,keys.asSlice(),actual.storage.asSlice(),actual.transient.asSlice())
@@ -618,6 +647,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   let mut goals = run Bytes.copy(b"import Base\nimport ./")
   run goals.append(moduleName)
   run goals.append(b" as V\n")
+  if contract.hasInterfaces() {run goals.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\n")}
   let mut starts = List<usize>.make()
   if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals, &mut starts)) { fail BackendError.InvalidTranslation }
   i = 0
@@ -647,7 +677,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run out.append(b"\",\"deployedSourceMap\":\"")
   run sourceMap(&mut out, code.asSlice(), contract, module, starts.asSlice())
   run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"validationScope\":\"")
-  run out.append(if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
+  run out.append(if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
   run out.append(b"\",\"verifier\":\"BendTT\",\"unsafe\":[],\"lawsFileSha256\":\"")
   run hex(&mut out, lawsHash)
   run out.append(b"\",\"runtimeSha256\":\"")
