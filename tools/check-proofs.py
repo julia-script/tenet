@@ -27,9 +27,10 @@ def main():
     if subprocess.run(["git", "-C", bend, "diff", "--quiet", "HEAD", "--", "bend2"]).returncode:
         parser.error("bend2 has local changes")
     env = os.environ.copy()
-    # Bend may substitute an arbitrary checker via BENDTT. Use the kernel
-    # it builds from this checkout with its version-checked Lean compiler.
-    env.pop("BENDTT", None)
+    # Verify the released checker before giving the upstream CLI its executable path.
+    kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"],
+                                     env=env, text=True).strip()
+    env["BENDTT"] = kernel
     env.pop("BEND_DIR", None)
     failed = False
     books = sorted((ROOT / "spike").glob("*.bend"))
@@ -76,9 +77,8 @@ def main():
         # The complete fixture retains that lambda at its original binder quantity.
         # Invoke the reference binary separately so native rejection cannot mask it.
         fixture = ROOT / "tools/fixtures/erased-complete.bendtt"
-        lean = Path.home() / ".bend/bendtt/6691443555349822/bendtt"
         for argv, reason in [([tenet, "kernel", fixture], "native type check rejected cheat"),
-                             ([lean, fixture], "In cheat:")]:
+                             ([kernel, fixture], "In cheat:")]:
             result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             ok = result.returncode == 1 and reason in result.stdout
             print(f"{Path(argv[0]).name} complete erased fixture  {'rejected' if ok else 'UNEXPECTED'}")

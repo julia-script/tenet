@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -682,8 +683,8 @@ def main():
         project = work / "project with spaces"
         shutil.copytree(ROOT / "examples/word-views", project)
 
-        def run(*args, success=True):
-            result = subprocess.run([exe, *args], cwd=project, capture_output=True, text=True)
+        def run(*args, success=True, env=None):
+            result = subprocess.run([exe, *args], cwd=project, capture_output=True, text=True, env=env)
             if (result.returncode == 0) != success:
                 raise AssertionError(f"tenet {args} returned {result.returncode}\n{result.stdout}{result.stderr}")
             return result.stdout + result.stderr
@@ -724,11 +725,35 @@ def main():
         ]:
             raw.write_text(book)
             assert "ALL PROOFS CHECK" in run("kernel", raw.name)
-        run("build")
+        # Give the CLI the pinned source frontend and Bun in an empty environment.
+        # A bad verifier path also catches any accidental verifier invocation.
+        home = work / "empty home"
+        home.mkdir()
+        bin_dir = work / "only bun"
+        bin_dir.mkdir()
+        invocations = home / "verifier calls"
+        stop_comparison = home / "reject comparison"
+        bun = bin_dir / "bun"
+        bun.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in */verifier.mjs)\n'
+            f"  if [ -f {shlex.quote(str(stop_comparison))} ] && [ -s {shlex.quote(str(invocations))} ]; then\n"
+            "    echo 'comparison verifier failure' >&2; exit 1\n"
+            "  fi\n"
+            f'  echo "$2" >> {shlex.quote(str(invocations))};;\nesac\n'
+            f'exec {shlex.quote(shutil.which("bun"))} "$@"\n'
+        )
+        bun.chmod(0o700)
+        missing = home / "missing-bendtt"
+        isolated = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": str(missing),
+                    "TENET_BEND": str(Path(os.environ["TENET_BEND"]).resolve())}
+        run("build", env=isolated)
+        assert not invocations.exists() and not (home / ".cache/tenet/verifiers").exists()
         artifact = project / "tenet-artifact.json"
         image = artifact.read_bytes()
         parsed = json.loads(image)
         manifest = parsed["manifest"]
+        assert manifest["kernels"] == ["silk"] and manifest["verifier"] == "Silk"
         assert manifest["lawsFileSha256"] == hashlib.sha256(laws).hexdigest()
         law, = manifest["laws"]
         assert manifest["sourcesSha256"][law["module"]] == hashlib.sha256(laws).hexdigest()
@@ -741,8 +766,35 @@ def main():
         run_cancun(parsed)
         run("build", "-o", "again.json")
         assert (project / "again.json").read_bytes() == image
-        run("build", "--release")
-        assert artifact.read_bytes() == image and len(manifest["comparisonBookSha256"]) == 64
+        rejected_book = project / "checked.bendtt"
+        prior_book = rejected_book.read_bytes()
+        untrusted = project / "wrong-bendtt"
+        untrusted.write_bytes(b"untrusted verifier")
+        for path, diagnostic in [(missing, "missing-bendtt"), (untrusted.name, "SHA-256 mismatch")]:
+            env = {**isolated, "TENET_BENDTT": str(path)}
+            assert diagnostic in run("build", "--release", success=False, env=env)
+            assert diagnostic in run("prove", "--verdict", "PROOF.tenet", "-o", rejected_book.name,
+                                     success=False, env=env)
+            assert artifact.read_bytes() == image and rejected_book.read_bytes() == prior_book
+
+        kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
+        verified_env = {**isolated, "TENET_BENDTT": kernel}
+        invocations.unlink(missing_ok=True)
+        run("prove", "--verdict", "PROOF.tenet", env=verified_env)
+        assert len(invocations.read_text().splitlines()) == 1
+        invocations.unlink()
+        run("build", "--release", env=verified_env)
+        assert len(invocations.read_text().splitlines()) == 2
+        image = artifact.read_bytes()
+        invocations.unlink()
+        stop_comparison.touch()
+        assert "comparison verifier failure" in run("build", "--release", success=False, env=verified_env)
+        assert artifact.read_bytes() == image
+        released = json.loads(image)
+        assert released["manifest"]["kernels"] == ["silk", "lean-bendtt"]
+        assert released == {**parsed, "manifest": {**manifest, "verifier": "BendTT",
+                                                    "kernels": ["silk", "lean-bendtt"]}}
+        assert len(manifest["comparisonBookSha256"]) == 64
         proof = project / "PROOF.tenet"
         original_proof = proof.read_bytes()
         for invalid in [original_proof.replace(b"{==}", b"?missing"),
