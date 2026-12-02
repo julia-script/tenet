@@ -82,6 +82,8 @@ The [byte-string interface example](examples/bytes-interface) sends dynamic argu
 
 The [raw reply example](examples/raw-replies) uses `Tx.try_call` and `Tx.try_send`. A word-valued match must handle both `Good{data}` and `Bad{reason}`. A successful call with malformed output stays in the good arm. `Bytes.word_or` decodes an exact ABI word or returns a supplied fallback, and `Bytes.length` measures either payload. An unaffordable payment takes the bad arm before any foreign code runs.
 
+A pure helper can accept a single `Reply` and return `U256`. Define it before the contract with an exhaustive match, then pass the receipt once, as in `marker: U256 <- classify(reply)`. Each arm can return a word constant, call `Bytes.length` on its payload, or use `Bytes.word_or` with a constant fallback. Both arms can return the same value. [Reply helper example](examples/reply-helpers)
+
 The [interface example](examples/interfaces) defines the external contract’s argument and reply types. `Tx.ask` uses a static call and accepts view signatures. `Tx.call` forwards the specified payment. The compiler checks the selector, canonical word and address arguments, exact reply length and address padding. An unsuccessful call propagates its revert bytes. The example proves that the consumer stores the returned quote.
 
 The [payment continuation example](examples/continuation) proves that a resumed entry adds a saved local to the count returned by the recipient. The independent Cancun test calls back into the contract and deposits one wei while the parent is suspended.

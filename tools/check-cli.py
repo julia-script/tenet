@@ -769,6 +769,35 @@ def check_raw_replies(artifact):
     assert state.get_balance(target) == 4
 
 
+def check_reply_helpers(artifact):
+    check_raw_replies(artifact)
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    target = (0xcafe).to_bytes(20, "big")
+    data = keccak(b"record(address)")[:4] + target.rjust(32, b"\0")
+    for code in ("602a5f5260205ff3", "60ff5f5360015ff3", "60035ffd"):
+        state.set_code(target, bytes.fromhex(code))
+        state.set_storage(account, 0, 0)
+        result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime), tx)
+        assert not result.is_error and state.get_storage(account, 0) == 42
+
+
+def invalid_reply_helpers(source):
+    for before, after in (
+        ("  match response:\n    case Good{data}: Bytes.word_or(data, U256.one())\n"
+         "    case Bad{reason}: U256.zero()", "  U256.zero()"),
+        ("    case Bad{reason}: U256.zero()\n", ""),
+        ("case Bad{reason}: U256.zero()", "case Good{reason}: U256.zero()"),
+        ("Bytes.word_or(data, U256.one())", "Bytes.word_or(reason, U256.one())"),
+        ("value: U256 <- decode(reply)", "value: U256 <- decode(reply, reply)"),
+        ("value: U256 <- decode(reply)", "value: U256 <- decode(reply)\n      twice: U256 <- decode(reply)"),
+        ("value: U256 <- decode(reply)", "value: U256 <- decode(target)"),
+        ("def decode(response: Reply)", "@spec\ndef decode(response: Reply)"),
+        ("Bytes.length(reason)", "U256.one()"),  # violates the quantified classification law
+    ):
+        assert before in source
+        yield source.replace(before, after, 1)
+
+
 def check_flash_loan(artifact):
     state, lender, sender, tx, vm, runtime = deploy_cancun(artifact)
     borrower = (0xcafe).to_bytes(20, "big")
@@ -2943,6 +2972,17 @@ def L.initialized(payment): {==}
         run("build", success=False)
         source.write_text(original[:original.index("      marker:")])
         run("build", success=False)
+        project = work / "reply-helpers"
+        shutil.copytree(ROOT / "examples/reply-helpers", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        image = checked.read_bytes()
+        check_reply_helpers(json.loads(image))
+        source = project / "recorder.tenet"
+        for changed in invalid_reply_helpers(source.read_text()):
+            source.write_text(changed)
+            run("build", success=False)
+            assert checked.read_bytes() == image
         project = work / "flash-loan"
         shutil.copytree(ROOT / "examples/flash-loan", project)
         run("build", "--release")
