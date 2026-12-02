@@ -28,7 +28,7 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { TrueFlag, FalseFlag, BoolWord, LessBool, EqualBool, SignedLessBool, SignedGreaterBool, PickFlag, FromWord, ToWord, FromSignedWord, ToSignedWord, PickSignedLess, PickSignedGreater, Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, MapKeys, Div, ProductLimit, CheckedMul, ProvenMul, ProvenDiv, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
+enum Op { TrueFlag, FalseFlag, BoolWord, LessBool, EqualBool, SignedLessBool, SignedGreaterBool, PickFlag, FromWord, ToWord, FromSignedWord, ToSignedWord, PickSignedLess, PickSignedGreater, Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, Identity, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, MapKeys, Div, ProductLimit, CheckedMul, ProvenMul, ProvenDiv, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
 fn conversion(op:Op) -> bool {return op==Op.BoolWord || op==Op.FromWord || op==Op.ToWord || op==Op.FromSignedWord || op==Op.ToSignedWord}
 fn comparison(op:Op) -> bool {return op==Op.LessBool || op==Op.EqualBool || op==Op.SignedLessBool || op==Op.SignedGreaterBool}
 fn signedComparison(op:Op) -> bool {return op==Op.SignedLessBool || op==Op.SignedGreaterBool || signedChoice(op)}
@@ -212,6 +212,9 @@ impl Method {
     return false
   }
 
+  pub fn identityResult(self:&Self) -> bool {
+    return !self.writes && self.returnsBytes && self.expr.length()!=0 && self.expr.get(self.expr.length()-1).op==Op.Identity
+  }
   pub fn dynamic(self:&Self) -> bool {
     let mut i:usize=0
     while i<self.argBytes.length() {if self.argBytes.get(i) {return true}
@@ -748,6 +751,18 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     run need(&mut c.*, b")")
   } else if Syntax.equal(id.asSlice(),b"Tx") && take(&mut c.*,b".") {
     let fact=run ident(&mut c.*)
+    if Syntax.equal(fact.asSlice(),b"identity") {
+      if depth!=0 || m.writes || !m.returnsBytes {fail SourceError.UnsupportedExpression}
+      run need(&mut c.*,b"(")
+      let name=run ident(&mut c.*)
+      node=run blob(name.asSlice(),&m.*)
+      if node.op!=Op.BlobArg {fail SourceError.UnsupportedExpression}
+      node.op=Op.Identity
+      run need(&mut c.*,b")")
+      let index=m.expr.length()
+      run m.expr.append(node)
+      return index
+    }
     if Syntax.equal(fact.asSlice(),b"value") {node.op=Op.CallValue}
     else if Syntax.equal(fact.asSlice(),b"caller") {
       node.op=Op.Caller
@@ -1863,7 +1878,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
           run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
         }
         if expected!=method.scalarExpr(expr) {fail SourceError.UnsupportedExpression}
-        if !writes && method.returnsBytes!=(method.expr.get(expr).op==Op.BlobArg) {fail SourceError.UnsupportedExpression}
+        if !writes && method.returnsBytes!=(method.expr.get(expr).op==Op.BlobArg || method.expr.get(expr).op==Op.Identity) {fail SourceError.UnsupportedExpression}
         if address!=method.expr.get(expr).address {fail SourceError.UnsupportedExpression}
         if local {run method.locals.append(move binding)
           run method.localScalars.append(expected)
@@ -2002,6 +2017,10 @@ pub effect fn renderTerm(view:&Method,index:usize,bindings:&List<usize>,actuals:
   }
   if e.op==Op.BlobLength {
     run indexed(&mut out.*,b"RT.byte_length(arg",e.a)
+    return run out.append(b")")
+  }
+  if e.op==Op.Identity {
+    run indexed(&mut out.*,b"tenet_identity(arg",e.a)
     return run out.append(b")")
   }
   if e.op==Op.Argument && view.aliased(e.a) {return run indexed(&mut out.*,b"sharedArg",e.a)}
@@ -2147,6 +2166,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
   if contract.hasBytes() || contract.init.typed() {run out.append(b"import ./dynamic_abi.bend as DABI\n")}
   if contract.fields.length()!=0 || contract.hasBytes() || contract.init.custom() {run out.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\nimport ./chain.bend as C\nimport ./abi.bend as A\n")}
   if contract.hasChecks() {run out.append(b"import ./checked_words.bend as CheckedWords\n")}
+  if contract.usesOperation(Op.Identity,Op.Identity) {
+    run out.append(b"def tenet_identity(data: F.Bytes) -> F.Bytes: data\n")
+  }
   if contract.hasMaps() {
     run out.append(b"import ./map_words.bend as Maps\n")
     run out.append(b"def AddressMap() -> Data: Maps.Table\n")
@@ -2952,7 +2974,7 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
     if e.op==Op.LocalLength {run op(&mut code.*,Opcode.Mload)}
     return
   }
-  if e.op==Op.BlobLength || e.op==Op.BlobArg {
+  if e.op==Op.BlobLength || e.op==Op.BlobArg || e.op==Op.Identity {
     run push(&mut code.*,usize.toU64(4+32*e.a))
     run op(&mut code.*,Opcode.Calldataload)
     run push(&mut code.*,4)
@@ -3167,6 +3189,51 @@ effect fn dynamicHead(m:&Method,reject:usize,code:&mut List<Instruction>) -> () 
   run op(&mut code.*,Opcode.Eq)
   run op(&mut code.*,Opcode.Iszero)
   run jumpIf(&mut code.*,reject)
+}
+
+// The validated ABI pointer is on the stack. Invoke Cancun precompile 4 with
+// the unpadded payload and ABI-encode the actual returndata.
+effect fn returnIdentity(code:&mut List<Instruction>,reject:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Dup{depth:1})
+  run op(&mut code.*,Opcode.Calldataload)
+  run code.append(Instruction.Dup{depth:1})
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Mstore)
+  run code.append(Instruction.Swap{depth:1})
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Add)
+  run push(&mut code.*,64)
+  run op(&mut code.*,Opcode.Calldatacopy)
+  run push(&mut code.*,0)
+  run push(&mut code.*,0)
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Mload)
+  run push(&mut code.*,64)
+  run push(&mut code.*,4)
+  run op(&mut code.*,Opcode.Gas)
+  run op(&mut code.*,Opcode.Staticcall)
+  run op(&mut code.*,Opcode.Iszero)
+  run jumpIf(&mut code.*,reject)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run push(&mut code.*,0)
+  run push(&mut code.*,64)
+  run op(&mut code.*,Opcode.Returndatacopy)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Mstore)
+  run push(&mut code.*,32)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mstore)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run push(&mut code.*,31)
+  run op(&mut code.*,Opcode.Add)
+  run push(&mut code.*,31)
+  run op(&mut code.*,Opcode.Not)
+  run op(&mut code.*,Opcode.And)
+  run push(&mut code.*,64)
+  run op(&mut code.*,Opcode.Add)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Return)
 }
 
 // The selected argument already has canonical length, data, and padding in
@@ -3519,7 +3586,7 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
         continue}
       run emit(contract,view, view.expr.length() - 1, &mut code)
       if view.returnsBytes {
-        run returnBlob(&mut code)
+        if view.identityResult() {run returnIdentity(&mut code,reject)} else {run returnBlob(&mut code)}
         i=i+1
         continue
       }

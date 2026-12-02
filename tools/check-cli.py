@@ -59,6 +59,22 @@ def run_cancun(artifact):
         assert not result.get_log_entries() and frame(data[:-1]).is_error and frame(data + b"\0").is_error
 
 
+def check_precompile_views(artifact):
+    from eth_abi import encode
+
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    selector = keccak(b"echo(bytes,bytes)")[:4]
+    for length in [0, 1, 31, 32, 33, 55, 56, 63, 64, 65, 128, 193]:
+        data = bytes((i * 17 + 3) % 256 for i in range(length))
+        payload = selector + encode(["bytes", "bytes"], [b"skip this argument", data])
+        result = vm.apply_message(state, Message(500_000, account, sender, 0, payload, runtime, is_static=True), tx)
+        assert not result.is_error and result.output == encode(["bytes"], [data])
+        child, = result.children
+        assert int.from_bytes(child.msg.code_address, "big") == 4
+        assert child.msg.is_static and child.msg.data_as_bytes == data and child.output == data
+        assert child.get_gas_used() == 15 + 3 * ((length + 31) // 32)
+
+
 def check_frame_context(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     state.set_balance(account, 7)
@@ -2134,6 +2150,16 @@ def L.initialized(payment): {==}
         check_bytes(json.loads(image))
         source = project / "packet.tenet"
         source.write_text(source.read_text().replace("    second\n", "    first\n"))
+        run("build", success=False)
+        assert checked.read_bytes() == image
+        project = work / "precompiles"
+        shutil.copytree(ROOT / "examples/precompiles", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        image = checked.read_bytes()
+        check_precompile_views(json.loads(image))
+        source = project / "crypto.tenet"
+        source.write_text(source.read_text().replace("Tx.identity(data)", "Tx.identity(first)"))
         run("build", success=False)
         assert checked.read_bytes() == image
         project = work / "bytes-interface"

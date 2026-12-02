@@ -72,6 +72,8 @@ Public methods accept Solidity ABI `int256` as `I256`, and views can return it. 
 
 The [byte-string example](examples/bytes) accepts multiple Solidity ABI `bytes` arguments alongside scalar fields and returns a dynamic byte string. The decoder checks offsets, declared lengths, zero padding, and the exact end of the last tail.
 
+A view can return `Tx.identity(data)` for a `Bytes` argument. It invokes Cancun precompile 4 with the exact payload. The checked model proves byte-for-byte identity. See the [precompile example](examples/precompiles).
+
 The [byte-string interface example](examples/bytes-interface) sends dynamic arguments to a static query, decodes a byte-string reply, forwards it to another query, and then sends both replies in one call. The proof checks the first query’s encoded input. The Cancun tests inspect the calldata at all three callees and check rollback on malformed replies.
 
 The [raw reply example](examples/raw-replies) uses `Tx.try_call` and `Tx.try_send`. A word-valued match must handle both `Good{data}` and `Bad{reason}`. A successful call with malformed output stays in the good arm. `Bytes.word_or` decodes an exact ABI word or returns a supplied fallback, and `Bytes.length` measures either payload. An unaffordable payment takes the bad arm before any foreign code runs.
