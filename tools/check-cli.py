@@ -2407,14 +2407,57 @@ contract Math:""") + """
 """)
         reason = run("build", success=False)
         assert '"name":"trusted_value","laws":[]' in reason
-        assert "pinned exporter" in run("build", "--allow-unsafe", success=False)
+        sources.write_text(sources.read_text() + """
+def identity?(n: Nat) -> Nat:
+  match n:
+    case 0n: 0n
+    case 1n+p: 1n+identity(p)
+def preserve?(~A: Data,x: A) -> A: x
+""")
+        wrappers.write_text(wrappers.read_text() + "\ndef indirect(n: Nat) -> Nat: O.preserve(Nat,O.identity(n))\n")
+        laws.write_text(law_text + "\nlaw imported_body:\n  {W.indirect(3n) == 3n : Nat}\n")
+        proof.write_text(pf + "\ndef Laws.imported_body(): {==}\n")
+        declined = run("build", "--release", success=False)
+        assert '"name":"identity"' in declined and '"name":"imported_body"' in declined
+        for flags, kernels in [((), ["silk"]), (("--release",), ["silk", "lean-bendtt"])]:
+            run("build", "--allow-unsafe", *flags)
+            accepted = artifact.read_bytes()
+            checked = json.loads(accepted)
+            ids = [unquote(uri) for uri in checked["sourceUris"]]
+            manifest = checked["manifest"]
+            assert manifest["kernels"] == kernels
+            annotations = sorted((item for item in manifest["unsafe"] if item["kind"] == "unsafe"),
+                                 key=lambda item: item["name"])
+            assert annotations == [
+                {"kind":"unsafe","module":index("oracles.tenet"),"name":"identity",
+                 "laws":[{"module":index("LAWS.tenet"),"name":"imported_body"}]},
+                {"kind":"unsafe","module":index("oracles.tenet"),"name":"preserve",
+                 "laws":[{"module":index("LAWS.tenet"),"name":"imported_body"}]},
+                {"kind":"unsafe","module":index("math.tenet"),"name":"trusted_value","laws":[]},
+            ]
+            for path in (sources, wrappers, laws, proof, contract):
+                assert manifest["sourcesSha256"][index(path.name)] == hashlib.sha256(path.read_bytes()).hexdigest()
+        # A marked declaration with a foreign body has no transparent term to replay.
+        sources.write_text(sources.read_text().replace("def observations()", "@unsafe\ndef observations()"))
+        failure = run("build", "--allow-unsafe", "--release", success=False)
+        assert "pinned exporter" in failure and "observations" in failure
         assert artifact.read_bytes() == accepted
+        sources.write_text(sources.read_text().replace("@unsafe\ndef observations()", "def observations()"))
+        # A change to the actual recursive body invalidates a concrete theorem.
+        functions = sources.read_text()
+        sources.write_text(functions.replace("1n+identity(p)", "identity(p)"))
+        for flags in [(), ("--release",)]:
+            run("build", "--allow-unsafe", *flags, success=False)
+            assert artifact.read_bytes() == accepted
+        sources.write_text(functions)
         contract.write_text(original_contract)
-        # Neither option can publish an omitted core definition or an open proof.
+        # Ordinary declaration checking rejects recurrence without descent.
         laws.write_text(law_text + "\nlaw unsound:\n  {O.diverges() == O.diverges() : Empty}\n")
         proof.write_text(pf + "\ndef Laws.unsound(): {==}\n")
-        assert "pinned exporter" in run("build", "--allow-unsafe", success=False)
-        assert artifact.read_bytes() == accepted
+        for flags in [(), ("--release",)]:
+            failure = run("build", "--allow-unsafe", *flags, success=False)
+            assert "ordinary validation" in failure and "diverges" in failure, failure
+            assert artifact.read_bytes() == accepted
         proof.write_text(pf)
         run("build", "--allow-unsafe", success=False)
         assert artifact.read_bytes() == accepted
@@ -2430,6 +2473,36 @@ contract Math:""") + """
         builtin, = json.loads(artifact.read_bytes())["manifest"]["unsafe"]
         assert builtin["module"] == "Base" and builtin["kind"] == "foreign" and builtin["name"] == "IO.print"
         assert [law["name"] for law in builtin["laws"]] == ["builtin_effect"]
+
+        # Replay the exported definition directly, then change its actual body.
+        # Both kernels must reject the unchanged witness against that altered body.
+        project = work / "promoted-kernel-book"
+        project.mkdir()
+        marked = ("import Base\n@unsafe\ndef negate(x: Bool) -> Bool: Bool.not(x)\n"
+                  "def witness() -> {negate(False{}) == True{} : Bool}: {==}\n")
+        (project / "module0.bend").write_text(marked)
+        (project / "module0.bend.source").write_text(marked)
+        (project / "module0.bend.roots").write_text("witness\n")
+        (project / "trust-laws.json").write_text("[]")
+        subprocess.run(["bun", ROOT / "runtime/trust.mjs", Path(os.environ["TENET_BEND"]) / "bend2/main.ts",
+                        "./module0.bend", "allow"], cwd=project, check=True)
+        book = project / "checked.bendtt"
+        body = book.read_text()
+        original = "negate : ∀x0 : Bool -> Bool =\n  λx0 => (Bool.not x0)"
+        assert body.count(original) == 1
+        for valid in (True, False):
+            if not valid:
+                book.write_text(body.replace(original, original.replace("(Bool.not x0)", "x0")))
+            native = run("kernel", book.name, success=valid)
+            official = subprocess.run(["bun", ROOT / "runtime/verifier.mjs", str(book)], cwd=project,
+                                      text=True, capture_output=True)
+            if valid:
+                assert "ALL PROOFS CHECK" in native and official.stdout.strip() == "ALL PROOFS CHECK"
+                assert official.returncode == 0
+            else:
+                assert "rejected witness" in native
+                assert "SOME PROOFS FAIL" in official.stdout and "In witness:" in official.stdout
+        assert (project / "module0.bend.source").read_text() == marked
 
         project = work / "typed-constructor"
         shutil.copytree(ROOT / "examples/typed-constructor", project)

@@ -25,18 +25,36 @@ function closure(roots, edges) {
   return reached;
 }
 
+// Validation adds checked bodies and specialized template instances to the book.
+// Always start from the same parsed source terms, with fresh validation state.
+function validate(B, parsed, ordinary = new Set()) {
+  const book = B.book_nil();
+  book.order = [...parsed.order];
+  book.ctrs = parsed.ctrs;
+  for (const [key, decl] of Object.entries(parsed.tlds)) {
+    book.tlds[key] = decl.$ === "Def" ? {...decl, u: ordinary.has(key) ? false : decl.u} : decl;
+  }
+  try { B.book_valid(book); }
+  catch (error) { throw error?.$ === "Err" ? Error(B.err_show(error)) : error; }
+  if (book.hols) throw Error("unfilled proof in the source book");
+  return book;
+}
+
 async function check() {
   const resolvePinned = file => pathToFileURL(join(dirname(checker), file)).href;
   const B = await import(resolvePinned("bend.ts"));
   const Safe = await import(resolvePinned("safe.ts"));
-  const book = B.book_nil(), seen = new Map();
+  const parsed = B.book_nil(), seen = new Map();
   try {
-    await B.book_load(book, resolve(entry), "", seen);
-    B.book_valid(book);
+    await B.book_load(parsed, resolve(entry), "", seen);
   } catch (error) {
     throw error?.$ === "Err" ? Error(B.err_show(error)) : error;
   }
-  if (book.hols) throw Error("unfilled proof in the source book");
+  let book = validate(B, parsed);
+  const origins = new Map();
+  for (const [template, instances] of Object.entries(book.tmps)) {
+    for (const key of instances.values()) origins.set(key, template);
+  }
 
   const edges = new Map(), users = new Map(), promises = new Map();
   for (const [key, decl] of Object.entries(book.tlds)) {
@@ -46,7 +64,8 @@ async function check() {
     }
     if (decl.$ === "Def") {
       references(decl.e, refs);
-      if (decl.u) promises.set(key, "unsafe");
+      if (origins.has(key)) refs.add(origins.get(key));
+      else if (decl.u) promises.set(key, "unsafe");
       else if (decl.i !== undefined) promises.set(key, "foreign");
       else if (decl.e === undefined && decl.v === null) promises.set(key, "axiom");
     }
@@ -105,8 +124,27 @@ async function check() {
   if (report.length && mode !== "allow") {
     throw Error("build reaches declarations requiring --allow-unsafe: " + JSON.stringify(report));
   }
-  // Prune only unreferenced trust-dependent declarations. Everything retained
-  // for export has its original type, body, opacity and termination checks.
+  if (mode === "allow") {
+    // A project annotation may opt out of Bend's decrease and quantity checks.
+    // Remove just that permission from reached, concrete, pure declarations.
+    // Re-elaborate before export so no relaxed body or instance is reused.
+    const ordinary = new Set();
+    const impure = closure([...promises].filter(([key, kind]) =>
+      kind !== "unsafe" || parsed.tlds[key]?.i !== undefined).map(([key]) => key), users);
+    for (const [key, kind] of promises) {
+      if (kind !== "unsafe" || !reached.has(key)) continue;
+      const decl = parsed.tlds[key];
+      const ns = key.includes(":") ? key.slice(0, key.indexOf(":")) : "";
+      if (namespaces.has(ns) && decl?.$ === "Def" && !decl.b && decl.v !== null && !impure.has(key)) {
+        ordinary.add(key);
+      }
+    }
+    if (ordinary.size) {
+      try { book = validate(B, parsed, ordinary); }
+      catch (error) { throw Error("ordinary validation of @unsafe bodies failed: " + error.message); }
+    }
+  }
+  // Only unreferenced declarations that depend on trust may be pruned.
   for (const key of affected) if (!reached.has(key) && !book.tlds[key]?.b) delete book.tlds[key];
   book.order = book.order.filter(key => Object.hasOwn(book.tlds, key));
   const excluded = Safe.safe_emit(book, "checked.bendtt");
