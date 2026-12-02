@@ -66,6 +66,8 @@ Public methods accept Solidity `bool` parameters as `Bool`, and views can return
 
 Use `Tx.fit(a *? b)` to multiply with a Solidity arithmetic panic on overflow. For a custom error, bind `U256.MulFits(a,b)` with `Tx.need(U256.check_mul_fits(a,b), error)`, then pass that evidence to `U256.mul(a,b,fits)`. `U256.mul_wrap(a,b)` returns the low 256 bits. [Checked multiplication example](examples/multiplication)
 
+A pure view can match a computed Bool using exhaustive `case True{}` and `case False{}` arms in either order. A word-valued view can also match a helper result with a named first-order datatype. Constructor fields bind names in each arm, and the arm may read scalar arguments and storage. Both kernels check the transparent case definition when building with `--release`. [Examples with computed matches](examples/tagged/calc.tenet)
+
 A checked pure helper can construct a user-defined tagged value, pass it to another function, and match its constructor to compute a word. Helpers accept runtime Boolean choices alongside symbolic word fields. A word-returning view can pass a comparison directly to such a helper. The compiler verifies the bytecode for both constructor cases. [Tagged operation example](examples/tagged)
 
 A transparent helper can deconstruct one or two 256-bit input words, move bits to new positions, combine them with Boolean AND, OR, XOR and NOT, and fill positions with constants. The compiler groups output positions that use the same Boolean expression and shifts, so a pointwise XOR across all 256 positions emits one EVM XOR. A structural proof checks the emitted word operations for every input. [Bit layout example](examples/bit-layout)

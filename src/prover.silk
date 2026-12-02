@@ -21,6 +21,7 @@ import artifact as Artifact { TestedBuild, BackendError }
 import evm { AssemblyError }
 import machine { VmError }
 import silk.crypto.sha2 { Sha256 }
+import match_domains as MatchDomains { Domain }
 import views as Views { Contract, SourceError }
 import console { write }
 import syntax { equal }
@@ -127,6 +128,9 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
       if specs.length()!=0 {inputs.trustSyntax=true}
     }
     let src=if specs.length()!=0 {prepared.asSlice()} else {original}
+    let needsDomains=contains(src,b"contract") && contains(src,b"match")
+    let mut domains=List<Domain>.make()
+    if needsDomains {run MatchDomains.collect(src,b"",&mut domains)}
     let mut copy = Bytes.make()
     let mut line: usize = 0
     let mut copied: usize = 0
@@ -176,6 +180,13 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
           }
           let target = run intern(&mut files.*, run local(&dir, path))
           run imports.append(target)
+          if needsDomains {
+            let owner=MatchDomains.alias(Slice.view(src,b,end-b))
+            if owner.length!=0 {
+              let dependency=run FileSystem.readFile(&files.asSlice()[target])
+              run MatchDomains.collect(dependency.asSlice(),owner,&mut domains)
+            }
+          }
           let staged = run name(target)
           run copy.append(Slice.view(src, copied, a - copied))
           run copy.append(b"./")
@@ -203,7 +214,7 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
       }
     }
     if isContract {
-      let mut contract = match move run Effect.result(Views.parse(src)) {
+      let mut contract = match move run Effect.result(Views.parseWithDomains(src,domains.asSlice())) {
         Result<Contract, SourceError | OutOfMemoryError>.Success { value } => move value
         Result<Contract, SourceError | OutOfMemoryError>.Failure { error } => { drop error
           run write(b"unsupported contract syntax in ", true)

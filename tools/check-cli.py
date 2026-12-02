@@ -342,6 +342,13 @@ def check_tagged(artifact):
             result = vm.apply_message(state, message, tx)
             expected = a + b if flag else ~a
             assert not result.is_error and int.from_bytes(result.output, "big") == expected % modulus
+            for signature, types, values, answer in (
+                ("matched(bool,uint256,uint256)", ["bool","uint256","uint256"], [flag,a,b], expected % modulus),
+                ("fallback(bool,uint256)", ["bool","uint256"], [flag,a], 0 if flag else a),
+            ):
+                data = keccak(signature.encode())[:4] + encode(types, values)
+                result = vm.apply_message(state, Message(500_000,account,sender,0,data,runtime,is_static=True),tx)
+                assert not result.is_error and result.output == encode(["uint256"], [answer]), signature
         data = keccak(b"ordered(uint256,uint256)")[:4] + encode(["uint256", "uint256"], [a, b])
         result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
         expected = a + b if a < b else ~a
@@ -455,6 +462,9 @@ def check_bool(artifact):
         saved = invoke("save(bool)", encode(["bool"], [flag]), False)
         assert not saved.is_error and state.get_storage(account, 0) == int(flag)
         returned("choose(bool,uint256)", ["bool", "uint256"], [flag, 73], "uint256", 73 if flag else int(flag))
+        for left, right in ((0,0), (2**256-1,1), (1,2**255)):
+            returned("classify(uint256,uint256)", ["uint256","uint256"], [left,right], "uint256",
+                     1 if left < right else int(flag))
         for other in (False, True):
             for data in (b"", b"abc", bytes(33)):
                 returned("mixed(bool,address,bytes,bool)", ["bool", "address", "bytes", "bool"],
@@ -3162,6 +3172,12 @@ def L.initialized(payment): {==}
         for invalid in [
             original.replace("U256.lt(a,b)", "U256.eq(a,b)"),
             original.replace("Ops.evaluate(raise,a,b)", "Ops.evaluate(a,a,b)"),
+            original.replace("      case Ops.Increase{before,delta}: U256.add_wrap(before,delta)\n", ""),
+            original.replace("case Ops.Increase{before,delta}", "case Ops.Invert{before}"),
+            original.replace("case Ops.Increase{before,delta}", "case Ops.Increase{before,before}"),
+            original.replace("case Ops.Invert{before}", "case Ops.Invert{before,extra}"),
+            original.replace("U256.not(before)", "delta"),
+            original.replace("U256.add_wrap(before,delta)", "U256.sub_wrap(before,delta)"),
         ]:
             source.write_text(invalid)
             run("build", success=False)
@@ -3208,6 +3224,9 @@ def L.initialized(payment): {==}
             ("    flag\n", "    U256.one()\n"),
             ("    flag\n", "    True{}\n"),
             ("    if flag:", "    if self.stored:"),
+            ("case False{}: self.stored", "case True{}: self.stored"),
+            ("      case False{}: self.stored\n", ""),
+            ("match U256.lt(left,right):", "match U256.add_wrap(left,right):"),
             ("      False{}", "      U256.zero()"),
             ("Bool.to_word(flag)", "Bytes32.to_word(flag)"),
         ]:

@@ -1,0 +1,67 @@
+// First-order result annotations for transparent functions that produce a
+// contract view's matched value. A declaration is only a type candidate;
+// the elaborator and kernel still check the call and every constructor arm.
+import syntax { equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub struct Domain { pub callee:Bytes, pub ty:Bytes }
+fn space(c:u8) -> bool {return c==32 || c==9}
+fn letter(c:u8) -> bool {return c==95 || (c>=65 && c<=90) || (c>=97 && c<=122)}
+fn identifier(c:u8) -> bool {return letter(c) || (c>=48 && c<=57)}
+
+pub fn alias<'a>(tail:&'a [u8]) -> &'a [u8] {
+  let mut pos:usize=0
+  while pos<tail.length && space(tail[pos]) {pos=pos+1}
+  if pos+3>tail.length || !equal(Slice.view(tail,pos,2),b"as") || !space(tail[pos+2]) {return b""}
+  pos=pos+3
+  while pos<tail.length && space(tail[pos]) {pos=pos+1}
+  let start=pos
+  while pos<tail.length && identifier(tail[pos]) {pos=pos+1}
+  return Slice.view(tail,start,pos-start)
+}
+
+pub effect fn collect(source:&[u8],owner:&[u8],out:&mut List<Domain>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut offset:usize=0
+  while offset<source.length {
+    let start=offset
+    while offset<source.length && source[offset]!=10 && source[offset]!=13 {offset=offset+1}
+    let line=Slice.view(source,start,offset-start)
+    while offset<source.length && (source[offset]==10 || source[offset]==13) {offset=offset+1}
+    if line.length<4 || !equal(Slice.view(line,0,3),b"def") || !space(line[3]) {continue}
+    let mut i:usize=4
+    while i<line.length && space(line[i]) {i=i+1}
+    let first=i
+    while i<line.length && identifier(line[i]) {i=i+1}
+    let name=Slice.view(line,first,i-first)
+    while i<line.length && space(line[i]) {i=i+1}
+    if name.length==0 || i>=line.length || line[i]!=40 {continue}
+    let mut depth:usize=1
+    i=i+1
+    while depth!=0 && i<line.length {
+      if line[i]==40 {depth=depth+1} else if line[i]==41 {depth=depth-1}
+      i=i+1
+    }
+    while i<line.length && space(line[i]) {i=i+1}
+    if depth!=0 || i+2>line.length || !equal(Slice.view(line,i,2),b"->") {continue}
+    i=i+2
+    while i<line.length && space(line[i]) {i=i+1}
+    let typeStart=i
+    while i<line.length && identifier(line[i]) {i=i+1}
+    let result=Slice.view(line,typeStart,i-typeStart)
+    while i<line.length && space(line[i]) {i=i+1}
+    if result.length==0 || i>=line.length || line[i]!=58 {continue}
+    let mut callee=Bytes.make()
+    let mut ty=Bytes.make()
+    if owner.length!=0 {
+      run callee.append(owner)
+      run callee.append(b".")
+      if !equal(result,b"Bool") {run ty.append(callee.asSlice())}
+    }
+    run callee.append(name)
+    run ty.append(result)
+    run out.append(Domain{callee:move callee,ty:move ty})
+  }
+}
