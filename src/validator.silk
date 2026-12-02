@@ -11,8 +11,9 @@ import branch_guard as Guards { Guard }
 import initializer as Init { Source, Store }
 import helper_proofs as HelperProofs
 import scalar { wordType, ScalarKind }
-import views { CallSite, Contract, Event, EventField, Method }
+import views { REPLY_LIMIT, CallSite, Contract, Event, EventField, Method }
 import decimal { number }
+import chain_model { template }
 import word_text { wordLiteral }
 import syntax { equal }
 import keccak { keccak256 }
@@ -67,6 +68,14 @@ fn sequence(r:&mut Reader<'_>,ops:&[u8]) -> bool {
   return true
 }
 fn branchTo(r:&mut Reader<'_>,dest:usize) -> bool {return immediate(&mut r.*)==dest && byte(&mut r.*,0x57)}
+// Immediately after a CALL, the status stays on the stack on the accepted
+// branch. The size check can only jump to the common empty REVERT.
+effect fn replyLimit(r:&mut Reader<'_>,bad:usize,limits:&mut List<usize>) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let value=immediate(&mut r.*)
+  if value!=REPLY_LIMIT || !sequence(&mut r.*,b"\x3d\x11") || !branchTo(&mut r.*,bad) {return false}
+  run limits.append(value)
+  return true
+}
 
 fn dynamicHeader(r:&mut Reader<'_>,m:&Method,bad:usize) -> bool {
   if immediate(&mut r.*)!=m.calldataSize() || !sequence(&mut r.*,b"\x5f\x52") {return false}
@@ -800,6 +809,7 @@ effect fn guardChecked(out:&mut Bytes,contract:&Contract,method:&Method,checks:&
 // storage updates never expand an expression tree exponentially.
 effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, index: usize,bad:usize, out: &mut Bytes) -> bool
   ! OutOfMemoryError ? &mut Allocator {
+  let mut replyLimits=List<usize>.make()
   let fieldCount = contract.fields.length()
   let valueInputs:usize=if method.payable {1} else {0}
   let callerInputs:usize=if method.readsCaller {1} else {0}
@@ -1124,6 +1134,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       let site=method.site(siteIndex)
       let expected:usize=if site.query {5} else {6}
       if !method.sends || (paid && !method.batch() && !method.composed()) || size!=expected || !byte(&mut r.*,if site.query {0xfa} else {0xf1}) {return false}
+      if !(run replyLimit(&mut r.*,bad,&mut replyLimits)) {return false}
       let mut i:usize=0
       let argCount=site.count
       let buffer=method.calldataBuffer()
@@ -1445,13 +1456,13 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
             if method.writes || size!=1 {return false}
             if sequence(&mut r.*,b"\x60\x20\x5f\x60\x20\x51\x60\x40") {
               let target=immediate(&mut r.*)
-              if (target!=2 && target!=3) || target!=method.precompileTarget() || !sequence(&mut r.*,b"\x5a\xfa\x15") {return false}
+              if (target!=2 && target!=3) || target!=method.precompileTarget() || !sequence(&mut r.*,b"\x5a\xfa") || !(run replyLimit(&mut r.*,bad,&mut replyLimits)) || !byte(&mut r.*,0x15) {return false}
               if method.resultScalar!=ScalarKind.Bytes32 || !branchTo(&mut r.*,bad) || !sequence(&mut r.*,b"\x60\x20\x5f\xf3") {return false}
               run out.append(if target==2 {b"SHA.digest(x"} else {b"RIPEMD.digest(x"})
               run number(&mut out.*,fieldCount+arg)
               run out.append(b")")
             } else {
-              if !method.returnsBytes || !sequence(&mut r.*,b"\x5f\x5f\x60\x20\x51\x60\x40\x60\x04\x5a\xfa\x15") || !branchTo(&mut r.*,bad) ||
+              if !method.returnsBytes || !sequence(&mut r.*,b"\x5f\x5f\x60\x20\x51\x60\x40\x60\x04\x5a\xfa") || !(run replyLimit(&mut r.*,bad,&mut replyLimits)) || !byte(&mut r.*,0x15) || !branchTo(&mut r.*,bad) ||
                  !sequence(&mut r.*,b"\x3d\x5f\x60\x40\x3e\x3d\x60\x20\x52\x60\x20\x5f\x52\x3d\x60\x1f\x01\x60\x1f\x19\x16\x60\x40\x01\x5f\xf3") {return false}
               run out.append(b"x")
               run number(&mut out.*,fieldCount+arg)
@@ -1641,49 +1652,81 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   if siteIndex!=method.transferCount() || (method.flowBranches() && rawSlot!=INVALID) {return false}
   if method.batch() && method.transferCount()!=transfers.length() {return false}
   if paths.count!=method.branchCount || paths.open.length()!=0 || !finished || method.sends!=paid || method.mutates!=mutates || (!method.flowBranches() && method.writesAfter!=writesAfter) || (paid && !method.branchPayment && !method.batch() && !method.composed() && method.hasTrailingLogs()!=(logs>cut)) { return false }
+  let mut boundary:usize=0
+  while boundary<replyLimits.length() {
+    run out.append(b"\n\ndef reply_guard_")
+    run number(&mut out.*,index)
+    run out.append(b"_")
+    run number(&mut out.*,boundary)
+    run out.append(b"(-S: Data,+r: F.Reply,k: F.Reply -> F.Run<S>) -> {Replies.opcode(S,")
+    run number(&mut out.*,replyLimits.get(boundary))
+    run out.append(b",r,k) == Replies.deliver(S,Replies.limit(),r,k) : F.Run<S>}:\n  Replies.same_delivery(S,")
+    run number(&mut out.*,replyLimits.get(boundary))
+    run out.append(b",r,k)\n")
+    if method.precompileTarget()==4 {
+      run out.append(b"\ndef identity_boundary_")
+      run number(&mut out.*,index)
+      run out.append(b"(-S: Data,+st: S,+data: F.Bytes) -> {Replies.opcode(S,")
+      run number(&mut out.*,replyLimits.get(boundary))
+      run out.append(b",F.Good{data},r => F.Over{st,DABI.encode_blob(data)}) == V.tenet_identity_response(S,st,data) : F.Run<S>}:\n  Replies.same_delivery(S,")
+      run number(&mut out.*,replyLimits.get(boundary))
+      run out.append(b",F.Good{data},r => F.Over{st,DABI.encode_blob(data)})\n")
+    }
+    boundary=boundary+1
+  }
   if !(run HelperProofs.helperEquality(method,index,&mut out.*)) {return false}
-  run out.append(b"\n\ndef refinement")
-  run number(&mut out.*, index)
-  run out.append(b"(")
-  run params(&mut out.*, 0, count, true,contract,method,false)
-  run returnedParams(&mut out.*,contract,method,true)
-  run out.append(b") -> {decoded")
-  run number(&mut out.*, index)
-  run out.append(b"(")
-  run params(&mut out.*, 0, count, false,contract,method,false)
-  run returnedParams(&mut out.*,contract,method,false)
-  run out.append(b") == V.")
-  run out.append(method.name.asSlice())
-  run out.append(b"(")
+  let mut methodId=Bytes.make()
+  run number(&mut methodId,index)
+  let mut signature=Bytes.make()
+  run params(&mut signature,0,count,true,contract,method,false)
+  run returnedParams(&mut signature,contract,method,true)
+  let mut arguments=Bytes.make()
+  run params(&mut arguments,0,count,false,contract,method,false)
+  run returnedParams(&mut arguments,contract,method,false)
+  let mut original=Bytes.make()
+  run original.append(b"V.")
+  run original.append(method.name.asSlice())
+  run original.append(b"(")
   if fieldCount != 0 {
-    if !(run record(&mut out.*, contract, &initial)) { return false }
-    if count>fieldCount { run out.append(b", ") }
+    if !(run record(&mut original, contract, &initial)) { return false }
+    if count>fieldCount { run original.append(b", ") }
   }
-  run params(&mut out.*, fieldCount, count, false,contract,method,true)
-  if method.composed() {run out.append(b",static,entryBalance")} else if method.resumes {
-    run out.append(b",")
-    if !(run record(&mut out.*,contract,&resumed)) {return false}
-    run out.append(b",back")
-    run number(&mut out.*,fieldCount)
-    if method.raw {run out.append(b",rawReply")}
-    if method.typed && !method.unit {run out.append(b",answer")}
+  run params(&mut original, fieldCount, count, false,contract,method,true)
+  if method.composed() {run original.append(b",static,entryBalance")} else if method.resumes {
+    run original.append(b",")
+    if !(run record(&mut original,contract,&resumed)) {return false}
+    run original.append(b",back")
+    run number(&mut original,fieldCount)
+    if method.raw {run original.append(b",rawReply")}
+    if method.typed && !method.unit {run original.append(b",answer")}
   }
-  run out.append(b") : ")
-  if method.composed() {run out.append(b"F.Run<V.")
-    run out.append(contract.name.asSlice())
-    run out.append(b">")} else if method.fallible {run out.append(b"V.Checked")} else if method.emits {run out.append(b"V.Emitted")} else if method.writes { run out.append(b"V.")
-    run out.append(contract.name.asSlice()) }
-  else { run out.append(method.resultType()) }
-  run out.append(b"}:\n  ")
-  if method.proofSite!=INVALID {run HelperProofs.helperEvidence(contract,method,index,&mut out.*)
-    return true}
-  let mut flags=List<usize>.make()
-  let mut flagIndex:usize=0
-  while flagIndex<method.args.length() {
-    if method.splitsFlag(flagIndex) {run flags.append(fieldCount+flagIndex)}
-    flagIndex=flagIndex+1
+  run original.append(b")")
+  let mut result=Bytes.make()
+  if method.composed() {run result.append(b"F.Run<V.")
+    run result.append(contract.name.asSlice())
+    run result.append(b">")} else if method.fallible {run result.append(b"V.Checked")} else if method.emits {run result.append(b"V.Emitted")} else if method.writes { run result.append(b"V.")
+    run result.append(contract.name.asSlice()) }
+  else { run result.append(method.resultType()) }
+  run template(&mut out.*,b"\n\ndef refinement$0($1) -> {decoded$0($2) == $3 : $4}:\n  ",
+    &[methodId.asSlice(),signature.asSlice(),arguments.asSlice(),original.asSlice(),result.asSlice()])
+  if method.proofSite!=INVALID {
+    run HelperProofs.helperEvidence(contract,method,index,&mut out.*)
+  } else {
+    let mut flags=List<usize>.make()
+    let mut flagIndex:usize=0
+    while flagIndex<method.args.length() {
+      if method.splitsFlag(flagIndex) {run flags.append(fieldCount+flagIndex)}
+      flagIndex=flagIndex+1
+    }
+    if !(run HelperProofs.boolCases(&mut out.*,&flags,b"x")) {return false}
   }
-  return run HelperProofs.boolCases(&mut out.*,&flags,b"x")
+  if method.sends && method.composed() {
+    // Apply the actual method refinement under the public response observation,
+    // for any observation depth, including the one used by its ABI dispatcher.
+    run template(&mut out.*,b"\ndef observed_refinement$0($1,+fuel: Nat) -> {Replies.observed(V.$5,fuel,decoded$0($2)) == Replies.observed(V.$5,fuel,$3) : $4}:\n  Equal.cong($4,$4,tree => Replies.observed(V.$5,fuel,tree),decoded$0($2),$3,refinement$0($2))\n",
+      &[methodId.asSlice(),signature.asSlice(),arguments.asSlice(),original.asSlice(),result.asSlice(),contract.name.asSlice()])
+  }
+  return true
 }
 
 // Recover constructor stores from initcode. ABI data lives after the end

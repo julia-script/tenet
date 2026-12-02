@@ -234,6 +234,7 @@ impl Method {
     let op=self.expr.get(self.expr.length()-1).op
     return if op==Op.Identity {4} else if op==Op.Sha256 {2} else if op==Op.Ripemd160 {3} else {0}
   }
+  pub fn precompileInput(self:&Self) -> usize {return self.expr.get(self.expr.length()-1).a}
   pub fn hashesArgument(self:&Self,arg:usize) -> bool {
     let mut i:usize=0
     while i<self.expr.length() {
@@ -551,6 +552,15 @@ impl Contract {
     let mut i:usize=0
     while i<self.methods.length() {
       if self.methods.asSlice()[i].branchPayment {return true}
+      i=i+1
+    }
+    return false
+  }
+  pub fn hasReplyBoundary(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {
+      let m=&self.methods.asSlice()[i]
+      if m.sends || m.precompileTarget()!=0 {return true}
       i=i+1
     }
     return false
@@ -3075,6 +3085,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
   run out.append(contract.imports.asSlice())
   if contract.hasSigned() {run out.append(b"import ./signed.bend as Signed\n")}
   if contract.hasBool() {run out.append(b"import ./boolean_abi.bend as BABI\n")}
+  if contract.hasReplyBoundary() {run out.append(b"import ./reply_bounds.bend as Replies\n")}
   if contract.usesKeccak() {run out.append(b"import ./keccak.bend as TenetKeccak\n")}
   if contract.hasBytes32() {run out.append(b"import ./bytes32.bend as B32\n")}
   if contract.hasDivision() {run out.append(b"import ./division.bend as TenetDivision\n")}
@@ -3085,7 +3096,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
   if contract.hasRipemd() {run out.append(b"import ./ripemd160.bend as RIPEMD\n")}
   if contract.hasSha256() {run out.append(b"import ./sha256.bend as SHA\n")}
   if contract.usesOperation(Op.Identity,Op.Identity) {
-    run out.append(b"def tenet_identity(data: F.Bytes) -> F.Bytes: data\n")
+    run out.append(b"def tenet_identity(data: F.Bytes) -> F.Bytes: data\n\ndef tenet_identity_response(-S: Data,s: S,+data: F.Bytes) -> F.Run<S>:\n  Replies.deliver(S,Replies.limit(),F.Good{data},r => F.Over{s,DABI.encode_blob(tenet_identity(data))})\n")
   }
   if contract.hasMaps() {
     run out.append(b"import ./map_words.bend as Maps\nimport ./storage.bend as MapStorage\n")
@@ -4206,6 +4217,14 @@ effect fn dynamicHead(m:&Method,reject:usize,code:&mut List<Instruction>) -> () 
   run jumpIf(&mut code.*,reject)
 }
 
+pub const REPLY_LIMIT:usize=4096
+effect fn boundReply(code:&mut List<Instruction>,reject:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run push(&mut code.*,usize.toU64(REPLY_LIMIT))
+  run op(&mut code.*,Opcode.Returndatasize)
+  run op(&mut code.*,Opcode.Gt)
+  run jumpIf(&mut code.*,reject)
+}
+
 // The validated ABI pointer is on the stack. Invoke the selected precompile with
 // the unpadded payload and ABI-encode the actual returndata.
 effect fn returnPrecompile(code:&mut List<Instruction>,reject:usize,target:usize) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -4227,6 +4246,7 @@ effect fn returnPrecompile(code:&mut List<Instruction>,reject:usize,target:usize
   run push(&mut code.*,usize.toU64(target))
   run op(&mut code.*,Opcode.Gas)
   run op(&mut code.*,Opcode.Staticcall)
+  run boundReply(&mut code.*,reject)
   run op(&mut code.*,Opcode.Iszero)
   run jumpIf(&mut code.*,reject)
   if target!=4 {
@@ -4525,6 +4545,7 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
           run emit(contract,view,site.to,&mut code)
           run op(&mut code,Opcode.Gas)
           run op(&mut code,if site.query {Opcode.Staticcall} else {Opcode.Call})
+          run boundReply(&mut code,reject)
           if site.raw {
             run push(&mut code,usize.toU64(64+32*site.result))
             run op(&mut code,Opcode.Mstore)

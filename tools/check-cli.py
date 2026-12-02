@@ -86,6 +86,18 @@ def check_precompile_views(artifact):
             rejected = vm.apply_message(state, malformed, tx)
             assert rejected.is_error and not rejected.children
 
+    for size in (4096, 4097):
+        data = bytes([0x5a]) * size
+        payload = keccak(b"echo(bytes,bytes)")[:4] + encode(["bytes", "bytes"], [b"",data])
+        result = vm.apply_message(state, Message(1_000_000,account,sender,0,payload,runtime,is_static=True),tx)
+        child, = result.children
+        assert not child.is_error and child.output == data
+        assert result.is_error == (size > 4096)
+        assert result.output == (b"" if size > 4096 else encode(["bytes"],[data]))
+        payload = keccak(b"digest(bytes)")[:4] + encode(["bytes"], [data])
+        digest = vm.apply_message(state, Message(1_000_000,account,sender,0,payload,runtime,is_static=True),tx)
+        assert not digest.is_error and digest.output == hashlib.sha256(data).digest()
+
 
 def check_templates(run, project, no_tools):
     proof = ROOT / "examples/templates/PROOF.tenet"
@@ -723,6 +735,17 @@ def check_bytes_interface(artifact):
     assert result.is_error and result.output == bytes.fromhex("decafbad")
     assert state.get_storage(account, 0) == before
 
+    for payload_size in (4032, 4033):
+        # The ABI offset and length words count towards the bound on returned bytes.
+        reply = encode(["bytes"], [b"a" * payload_size])
+        state.set_code(peer, responder(reply, encode(["bytes"], [b""])))
+        result = invoke(b"q")
+        first = result.children[0]
+        assert first.msg.is_static and not first.is_error and first.output == reply
+        assert result.is_error == (len(reply) > 4096)
+        if result.is_error:
+            assert result.output == b"" and len(result.children) == 1
+
 
 def check_composed(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
@@ -834,6 +857,16 @@ def check_interfaces(artifact):
     assert call("acknowledge(address)", [target], bytes.fromhex("60015ff3")).is_error
     assert call("acknowledge(address)", [target], bytes.fromhex("60ab5f5360015ffd")).output == b"\xab"
 
+    for size in (4096, 4097):
+        # The child reverts with an exact-length reason. Only a bounded reason is bubbled.
+        code = b"\x61" + size.to_bytes(2,"big") + bytes.fromhex("5ffd")
+        for sig,args,static in (("acknowledge(address)",[target],False),
+                                ("refresh(address,uint256)",[target,12],True)):
+            result = call(sig,args,code)
+            child, = result.children
+            assert child.is_error and child.msg.is_static == static and len(child.output) == size
+            assert result.is_error and result.output == (bytes(size) if size == 4096 else b"")
+
 
 def check_raw_replies(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
@@ -856,6 +889,28 @@ def check_raw_replies(artifact):
     assert state.get_balance(target) == 0
     assert run("pay(address,uint256)", (4).to_bytes(32,"big"), b"\x00") == 1
     assert state.get_balance(target) == 4
+
+    assert artifact["manifest"]["maxReplyBytes"] == 4096
+    for size in (4095, 4096, 4097):
+        for reject in (False, True):
+            state.set_storage(account,0,77)
+            state.set_storage(target,0,0)
+            state.set_balance(account,6)
+            state.set_balance(target,0)
+            # Store and log in the child before returning the requested byte count.
+            code = bytes.fromhex("60635f555f5fa061") + size.to_bytes(2,"big") + bytes([0x5f,0xfd if reject else 0xf3])
+            state.set_code(target,code)
+            data = keccak(b"pay(address,uint256)")[:4] + target.rjust(32,b"\0") + (1).to_bytes(32,"big")
+            result = vm.apply_message(state,Message(1_000_000,account,sender,0,data,runtime),tx)
+            child, = result.children
+            assert child.is_error == reject and len(child.output) == size
+            assert result.is_error == (size > 4096) and result.output == b""
+            committed = size <= 4096 and not reject
+            expected = 77 if size > 4096 else (size if reject else 1)
+            assert state.get_storage(account,0) == expected
+            assert state.get_storage(target,0) == (99 if committed else 0)
+            assert state.get_balance(target) == int(committed) and state.get_balance(account) == 6 - int(committed)
+            assert len(result.get_log_entries()) == int(committed)
 
 
 def check_branch_raw_replies(artifact):

@@ -13,7 +13,7 @@ import silk.core.result { Result }
 import model_evaluation as Model
 import pipeline as Pipeline
 import projection { Layout }
-import views { Contract, Method }
+import views { REPLY_LIMIT, Contract, Method }
 import machine as VM { Context, Event, Reply, Slot, VmError }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
@@ -193,7 +193,7 @@ pub effect fn check(text:&[u8],module:&[u8],contract:&Contract,code:&[u8],declar
   let book=run Text.parse(text,&mut offset)
   let mut c=run K.read(&book)
   c.memoizeClosedHeads=true
-  let entry=run symbol(&book,module,b"entry")
+  let entry=run symbol(&book,module,if contract.hasPayments() {b"observed_entry"} else {b"entry"})
   let empty=run symbol(&book,module,b"empty_state")
   let ctor=run symbol(&book,module,contract.name.asSlice())
   let mut state=run c.put(K.REF,1,u32.toUsize(empty.index),0,0)
@@ -303,6 +303,15 @@ pub effect fn check(text:&[u8],module:&[u8],contract:&Contract,code:&[u8],declar
     drop run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&readonly,bytes.asSlice(),staticReplies.asSlice(),&[],&[],&rules)
     let next=run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),replies.asSlice(),&[],&[],&rules)
     if next.consumed!=0 && !sampledCallback {
+      let mut tooLarge=List<u8>.make()
+      run tooLarge.appendRepeated(97,REPLY_LIMIT+1)
+      let mut kind:usize=0
+      while kind<2 {
+        let response=Reply{ok:kind==0,gift:Word.zero(),data:tooLarge.asSlice()}
+        let oversize=run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),&[move response],&[],&[],&rules)
+        if !oversize.reverted || oversize.consumed!=1 {fail CheckError.Mismatch}
+        kind=kind+1
+      }
       // Re-enter before the first foreign answer. Prefer an entry which writes
       // without another call; a view can still observe the handed-off state.
       let mut childInput=run Bytes.copy(b"\x55")
