@@ -1,79 +1,55 @@
 # Tenet
 
-A proof language for EVM contracts, modelled on [Bend 2](https://github.com/bendlang/bend):
-a human writes laws, the code and proofs are written by anyone, and the compiler refuses to
-produce bytecode until every law has a proof. The compiler will be written in Silk.
+Tenet is a proof language for EVM contracts. This bootstrap compiler, written in Silk, builds **stateless contracts with U256 views and plain laws**. It checks the project’s proofs with BendTT and tests the emitted Cancun bytecode before publishing an artifact. The stateful vault in the design is available as source for inspection, a hand-assembled backend fixture, and a collection of formal models.
 
-This folder is a design with evidence. No Tenet tool exists yet.
+## Try the compiler
 
-| Path | What it is |
+The tested Linux toolchain is Silk `0.1.0-dev.109+17bfab96ada9`, Bun `1.4.5`, and Lean `4.34.0`. Put `silk`, `bun`, `lean`, and `leanc` on the path. Point `TENET_BEND` at the pinned Bend checkout. The CI workflow contains the exact download commands and archive digests.
+
+```sh
+git clone https://github.com/bendlang/bend ../tenet-bend
+git -C ../tenet-bend checkout 6180be5b21c4af6895395b27ad3cde026909364e
+export TENET_BEND="$(cd ../tenet-bend && pwd)"
+silk build src/main.silk -o ./tenet
+
+./tenet laws examples/word-views/math.tenet
+./tenet prove --verdict examples/word-views/PROOF.tenet -o /tmp/math.bendtt
+./tenet build examples/word-views/PROOF.tenet -o /tmp/math.json
+```
+
+From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `tenet-artifact.json`. The JSON includes the Solidity ABI, storage layout, creation and runtime bytecode, fork, law-file and bytecode hashes, and verification status.
+
+The [word-views example](examples/word-views) has two methods. Its law relates `double(x)` to the transparent word addition in Bend Base. Changing the body to `x` makes the proof fail. An open proof, omitted law-file import, unsupported contract body, failed backend comparison, or failed release check stops the build before artifact publication.
+
+## Current language support
+
+- `tenet laws CONTRACT.tenet` prints the contract’s state, transient fields, and method signatures alongside its sibling `LAWS.tenet`. It also works on the [vault from the handoff](examples/vault).
+- `tenet prove` uses the pinned Bend frontend for the shared term and plain-law language. `--verdict` adds the Lean-built kernel. Requesting a `.bendtt` export also runs the verdict. The compiler stages the local import graph privately and uses the same snapshot for checking and export.
+- `tenet build` supports one stateless contract in the proof graph, with one or more nonpayable views. Arguments and results are U256. A view can return an argument, `U256.zero()`, `U256.one()`, or nested `add_wrap`, `sub_wrap`, and `mul_wrap` calls qualified with `U256`. Copyable binders use `+x`. The reference model exposes each view as a transparent definition in the imported contract module.
+- Every build verifies the original proofs, runs the generated creation code, and executes ABI calls in the built-in EVM. Concrete bytecode results become equality claims about the source definitions and go through the Lean-built kernel. The dispatcher also checks calldata lengths and rejects ETH. The resulting manifest reports `tested`. `--release` requires translation validation, which is still pending.
+
+## Proofs and EVM coverage
+
+| Implementation | Checked behavior |
 | --- | --- |
-| `DESIGN.md` | The design, revision 7. Start with the Status table; section 7 is the build order, section 8 the open decisions |
-| `spike/*.bend` | The chain model and its proofs, in real Bend. Four files check; `dao.bend` and `twice.bend` are meant to fail |
-| `sketch/` | The compiler's data model and stage signatures as a Silk package. Only 256-bit add has a body |
+| [Binary arithmetic](base/numbers.bend) and [algebra](base/algebra.bend) | Canonical binary naturals, checked U256 addition with live fit evidence, a word-to-number bridge, binary addition commutativity and associativity, and concrete max-word boundaries |
+| [Storage trie](base/storage.bend) and [sum theorem](base/sums.bend) | Sparse depth-indexed lookup, replacement and deletion. For any update, the new sum plus the old value equals the old sum plus the new value |
+| [ABI word reader](base/abi.bend) | Big-endian decoding of an exact 32-byte value, with truncation and trailing-byte rejection |
+| [Frame proofs](base/trace.bend) | Generic `Keeps` and `Moves` over bounded balances, typed replies, logs, and affine invariant evidence. `Frame.sound` proves the successful return postcondition and `moves_trace` proves the transition at every observed stretch, given admissible callback replies |
+| [Silk backend](src/evm.silk) and [interpreter](src/machine.silk) | Four-limb words, Ethereum Keccak-256, fixed-point label layout, creation code, stack and memory, persistent and transient storage, logs, scripted calls, and revert restoration. The interpreter distinguishes unsupported instructions and host limits from EVM outcomes |
+| [Hand-assembled vault](src/vault.silk) | The native interpreter checks the state visible at a payment. An independent Cancun VM checks deployment, deposits, withdrawals, indexed logs, strict calldata, mapping slots, custom errors, overflow, and rollback |
 
-## Checking it
+The [revision 7 design](DESIGN.md) is the original handoff. Its full vault, generic whole-chain and guard theorems, native kernel checker, general effectful lowering, translation validation, source maps, and language server remain under development. The hand-assembled vault exercises the backend independently of the source compiler.
 
-Bend spikes, against Bend at commit `6180be5` (needs `bun`):
-
-```sh
-git clone https://github.com/bendlang/bend /tmp/bend && git -C /tmp/bend checkout 6180be5
-for f in chain dao transition twice monad erased; do
-  printf '%s: ' $f
-  HOME=/tmp/bend-home bun /tmp/bend/bend2/main.ts spike/$f.bend --check-only | grep PROOFS
-done
-```
-
-Expected:
-
-```
-chain: ALL PROOFS CHECK
-dao: SOME PROOFS FAIL
-transition: ALL PROOFS CHECK
-twice: SOME PROOFS FAIL
-monad: ALL PROOFS CHECK
-erased: ALL PROOFS CHECK
-```
-
-`dao.bend` must fail with the open goal `?at_the_call`, and `twice.bend` with `?second_payment`.
-Without the `HOME` override Bend creates `~/.bend`.
-
-Silk sketch, with Silk `0.1.0-dev.109+17bfab96ada9`:
+### Reproduce the checks
 
 ```sh
-cd sketch && silk check && silk run
+python3 tools/check-proofs.py --bend "$TENET_BEND"
+silk check
+silk test --root src/tests.silk
+python3 -m pip install py-evm==0.12.1b1 'eth-hash[pycryptodome]'
+python3 tools/check-vault.py
+python3 tools/check-cli.py
 ```
 
-Expected: `Finished tenet-sketch`, five modules in the package, exit 0. `silk check` reads only
-modules in the import graph, which is why `main.silk` imports `pipeline`.
-
-## Not done
-
-- `--verdict` (Bend's Lean-proven kernel) has not been run on the spikes. It needs Lean 4.34.
-  Build step 1 starts with it, because the plan rests on that kernel accepting them.
-- The spikes use unary `Nat`, an unbounded balance and a two-field state. `Num`, `Word(256n)`,
-  the trie `Map` and the any-contract theorems are build steps 1 and 2.
-- Locks are a candidate rule. Three wordings were broken in review; do not state one as design
-  before its soundness proof checks in Bend.
-- No Tenet example in `DESIGN.md` has been parsed by anything.
-
-## Bend rules that cost time
-
-- Constructor names are global across types. Base already owns `Done`, `Fail`, `Some`.
-- `match` and a destructuring `let` work only on a parameter or a pattern variable, never on a
-  computed value. A helper def cannot call back, since there is no mutual recursion. To case
-  on a computed value inside a recursive proof, pass a motive and two continuations to a small
-  eliminator def (`LE.split` in `chain.bend`).
-- `+x` needs the binder's declared type to have kind `Data`. `A & B` has kind `Type`, so a
-  copyable pair needs its own `Data` datatype (`Both` in `chain.bend`).
-- A monadic `bind` that recurses through a tree's `next` field fails the termination check.
-  `monad.bend` writes the monad with its continuation instead.
-- An erased argument (`-x`) is not evidence: dead code can inhabit any type. See `erased.bend`.
-
-## Silk gaps the compiler will meet
-
-- No integer wider than `u64`; `Word` is four `u64` limbs.
-- `silk.crypto.sha3` has Keccak-f but no public Keccak-256.
-- `secp256k1` has no key recovery, and `blake2b` no bare compression function.
-- A type named `Intrinsic` clashes with a sealed Silk name (`SEM0016`); the sketch uses
-  `Emission`.
+The unmodified chain, transition, and monad spikes pass both proof checkers. The DAO and double-payment negative controls fail at `?at_the_call` and `?second_payment`. The erased-evidence spike passes the frontend check. At the pinned revision, `--verdict` reports `cheat` and `main` outside the exporter’s supported subset. The regression suite verifies that exact difference. The original handoff’s assumption of agreement on all four frontend-positive spikes remains open.

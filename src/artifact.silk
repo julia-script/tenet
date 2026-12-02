@@ -1,5 +1,6 @@
 //! Differential checks for bootstrap view contracts. Each result obtained by
 //! running bytecode becomes a concrete equality against a checked Bend def.
+import syntax as Syntax
 import views { Contract, View, runtime }
 import machine as VM { Context, Slot, VmError }
 import evm { AssemblyError, creationForViews }
@@ -28,13 +29,53 @@ pub effect fn number(out: &mut Bytes, n: usize) -> () ! OutOfMemoryError ? &mut 
   run out.append(Slice.view(&digits, i, 20 - i))
 }
 
-effect fn hex(out: &mut Bytes, bytes: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+pub effect fn hex(out: &mut Bytes, bytes: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
   let digits = b"0123456789abcdef"
   let mut i: usize = 0
   while i < bytes.length {
     let byte = u8.toUsize(bytes[i])
     run out.append(&[digits[byte / 16], digits[byte % 16]])
     i = i + 1
+  }
+}
+
+/// Hash a law from its keyword through the newline after its last body
+/// line. CRLF, indentation, and inline comments are preserved verbatim.
+pub effect fn lawHashes(source: &[u8], module: usize, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut line: usize = 0
+  while line < source.length {
+    let mut end = line
+    while end < source.length && source[end] != 10 && source[end] != 13 { end = end + 1 }
+    let mut next = end
+    if next < source.length && source[next] == 13 { next = next + 1 }
+    if next < source.length && source[next] == 10 { next = next + 1 }
+    let width = end - line
+    let law = width > 3 && Syntax.equal(Slice.view(source, line, 3), b"law") && (source[line+3] == 32 || source[line+3] == 9)
+    if !law { line = next
+      continue }
+    let mut bound = next
+    let mut scan = next
+    while scan < source.length {
+      let start = scan
+      while scan < source.length && source[scan] != 10 && source[scan] != 13 { scan = scan + 1 }
+      let stop = scan
+      if scan < source.length && source[scan] == 13 { scan = scan + 1 }
+      if scan < source.length && source[scan] == 10 { scan = scan + 1 }
+      if start != stop && source[start] != 32 && source[start] != 9 && source[start] != 35 { break }
+      if start != stop && (source[start] == 32 || source[start] == 9) { bound = scan }
+    }
+    let digest = Sha256.hash(Slice.view(source, line, bound - line))
+    if out.length() != 0 { run out.append(b",") }
+    run out.append(b"{\"module\":")
+    run number(&mut out.*, module)
+    run out.append(b",\"start\":")
+    run number(&mut out.*, line)
+    run out.append(b",\"end\":")
+    run number(&mut out.*, bound)
+    run out.append(b",\"sha256\":\"")
+    run hex(&mut out.*, &digest)
+    run out.append(b"\"}")
+    line = bound
   }
 }
 
@@ -144,7 +185,7 @@ effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &
   }
 }
 
-pub effect fn prepare(contract: &Contract, moduleName: &[u8], lawsHash: &[u8; 32]) -> TestedBuild
+pub effect fn prepare(contract: &Contract, moduleName: &[u8], lawsHash: &[u8; 32], hashes: &List<[u8; 32]>, laws: &[u8]) -> TestedBuild
   ! BackendError | VmError | AssemblyError | OutOfMemoryError ? &mut Allocator {
   let code = run runtime(contract)
   if code.length() > 24576 { fail BackendError.CodeTooLarge }
@@ -187,6 +228,17 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], lawsHash: &[u8; 32
   run out.append(b"\",\"creationSha256\":\"")
   let creationHash = Sha256.hash(init.asSlice())
   run hex(&mut out, &creationHash)
-  run out.append(b"\"}}\n")
+  run out.append(b"\",\"bendRevision\":\"6180be5b21c4af6895395b27ad3cde026909364e\",\"sourcesSha256\":[")
+  i = 0
+  while i < hashes.length() {
+    if i != 0 { run out.append(b",") }
+    run out.append(b"\"")
+    run hex(&mut out, &hashes.asSlice()[i])
+    run out.append(b"\"")
+    i = i + 1
+  }
+  run out.append(b"],\"laws\":[")
+  run out.append(laws)
+  run out.append(b"]}}\n")
   return TestedBuild { bundle: move out, obligations: move goals }
 }

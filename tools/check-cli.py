@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Exercise Tenet's user commands and the resulting contract on an independent EVM."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from eth.constants import BLANK_ROOT_HASH
+from eth.db.atomic import AtomicDB
+from eth.vm.execution_context import ExecutionContext
+from eth.vm.forks.cancun import CancunVM
+from eth.vm.message import Message
+from eth.vm.transaction_context import BaseTransactionContext
+from eth_hash.auto import keccak
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run_cancun(artifact):
+    context = ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0)
+    state = CancunVM.get_state_class()(AtomicDB(), context, BLANK_ROOT_HASH)
+    account = (0x1234).to_bytes(20, "big")
+    sender = (0xabcd).to_bytes(20, "big")
+    tx = BaseTransactionContext(0, sender)
+    vm = state.computation_class
+    init = bytes.fromhex(artifact["bytecode"][2:])
+    runtime = bytes.fromhex(artifact["deployedBytecode"][2:])
+    assert not vm.apply_create_message(state, Message(5_000_000, b"", sender, 0, b"", init,
+                                                       create_address=account), tx).is_error
+    assert state.get_code(account) == runtime
+    bad_init = Message(5_000_000, b"", sender, 0, b"", init + b"\0", create_address=(1235).to_bytes(20, "big"))
+    assert vm.apply_create_message(state, bad_init, tx).is_error
+    for signature, args, value in [
+        ("double(uint256)", [1 << 255], 0),
+        ("difference(uint256,uint256)", [3, 7], 2**256 - 4),
+    ]:
+        data = keccak(signature.encode())[:4] + b"".join(n.to_bytes(32, "big") for n in args)
+        def frame(payload):
+            msg = Message(500_000, account, sender, 0, payload, runtime, is_static=True)
+            return vm.apply_message(state, msg, tx)
+        result = frame(data)
+        assert not result.is_error and result.output == value.to_bytes(32, "big")
+        assert not result.get_log_entries() and frame(data[:-1]).is_error and frame(data + b"\0").is_error
+
+
+def main():
+    if not os.environ.get("TENET_BEND"):
+        raise SystemExit("set TENET_BEND to the pinned Bend checkout")
+    with tempfile.TemporaryDirectory() as scratch:
+        work = Path(scratch)
+        exe = work / "tenet"
+        subprocess.run(["silk", "build", "src/main.silk", "-o", exe], check=True, cwd=ROOT)
+        project = work / "project with spaces"
+        shutil.copytree(ROOT / "examples/word-views", project)
+
+        def run(*args, success=True):
+            result = subprocess.run([exe, *args], cwd=project, capture_output=True, text=True)
+            if (result.returncode == 0) != success:
+                raise AssertionError(f"tenet {args} returned {result.returncode}\n{result.stdout}{result.stderr}")
+            return result.stdout + result.stderr
+
+        laws = (project / "LAWS.tenet").read_bytes()
+        header = run("laws", "math.tenet")
+        assert "view double(+x: U256)" in header and header.endswith(laws.decode())
+        assert "U256.add_wrap(x, x)" not in header
+        run("prove", "PROOF.tenet", "--verdict", "-o", "checked.bendtt")
+        assert (project / "checked.bendtt").stat().st_size > 0
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        parsed = json.loads(image)
+        manifest = parsed["manifest"]
+        assert manifest["lawsFileSha256"] == hashlib.sha256(laws).hexdigest()
+        law, = manifest["laws"]
+        assert manifest["sourcesSha256"][law["module"]] == hashlib.sha256(laws).hexdigest()
+        assert law["sha256"] == hashlib.sha256(laws[law["start"]:law["end"]]).hexdigest()
+        for field, key in [("bytecode", "creationSha256"), ("deployedBytecode", "runtimeSha256")]:
+            assert manifest[key] == hashlib.sha256(bytes.fromhex(parsed[field][2:])).hexdigest()
+        assert parsed["contractName"] == "Math" and manifest["backend"] == "tested"
+        assert [f["name"] for f in parsed["abi"]] == ["difference", "double"]
+        run_cancun(parsed)
+        run("build", "-o", "again.json")
+        assert (project / "again.json").read_bytes() == image
+        run("build", "--release", success=False)
+        proof = project / "PROOF.tenet"
+        original_proof = proof.read_bytes()
+        for invalid in [original_proof.replace(b"{==}", b"?missing"),
+                        b"import Base\n",
+                        b"import Base\nimport ./LAWS.tenet as Laws\n"]:
+            proof.write_bytes(invalid)
+            run("build", "-o", "refused.json", success=False)
+            run("build", success=False)
+            assert not (project / "refused.json").exists() and artifact.read_bytes() == image
+        proof.write_bytes(original_proof)
+        source = project / "math.tenet"
+        source.write_text(source.read_text().replace("U256.add_wrap(x, x)", "x"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image and (project / "LAWS.tenet").read_bytes() == laws
+        source.write_text(source.read_text() + "  entry write():\n    unknown\n")
+        run("build", success=False)
+    print("CLI passed proof, export, reproducible build, Cancun execution, and refusal checks")
+
+
+if __name__ == "__main__":
+    main()

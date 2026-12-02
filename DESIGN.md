@@ -8,7 +8,9 @@ refuses to produce bytecode until every law has a proof. The compiler is written
 
 Files end in `.tenet`; the command is `tenet`.
 
-## Status
+## Status at handoff
+
+For current implementation and verification results see [README.md](README.md).
 
 | Part | State |
 | --- | --- |

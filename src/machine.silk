@@ -2,6 +2,8 @@
 //! and host resource limits propagate separately from exceptional EVM halts.
 import word { Word }
 import keccak { keccak256 }
+import silk.crypto.sha2 { Sha256 }
+import silk.crypto.ripemd160 { Ripemd160 }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
 import silk.core.option { Option }
@@ -11,7 +13,7 @@ import silk.num.u64
 import silk.num.u8
 import silk.num.usize
 
-pub enum VmError { StackUnderflow, StackOverflow, BadJump, WriteInStaticFrame, InvalidInstruction, UnsupportedInstruction, ResourceLimit, MissingReply, InvalidSchedule, ReturnDataBounds }
+pub enum VmError { StackUnderflow, StackOverflow, BadJump, WriteInStaticFrame, InvalidInstruction, UnsupportedInstruction, ResourceLimit, MissingReply, InvalidSchedule, ReturnDataBounds, UnsupportedPrecompile }
 
 pub struct Slot { pub key: Word, pub value: Word }
 impl Copy for Slot {}
@@ -203,7 +205,7 @@ effect fn event(m: &mut Machine, op: u8) -> () ! VmError | OutOfMemoryError ? &m
 // replies and gifts; nested frame scripts need the multi-frame interpreter.
 effect fn external(m: &mut Machine, staticCall: bool, staticFrame: bool, replies: &[Reply<'_>]) -> ()
   ! VmError | OutOfMemoryError ? &mut Allocator {
-  drop run pop(&mut m.*) // gas is outside this frame model
+  let requestedGas = run pop(&mut m.*)
   let rawTarget = run pop(&mut m.*)
   let target = rawTarget.bitAnd(Word { limbs: [18446744073709551615, 18446744073709551615, 4294967295, 0] })
   let value = if staticCall { Word.zero() } else { run pop(&mut m.*) }
@@ -216,11 +218,39 @@ effect fn external(m: &mut Machine, staticCall: bool, staticFrame: bool, replies
   let result = run region(&mut m.*, out, outSize)
   m.returnData.clear()
   if value.compare(m.balance) > 0 { return run push(&mut m.*, Word.zero()) }
-  if m.replyIndex >= replies.length { fail VmError.MissingReply }
-  let answer = &replies[m.replyIndex]
-  m.replyIndex = m.replyIndex + 1
   let staticContext = staticCall || staticFrame
-  if (!answer.ok || staticContext) && answer.gift.byteLength() != 0 { fail VmError.InvalidSchedule }
+  let mut succeeded = true
+  let mut gift = Word.zero()
+  let isPrecompile = target.byteLength() != 0 && target.compare(Word.fromU64(10)) <= 0
+  if isPrecompile {
+    let input = Slice.view(m.memory.asSlice(), args.start, args.size)
+    let words = usize.toU64((args.size + 31) / 32)
+    let cost: u64 = match target.limbs[0] {
+      2 => 60 + 12 * words
+      3 => 600 + 120 * words
+      4 => 15 + 3 * words
+      _ => { fail VmError.UnsupportedPrecompile }
+    }
+    let stipend: u64 = if value.byteLength() == 0 { 0 } else { 2300 }
+    if cost > stipend && requestedGas.compare(Word.fromU64(cost - stipend)) < 0 {
+      succeeded = false
+    } else if target.limbs[0] == 2 {
+      let digest = Sha256.hash(input)
+      run m.returnData.appendBytes(&digest)
+    } else if target.limbs[0] == 3 {
+      let digest = Ripemd160.hash(input)
+      run m.returnData.appendRepeated(0, 12)
+      run m.returnData.appendBytes(&digest)
+    } else { run m.returnData.appendBytes(input) }
+  } else {
+    if m.replyIndex >= replies.length { fail VmError.MissingReply }
+    let answer = &replies[m.replyIndex]
+    m.replyIndex = m.replyIndex + 1
+    succeeded = answer.ok
+    gift = answer.gift
+    if (!succeeded || staticContext) && gift.byteLength() != 0 { fail VmError.InvalidSchedule }
+    run m.returnData.appendBytes(answer.data)
+  }
   let afterPayment = m.balance.wrappingSub(value)
   let mut call = ExternalCall { readOnly: staticContext, target: target, value: value, balance: afterPayment,
     data: List<u8>.make(), storage: List<Slot>.make(), transient: List<Slot>.make() }
@@ -228,17 +258,16 @@ effect fn external(m: &mut Machine, staticCall: bool, staticFrame: bool, replies
   run call.storage.appendSlice(m.storage.asSlice())
   run call.transient.appendSlice(m.transient.asSlice())
   run m.calls.append(move call)
-  if answer.ok {
-    m.balance = afterPayment.wrappingAdd(answer.gift)
+  if succeeded {
+    m.balance = afterPayment.wrappingAdd(gift)
     if m.balance.compare(afterPayment) < 0 { fail VmError.InvalidSchedule }
   }
-  run m.returnData.appendBytes(answer.data)
   let mut i: usize = 0
-  while i < result.size && i < answer.data.length {
-    m.memory.set(result.start + i, answer.data[i])
+  while i < result.size && i < m.returnData.length() {
+    m.memory.set(result.start + i, m.returnData.get(i))
     i = i + 1
   }
-  return run push(&mut m.*, flag(answer.ok))
+  return run push(&mut m.*, flag(succeeded))
 }
 
 /// Run against snapshots. Reverts return both original stores, exceptional halts

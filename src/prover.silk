@@ -61,7 +61,7 @@ fn newline(c: u8) -> bool { return c == 10 || c == 13 }
 
 /// Only rewrite the path of a top-level local import. Pass every definition,
 /// claim, and proof body to Bend verbatim.
-struct Snapshots { contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]> }
+struct Snapshots { contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
 
 effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Path) -> bool
   ! FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
@@ -82,6 +82,7 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
     }
     let src = content.asSlice()
     run inputs.hashes.append(Sha256.hash(src))
+    run Artifact.lawHashes(src, index, &mut inputs.laws)
     let mut copy = Bytes.make()
     let mut line: usize = 0
     let mut copied: usize = 0
@@ -162,7 +163,7 @@ effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
   run files.append(run Path.fromBytes(source.rawBytes()))
-  let mut inputs = Snapshots { contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make() }
+  let mut inputs = Snapshots { contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
   let mut lawsIndex: usize = 0
   if !(run snapshot(&mut files, &mut inputs, scratch)) { return 1 }
   if ends(source.rawBytes(), b"/PROOF.tenet") {
@@ -203,7 +204,7 @@ effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<
   if let Option<Path>.Some { value: path } = &output.* {
     if build {
       let module = run name(inputs.indices.get(0))
-      let built = match move run Effect.result(Artifact.prepare(&inputs.contracts.asSlice()[0], module.asSlice(), &inputs.hashes.asSlice()[lawsIndex])) {
+      let built = match move run Effect.result(Artifact.prepare(&inputs.contracts.asSlice()[0], module.asSlice(), &inputs.hashes.asSlice()[lawsIndex], &inputs.hashes, inputs.laws.asSlice())) {
         Result<TestedBuild, BackendError | VmError | AssemblyError | OutOfMemoryError>.Success { value } => move value
         Result<TestedBuild, BackendError | VmError | AssemblyError | OutOfMemoryError>.Failure { error } => { drop error
           run write(b"backend validation failed during assembly or EVM execution\n", true)
@@ -233,6 +234,26 @@ effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<
   }
   run write(ChildProcess.outputBytes(&check), false)
   return 0
+}
+
+// These are the files the reference CLI loads for a local proof. Pin the
+// source as well as the Lean version checked by Bend when it builds BendTT.
+effect fn matches(dir: &Path, name: string, digest: &[u8]) -> bool
+  ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let path = run Path.join(dir, name)
+  let input = run FileSystem.readFile(&path)
+  let hash = Sha256.hash(input.asSlice())
+  return equal(&hash, digest)
+}
+
+effect fn pinned(dir: &Path) -> bool ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  if !(run matches(dir, "bend2/main.ts", b"\x2e\x02\x69\xe3\x81\xdb\xac\x2f\x1e\xdf\x58\x85\x26\x8f\xc9\x87\xd0\x14\xcf\xe6\xa4\x0d\x88\xbb\x2d\x3f\x39\xbd\x79\x79\x63\x80")) { return false }
+  if !(run matches(dir, "bend2/bend.ts", b"\x24\xe4\x24\xae\x6a\x54\x0b\xd8\x93\x0a\x26\xb8\xe8\x7a\x27\x0d\x2b\xe7\xc1\x68\x35\xa3\xdb\xf8\x5a\xdc\x43\x34\x8b\x0c\xe6\xe6")) { return false }
+  if !(run matches(dir, "bend2/base.bend", b"\x88\x18\x7b\xc8\xe1\x15\x4f\x7d\xb5\x68\x7a\xcf\x91\xd9\x33\x94\x37\x14\x70\x15\x54\x17\x73\x2a\x02\xae\xf5\xc5\xb8\x31\x3d\x18")) { return false }
+  if !(run matches(dir, "bend2/safe.ts", b"\x51\x3c\xdc\xe0\x4d\xb8\x36\xb9\x04\x1e\x0c\x80\x31\x99\xe8\x2a\x2c\x29\x5e\x5b\xd5\x6d\xef\xc5\x2f\x76\xd0\xfb\xac\x1e\x99\xe7")) { return false }
+  if !(run matches(dir, "bend2/comp.ts", b"\x3b\x58\x2c\xf1\xd2\x10\xea\x53\xf4\xb1\xff\x53\xa1\xd7\x4b\xd3\xb9\xe9\x94\x2a\xea\x1c\xa7\x99\x1e\x77\x25\xf0\xb1\xdb\xa5\x5f")) { return false }
+  if !(run matches(dir, "bend2/bendtt.lean", b"\x3e\x9b\x67\x8d\x00\xa7\x54\xfc\x6f\x42\x81\x58\x4e\x47\x0f\x7c\x67\x70\x93\xb0\x3e\xcc\xfc\x24\x40\x85\xaf\xde\xe8\xe0\x20\xa6")) { return false }
+  return true
 }
 
 pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
@@ -271,6 +292,10 @@ pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
     Option<Bytes>.Some { value } => run local(dir, value.asSlice())
     Option<Bytes>.None => { run write(b"set TENET_BEND to the pinned bendlang/bend checkout\n", true)
       return 2 }
+  }
+  if !(run pinned(&repository)) {
+    run write(b"TENET_BEND must match bendlang/bend at 6180be5b21c4af6895395b27ad3cde026909364e\n", true)
+    return 1
   }
   let checker = run Path.join(&repository, "bend2/main.ts")
   let tmpRoot = match move run HostInput.variableNamed("TMPDIR") {
