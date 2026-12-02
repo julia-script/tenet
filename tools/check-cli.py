@@ -58,14 +58,16 @@ def check_register(artifact):
     layout = artifact["storageLayout"]["storage"]
     assert [(item["label"], item["slot"], item["offset"]) for item in layout] == [
         ("value", "0", 0), ("previous", "1", 0)]
-    constructor, entry, current, previous = artifact["abi"]
+    constructor, entry, credit, current, previous = artifact["abi"]
     assert constructor == {"type": "constructor", "inputs": [], "stateMutability": "nonpayable"}
     assert entry["name"] == "advance" and entry["stateMutability"] == "nonpayable" and not entry["outputs"]
+    assert credit["stateMutability"] == "payable" and credit["inputs"] == []
+    assert artifact["manifest"]["validationScope"] == "payable-word-storage-v2"
     assert current["stateMutability"] == previous["stateMutability"] == "view"
 
-    def call(signature, args=(), static=False):
+    def call(signature, args=(), static=False, value=0):
         data = keccak(signature.encode())[:4] + b"".join(n.to_bytes(32, "big") for n in args)
-        return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=static), tx)
+        return vm.apply_message(state, Message(500_000, account, sender, value, data, runtime, is_static=static), tx)
 
     old = 0
     for delta in [9, 13, (1 << 256) - 5, 42]:
@@ -78,6 +80,12 @@ def check_register(artifact):
             assert not read.is_error and read.output == want.to_bytes(32, "big")
             assert state.get_storage(account, slot) == want
         old = new
+    state.set_balance(sender, 100)
+    assert call("advance(uint256)", [1], value=5).is_error
+    assert call("current()", value=5).is_error
+    assert not call("credit()", value=17).is_error
+    assert state.get_balance(account) == 17 and state.get_balance(sender) == 83
+    assert state.get_storage(account, 0) == (old + 17) % 2**256
 
 
 def check_maps(artifact, project):

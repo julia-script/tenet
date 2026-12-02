@@ -118,7 +118,8 @@ effect fn record(out: &mut Bytes, contract: &Contract, fields: &List<Value>) -> 
 effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, index: usize, out: &mut Bytes) -> bool
   ! OutOfMemoryError ? &mut Allocator {
   let fieldCount = contract.fields.length()
-  let count = fieldCount + method.args.length()
+  let valueInputs:usize=if method.payable {1} else {0}
+  let count = fieldCount + method.args.length() + valueInputs
   let mut initial = List<Value>.make()
   let mut fields = List<Value>.make()
   let mut i: usize = 0
@@ -154,6 +155,10 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
     if op == 0x00 {
       if !method.writes || size != 0 || !(run record(&mut out.*, contract, &fields)) { return false }
       finished = true
+    } else if op==0x34 {
+      if size>=1024 {return false}
+      let value=if method.payable {Value {kind:Kind.Input,n:count-1}} else {Value {kind:Kind.Constant,n:0}}
+      run stack.append(value)
     } else if op == 0x35 || op == 0x54 {
       if size == 0 { return false }
       let offset = stack.get(size - 1)
@@ -221,7 +226,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   run out.append(b"(")
   if fieldCount != 0 {
     if !(run record(&mut out.*, contract, &initial)) { return false }
-    if method.args.length() != 0 { run out.append(b", ") }
+    if method.args.length() != 0 || method.payable { run out.append(b", ") }
   }
   run params(&mut out.*, fieldCount, count, false)
   run out.append(b") : ")
@@ -236,9 +241,14 @@ pub effect fn verify(contract: &Contract, init: &[u8], runtime: &[u8], out: &mut
   ! OutOfMemoryError ? &mut Allocator {
   if !constructor(init, runtime) { return false }
   let mut r = Reader { code: runtime, pc: 0 }
-  if !byte(&mut r, 0x34) { return false }
-  let bad = immediate(&mut r)
-  if !byte(&mut r, 0x57) || immediate(&mut r) != 0 || !byte(&mut r, 0x35) ||
+  let mixed=contract.acceptsValue()
+  let mut bad=INVALID
+  if !mixed {
+    if !byte(&mut r,0x34) {return false}
+    bad=immediate(&mut r)
+    if !byte(&mut r,0x57) {return false}
+  }
+  if immediate(&mut r) != 0 || !byte(&mut r, 0x35) ||
      immediate(&mut r) != 224 || !byte(&mut r, 0x1c) { return false }
   let mut targets = List<usize>.make()
   let mut selectors = List<usize>.make()
@@ -256,12 +266,17 @@ pub effect fn verify(contract: &Contract, init: &[u8], runtime: &[u8], out: &mut
     if !byte(&mut r, 0x57) { return false }
     i = i + 1
   }
+  if mixed {bad=r.pc}
   if bad != r.pc || !byte(&mut r, 0x5b) || !reject(&mut r) { return false }
   i = 0
   while i < targets.length() {
     let method = &contract.methods.asSlice()[i]
     run starts.append(r.pc)
-    if targets.get(i) != r.pc || !byte(&mut r, 0x5b) || !byte(&mut r, 0x50) || !byte(&mut r, 0x36) { return false }
+    if targets.get(i) != r.pc || !byte(&mut r, 0x5b) || !byte(&mut r, 0x50) {return false}
+    if mixed && !method.payable {
+      if !byte(&mut r,0x34) || immediate(&mut r)!=bad || !byte(&mut r,0x57) {return false}
+    }
+    if !byte(&mut r,0x36) {return false}
     if immediate(&mut r) != 4 + method.args.length() * 32 || !byte(&mut r, 0x14) ||
        !byte(&mut r, 0x15) || immediate(&mut r) != bad || !byte(&mut r, 0x57) { return false }
     if !(run methodBody(&mut r, contract, method, i, &mut out.*)) { return false }
