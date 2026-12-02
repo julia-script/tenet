@@ -121,6 +121,8 @@ def check_templates(run, project, no_tools):
     assert "native type check rejected movement" in run("prove", "--check-only", altered, env=no_tools, success=False)
     altered.write_text(source + "\ndef open_rule(x: C.Entry(Unit)) -> Type: M.MoveRule(Unit,Unit,inv,clear,transition_rule,x)\n")
     run("prove", "--check-only", altered, env=no_tools, success=False)
+    altered.write_text("import Base\nimport Tenet.Segments as S\ndef generated() -> Type: S.MoveRule.qvvvvvv\n")
+    assert "invalid or unfilled native declaration" in run("prove", "--check-only", altered, env=no_tools, success=False)
 
     checker = Path(os.environ["TENET_BEND"]) / "bend2/main.ts"
     path = project / "template-parity.bend"

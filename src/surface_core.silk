@@ -32,7 +32,7 @@ impl Copy for Family {}
 struct Template { name:NameId, count:usize }
 impl Copy for Template {}
 struct Instance { template:NameId, key:Bytes, name:NameId }
-struct State { templates:List<Template>, instances:List<Instance>,activeTemplate:u32, emptyTypes:List<NameId>, families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
+struct State { publicNames:List<bool>, templates:List<Template>, instances:List<Instance>,activeTemplate:u32, emptyTypes:List<NameId>, families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
 struct Binding { name:Bytes, typeId:TermId, q:Quantity }
 union Local { Let { q:Quantity, value:TermId }, Rewrite { proof:TermId, motive:TermId } }
 impl Copy for Local {}
@@ -184,7 +184,12 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
     let member=run symbolName(&mut c.*)
     let module=owner(m,name)
     let path=run dotted(&mut c.*,member.asSlice())
-    if module.length!=0 {return run qualified(st,module,path.asSlice())}
+    if module.length!=0 {
+      let key=run qualified(st,module,path.asSlice())
+      let index=lookupName(&st.book,key.asSlice())
+      if index<st.publicNames.length() && !st.publicNames.get(index) {fail ElabError.Invalid}
+      return move key
+    }
     if !baseName(name) {
       let mut local=run Bytes.copy(name)
       run local.append(b".")
@@ -1923,6 +1928,21 @@ effect fn libraryPatterns(st:&mut State) -> () ! ElabError | OutOfMemoryError ? 
     start=at+1
   }
 }
+// Names produced by the kernel exporter can occur inside linked definitions.
+// Source imports can refer only to declarations the Bend source loader exposes.
+effect fn sourceNames(st:&mut State) -> () ! OutOfMemoryError ? &mut Allocator {
+  run st.publicNames.appendRepeated(false,st.book.names.length())
+  let names=Source.read("base/kernel/library-names.txt")
+  let mut start:usize=0
+  while start<names.length {
+    let mut end=start
+    while end<names.length && names[end]!=10 {end=end+1}
+    let index=lookupName(&st.book,Slice.view(names,start,end-start))
+    if index!=usize.MAX {st.publicNames.set(index,true)}
+    start=end+1
+  }
+}
+
 /// The staged module graph uses immutable names assigned by the snapshotter.
 /// The prelude contains checked definitions from Bend Base and, for frame
 /// projects, the source-authenticated Tenet library dependency closure.
@@ -1935,7 +1955,8 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
   let mut offset:usize=0
   let prelude=run Text.parse(if advanced {Source.read("base/kernel/library.bendtt")} else if stateful {Source.read("base/kernel/stateful.bendtt")} else {Source.read("base/kernel/words.bendtt")},&mut offset)
   let baseCount=prelude.defs.length()
-  let mut state=State{templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
+  let mut state=State{publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
+  if stateful {run sourceNames(&mut state)}
   run state.pending.appendRepeated(false,state.book.defs.length())
   let vacuous=run intern(&mut state.book,b"Empty")
   run state.emptyTypes.append(vacuous)

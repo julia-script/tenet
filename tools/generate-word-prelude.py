@@ -86,6 +86,7 @@ def main():
         "def tenetProbeShiftRight(n: Nat,x: Word(n)) -> Word(n): Word.shr(n,x)",
     ])
     library_shapes = []
+    public_names = []
     templates = library_templates()
 
     def export(roots, stateful=False, public_modules=(), extra_symbols=()):
@@ -100,7 +101,8 @@ def main():
             text = (work / "roots.bendtt").read_text()
             if public_modules:
                 shapes = subprocess.check_output(["bun", ROOT / "tools/library-shapes.mjs", frontend,
-                                                  work / "roots.bend"], cwd=work, text=True).splitlines()
+                                                  work / "roots.bend", work / "names.txt"], cwd=work, text=True).splitlines()
+                public_names.extend((work / "names.txt").read_text().splitlines())
 
         # Each blank-line-delimited block defines one externally checked symbol.
         blocks = text.strip().split("\n\n")
@@ -196,7 +198,8 @@ def main():
         ("words.bendtt", result), ("stateful.bendtt", entry), ("stateful-sources.txt", fingerprint_text),
         ("library-templates.txt", "".join(f"{public} {helper} {count}\n" for public, helper, count in templates)),
         ("library.bendtt", proof), ("library-sources.txt", proof_versions),
-        ("library-patterns.txt", "\n".join(library_shapes) + "\n"), ("base-names.txt", symbols),
+        ("library-patterns.txt", "\n".join(library_shapes) + "\n"),
+        ("library-names.txt", "\n".join(public_names) + "\n"), ("base-names.txt", symbols),
     ):
         target = ROOT / "base/kernel" / filename
         if args.check:
