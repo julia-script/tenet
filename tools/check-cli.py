@@ -896,6 +896,23 @@ def check_reply_helpers(artifact):
         result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime), tx)
         assert not result.is_error and state.get_storage(account, 0) == 42
 
+    inspect = keccak(b"inspect(address)")[:4] + target.rjust(32, b"\0")
+    request = keccak(b"request(address)")[:4] + target.rjust(32, b"\0")
+    for length in (0, 1, 31, 32, 33, 64, 255):
+        for word in (0, 1, (1 << 255) + 19, (1 << 256) - 1):
+            for reverted in (False, True):
+                # Same payload on the success and failure paths, including
+                # well-formed words whose value equals either fallback.
+                state.set_code(target, b"\x7f" + word.to_bytes(32, "big") + bytes.fromhex("5f5260") +
+                               bytes([length, 0x5f, 0xfd if reverted else 0xf3]))
+                expected = 0 if reverted else (2 if length == 32 else 1)
+                decoded = 0 if reverted else (word if length == 32 else 1)
+                for call, value in ((inspect, expected), (request, decoded)):
+                    frame = vm.apply_message(state, Message(500_000, account, sender, 0, call, runtime), tx)
+                    assert not frame.is_error and len(frame.children) == 1
+                    assert frame.children[0].is_error == reverted
+                    assert state.get_storage(account, 0) == value
+
 
     for call_arm in (0,1):
         for code,expected in [(bytes.fromhex("602a5f5260205ff3"),42 if call_arm else 1),
@@ -913,11 +930,16 @@ def invalid_reply_helpers(source):
     for before, after in (
         ("        value: U256 <- classify(reply)", "        value: U256 <- decode(reply)"),
         ("        value: U256 <- classify(reply)", "        value: U256 <- classify(target)"),
-        ("  match response:\n    case Good{data}: Bytes.word_or(data, U256.one())\n"
-         "    case Bad{reason}: U256.zero()", "  U256.zero()"),
+
+        ("  match response:\n    case Good{data}:\n      match Bytes.decode_word(data):\n"
+         "        case Some{x}: x\n        case None{}: U256.one()\n    case Bad{reason}: U256.zero()", "  U256.zero()"),
         ("    case Bad{reason}: U256.zero()\n", ""),
         ("case Bad{reason}: U256.zero()", "case Good{reason}: U256.zero()"),
-        ("Bytes.word_or(data, U256.one())", "Bytes.word_or(reason, U256.one())"),
+        ("Bytes.decode_word(data)", "Bytes.decode_word(reason)"),
+        ("case Some{x}: x", "case Some{x}: missing"),
+        ("case Some{x}: x", "case None{}: U256.zero()"),
+        ("        case None{}: U256.one()\n", ""),
+        ("case Some{word}: 2", "case Some{word}: 3"),  # violates status_uses_maybe
         ("value: U256 <- decode(reply)", "value: U256 <- decode(reply, reply)"),
         ("value: U256 <- decode(reply)", "value: U256 <- decode(reply)\n      twice: U256 <- decode(reply)"),
         ("value: U256 <- decode(reply)", "value: U256 <- decode(target)"),

@@ -1,6 +1,7 @@
 import scalar { ScalarKind }
 import map_keys { Shape, Key, Name }
 import silk.num.u8
+import silk.build.source { Source }
 import storage_layout { Member }
 import packed_tests as PackedTests
 import model_properties { PropertyError, Rules }
@@ -588,6 +589,37 @@ effect fn corruptRawArm() -> () ! SourceError | AssertionError<'static> | Assemb
   run Testing.expect(false,"locate the raw status match")
 }
 
+effect fn corruptReplyDecode() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let contract=run Views.parse(Source.read("examples/reply-helpers/recorder.tenet"))
+  let mut code=run Views.runtime(&contract)
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  let mut init=run creationForViews(code.asSlice())
+  run Testing.expect(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"accept decoded-word and presence-only Maybe matches")
+  let mut pc:usize=0
+  let mut checkedCopy=false
+  let mut checkedStatus=false
+  while pc+10<=code.length() {
+    let op=code.get(pc)
+    if op==0x3d && same(Slice.view(code.asSlice(),pc,5),b"\x3d\x60\x20\x14\x80") {
+      code.set(pc+2,31)
+      init=run creationForViews(code.asSlice())
+      run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject copying an undersized ABI word")
+      code.set(pc+2,32)
+      checkedCopy=true
+    } else if op==0x3d && same(Slice.view(code.asSlice(),pc,10),b"\x3d\x60\x20\x14\x5f\x03\x90\x82\x18\x16") {
+      code.set(pc+8,0x17)
+      init=run creationForViews(code.asSlice())
+      run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject a modified Maybe arm selector")
+      code.set(pc+8,0x18)
+      checkedStatus=true
+    }
+    pc=pc+1
+    if op>=0x60 && op<=0x7f {pc=pc+u8.toUsize(op-0x5f)}
+  }
+  run Testing.expect(checkedCopy && checkedStatus,"locate both Maybe selectors")
+}
+
 test effect fn translationValidation() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError {
   let mut allocator = Allocator.systemAllocatorProvider()
   run corruptTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
@@ -598,6 +630,7 @@ test effect fn translationValidation() -> () ! SourceError | AssertionError<'sta
   run corruptConditionalPayment() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptFlowJoin() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptRawArm() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptReplyDecode() |> Effect.provideMut<Allocator>(&mut allocator)
 }
 
 effect fn nestedFrames() -> () ! VmError | AssemblyError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {

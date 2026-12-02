@@ -30,7 +30,7 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { TrueFlag, FalseFlag, BoolWord, LessBool, EqualBool, SignedLessBool, SignedGreaterBool, PickFlag, FromWord, ToWord, FromSignedWord, ToSignedWord, PickSignedLess, PickSignedGreater, Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, Identity, Sha256, Ripemd160, BlobArg, BlobLength, Keccak, ReplyWord, ReplySize, ReplyChoice, ReplyHelper, ReturnedBalance, Environment, Field, MapGet, MapKeys, MapMember, Div, ProductLimit, CheckedMul, ProvenMul, ProvenDiv, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
+enum Op { TrueFlag, FalseFlag, BoolWord, LessBool, EqualBool, SignedLessBool, SignedGreaterBool, PickFlag, FromWord, ToWord, FromSignedWord, ToSignedWord, PickSignedLess, PickSignedGreater, Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, Identity, Sha256, Ripemd160, BlobArg, BlobLength, Keccak, ReplyWord, ReplyWordCase, ReplySize, ReplyChoice, ReplyHelper, ReturnedBalance, Environment, Field, MapGet, MapKeys, MapMember, Div, ProductLimit, CheckedMul, ProvenMul, ProvenDiv, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
 fn conversion(op:Op) -> bool {return op==Op.BoolWord || op==Op.FromWord || op==Op.ToWord || op==Op.FromSignedWord || op==Op.ToSignedWord}
 fn comparison(op:Op) -> bool {return op==Op.LessBool || op==Op.EqualBool || op==Op.SignedLessBool || op==Op.SignedGreaterBool}
 fn signedComparison(op:Op) -> bool {return op==Op.SignedLessBool || op==Op.SignedGreaterBool || signedChoice(op)}
@@ -146,7 +146,7 @@ fn fitsExpression(m:&Method,index:usize,depth:usize,remaining:&mut usize) -> boo
   if e.op==Op.MapMember {return fitsExpression(m,e.a,depth+1,&mut remaining.*)}
   if e.op==Op.MapGet {return fitsExpression(m,e.b,depth+1,&mut remaining.*)}
   if conversion(e.op) || e.op==Op.ProductLimit || e.op==Op.ReplyWord || e.op==Op.Not {return fitsExpression(m,e.a,depth+1,&mut remaining.*)}
-  if e.op==Op.MapKeys || e.op==Op.Add || e.op==Op.Sub || e.op==Op.Mul || e.op==Op.ProvenMul || e.op==Op.CheckedMul || e.op==Op.And || e.op==Op.Or || e.op==Op.Xor || e.op==Op.ShiftLeft || e.op==Op.ShiftRight || e.op==Op.Div || e.op==Op.ProvenDiv || e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ReplyChoice || e.op==Op.Alternatives || comparison(e.op) {
+  if e.op==Op.MapKeys || e.op==Op.Add || e.op==Op.Sub || e.op==Op.Mul || e.op==Op.ProvenMul || e.op==Op.CheckedMul || e.op==Op.And || e.op==Op.Or || e.op==Op.Xor || e.op==Op.ShiftLeft || e.op==Op.ShiftRight || e.op==Op.Div || e.op==Op.ProvenDiv || e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ReplyChoice || e.op==Op.ReplyWordCase || e.op==Op.Alternatives || comparison(e.op) {
     return fitsExpression(m,e.a,depth+1,&mut remaining.*) && fitsExpression(m,e.b,depth+1,&mut remaining.*)
   }
   return true
@@ -1940,8 +1940,8 @@ pub effect fn importsOf(source:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocat
   return move imports
 }
 
-enum ReplyArmKind { Constant, Size, WordOr }
-struct ReplyArm {kind:ReplyArmKind,word:Word}
+enum ReplyArmKind { Constant, Size, WordOr, WordCase }
+struct ReplyArm {kind:ReplyArmKind,word:Word,some:Word}
 impl Copy for ReplyArm {}
 struct ReplyConsumer {name:Bytes,arms:[ReplyArm;2]}
 
@@ -1985,7 +1985,7 @@ effect fn replyConstant(c:&mut Cursor<'_>) -> Word ! SourceError {
 // Only the selected constructor's payload is in scope. Parsing this arm
 // independently of a caller prevents a helper from capturing caller locals.
 effect fn consumerArm(c:&mut Cursor<'_>,name:&[u8]) -> ReplyArm ! SourceError | OutOfMemoryError ? &mut Allocator {
-  if !take(&mut c.*,b"Bytes") {return ReplyArm{kind:ReplyArmKind.Constant,word:run replyConstant(&mut c.*)}}
+  if !take(&mut c.*,b"Bytes") {return ReplyArm{some:Word.zero(),kind:ReplyArmKind.Constant,word:run replyConstant(&mut c.*)}}
   run need(&mut c.*,b".")
   let word=take(&mut c.*,b"word_or")
   if !word {run need(&mut c.*,b"length")}
@@ -1996,14 +1996,74 @@ effect fn consumerArm(c:&mut Cursor<'_>,name:&[u8]) -> ReplyArm ! SourceError | 
   if word {run need(&mut c.*,b",")
     fallback=run replyConstant(&mut c.*)}
   run need(&mut c.*,b")")
-  return ReplyArm{kind:if word {ReplyArmKind.WordOr} else {ReplyArmKind.Size},word:fallback}
+  return ReplyArm{some:Word.zero(),kind:if word {ReplyArmKind.WordOr} else {ReplyArmKind.Size},word:fallback}
+}
+
+// A nested Maybe match consumes the exact decoder's result. An arm that
+// only observes success can avoid copying returndata altogether.
+effect fn decodedReplyArm(source:&[u8],tree:&Syntax.Syntax,i:&mut usize,payload:&[u8]) -> ReplyArm
+  ! SourceError | OutOfMemoryError ? &mut Allocator {
+  let owner=i.*
+  if owner+3>=tree.nodes.length() {fail SourceError.UnsupportedContract}
+  let block=tree.nodes.get(owner+1)
+  if block.parent!=owner || !block.block {fail SourceError.UnsupportedContract}
+  let mut decode=Cursor{text:Slice.view(source,block.start,block.end-block.start),at:0}
+  run need(&mut decode,b"match")
+  run need(&mut decode,b"Bytes")
+  run need(&mut decode,b".")
+  run need(&mut decode,b"decode_word")
+  run need(&mut decode,b"(")
+  let name=run ident(&mut decode)
+  if !Syntax.equal(name.asSlice(),payload) {fail SourceError.UnsupportedExpression}
+  run need(&mut decode,b")")
+  run need(&mut decode,b":")
+  run end(&mut decode)
+  let mut arm=ReplyArm{kind:ReplyArmKind.WordCase,word:Word.zero(),some:Word.zero()}
+  let mut seen:[bool;2]=[false;2]
+  i.*=owner+1
+  while i.*<owner+3 {
+    i.*=i.*+1
+    let row=tree.nodes.get(i.*)
+    if row.parent!=owner+1 || row.block {fail SourceError.UnsupportedContract}
+    let mut code=Cursor{text:Slice.view(source,row.start,row.end-row.start),at:0}
+    run need(&mut code,b"case")
+    let some=take(&mut code,b"Some")
+    let index:usize=if some {1} else {0}
+    if seen[index] {fail SourceError.UnsupportedContract}
+    seen[index]=true
+    if some {
+      run need(&mut code,b"{")
+      let variable=run ident(&mut code)
+      run need(&mut code,b"}")
+      run need(&mut code,b":")
+      let mut probe=Cursor{text:code.text,at:code.at}
+      let bound=take(&mut probe,variable.asSlice())
+      ws(&mut probe)
+      if bound && probe.at==probe.text.length {
+        arm.kind=ReplyArmKind.WordOr
+        code.at=probe.at
+      } else {arm.some=run replyConstant(&mut code)}
+    } else {
+      run need(&mut code,b"None")
+      run need(&mut code,b"{")
+      run need(&mut code,b"}")
+      run need(&mut code,b":")
+      arm.word=run replyConstant(&mut code)
+    }
+    run end(&mut code)
+  }
+  return arm
 }
 
 effect fn checkedReplyArm(out:&mut Bytes,arm:ReplyArm) -> () ! OutOfMemoryError ? &mut Allocator {
   if arm.kind==ReplyArmKind.Size {return run out.append(b"RT.reply_size(receipt)")}
-  if arm.kind==ReplyArmKind.WordOr {run out.append(b"RT.reply_word_or(receipt,")}
+  if arm.kind==ReplyArmKind.WordCase {
+    run out.append(b"RT.reply_word_case(receipt,")
+    run wordLiteral(&mut out.*,arm.some,256)
+    run out.append(b",")
+  } else if arm.kind==ReplyArmKind.WordOr {run out.append(b"RT.reply_word_or(receipt,")}
   run wordLiteral(&mut out.*,arm.word,256)
-  if arm.kind==ReplyArmKind.WordOr {run out.append(b")")}
+  if arm.kind!=ReplyArmKind.Constant {run out.append(b")")}
 }
 
 effect fn consumer(source:&[u8],tree:&Syntax.Syntax,i:&mut usize,helpers:&mut Bytes) -> ReplyConsumer
@@ -2031,13 +2091,15 @@ effect fn consumer(source:&[u8],tree:&Syntax.Syntax,i:&mut usize,helpers:&mut By
   if !Syntax.equal(argument.asSlice(),subject.asSlice()) {fail SourceError.UnsupportedExpression}
   run need(&mut matchLine,b":")
   run end(&mut matchLine)
-  let mut arms:[ReplyArm;2]=[ReplyArm{kind:ReplyArmKind.Constant,word:Word.zero()};2]
+  let mut arms:[ReplyArm;2]=[ReplyArm{some:Word.zero(),kind:ReplyArmKind.Constant,word:Word.zero()};2]
   let mut seen:[bool;2]=[false;2]
   i.*=owner+1
-  while i.*<owner+3 {
+  let mut handled:usize=0
+  while handled<2 {
     i.*=i.*+1
+    if i.*>=tree.nodes.length() {fail SourceError.UnsupportedContract}
     let arm=tree.nodes.get(i.*)
-    if arm.parent!=owner+1 || arm.block {fail SourceError.UnsupportedContract}
+    if arm.parent!=owner+1 {fail SourceError.UnsupportedContract}
     let mut code=Cursor{text:Slice.view(source,arm.start,arm.end-arm.start),at:0}
     run need(&mut code,b"case")
     let which:usize=if take(&mut code,b"Good") {0} else {run need(&mut code,b"Bad")
@@ -2048,8 +2110,10 @@ effect fn consumer(source:&[u8],tree:&Syntax.Syntax,i:&mut usize,helpers:&mut By
     let bytes=run ident(&mut code)
     run need(&mut code,b"}")
     run need(&mut code,b":")
-    arms[which]=run consumerArm(&mut code,bytes.asSlice())
+    arms[which]=if arm.block {run decodedReplyArm(source,tree,&mut i.*,bytes.asSlice())}
+      else {run consumerArm(&mut code,bytes.asSlice())}
     run end(&mut code)
+    handled=handled+1
   }
   if i.*+1<tree.nodes.length() && tree.nodes.get(i.*+1).parent!=Syntax.ROOT {fail SourceError.UnsupportedContract}
   run helpers.append(b"def ")
@@ -2071,6 +2135,15 @@ effect fn lowerReplyArm(m:&mut Method,arm:ReplyArm,site:usize) -> usize ! OutOfM
     if arm.kind==ReplyArmKind.Constant {return index}
   }
   let fallback=index
+  if arm.kind==ReplyArmKind.WordCase {
+    let some=m.expr.length()
+    let literal=m.literals.length()
+    run m.literals.append(arm.some)
+    run m.expr.append(Expr{op:Op.Literal,a:literal,b:0,address:false,witness:Syntax.ROOT})
+    index=m.expr.length()
+    run m.expr.append(Expr{op:Op.ReplyWordCase,a:fallback,b:some,address:false,witness:site})
+    return index
+  }
   index=m.expr.length()
   run m.expr.append(Expr{op:if arm.kind==ReplyArmKind.Size {Op.ReplySize} else {Op.ReplyWord},a:fallback,b:0,address:false,witness:site})
   return index
@@ -2653,10 +2726,14 @@ pub effect fn renderTerm(view:&Method,index:usize,bindings:&List<usize>,actuals:
     run indexed(&mut out.*,b"bound",e.witness)
     return run out.append(b")")
   }
-  if e.op==Op.ReplyWord {
-    run out.append(b"RT.reply_word_or(rawReply")
+  if e.op==Op.ReplyWord || e.op==Op.ReplyWordCase {
+    run out.append(if e.op==Op.ReplyWord {b"RT.reply_word_or(rawReply"} else {b"RT.reply_word_case(rawReply"})
     if view.composed() {run number(&mut out.*,e.witness)}
     run out.append(b",")
+    if e.op==Op.ReplyWordCase {
+      run renderTerm(view,e.b,bindings,actuals,&mut out.*)
+      run out.append(b",")
+    }
     run renderTerm(view,e.a,bindings,actuals,&mut out.*)
     return run out.append(b")")
   }
@@ -3727,20 +3804,23 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
     run emit(contract,view,e.a,&mut code.*)
     return run op(&mut code.*,if e.op==Op.SignedLessBool {Opcode.Slt} else if e.op==Op.SignedGreaterBool {Opcode.Sgt} else if e.op==Op.LessBool {Opcode.Lt} else {Opcode.Eq})
   }
-  if e.op==Op.ReplyWord {
+  if e.op==Op.ReplyWord || e.op==Op.ReplyWordCase {
     run emit(contract,view,e.a,&mut code.*)
+    if e.op==Op.ReplyWordCase {run emit(contract,view,e.b,&mut code.*)}
     run op(&mut code.*,Opcode.Returndatasize)
     run push(&mut code.*,32)
     run op(&mut code.*,Opcode.Eq)
-    run code.append(Instruction.Dup{depth:1})
-    run push(&mut code.*,32)
-    run op(&mut code.*,Opcode.Mul)
-    run push(&mut code.*,0)
-    run push(&mut code.*,0)
-    run op(&mut code.*,Opcode.Returndatacopy)
-    run push(&mut code.*,0)
-    run op(&mut code.*,Opcode.Mload)
-    run code.append(Instruction.Swap{depth:1})
+    if e.op==Op.ReplyWord {
+      run code.append(Instruction.Dup{depth:1})
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Mul)
+      run push(&mut code.*,0)
+      run push(&mut code.*,0)
+      run op(&mut code.*,Opcode.Returndatacopy)
+      run push(&mut code.*,0)
+      run op(&mut code.*,Opcode.Mload)
+      run code.append(Instruction.Swap{depth:1})
+    }
     run push(&mut code.*,0)
     run op(&mut code.*,Opcode.Sub)
     run code.append(Instruction.Swap{depth:1})
