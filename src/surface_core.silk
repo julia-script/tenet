@@ -798,8 +798,8 @@ effect fn register(st:&mut State,key:&[u8],ty:TermId,body:TermId,law:bool) -> ()
 enum PatternAction { Project, Bind, Match }
 struct PatternStep { action:PatternAction, quantity:Quantity, tag:NameId }
 impl Copy for PatternStep {}
-struct Pattern { ctor:usize, steps:List<PatternStep> }
-struct CaseRow { patterns:List<Pattern>, term:TermId }
+struct Pattern { ctor:usize, aliasAt:usize, steps:List<PatternStep> }
+struct CaseRow { patterns:List<Pattern>, term:TermId, bindings:usize }
 
 effect fn datatypeHead(st:&mut State,paramType:TermId) -> NameId ! ElabError | OutOfMemoryError ? &mut Allocator {
   // Unfold nullary transparent aliases such as F.Bytes = List<&2, Word(8n)>.
@@ -903,13 +903,35 @@ effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scop
   return index
 }
 
-// Group rows by the next discriminant. Every declared constructor needs an
-// arm, and every fully selected tuple of constructors needs a unique result.
-effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&[NameId],column:usize) -> TermId
+// A variable in a mixed column denotes the original scrutinee. Specialize
+// it to the constructor selected on this path, below all intervening binders.
+effect fn selectedBody(st:&mut State,row:&CaseRow,path:&List<usize>) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut term=row.term
+  let mut bindings=row.bindings
+  let mut i=row.patterns.length()
+  while i>0 {i=i-1
+    let pat=&row.patterns.asSlice()[i]
+    if pat.ctor!=usize.MAX {continue}
+    let tag=st.ctors.asSlice()[path.get(i)].tag
+    let head=run add(&mut st.book,Term.Lab{name:tag})
+    let unit=run label(&mut st.book,b"()")
+    let value=run pair(&mut st.book,head,unit)
+    let replacement=Replacement{value:value,template:Template{name:tag,count:0},target:tag,rewriteCalls:false}
+    bindings=bindings-1
+    term=run substitute(&mut st.book,term,replacement,usize.toU32(bindings-pat.aliasAt),0)
+  }
+  return term
+}
+
+// Rows keep source order, including when a variable and a constructor overlap.
+effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&[NameId],path:&mut List<usize>,budget:&mut usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if budget.*==0 {fail ElabError.Unsupported}
+  budget.*=budget.*-1
+  let column=path.length()
   if column==parents.length {
-    if selected.length!=1 {fail ElabError.Invalid}
-    return rows.asSlice()[selected[0]].term
+    if selected.length==0 {fail ElabError.Invalid}
+    return run selectedBody(&mut st.*,&rows.asSlice()[selected[0]],&path.*)
   }
   let impossible=run add(&mut st.book,Term.Efq)
   let mut dispatch=impossible
@@ -921,13 +943,19 @@ effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&
     let tag=spec.tag
     found=true
     let mut group=List<usize>.make()
+    let mut explicit=false
     let mut i:usize=0
     while i<selected.length {
       let row=selected[i]
-      if rows.asSlice()[row].patterns.asSlice()[column].ctor==k {run group.append(row)}
+      let marker=rows.asSlice()[row].patterns.asSlice()[column].ctor
+      if marker==k {explicit=true}
+      if marker==k || marker==usize.MAX {run group.append(row)}
       i=i+1
     }
     if group.length()==0 {fail ElabError.Invalid}
+    // A catch-all alone cannot introduce a constructor refinement. The
+    // original match must scrutinize this tag before specializing the alias.
+    if !explicit {fail ElabError.Unsupported}
     let steps=&rows.asSlice()[group.get(0)].patterns.asSlice()[column].steps
     i=1
     while i<group.length() {
@@ -942,7 +970,9 @@ effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&
       }
       i=i+1
     }
-    let mut handler=run caseTree(&mut st.*,rows,group.asSlice(),parents,column+1)
+    run path.append(k)
+    let mut handler=run caseTree(&mut st.*,rows,group.asSlice(),parents,&mut path.*,&mut budget.*)
+    drop path.pop()
     i=steps.length()
     while i>0 {i=i-1
       let step=steps.get(i)
@@ -1005,7 +1035,34 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
     j=0
     while j<parents.length() {
       let mut steps=List<PatternStep>.make()
-      let ctor=run pattern(&mut st.*,m,&mut arm,parents.get(j),&mut locals,inputs,&mut steps,0)
+      let saved=arm.at
+      ws(&mut arm)
+      let mut variable=false
+      if arm.at<arm.text.length && letter(arm.text[arm.at]) {
+        drop run ident(&mut arm)
+        ws(&mut arm)
+        variable=arm.at<arm.text.length && arm.text[arm.at]!=123 && arm.text[arm.at]!=46
+      }
+      arm.at=saved
+      let aliasAt=locals.length()
+      let ctor=if variable {
+        // A nullary constructor can be substituted under arbitrary branch
+        // binders without capturing fields. Leave field-bearing families to
+        // the complete frontend until field reconstruction is available.
+        let mut k:usize=0
+        while k<st.ctors.length() {
+          let spec=&st.ctors.asSlice()[k]
+          if spec.parent.index==parents.get(j).index && spec.fields.length()!=0 {fail ElabError.Unsupported}
+          k=k+1
+        }
+        let name=run symbolName(&mut arm)
+        run fresh(&locals,name.asSlice())
+        let input=&scope.asSlice()[positions.get(j)]
+        run locals.append(Binding{name:move name,q:input.q,typeId:input.typeId})
+        let unit=run intern(&mut st.book,b"()")
+        run steps.append(PatternStep{action:PatternAction.Match,quantity:Quantity.Affine,tag:unit})
+        usize.MAX
+      } else {run pattern(&mut st.*,m,&mut arm,parents.get(j),&mut locals,inputs,&mut steps,0)}
       if j+1<positions.length() {
         let mut between=positions.get(j)+1
         while between<positions.get(j+1) {
@@ -1016,12 +1073,13 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
           between=between+1
         }
       }
-      run patterns.append(Pattern{ctor:ctor,steps:move steps})
+      run patterns.append(Pattern{ctor:ctor,aliasAt:aliasAt,steps:move steps})
       j=j+1
     }
     run need(&mut arm,b":")
     let mut armEnd=i+1
     while armEnd<last && m.tree.nodes.get(armEnd).parent!=start {armEnd=armEnd+1}
+    let bindings=locals.length()
     let suffix=at
     j=suffix
     while j<scope.length() {
@@ -1036,10 +1094,12 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       value=run add(&mut st.book,Term.Lam{quantity:scope.asSlice()[j].q,body:value})
     }
     run selected.append(rows.length())
-    run rows.append(CaseRow{patterns:move patterns,term:value})
+    run rows.append(CaseRow{patterns:move patterns,term:value,bindings:bindings})
     i=armEnd
   }
-  let split=run caseTree(&mut st.*,&rows,selected.asSlice(),parents.asSlice(),0)
+  let mut path=List<usize>.make()
+  let mut budget:usize=65536
+  let split=run caseTree(&mut st.*,&rows,selected.asSlice(),parents.asSlice(),&mut path,&mut budget)
   return run lambdas(&mut st.book,&scope.*,first,split)
 }
 
@@ -1105,12 +1165,61 @@ effect fn lambdaBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
   return body
 }
 
+// Surface pairs use Base.Sigma's tagged Tuple constructor. The eliminator
+// occupies the parameter position, so dependent result types see its fields.
+effect fn pairBody(st:&mut State,m:&Module,row:&mut Cursor<'_>,scope:&List<Binding>,start:usize,last:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let n=scope.length()-1
+  let input=&scope.asSlice()[n]
+  if input.q==Quantity.Erased {fail ElabError.Unsupported}
+  let name=input.name.asSlice()
+  let global=run qualified(&st.*,m.name.asSlice(),name)
+  if baseName(name) || owner(m,name).length!=0 || lookupName(&st.book,global.asSlice())!=usize.MAX {fail ElabError.Unsupported}
+  let mut locals=List<Binding>.make()
+  let mut i:usize=0
+  while i<n {run pushBinding(&mut locals,&scope.asSlice()[i])
+    i=i+1}
+  let mut quantities=List<Quantity>.make()
+  i=0
+  while i<2 {
+    if i!=0 {run need(&mut row.*,b",")}
+    let quantity=q(&mut row.*)
+    let name=run symbolName(&mut row.*)
+    run fresh(&locals,name.asSlice())
+    run locals.append(Binding{name:move name,typeId:TermId{index:u32.MAX},q:quantity})
+    run quantities.append(quantity)
+    i=i+1
+  }
+  run need(&mut row.*,b")")
+  run need(&mut row.*,b"=")
+  let subject=run symbolName(&mut row.*)
+  run end(&mut row.*)
+  if !equal(input.name.asSlice(),subject.asSlice()) {fail ElabError.Unsupported}
+  let mut result=run blockBody(&mut st.*,m,&mut row.*,&mut locals,start,last,0)
+  let impossible=run add(&mut st.book,Term.Efq)
+  let unit=run intern(&mut st.book,b"()")
+  result=run add(&mut st.book,Term.Mat{label:unit,handler:result,otherwise:impossible})
+  i=2
+  while i>0 {i=i-1
+    result=run add(&mut st.book,Term.Lam{quantity:quantities.get(i),body:result})
+    result=run add(&mut st.book,Term.Prj{handler:result})
+  }
+  let tag=run intern(&mut st.book,b"Tuple")
+  result=run add(&mut st.book,Term.Mat{label:tag,handler:result,otherwise:impossible})
+  result=run add(&mut st.book,Term.Prj{handler:result})
+  return run lambdas(&mut st.book,scope,n,result)
+}
+
 effect fn blockBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,start:usize,last:usize,params:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut lets=List<Local>.make()
   let mut i=start
   ws(&mut c.*)
   if c.at==c.text.length {
+    if i+1<last && params>0 && params==scope.length() {
+      let mut row=Cursor{text:line(m,i),at:0}
+      if take(&mut row,b"(") {return run pairBody(&mut st.*,m,&mut row,&scope.*,i+1,last)}
+    }
     if i<last && m.tree.nodes.get(i).block {
       let mut block=Cursor{text:line(m,i),at:0}
       if take(&mut block,b"match") {

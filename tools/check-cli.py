@@ -135,6 +135,42 @@ def check_templates(run, project, no_tools):
         assert (pinned.returncode == 0) == valid, pinned.stderr.decode()
 
 
+def check_structural_patterns(run, project, no_tools):
+    path = project / "structural-patterns.bend"
+    checker = Path(os.environ["TENET_BEND"]) / "bend2/main.ts"
+    source = """import Base
+type Goal is Data:
+  Keep{}
+  Cover{}
+def branch(g: Goal, x: Goal, b: Bool, z: Bool) -> Goal:
+  match g b:
+    case goal True{}: goal
+    case Cover{} True{}: Keep{}
+    case Keep{} False{}: x
+    case Cover{} False{}: Keep{}
+def keep() -> {branch(Keep{},Cover{},True{},False{}) == Keep{} : Goal}: {==}
+def cover() -> {branch(Cover{},Keep{},True{},False{}) == Cover{} : Goal}: {==}
+def otherwise() -> {branch(Keep{},Cover{},False{},True{}) == Cover{} : Goal}: {==}
+def flip(h: Bool & Bool) -> Bool & Bool:
+  (x,y) = h
+  (y,x)
+def swapped() -> {flip((True{},False{})) == (False{},True{}) : Bool & Bool}: {==}
+"""
+    for text, valid in (
+        (source, True),
+        (source.replace("case goal True{}: goal", "case goal True{}: Keep{}"), False),
+        (source.replace("    case Keep{} False{}: x\n", ""), False),
+        (source.replace("  (y,x)", "  (x,y)"), False),
+        (source.replace("def flip(h:", "def flip(-h:"), False),
+    ):
+        path.write_text(text)
+        run("prove", "--check-only", path.name, env=no_tools, success=valid)
+        pinned = subprocess.run(["bun", checker, path, "--check-only"], capture_output=True)
+        assert (pinned.returncode == 0) == valid, pinned.stderr.decode()
+    path.write_text(source)
+    return path
+
+
 def check_frame_context(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     state.set_balance(account, 7)
@@ -2771,6 +2807,7 @@ def main():
         # A native word module and its comparison laws need only the Tenet binary.
         no_tools = {"HOME": str(home), "PATH": str(home / "empty-path")}
         check_templates(run, project, no_tools)
+        structural = check_structural_patterns(run, project, no_tools)
         register_proof = ROOT / "examples/register/PROOF.tenet"
         run("prove", "--check-only", register_proof, env=no_tools)
         run("build", register_proof, "-o", "offline-register.json", env=no_tools)
@@ -3083,6 +3120,7 @@ def main():
         run("prove", "--verdict", closures.name, env=verified_env)
         run("prove", "--verdict", continuation.name, env=verified_env)
         run("prove", "--verdict", matrix.name, env=verified_env)
+        run("prove", "--verdict", structural.name, env=verified_env)
         run("prove", "--verdict", flags.name, env=verified_env)
         run("prove", "--verdict", signed.name, env=verified_env)
         run("prove", "--verdict", methods.name, env=verified_env)
