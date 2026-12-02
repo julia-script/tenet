@@ -8,6 +8,8 @@ import word { Word }
 import syntax { equal }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
 import silk.num.usize
 import silk.num.u32
 import silk.core.ownership { Copy }
@@ -237,6 +239,79 @@ effect fn boolean(c:&mut Core,book:&Book,value:bool) -> usize ! CheckError | Out
   return run c.put(K.TUP,1,label,fields,0)
 }
 
+// Open a 256-bit input into WCon constructors with a distinct neutral Bool at
+// every position. Only the checked case trees determine which bits survive.
+effect fn positionalWord(c:&mut Core,book:&Book,term:usize,budget:&mut usize) -> Program
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mode=Eval.Mode{closed:false,transparent:false,rigid:false}
+  let wnil=nameId(book,b"WNil")
+  let wcon=nameId(book,b"WCon")
+  let unit=nameId(book,b"()")
+  if wnil==K.NONE || wcon==K.NONE || unit==K.NONE {fail CheckError.InvalidLabel}
+  let end=run c.put(K.LAB,1,unit,0,0)
+  let empty=run c.put(K.LAB,1,wnil,0,0)
+  let cons=run c.put(K.LAB,1,wcon,0,0)
+  let nil=run c.put(K.TUP,1,empty,end,0)
+  let mut spine=nil
+  let mut bit:usize=256
+  while bit>0 {
+    bit=bit-1
+    let v=run c.put(K.VAR,1,bit,0,0)
+    let tail=run c.put(K.TUP,1,spine,end,0)
+    let fields=run c.put(K.TUP,1,v,tail,0)
+    spine=run c.put(K.TUP,1,cons,fields,0)
+  }
+  let no=run boolean(&mut c.*,book,false)
+  let yes=run boolean(&mut c.*,book,true)
+  let zero=nameId(book,b"Word.zero")
+  let mut tail=run Eval.inst(&mut c.*,term,spine)
+  let mut retained=Word.zero()
+  let mut set=Word.zero()
+  bit=0
+  while true {
+    let t=run Eval.head(&mut c.*,mode,&mut budget.*,tail)
+    let n=c.nodes.get(t)
+    if n.op==K.APP {
+      let f=c.nodes.get(n.a)
+      if f.op!=K.REF || f.a!=zero {fail CheckError.Mismatch}
+      let width=run natural(&mut c.*,book,256-bit,&mut budget.*)
+      if !(run Eval.compare(&mut c.*,mode,&mut budget.*,n.b,width,Relation.Equal)) {fail CheckError.Mismatch}
+      break
+    }
+    if bit==256 {
+      if t!=nil {fail CheckError.Mismatch}
+      break
+    }
+    if n.op!=K.TUP || n.a!=cons {fail CheckError.Mismatch}
+    let fields=c.nodes.get(n.b)
+    if fields.op!=K.TUP {fail CheckError.Mismatch}
+    let rest=c.nodes.get(fields.b)
+    if rest.op!=K.TUP || rest.b!=end {fail CheckError.Mismatch}
+    let b=run Eval.head(&mut c.*,mode,&mut budget.*,fields.a)
+    let x=c.nodes.get(b)
+    let mask=Word.fromU64(1).shiftLeft(Word.fromU64(usize.toU64(bit)))
+    if x.op==K.VAR && x.a==bit {retained=retained.bitOr(mask)}
+    else if b==yes {set=set.bitOr(mask)} else if b!=no {fail CheckError.Mismatch}
+    tail=rest.a
+    bit=bit+1
+  }
+  let mut code=Program.make()
+  code.destructuredWord=true
+  if retained.byteLength()==0 {drop run code.add(Flat.Constant{value:set})} else {
+    let input=run code.add(Flat.Parameter{index:0})
+    let mut result=input
+    if retained.compare(Word.zero().bitNot())!=0 {
+      let keep=run code.add(Flat.Constant{value:retained})
+      result=run code.apply(Operator.And,&[keep,input])
+    }
+    if set.byteLength()!=0 {
+      let ones=run code.add(Flat.Constant{value:set})
+      drop run code.apply(Operator.Or,&[ones,result])
+    }
+  }
+  return move code
+}
+
 pub const MAX_FLAGS:usize=8
 
 effect fn selectCases(c:&mut Core,book:&Book,term:usize,inputs:usize,wordBits:usize,budget:&mut usize,
@@ -316,7 +391,18 @@ effect fn residual(book:&Book,c:&mut Core,entry:NameId,arguments:&[Argument],atC
   }
   if (atCall && i!=arguments.length) || !(run Eval.compare(&mut c.*,mode,&mut budget,ty,abiWord,Relation.Equal)) {fail CheckError.ExpectedType}
   let mut program=Program.make()
-  if flags.length()==0 {drop run select(&mut c.*,book,term,inputs,wordBits,&mut budget,0,&mut program)} else {
+  if flags.length()==0 {
+    let chosen=run Effect.result(select(&mut c.*,book,term,inputs,wordBits,&mut budget,0,&mut program))
+    if let Result<u32,CheckError | OutOfMemoryError>.Failure{error}=move chosen {
+      match move error {
+        OutOfMemoryError oom => {fail move oom}
+        CheckError reason => {
+          if inputs!=1 || reason!=CheckError.Mismatch {fail reason}
+          program=run positionalWord(&mut c.*,book,term,&mut budget)
+        }
+      }
+    }
+  } else {
     let mut env=List<usize>.make()
     run env.appendRepeated(K.NONE,inputs)
     drop run selectCases(&mut c.*,book,term,inputs,wordBits,&mut budget,flags.asSlice(),0,&mut env,&mut program)

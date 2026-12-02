@@ -235,6 +235,10 @@ def check_helpers(artifact):
     for left, right in [(0, 0), (0, 255), (7, 1), (255, 255), (256, 3), (2, 256), (modulus - 1, 0)]:
         value = 0 if left >= 256 or right >= 256 else ((x << left) % modulus) >> right
         assert int.from_bytes(invoke("shifted(uint256,uint256,uint256)", [x, left, right], True), "big") == value
+    alternating = int("55" * 32, 16)
+    for word in (0, 1, 2, 3, 1 << 255, modulus - 1, alternating, alternating ^ (modulus - 1)):
+        assert int.from_bytes(invoke("low_bit(uint256)", [word], True), "big") == (word & 1)
+        assert int.from_bytes(invoke("flagged_alternating(uint256)", [word], True), "big") == ((word & alternating) | 1)
     state.set_storage(account, 0, 17)
     expected = 17
     for x, y in [(7, 3), (0, 1), (modulus - 1, modulus - 1), (19, 1 << 255)]:
@@ -1846,6 +1850,16 @@ def L.initialized(payment): {==}
         artifact = project / "tenet-artifact.json"
         previous = artifact.read_bytes()
         check_helpers(json.loads(previous))
+        operators = project / "word_ops.tenet"
+        checked_operators = operators.read_text()
+        # The lowering handles each output bit at its own position. Moving a
+        # different input bit into that position must fail before publication.
+        operators.write_text(checked_operators.replace("WCon{bit,rest}: WCon{bit,Word.zero(255n)}",
+                                                       "WCon{first,WCon{second,tail}}: WCon{second,Word.zero(255n)}"))
+        run("prove", "--check-only", "PROOF.tenet")
+        assert "could not be lowered" in run("build", success=False)
+        assert artifact.read_bytes() == previous
+        operators.write_text(checked_operators)
         source = project / "main.tenet"
         original = source.read_text()
         for wrong in ("Ops.keep(Word(32n),x)", "Ops.keep(256n,x)", "Ops.keep(Word(256n))"):
