@@ -75,13 +75,15 @@ def native_tool(options, source, scratch, require_native):
                     gasLimit=hex(env.block_gas_limit), baseFee=hex(env.base_fee_per_gas),
                     prevRandao=hx(env.prev_randao), chainId=hex(env.chain_id),
                     blobBaseFee=hex(fork.calculate_blob_gas_price(env.excess_blob_gas)),
-                    blockHashes=[hx(x or bytes(32)) for x in env.block_hashes])
+                    blockHashes=[hx(x) if x is not None else None for x in env.block_hashes])
 
     def native_frame(frame):
         message_file = Path(scratch) / "native-message.json"
         message_file.write_text(json.dumps(frame))
         execution = subprocess.run([sys.argv[3], "frame", "--world", str(message_file)], capture_output=True,
                                    env=dict(os.environ, TENET_PYTHON=sys.executable))
+        if execution.returncode == 3:
+            raise ValueError(execution.stderr.decode(errors="replace").strip())
         if execution.returncode:
             if require_native:
                 raise ValueError("native execution failed: " + execution.stderr.decode(errors="replace"))

@@ -52,7 +52,7 @@ def main():
     count = 0
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        def compare(txs, *, code="", storage=None, alloc=None, native=True):
+        def compare(txs, *, code="", storage=None, alloc=None, native=True, missing_history=False):
             nonlocal count
             balances = {hx(SENDER): {"balance": hex(10**18)}, hx(TARGET): {"code": "0x" + code, "nonce": "0x1",
                         "storage": storage or {}}, hx(MINER): {"balance": "0x1"}}
@@ -61,11 +61,18 @@ def main():
             path = tmp / "block.json"
             path.write_text(json.dumps(block))
             cmd = [RUNNER, "execute", *(["--native"] if native else []), path]
-            actual = json.loads(subprocess.check_output(cmd, cwd=tmp))
             reference_cmd = [python, "-m", "ethereum_spec_tools.evm_tools", "t8n", "--state.fork", "Cancun",
                              "--state.chainid", "1", "--input.alloc", "stdin", "--input.env", "stdin",
                              "--input.txs", "stdin", "--output.alloc", "stdout", "--output.result", "stdout",
                              "--output.body", "stdout", "--output.basedir", str(tmp)]
+            if missing_history:
+                for flags in ([], ["--native"]):
+                    failed = subprocess.run([RUNNER, "execute", *flags, path], cwd=tmp, capture_output=True)
+                    assert failed.returncode and not failed.stdout and b"missing from blockHashes" in failed.stderr
+                oracle = subprocess.run(reference_cmd, input=path.read_bytes(), cwd=tmp, capture_output=True)
+                assert oracle.returncode and not oracle.stdout
+                return
+            actual = json.loads(subprocess.check_output(cmd, cwd=tmp))
             reference = json.loads(subprocess.check_output(reference_cmd, input=path.read_bytes(), cwd=tmp))
             assert actual == reference, (code, actual, reference)
             count += len(txs)
@@ -94,6 +101,11 @@ def main():
         env["currentBaseFee"] = "0xa"
         # Environment observations affect storage roots, net gas and accounts.
         compare([tx(2, 0, access=[(TARGET, [1])])], code="3a5f554160015544600255486003556002406004554a600555")
+        # Recent but unavailable block hashes are input errors. A zero hash
+        # supplied by the caller remains observable as a valid BLOCKHASH.
+        compare([tx(0,0)], code="6001405f5500", missing_history=True)
+        env["blockHashes"]["0x1"] = hx(bytes(32))
+        compare([tx(0,0)], code="6001405f5500")
         # Fund a future address, deploy a runtime, then invoke it in a later transaction.
         created = generate_contract_address(SENDER, 0)
         init = bytes.fromhex("6004600a5f3960045ff3") + bytes.fromhex("60015f55")

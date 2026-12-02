@@ -172,6 +172,84 @@ def creation_cases(compare):
         execute("fresh self-beneficiary burns balance", constructor(b"\x30\xff"), salt=salt, callback=True)
 
 
+def opcode_cases(compare):
+    """Execute every valid byte on a populated stack, and every undefined byte."""
+    from eth.vm.forks.cancun.computation import CancunComputation
+
+    valid = set(CancunComputation.opcodes)
+    seed = b"".join(push(i) for i in range(1, 18))
+    finish = push(128) + b"\x52" + push(160) + push(0) + b"\xf3"
+    header = dict(to=hex(A), caller=hex(SENDER), gas=1_000_000, value=3, data="0x123456")
+    source = bytes.fromhex("602a5f5260205ff3")
+    def check(name, code, created=()):
+        state = {hex(A): account(code, 50, 1, {2: 11}), hex(B): account(source, 6, 1), hex(SENDER): account(balance=100)}
+        return compare(name, dict(header, alloc=state), created)
+
+    for op in range(256):
+        name = f"Cancun opcode 0x{op:02x}"
+        code = seed + bytes([op]) + finish
+        created = ()
+        if op not in valid:
+            assert check(name, code)["status"] == "exception"
+            continue
+        if 0x60 <= op <= 0x7f:
+            width = op - 0x5f
+            code = seed + bytes([op]) + bytes(range(1,width+1)) + finish
+        elif op in (0x56,0x57):
+            prefix = seed + push(1)
+            dest = len(prefix) + 4
+            code = prefix + push(dest) + bytes([op,0xfe,0x5b]) + finish
+        elif op in (0x37,0x39,0x5e):
+            code = seed + push(32) + push(1) + push(8) + bytes([op]) + finish
+        elif op == 0x3e:
+            code = seed + call(B, out=32) + push(32) + push(0) + push(64) + bytes([op]) + finish
+        elif op == 0x3c:
+            code = seed + push(32) + push(0) + push(8) + push(B) + bytes([op]) + finish
+        elif op in (0x55,0x5d):
+            code = seed + push(37) + push(2) + bytes([op]) + finish
+        elif op in (0x31,0x3b,0x3f,0xff):
+            code = seed + push(B) + bytes([op]) + finish
+        elif op in (0xf1,0xf2,0xf4,0xfa):
+            code = seed + call(B, op=op, value=1, out=32) + finish
+        elif op in (0xf0,0xf5):
+            salt = 29 if op == 0xf5 else None
+            code = seed + (push(salt) if salt is not None else b"") + push(0) + push(0) + push(0) + bytes([op]) + finish
+            new = generate_contract_address(address(A),1) if salt is None else generate_safe_contract_address(address(A),salt,b"")
+            created = (new,)
+        result = check(name, code, created)
+        assert result["status"] == ("revert" if op == 0xfd else "success"), name
+
+    # Exercise arithmetic carry, signed minima, large shifts and zero divisors.
+    # Include every stack result in the returned memory rather than sampling it.
+    edges = [0, 1, 31, 32, 63, 64, 255, 256, 2**64-1, 2**128+1, 2**255, 2**256-1]
+    for op in sorted(valid & (set(range(1,12)) | set(range(0x10,0x1e)))):
+        code = b""
+        pairs = [(a,b) for a in edges for b in edges]
+        for i,(a,b) in enumerate(pairs):
+            if op in (8,9):
+                code += push(edges[(i+i//len(edges)) % len(edges)])
+            code += push(b) + push(a) + bytes([op]) + push(32*i) + b"\x52"
+            if op in (0x15,0x19):
+                code += b"\x50"
+        code += push(len(pairs)*32) + push(0) + b"\xf3"
+        check(f"arithmetic edges 0x{op:02x}", code)
+
+    history = [word(i + 1) for i in range(256)]
+    reads = b"".join(push(n) + b"\x40" + push(32*pos) + b"\x52"
+                     for pos,n in enumerate((4096-256,4096-257,4096,4097)))
+    compare("BLOCKHASH inclusive 256-block boundary",
+            dict(header, number=4096, blockHashes=history, value=0,
+                 alloc={hex(A): account(reads + push(128) + push(0) + b"\xf3", nonce=1)}))
+
+    read_value = bytes.fromhex("345f5260205ff3")
+    via_delegate = call(C, op=0xf4, out=32) + bytes.fromhex("5060205ff3")
+    outer = call(B, op=0xf2, value=7, out=32) + bytes.fromhex("5060205ff3")
+    for body in (read_value, via_delegate, bytes.fromhex("60015f55")):
+        state = {hex(A): account(outer, balance=50, nonce=1), hex(B): account(body, nonce=1), hex(C): account(read_value,nonce=1)}
+        compare("value-bearing CALLCODE in a static frame", dict(header, static=True,value=0,alloc=state))
+    print(f"Exercised all {len(valid)} Cancun opcodes and {256-len(valid)} undefined bytes.")
+
+
 def main():
     write = push(19) + save(0) + push(99) + push(1) + b"\x5d" + push(0x123) + b"\x5f\x5f\xa1"
     # Read the child's calldata, account/storage address, sender, origin, value,
@@ -246,6 +324,7 @@ def main():
                 dict(static, **facts, static=False, gas=900_000,
                      alloc={hex(A): account(call(B, gas=700_000)), hex(B): account(env_code)}))
         creation_cases(compare)
+        opcode_cases(compare)
         for malformed in [dict(static, alloc={hex(A): {"nonce": -1}}),
                           dict(static, alloc={"0x01": {}, "0x1": {}}),
                           dict(static, alloc={hex(A): {"code": "0x1"}}),
