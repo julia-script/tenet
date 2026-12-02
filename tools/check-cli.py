@@ -3268,6 +3268,14 @@ def main():
         check_entry_results(checked)
         source = project / "book.tenet"
         original = source.read_text()
+        # Returning the old owner preserves the storage write, but violates
+        # its output law. Both symbolic ABI buffers must stay compact in the diagnostic.
+        source.write_text(original.replace("self.owner := who\n      return self.owner",
+                                           "prior: Address <- self.owner\n      self.owner := who\n      return prior"))
+        for command in (("build",), ("prove", "--check-only", "PROOF.tenet")):
+            diagnostic = run(*command, success=False)
+            assert "L.returns_owner" in diagnostic and "V.set_owner(" in diagnostic and "Over{" in diagnostic
+            assert len(diagnostic) < 12_000 and artifact.read_bytes() == previous
         for before, after in [("return self.owner", "return self.open"), ("self.digest := hash\n      return self.digest","return hash"),
                               ("return self.digest", "return Bytes32.to_word(self.digest)"),
                               ("do Tx<Book, I256>:", "do Tx<Book, U256>:"),

@@ -305,7 +305,7 @@ effect fn inherit(request: &mut ProcessRequest, key: &[u8]) -> () ! OutOfMemoryE
   }
 }
 
-effect fn bend(scratch: &Path, checker: &Path, entry: &[u8], flag: &[u8], emitBook: bool) -> ProcessOutcome
+effect fn proofPolicy(scratch: &Path, checker: &Path, entry: &[u8]) -> ProcessOutcome
   ! FileError | OutOfMemoryError | ProcessError | HostInputError ? &mut HostInput | &mut Allocator {
   let envProgram = run Path.fromBytes(b"/usr/bin/env")
   let mut request = run ChildProcess.requestWithin(&envProgram, scratch)
@@ -314,8 +314,7 @@ effect fn bend(scratch: &Path, checker: &Path, entry: &[u8], flag: &[u8], emitBo
   run ChildProcess.addArgument(&mut request, "bun")
   run ChildProcess.addArgumentBytes(&mut request, checker.rawBytes())
   run ChildProcess.addArgumentBytes(&mut request, entry)
-  run ChildProcess.addArgumentBytes(&mut request, flag)
-  if emitBook { run ChildProcess.addArgument(&mut request, "checked.bendtt") }
+  run ChildProcess.addArgument(&mut request, "--check-only")
   let mut child = OsChildProcess.make()
   return run ChildProcess.submit(&request) |> Effect.provideMut<ChildProcess>(&mut child)
 }
@@ -535,17 +534,22 @@ effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build
   let mut source=run Bytes.copy(b"./")
   run source.append(module)
   run source.append(b".bend")
-  if build {return run trustedExport(scratch,&checker,source.asSlice(),official,allowUnsafe)}
-  let check=run bend(scratch,&checker,source.asSlice(),b"--check-only",false)
-  run write(ChildProcess.errorBytes(&check),true)
-  if ChildProcess.exitCode(&check).unwrapOr(1)!=0 {
-    run write(ChildProcess.outputBytes(&check),true)
-    return Option<Bytes>.none()
+  let mode=if !build {b"proof"} else if allowUnsafe {b"allow"} else {b"strict"}
+  if !(run frontendExport(scratch,&checker,source.asSlice(),mode)) {return Option<Bytes>.none()}
+  // The pinned CLI's proof-wide unsafe/foreign policy is distinct from a
+  // deployed contract's reachability check. Run it on the validated snapshot.
+  if !build {
+    let check=run proofPolicy(scratch,&checker,source.asSlice())
+    run write(ChildProcess.errorBytes(&check),true)
+    if ChildProcess.exitCode(&check).unwrapOr(1)!=0 {
+      run write(ChildProcess.outputBytes(&check),true)
+      return Option<Bytes>.none()
+    }
   }
-  return run exportNative(scratch,&checker,source.asSlice(),official)
+  return run checkedExport(scratch,official)
 }
 
-effect fn trustedExport(scratch:&Path,checker:&Path,entry:&[u8],official:bool,allow:bool) -> Option<Bytes>
+effect fn frontendExport(scratch:&Path,checker:&Path,entry:&[u8],mode:&[u8]) -> bool
   ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let script=run Path.join(scratch,"trust.mjs")
   run FileSystem.writeFile(&script,Source.read("runtime/trust.mjs"))
@@ -557,31 +561,14 @@ effect fn trustedExport(scratch:&Path,checker:&Path,entry:&[u8],official:bool,al
   run ChildProcess.addArgumentBytes(&mut request,script.rawBytes())
   run ChildProcess.addArgumentBytes(&mut request,checker.rawBytes())
   run ChildProcess.addArgumentBytes(&mut request,entry)
-  run ChildProcess.addArgument(&mut request,if allow {"allow"} else {"strict"})
+  run ChildProcess.addArgumentBytes(&mut request,mode)
   let mut child=OsChildProcess.make()
   let result=run ChildProcess.submit(&request) |> Effect.provideMut<ChildProcess>(&mut child)
   if ChildProcess.exitCode(&result).unwrapOr(1)!=0 {
     run write(ChildProcess.errorBytes(&result),true)
-    return Option<Bytes>.none()
+    return false
   }
-  return run checkedExport(scratch,official)
-}
-
-effect fn exportNative(scratch: &Path,checker: &Path,source: &[u8],official:bool) -> Option<Bytes>
-  ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
-  let generated = run bend(scratch, checker, source, b"-o", true)
-  run write(ChildProcess.errorBytes(&generated), true)
-  // The pinned exporter can exit successfully after omitting definitions.
-  // A partial book is insufficient for either proof mode.
-  let diagnostics=ChildProcess.errorBytes(&generated)
-  let marker=b"BendTT: out of scope, so not in "
-  let mut pos:usize=0
-  while pos+marker.length<=diagnostics.length {
-    if equal(Slice.view(diagnostics,pos,marker.length),marker) {return Option<Bytes>.none()}
-    pos=pos+1
-  }
-  if ChildProcess.exitCode(&generated).unwrapOr(1) != 0 { return Option<Bytes>.none() }
-  return run checkedExport(scratch,official)
+  return true
 }
 
 effect fn checkedExport(scratch:&Path,official:bool) -> Option<Bytes>

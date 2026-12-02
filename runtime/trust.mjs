@@ -25,18 +25,107 @@ function closure(roots, edges) {
   return reached;
 }
 
+function clipped(text, limit) {
+  return text.length <= limit ? text : text.slice(0, limit - 1) + "…";
+}
+
+// The checker has already established that the terms differ. Normalizing
+// either side again for display can expand a symbolic ABI result by gigabytes.
+// Describe the source terms with a finite node budget, without forcing binders.
+function diagnostic(B, err, seen) {
+  if (err?.$ !== "Err") return err;
+  const file = err.spn?.file;
+  const name = k => clipped(B.name_show(file, k), 120);
+  const bindings = new Map();
+  function expression(root, collect = true) {
+    let remaining = 64;
+    function show(t, depth = 0) {
+      if (typeof t === "string") return clipped(t, 1000);
+      if (remaining-- <= 0 || depth > 10 || !t) return "…";
+      const child = v => show(v, depth + 1);
+      switch (t.$) {
+        case "Var": {
+          if (collect && bindings.size < 6 && !bindings.has(t.i)) {
+            const binding = B.pmap_get(err.ctx, t.i);
+            if (binding) bindings.set(t.i, binding);
+          }
+          return name(t.k);
+        }
+        case "Ref": return name(t.k);
+        case "Hol": return "?" + name(t.k);
+        case "Ctr": case "ADT": {
+          const args = t.x.slice(0, 8).map(child);
+          if (args.length < t.x.length) args.push("…");
+          if (t.$ === "Ctr") return name(t.k) + "{" + args.join(", ") + "}";
+          return name(t.k) + (args.length ? "<" + args.join(", ") + ">" : "");
+        }
+        case "App": {
+          const args = [];
+          let f = t;
+          while (f.$ === "App" && args.length < 8) { args.push(f.x); f = f.f; }
+          const head = f.$ === "App" ? "…" : child(f);
+          return head + "(" + args.reverse().map(child).join(", ") + ")";
+        }
+        case "Eql": return "{" + child(t.a) + " == " + child(t.b) + " : " + child(t.T) + "}";
+        case "Rfl": return "{==}";
+        case "Lit":
+          return t.k === "String" ? JSON.stringify(clipped(t.v, 96)) : String(t.v) + (t.k === "Nat" ? "n" : "");
+        case "Ann": return "{" + child(t.x) + " : " + child(t.T) + "}";
+        case "All": return "(" + name(t.k) + ": " + child(t.A) + ") -> …";
+        case "Lam": return name(t.k) + " => …";
+        case "Typ": return "Kind(" + child(t.g) + ")";
+        case "Qnt": return "Quant";
+        case "Qua": return {None: "&0", Lone: "&1", Many: "&2"}[t.q.$];
+        default: return t.$ + "(…)";
+      }
+    }
+    return clipped(show(root), 1000);
+  }
+  const lines = err.obs === undefined ? [expression(err.exp)] :
+    ["expected " + expression(err.exp), "observed " + expression(err.obs)];
+  for (const binding of bindings.values()) lines.push(name(binding.k) + " : " + expression(binding.T, false));
+  if (err.def !== undefined) lines.push("Location: " + name(err.def));
+  if (err.spn) {
+    const {beg, end} = err.spn;
+    const src = file.str;
+    let line = 1, start = 0;
+    for (let i = 0; i < beg; i++) if (src.charCodeAt(i) === 10) { line++; start = i + 1; }
+    let path;
+    for (const [source, ns] of seen) if (ns === file.ns) { path = source; break; }
+    const left = Math.max(start, beg - 80);
+    const excerpt = src.slice(left, beg + 100).split("\n", 1)[0];
+    lines.push((path ? clipped(basename(path), 120) + ":" : "") + line + ":" + (beg - start + 1),
+      excerpt, " ".repeat(beg - left) + "^".repeat(Math.max(1, Math.min(16, end - beg))));
+    if (end - beg < 120 && beg - start < 160) {
+      const hint = B.err_lost_type(err);
+      if (hint) lines.push(clipped(hint, 500));
+    }
+  }
+  if (err.nte) lines.push(clipped(err.nte, 500));
+  return Error(lines.join("\n"));
+}
+
+function checked(B, book, seen) {
+  try { B.book_valid(book); }
+  catch (error) { throw diagnostic(B, error, seen); }
+  if (book.hols) throw Error("unfilled proof in the source book");
+}
+
+function exportComplete(Safe, book) {
+  const excluded = Safe.safe_emit(book, "checked.bendtt");
+  if (excluded.length) throw Error("pinned exporter cannot verify the selected book:\n" + excluded.join(""));
+}
+
 // Validation adds checked bodies and specialized template instances to the book.
 // Always start from the same parsed source terms, with fresh validation state.
-function validate(B, parsed, ordinary = new Set()) {
+function validate(B, parsed, seen, ordinary = new Set()) {
   const book = B.book_nil();
   book.order = [...parsed.order];
   book.ctrs = parsed.ctrs;
   for (const [key, decl] of Object.entries(parsed.tlds)) {
     book.tlds[key] = decl.$ === "Def" ? {...decl, u: ordinary.has(key) ? false : decl.u} : decl;
   }
-  try { B.book_valid(book); }
-  catch (error) { throw error?.$ === "Err" ? Error(B.err_show(error)) : error; }
-  if (book.hols) throw Error("unfilled proof in the source book");
+  checked(B, book, seen);
   return book;
 }
 
@@ -48,9 +137,14 @@ async function check() {
   try {
     await B.book_load(parsed, resolve(entry), "", seen);
   } catch (error) {
-    throw error?.$ === "Err" ? Error(B.err_show(error)) : error;
+    throw diagnostic(B, error, seen);
   }
-  let book = validate(B, parsed);
+  if (mode === "proof") {
+    checked(B, parsed, seen);
+    exportComplete(Safe, parsed);
+    return;
+  }
+  let book = validate(B, parsed, seen);
   const origins = new Map();
   for (const [template, instances] of Object.entries(book.tmps)) {
     for (const key of instances.values()) origins.set(key, template);
@@ -165,15 +259,14 @@ async function check() {
       }
     }
     if (ordinary.size) {
-      try { book = validate(B, parsed, ordinary); }
+      try { book = validate(B, parsed, seen, ordinary); }
       catch (error) { throw Error("ordinary validation of @unsafe bodies failed: " + error.message); }
     }
   }
   // Only unreferenced declarations that depend on trust may be pruned.
   for (const key of affected) if (!reached.has(key) && !book.tlds[key]?.b) delete book.tlds[key];
   book.order = book.order.filter(key => Object.hasOwn(book.tlds, key));
-  const excluded = Safe.safe_emit(book, "checked.bendtt");
-  if (excluded.length) throw Error("pinned exporter cannot verify the selected book:\n" + excluded.join(""));
+  exportComplete(Safe, book);
   if (entry === "./module0.bend") writeFileSync("trust-report.json", JSON.stringify(report));
   else {
     const first = JSON.parse(readFileSync("trust-report.json", "utf8"));
