@@ -1328,6 +1328,20 @@ def main():
         rewrite.write_text(rewrites.replace("%q : {a == _ : Bool}", "%q : {c == _ : Bool}"))
         run("prove", "--check-only", rewrite.name, env=no_tools, success=False)
         rewrite.write_text(rewrites)
+        products = project / "products.bend"
+        terms = (
+            "import Base\n"
+            "def claim() -> &x: Bool -> {x == True{} : Bool}: (True{},{==})\n"
+            "def signs() -> Bool & Bool: (True{},False{})\n"
+            "def order() -> {Pair.fst(Bool,Bool,signs()) == True{} : Bool}: {==}\n"
+            "def identity() -> @x: Bool -> {x == x : Bool}: x => {==}\n"
+            "def annotated() -> Bool: {True{} : Bool}\n"
+        )
+        products.write_text(terms)
+        run("prove", "--check-only", products.name, env=no_tools)
+        products.write_text(terms.replace("(True{},{==})", "(False{},{==})"))
+        run("prove", "--check-only", products.name, env=no_tools, success=False)
+        products.write_text(terms)
         proof_path = project / "PROOF.tenet"
         original_proof = proof_path.read_text()
         for proof in (original_proof.replace("{==}", "False{}"),
@@ -1365,6 +1379,7 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        run("prove", "--verdict", products.name, env=verified_env)
         run("prove", "--verdict", rewrite.name, env=verified_env)
         run("prove", "--verdict", recursive.name, env=verified_env)
         run("prove", "--verdict", functions.name, env=verified_env)

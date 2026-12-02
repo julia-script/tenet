@@ -128,9 +128,10 @@ fn owner<'a>(m:&'a Module,alias:&[u8]) -> &'a [u8] {
   return b""
 }
 fn baseName(name:&[u8]) -> bool {
-  return equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
+  return equal(name,b"Pair") || equal(name,b"Exists") || equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
 }
 fn baseMember(name:&[u8],member:&[u8]) -> bool {
+  if equal(name,b"Pair") {return equal(member,b"fst") || equal(member,b"snd")}
   if equal(name,b"Cmp") {return equal(member,b"is_lt") || equal(member,b"is_eq")}
   if !equal(name,b"Word") && !equal(name,b"Bool") {return false}
   if equal(name,b"Bool") && equal(member,b"pick") {return true}
@@ -179,7 +180,7 @@ effect fn constructor(b:&mut Book,name:&[u8],args:&[TermId]) -> TermId ! OutOfMe
   return run pair(&mut b.*,tag,tail)
 }
 fn baseCtor(name:&[u8]) -> usize {
-  if equal(name,b"WCon") {return 2}
+  if equal(name,b"WCon") || equal(name,b"Tuple") {return 2}
   if equal(name,b"Succ") {return 1}
   if equal(name,b"WNil") || equal(name,b"True") || equal(name,b"False") || equal(name,b"Unit") || equal(name,b"Zero") {return 0}
   return usize.MAX
@@ -229,14 +230,32 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
     let rest=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
     return run continueStep(&mut st.book,step,rest)
   }
+  if take(&mut c.*,b"(") {
+    let mut elements=List<TermId>.make()
+    run elements.append(run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1))
+    while take(&mut c.*,b",") {run elements.append(run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1))}
+    run need(&mut c.*,b")")
+    let mut n=elements.length()-1
+    let mut value=elements.get(n)
+    while n>0 {
+      n=n-1
+      value=run constructor(&mut st.book,b"Tuple",&[elements.get(n),value])
+    }
+    return value
+  }
   if take(&mut c.*,b"{") {
     if take(&mut c.*,b"==") {run need(&mut c.*,b"}")
       return run add(&mut st.book,Term.Rfl)}
     let left=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    if take(&mut c.*,b":") {
+      let ty=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+      run need(&mut c.*,b"}")
+      return run add(&mut st.book,Term.Ann{term:left,annotation:ty})
+    }
     run need(&mut c.*,b"==")
     let right=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
     run need(&mut c.*,b":")
-    let ty=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    let ty=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
     run need(&mut c.*,b"}")
     return run add(&mut st.book,Term.Eql{left:left,right:right,annotation:ty})
   }
@@ -353,7 +372,7 @@ effect fn fresh(scope:&List<Binding>,name:&[u8]) -> () ! ElabError {
     i=i+1
   }
 }
-effect fn typeExpr(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
+effect fn productType(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>512 {fail ElabError.Unsupported}
   let domain=if take(&mut c.*,b"(") {
@@ -361,6 +380,35 @@ effect fn typeExpr(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bin
     run need(&mut c.*,b")")
     grouped
   } else {run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth)}
+  if !take(&mut c.*,b"&") {return domain}
+  let right=run productType(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  return run typePair(&mut st.book,b"Pair",domain,right)
+}
+effect fn typePair(book:&mut Book,name:&[u8],left:TermId,right:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let id=run intern(&mut book.*,name)
+  let family=run add(&mut book.*,Term.Ref{name:id})
+  let partial=run add(&mut book.*,Term.App{quantity:Quantity.Erased,function:family,argument:left})
+  return run add(&mut book.*,Term.App{quantity:Quantity.Erased,function:partial,argument:right})
+}
+effect fn typeExpr(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if depth>512 {fail ElabError.Unsupported}
+  let forall=take(&mut c.*,b"@")
+  if forall || take(&mut c.*,b"&") {
+    let quantity=if forall {q(&mut c.*)} else {Quantity.Erased}
+    let name=run symbolName(&mut c.*)
+    run fresh(&scope.*,name.asSlice())
+    run need(&mut c.*,b":")
+    let domain=run productType(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    run need(&mut c.*,b"->")
+    run scope.append(Binding{name:move name,typeId:domain,q:quantity})
+    let result=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    drop scope.pop()
+    if forall {return run add(&mut st.book,Term.All{quantity:quantity,domain:domain,codomain:result})}
+    let family=run add(&mut st.book,Term.Lam{quantity:Quantity.Erased,body:result})
+    return run typePair(&mut st.book,b"Exists",domain,family)
+  }
+  let domain=run productType(&mut st.*,m,&mut c.*,&mut scope.*,depth)
   if !take(&mut c.*,b"->") {return domain}
   // The anonymous binder still contributes one de Bruijn level to the result.
   run scope.append(Binding{name:Bytes.make(),typeId:domain,q:Quantity.Affine})
