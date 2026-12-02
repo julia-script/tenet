@@ -1,3 +1,4 @@
+import vault as Vault
 import machine as Machine { Context, Slot, VmError }
 import evm { assemble, creation, Instruction, Label, Opcode, AssemblyError }
 import keccak { keccak256 }
@@ -154,4 +155,56 @@ effect fn vmFaults() -> () ! OutOfMemoryError | AssertionError<'static> ? &mut A
 test effect fn evmFaults() -> () ! OutOfMemoryError | AssertionError<'static> {
   let mut allocator = Allocator.systemAllocatorProvider()
   run vmFaults() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+fn payload(signature: &[u8], arg: Word) -> [u8; 36] {
+  let prefix = Word.fromU64(Vault.selector(signature))
+  let mut bytes: [u8; 36] = [0; 36]
+  let mut i: usize = 0
+  while i < 4 { bytes[i] = prefix.lowByte(3 - i)
+    i = i + 1 }
+  i = 0
+  while i < 32 { bytes[4 + i] = arg.lowByte(31 - i)
+    i = i + 1 }
+  return bytes
+}
+
+effect fn vaultFrames() -> () ! VmError | AssemblyError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let code = run Vault.runtime()
+  let empty = List<Slot>.make()
+  let z = Word.zero()
+  let mut ctx = Context.empty()
+  ctx.caller = Word.fromU64(0x1234)
+  ctx.balance = Word.fromU64(20)
+  ctx.value = ctx.balance
+  let deposit = payload(b"deposit()", z)
+  let funded = run Machine.execute(code.asSlice(), Slice.view(&deposit, 0, 4), empty.asSlice(), empty.asSlice(), &ctx, 1000)
+  run Testing.expect(!funded.reverted && funded.logs.length() == 1 && funded.storage.length() == 2, "deposit writes two slots and emits a log")
+  let event = &funded.logs.asSlice()[0]
+  run Testing.expect(event.topics.length() == 2 && event.topics.get(1).compare(ctx.caller) == 0 && event.data.length() == 32 && event.data.get(31) == 20, "indexed depositor and amount")
+  ctx.value = z
+  ctx.readOnly = true
+  let query = payload(b"owedTo(address)", ctx.caller)
+  let view = run Machine.execute(code.asSlice(), &query, funded.storage.asSlice(), empty.asSlice(), &ctx, 1000)
+  run Testing.expect(!view.reverted && view.data.length() == 32 && view.data.get(31) == 20, "mapping view")
+  ctx.readOnly = false
+  let withdraw = payload(b"withdraw(uint256)", Word.fromU64(7))
+  let yes = [Machine.Reply { ok: true, data: b"", gift: z }]
+  let paid = run Machine.executeWithReplies(code.asSlice(), &withdraw, funded.storage.asSlice(), empty.asSlice(), &ctx, 1000, &yes)
+  run Testing.expect(!paid.reverted && paid.calls.length() == 1 && paid.balance.compare(Word.fromU64(13)) == 0, "one successful withdrawal")
+  let call = &paid.calls.asSlice()[0]
+  run Testing.expect(call.target.compare(ctx.caller) == 0 && call.value.compare(Word.fromU64(7)) == 0 && Machine.load(call.storage.asSlice(), z).compare(Word.fromU64(13)) == 0 && call.balance.compare(Word.fromU64(13)) == 0, "state and balance at transfer")
+  let no = [Machine.Reply { ok: false, data: b"failed", gift: z }]
+  let rolled = run Machine.executeWithReplies(code.asSlice(), &withdraw, funded.storage.asSlice(), empty.asSlice(), &ctx, 1000, &no)
+  run Testing.expect(rolled.reverted && rolled.logs.length() == 0 && rolled.balance.compare(ctx.balance) == 0 && Machine.load(rolled.storage.asSlice(), z).compare(Word.fromU64(20)) == 0, "failed transfer rolls back")
+  let tooMuch = payload(b"withdraw(uint256)", Word.fromU64(21))
+  let refused = run Machine.execute(code.asSlice(), &tooMuch, funded.storage.asSlice(), empty.asSlice(), &ctx, 1000)
+  run Testing.expect(refused.reverted && refused.data.length() == 68 && refused.data.get(35) == 20 && refused.data.get(67) == 21, "custom error carries have and want")
+  let invalid = run Machine.execute(code.asSlice(), Slice.view(&withdraw, 0, 35), funded.storage.asSlice(), empty.asSlice(), &ctx, 1000)
+  run Testing.expect(invalid.reverted && invalid.data.length() == 0 && invalid.calls.length() == 0, "malformed calldata")
+}
+
+test effect fn handAssembledVault() -> () ! VmError | AssemblyError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run vaultFrames() |> Effect.provideMut<Allocator>(&mut allocator)
 }
