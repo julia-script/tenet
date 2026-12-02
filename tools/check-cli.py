@@ -53,6 +53,25 @@ def run_cancun(artifact):
         assert not result.get_log_entries() and frame(data[:-1]).is_error and frame(data + b"\0").is_error
 
 
+def check_frame_context(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    state.set_balance(account, 7)
+    state.set_balance(sender, 30)
+
+    def call(signature, value=0, static=False):
+        msg = Message(500_000, account, sender, value, keccak(signature.encode())[:4], runtime, is_static=static)
+        result = vm.apply_message(state, msg, tx)
+        assert not result.is_error
+        return int.from_bytes(result.output, "big")
+
+    call("capture()", value=11)
+    assert call("last()", static=True) == 18
+    assert call("addressOf()", static=True) == int.from_bytes(account, "big")
+    assert call("sender()", static=True) == int.from_bytes(sender, "big")
+    env = state.execution_context
+    assert call("environment()", static=True) == 18 + env.timestamp + env.block_number + env.chain_id
+
+
 def check_register(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     layout = artifact["storageLayout"]["storage"]
@@ -352,6 +371,10 @@ def main():
         source.write_text(original.replace("Tx.fit(self.credits[who] +? value)", "U256.add_wrap(self.credits[who], value)"))
         run("build",success=False)
         assert artifact.read_bytes()==image
+        project = work / "frame-context"
+        shutil.copytree(ROOT / "examples/frame-context", project)
+        run("build", "--release")
+        check_frame_context(json.loads((project / "tenet-artifact.json").read_bytes()))
         project = work / "indicator"
         shutil.copytree(ROOT / "examples/indicator", project)
         run("build", "--release")

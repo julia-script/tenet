@@ -1,5 +1,6 @@
 //! Differential checks for bootstrap view contracts. Each result obtained by
 //! running bytecode becomes a concrete equality against a checked Bend def.
+import frame_inputs as FrameInputs
 import keccak { keccak256 }
 import decimal { number }
 import silk.core.effect { Effect }
@@ -285,7 +286,9 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     let mut keys=List<Word>.make()
     let mut j: usize = 0
     if view.readsCaller {ctx.caller=sampleAddress(which,view.args.length()+1)}
+    if view.environment[FrameInputs.SELF] {ctx.address=sampleAddress(which,view.args.length()+2)}
     if contract.hasMaps() {
+      if view.environment[FrameInputs.SELF] {run includeKey(&mut keys,ctx.address)}
       run includeKey(&mut keys,Word.fromU64(83))
       run includeKey(&mut keys,ctx.caller)
       while j<view.args.length() {
@@ -328,10 +331,23 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       if contract.fields.length()!=0 || j!=0 || view.payable {run goals.append(b", ")}
       run wordLiteral(&mut goals.*,ctx.caller,160)
     }
+    if view.sends {ctx.balance=Word.zero().bitNot()}
+    else if view.environment[FrameInputs.BALANCE] && ctx.value.compare(Word.zero())==0 {ctx.balance=sample(which,j+2)}
+    ctx.timestamp=sample(which,j+3)
+    ctx.number=sample(which,j+4)
+    ctx.chain=sample(which,j+5)
+    let mut env:usize=0
+    while env<FrameInputs.COUNT {
+      if view.environment[env] {
+        if contract.fields.length()!=0 || j!=0 || view.payable || view.readsCaller || FrameInputs.position(&view.environment,env)!=0 {run goals.append(b", ")}
+        let actual=match env {0 => ctx.balance 1 => ctx.timestamp 2 => ctx.number 3 => ctx.address _ => ctx.chain}
+        run wordLiteral(&mut goals.*,actual,if env==FrameInputs.SELF {160} else {256})
+      }
+      env=env+1
+    }
     run goals.append(b") == ")
     ctx.readOnly = !view.writes && which % 2 == 0
     let accepted=VM.Reply {ok:true,data:b"",gift:Word.zero()}
-    if view.sends {ctx.balance=Word.zero().bitNot()}
     let actual=run VM.executeWithReplies(code,calldata.asSlice(),slots.asSlice(),empty,&ctx,100000,&[move accepted])
     if actual.reverted {
       if !view.fallible || actual.logs.length()!=0 || actual.calls.length()!=0 ||

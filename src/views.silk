@@ -1,5 +1,6 @@
 //! Straight-line contracts with word storage, nonpayable entries, and views. The same
 //! expression tree supplies a transparent Bend definition and EVM instructions.
+import frame_inputs as FrameInputs
 import syntax as Syntax { Diagnostic, Form }
 import evm { Instruction, Label, Opcode, AssemblyError, assemble }
 import word { Word }
@@ -13,12 +14,12 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { Field, MapGet, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
+enum Op { Environment, Field, MapGet, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
 struct Expr { witness:usize, address:bool, op: Op, a: usize, b: usize }
 impl Copy for Expr {}
 struct Statement { send:bool,witness:usize, guarded:bool, emission:usize, key:usize, local: bool, copyable: bool, slot: usize, expr: usize }
 impl Copy for Statement {}
-pub struct Method { pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool, pub returnsAddress:bool, pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
+pub struct Method { pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
 struct Witness {name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
 struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
@@ -27,6 +28,14 @@ pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pu
 pub struct Contract { pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 impl Contract {
+  pub fn usesBalance(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {
+      if self.methods.asSlice()[i].environment[FrameInputs.BALANCE] {return true}
+      i=i+1
+    }
+    return false
+  }
   pub fn hasPayments(self:&Self) -> bool {
     let mut i:usize=0
     while i<self.methods.length() {if self.methods.asSlice()[i].sends {return true}
@@ -127,14 +136,22 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
       }
     }
     run need(&mut c.*, b")")
-  } else if m.writes && Syntax.equal(id.asSlice(),b"Tx") && take(&mut c.*,b".") {
+  } else if Syntax.equal(id.asSlice(),b"Tx") && take(&mut c.*,b".") {
     let fact=run ident(&mut c.*)
     if Syntax.equal(fact.asSlice(),b"value") {node.op=Op.CallValue}
     else if Syntax.equal(fact.asSlice(),b"caller") {
       node.op=Op.Caller
       node.address=true
       m.readsCaller=true
-    } else {fail SourceError.UnsupportedExpression}
+    } else {
+      let mut i:usize=0
+      while i<FrameInputs.COUNT && !Syntax.equal(fact.asSlice(),FrameInputs.input(i).name) {i=i+1}
+      if i==FrameInputs.COUNT || (i==FrameInputs.BALANCE && m.sends) {fail SourceError.UnsupportedExpression}
+      m.environment[i]=true
+      node.op=Op.Environment
+      node.a=i
+      node.address=i==FrameInputs.SELF
+    }
     run need(&mut c.*,b"(")
     run need(&mut c.*,b")")
   } else if Syntax.equal(id.asSlice(), b"self") && take(&mut c.*, b".") {
@@ -290,7 +307,7 @@ effect fn parseHeader(header: &[u8], writes: bool) -> Method ! OutOfMemoryError 
   let mut i: usize = 0
   while i < 4 { selector = selector * 256 + u8.toU64(hash[i])
     i = i + 1 }
-  return Method { changedBeforeSend:false,sends:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,returnsAddress:returnsAddress,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
+  return Method { changedBeforeSend:false,sends:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
 }
 
 effect fn txBlock(text: &[u8], contract: &[u8]) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
@@ -613,6 +630,7 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
     return run out.append(b")")
   }
   if e.op == Op.Argument { return run indexed(&mut out.*, b"arg", e.a) }
+  if e.op==Op.Environment {return run out.append(FrameInputs.input(e.a).parameter)}
   if e.op == Op.Caller {return run out.append(b"frameCaller")}
   if e.op == Op.CallValue {return run out.append(if view.payable {b"callValue"} else {b"Word.zero(256n)"})}
   if e.op == Op.Local { return run indexed(&mut out.*, b"local", e.a) }
@@ -771,6 +789,17 @@ pub effect fn book(contract: &Contract) -> Bytes ! OutOfMemoryError ? &mut Alloc
     if view.readsCaller {
       if view.payable || j!=0 || count!=0 {run out.append(b", ")}
       run out.append(b"+frameCaller: Word(160n)")
+    }
+    let mut env:usize=0
+    while env<FrameInputs.COUNT {
+      if view.environment[env] {
+        if view.payable || view.readsCaller || count!=0 || j!=0 || FrameInputs.position(&view.environment,env)!=0 {run out.append(b", ")}
+        run out.append(b"+")
+        run out.append(FrameInputs.input(env).parameter)
+        run out.append(b": ")
+        run out.append(wordType(env==FrameInputs.SELF))
+      }
+      env=env+1
     }
     run out.append(b") -> ")
     if view.fallible {run out.append(b"Checked")} else if view.emits {run out.append(b"Emitted")} else if view.writes {run out.append(contract.name.asSlice())} else {run out.append(wordType(view.returnsAddress))}
@@ -942,6 +971,7 @@ effect fn mappingSlot(view:&Method,key:usize,field:usize,code:&mut List<Instruct
 
 effect fn emit(view: &Method, index: usize, code: &mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
   let e = view.expr.get(index)
+  if e.op==Op.Environment {return run op(&mut code.*,FrameInputs.input(e.a).opcode)}
   if e.op == Op.Caller {return run op(&mut code.*,Opcode.Caller)}
   if e.op == Op.CallValue {return run op(&mut code.*,Opcode.Callvalue)}
   if e.op == Op.Local {

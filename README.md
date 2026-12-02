@@ -29,6 +29,8 @@ The [deposits example](examples/deposits) accumulates ETH per caller in a Solidi
 
 The [vault release](examples/vault) records the hashes of all four original declarations in its manifest. The CI artifact `tenet-vault-cancun` contains its ABI, layout, creation and runtime bytecode, and source maps.
 
+The [frame-context example](examples/frame-context) reads the credited account balance, current address, caller, timestamp, block number, and chain ID from Cancun. Its release proof checks that a payable entry stores the balance visible during the call.
+
 The [indicator example](examples/indicator) builds from a structured invariant and transition. Its proof covers the constructor, forced ETH, all ABI calls, and the state before and after each successful stretch. Changing the stored word from zero to one makes the release build fail.
 
 ## Current language support
