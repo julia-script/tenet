@@ -173,23 +173,28 @@ effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mu
   return true
 }
 
-effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, contract:&Contract,method:&Method) -> () ! OutOfMemoryError ? &mut Allocator {
+// Quantify over the actual ABI words. Wrap a fixed-byte argument only when
+// applying the original typed definition on the source side of the equality.
+effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, contract:&Contract,method:&Method,source:bool) -> () ! OutOfMemoryError ? &mut Allocator {
   let mut i = start
   while i < end {
     if i != start { run out.append(b", ") }
+    let fields=contract.fields.length()
+    let arg=i>=fields && i-fields<method.argAddresses.length()
+    let fixed=arg && method.argBytes32.get(i-fields)
+    if source && fixed {run out.append(b"B32.from_word(")}
     run out.append(if typed { b"+x" } else { b"x" })
     run number(&mut out.*, i)
     if typed {
-      let fields=contract.fields.length()
-      let arg=i>=fields && i-fields<method.argAddresses.length()
       let valueCount:usize=if method.payable {1} else {0}
       let callerSlot=fields+method.argAddresses.length()+valueCount
       let envStart=end-FrameInputs.position(&method.environment,FrameInputs.COUNT)
       let selfSlot=envStart+FrameInputs.position(&method.environment,FrameInputs.SELF)
       let address=(arg && method.argAddresses.get(i-fields)) || (method.readsCaller && i==callerSlot) || (method.environment[FrameInputs.SELF] && i==selfSlot)
       run out.append(b": ")
-      run out.append(if i<fields && contract.maps.get(i) {b"V.AddressMap"} else if arg {method.paramType(i-fields)} else {wordType(address)})
+      run out.append(if i<fields && contract.maps.get(i) {b"V.AddressMap"} else if fixed {b"Word(256n)"} else if arg {method.paramType(i-fields)} else {wordType(address)})
     }
+    if source && fixed {run out.append(b")")}
     i = i + 1
   }
 }
@@ -436,7 +441,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   run out.append(b"\ndef decoded")
   run number(&mut out.*, index)
   run out.append(b"(")
-  run params(&mut out.*, 0, count, true,contract,method)
+  run params(&mut out.*, 0, count, true,contract,method,false)
   run returnedParams(&mut out.*,contract,method,true)
   run out.append(b") -> ")
   if method.composed() {run out.append(b"F.Run<V.")
@@ -1005,7 +1010,9 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       let offset = stack.get(1)
       if offset.kind != Kind.Constant || offset.n != 0 { return false }
       if immediate(&mut r.*) != 32 || immediate(&mut r.*) != 0 || !byte(&mut r.*, 0xf3) { return false }
+      if method.returnsBytes32 {run out.append(b"B32.from_word(")}
       if !(run printValue(&mut out.*, stack.get(0))) { return false }
+      if method.returnsBytes32 {run out.append(b")")}
       finished = true
     } else { return false }
   }
@@ -1015,12 +1022,12 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   run out.append(b"\n\ndef refinement")
   run number(&mut out.*, index)
   run out.append(b"(")
-  run params(&mut out.*, 0, count, true,contract,method)
+  run params(&mut out.*, 0, count, true,contract,method,false)
   run returnedParams(&mut out.*,contract,method,true)
   run out.append(b") -> {decoded")
   run number(&mut out.*, index)
   run out.append(b"(")
-  run params(&mut out.*, 0, count, false,contract,method)
+  run params(&mut out.*, 0, count, false,contract,method,false)
   run returnedParams(&mut out.*,contract,method,false)
   run out.append(b") == V.")
   run out.append(method.name.asSlice())
@@ -1029,7 +1036,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
     if !(run record(&mut out.*, contract, &initial)) { return false }
     if count>fieldCount { run out.append(b", ") }
   }
-  run params(&mut out.*, fieldCount, count, false,contract,method)
+  run params(&mut out.*, fieldCount, count, false,contract,method,true)
   if method.composed() {run out.append(b",static,entryBalance")} else if method.resumes {
     run out.append(b",")
     if !(run record(&mut out.*,contract,&resumed)) {return false}

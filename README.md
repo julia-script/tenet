@@ -44,6 +44,8 @@ The [vault release](examples/vault) records the hashes of all four original decl
 
 The [guarded flash loan](examples/flash-loan) uses transient storage to lock before a transfer, then checks the returned balance before unlocking. Both kernels prove that a committed loan covers its starting balance in unbounded arithmetic, a held lock refuses entry, and every successful frame restores the incoming lock value. The Cancun test checks repayment, the custom underpayment error and rollback.
 
+Public methods accept `Bytes32` parameters, and views can return `Bytes32`. Convert explicitly with `Bytes32.from_word(value)` and `Bytes32.to_word(value)`. The ABI uses Solidity `bytes32` with all 32 bytes inline, including in mixed signatures with dynamic byte strings. Laws can import the distinct proof type from `Tenet.Bytes32`. [Fixed-size bytes example](examples/bytes32)
+
 The [byte-string example](examples/bytes) accepts multiple Solidity ABI `bytes` arguments alongside scalar fields and returns a dynamic byte string. The decoder checks offsets, declared lengths, zero padding, and the exact end of the last tail.
 
 The [byte-string interface example](examples/bytes-interface) sends dynamic arguments to a static query, decodes a byte-string reply, forwards it to another query, and then sends both replies in one call. The proof checks the first query’s encoded input. The Cancun tests inspect the calldata at all three callees and check rollback on malformed replies.
