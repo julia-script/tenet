@@ -956,6 +956,81 @@ def check_conditional_writes(artifact):
     assert transfer(selected, 0, address, 0, static=True).is_error and not observed
 
 
+def check_nominal_storage(artifact, transient=False):
+    declarations = """
+        bytes32 observed; int256 signed; bytes32 transient digest; int256 transient delta;
+        function capture(bytes32 hash, int256 amount) external {
+            bytes32 oldHash = digest; int256 oldDelta = delta;
+            digest = hash; delta = amount;
+            observed = digest; signed = delta;
+            digest = oldHash; delta = oldDelta;
+        }
+    """ if transient else """
+        struct Quote {address owner; bool live; bytes32 digest; int256 delta;}
+        bytes32 digest; Quote quote; int256 delta;
+        constructor(bytes32 hash, int256 amount, uint256 n) {
+            digest = hash; quote.live = true; quote.digest = hash;
+            quote.delta = amount; delta = int256(n);
+        }
+        function replace(bytes32 hash, int256 amount) external {
+            digest = quote.digest; quote.digest = hash; delta = quote.delta; quote.delta = amount;
+        }
+        function choose(bool on, bytes32 hash, int256 amount) external {
+            if (on) {quote.digest = hash;} else {quote.delta = amount;}
+        }
+        function read_digest() external view returns (bytes32) {return quote.digest;}
+        function read_delta() external view returns (int256) {return quote.delta;}
+        function previous_digest() external view returns (bytes32) {return digest;}
+        function previous_delta() external view returns (int256) {return delta;}
+        function below(int256 n) external view returns (bool) {return quote.delta < n;}
+    """
+    reference = check_solc_layout(artifact, declarations, bytecode=True)
+    mask = 2**256 - 1
+    def encoded(value):
+        return (value & mask).to_bytes(32, "big")
+
+    initial = (mask - 13, -3, 2**255 + 7)
+    creation = b"" if transient else b"".join(map(encoded, initial))
+    for image in [artifact] + ([reference] if reference else []):
+        state, account, sender, tx, vm, runtime = deploy_cancun(image, creation, reject_trailing=image is artifact)
+        def call(signature, args=(), static=False):
+            selector = keccak(signature.encode())[:4]
+            data = selector + b"".join(map(encoded, args))
+            return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=static), tx)
+
+        def slots(count):
+            return [state.get_storage(account, i) for i in range(count)]
+
+        if transient:
+            state.set_transient_storage(account, 0, encoded(initial[0]))
+            state.set_transient_storage(account, 1, encoded(initial[1]))
+            for digest, amount in [(1, -(2**255)), (mask, -1)]:
+                assert call("capture(bytes32,int256)", (digest, amount), True).is_error
+                assert not call("capture(bytes32,int256)", (digest, amount)).is_error
+                assert slots(2) == [digest, amount & mask]
+                assert [state.get_transient_storage(account, i) for i in range(2)] == list(map(encoded, initial[:2]))
+            continue
+
+        assert slots(5) == [initial[0], 1 << 160, initial[0], initial[1] & mask, initial[2]]
+        neighbor = ((1 << 96) - 1) << 160 | 0x1234
+        state.set_storage(account, 1, neighbor)
+        old_hash, old_delta = initial[:2]
+        for digest, amount in [(1, -(2**255)), (mask, 2**255 - 1)]:
+            assert call("replace(bytes32,int256)", (digest, amount), True).is_error
+            assert not call("replace(bytes32,int256)", (digest, amount)).is_error
+            assert slots(5) == [old_hash, neighbor, digest, amount & mask, old_delta & mask]
+            assert call("previous_digest()", static=True).output == encoded(old_hash)
+            assert call("previous_delta()", static=True).output == encoded(old_delta)
+            assert call("below(int256)", (0,), True).output == encoded(amount < 0)
+            assert not call("choose(bool,bytes32,int256)", (1, mask - digest, 7)).is_error
+            assert not call("choose(bool,bytes32,int256)", (0, 7, -amount - 1)).is_error
+            old_hash, old_delta = mask - digest, -amount - 1
+            assert call("read_digest()", static=True).output == encoded(old_hash)
+            assert call("read_delta()", static=True).output == encoded(old_delta)
+            previous = slots(5)
+            assert call("choose(bool,bytes32,int256)", (2, 7, 8)).is_error and slots(5) == previous
+
+
 def check_records(artifact):
     reference = check_solc_layout(artifact, """
         struct Position { uint256 credits; address owner; bool live; }
@@ -1823,6 +1898,32 @@ def main():
             router.write_text(source)
             run("build", success=False)
             assert image.read_bytes() == verified
+
+        for fixture in ("nominal-storage", "nominal-transient"):
+            project = work / fixture
+            shutil.copytree(ROOT / "examples" / fixture, project)
+            run("build", "--release")
+            artifact = project / "tenet-artifact.json"
+            image = artifact.read_bytes()
+            check_nominal_storage(json.loads(image), fixture == "nominal-transient")
+            source = project / "main.tenet"
+            original = source.read_text()
+            mutations = [
+                ("self.delta := old_amount", "self.delta := I256.from_word(U256.zero())"),
+            ] if fixture == "nominal-transient" else [
+                ("self.quote.digest := hash", "self.quote.digest := amount"),
+                ("self.quote.delta := amount", "self.quote.delta := hash"),
+                ("self.digest := self.quote.digest", "self.digest := self.quote.delta"),
+                ("self.delta := I256.from_word(n)", "self.delta := n"),
+                ("self.delta := I256.from_word(n)", "self.delta := Bytes32.from_word(n)"),
+                ("self.quote.delta := amount", "self.quote.delta := 0"),
+                ("    self.quote.digest\n", "    self.quote.delta\n"),
+            ]
+            for before, after in mutations:
+                assert before in original
+                source.write_text(original.replace(before, after))
+                run("build", success=False)
+                assert artifact.read_bytes() == image
 
         project = work / "record-fields"
         shutil.copytree(ROOT / "examples/records", project)

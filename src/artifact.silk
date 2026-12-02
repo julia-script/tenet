@@ -243,7 +243,11 @@ effect fn stateLiteral(out: &mut Bytes, contract: &Contract, hashes:&[MapHash],s
       let slot=VM.load(if contract.transients.get(i) {transient} else {slots},Word.fromU64(usize.toU64(physical)))
       let value=member.read(slot)
       if member.width==1 {run out.append(if value.byteLength()==0 {b"False{}"} else {b"True{}"})}
-      else {run wordLiteral(&mut out.*,value,member.width*8)}
+      else {
+        run out.append(member.kind.fromWord())
+        run wordLiteral(&mut out.*,value,member.width*8)
+        if member.kind.nominal() {run out.append(b")")}
+      }
     }
     run Records.closeMember(contract.groups.asSlice(),i,&mut out.*)
     i = i + 1
@@ -1034,15 +1038,41 @@ effect fn sourceMap(out: &mut Bytes, code: &[u8], contract: &Contract, module: u
   }
 }
 
+struct StorageTypes {seen:[bool;5]}
+impl StorageTypes {
+  fn include(self:&mut Self,scalar:Scalar) -> () {
+    let index:usize=if scalar.address {1} else if scalar.kind==ScalarKind.Flag {2}
+      else if scalar.kind==ScalarKind.Bytes32 {3} else if scalar.kind==ScalarKind.Signed {4} else {0}
+    self.seen[index]=true
+  }
+  effect fn write(self:&Self,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    let kinds=[ScalarKind.Word,ScalarKind.Word,ScalarKind.Flag,ScalarKind.Bytes32,ScalarKind.Signed]
+    let mut first=true
+    let mut i:usize=0
+    while i<5 {
+      if self.seen[i] {
+        if !first {run out.append(b",")}
+        first=false
+        let scalar=Scalar{kind:kinds[i],address:i==1}
+        run out.append(b"\"")
+        run out.append(scalar.storageId())
+        run out.append(b"\":{\"encoding\":\"inplace\",\"label\":\"")
+        run out.append(scalar.kind.abi(scalar.address))
+        run out.append(b"\",\"numberOfBytes\":\"")
+        run number(&mut out.*,scalar.storageBytes())
+        run out.append(b"\"}")
+      }
+      i=i+1
+    }
+  }
+}
+
 effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOfMemoryError ? &mut Allocator {
   run out.append(b"{\"storage\":[")
   let mut i:usize=0
   let mut first=true
-  let mut hasWord=false
-  let mut hasAddress=false
-  let mut hasBool=false
+  let mut types=StorageTypes{seen:[false;5]}
   let mut shapes=List<Shape>.make()
-  let mut hasFixed=false
   let mut recordGroups=List<usize>.make()
   run recordGroups.appendRepeated(contract.groups.length(),contract.records.length())
   while i < contract.fields.length() {
@@ -1063,8 +1093,7 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
       run out.append(b"\"}")
       let end=i+group.count
       while i<end {
-        let width=contract.packing.get(i).width
-        if width==20 {hasAddress=true} else if width==1 {hasBool=true} else {hasWord=true}
+        types.include(contract.packing.get(i).scalar())
         i=i+1
       }
       continue
@@ -1077,33 +1106,19 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
     run out.append(b"\",\"offset\":")
     run number(&mut out.*,member.offset)
     run out.append(b",\"type\":\"")
+    types.include(member.scalar())
     let shape=&contract.maps.asSlice()[i]
     if shape.depth()!=0 {
-      hasWord=true
-      if shape.uses(Key.Address) {hasAddress=true}
-      if shape.uses(Key.Bytes32) {hasFixed=true}
+      if shape.uses(Key.Address) {types.include(Scalar{kind:ScalarKind.Word,address:true})}
+      if shape.uses(Key.Bytes32) {types.include(Scalar{kind:ScalarKind.Bytes32,address:false})}
       run shape.solidity(0,true,&mut out.*)
       run Mapping.collect(&mut shapes,shape)
-    } else if member.width==20 {hasAddress=true
-      run out.append(b"t_address")}
-    else if member.width==1 {hasBool=true
-      run out.append(b"t_bool")}
-    else {hasWord=true
-      run out.append(b"t_uint256")}
+    } else {run out.append(member.scalar().storageId())}
     run out.append(b"\"}")
     i=i+1
   }
   run out.append(b"],\"types\":{")
-  if hasWord {run out.append(b"\"t_uint256\":{\"encoding\":\"inplace\",\"label\":\"uint256\",\"numberOfBytes\":\"32\"}")}
-  if hasAddress {
-    if hasWord {run out.append(b",")}
-    run out.append(b"\"t_address\":{\"encoding\":\"inplace\",\"label\":\"address\",\"numberOfBytes\":\"20\"}")
-  }
-  if hasBool {
-    if hasWord || hasAddress {run out.append(b",")}
-    run out.append(b"\"t_bool\":{\"encoding\":\"inplace\",\"label\":\"bool\",\"numberOfBytes\":\"1\"}")
-  }
-  if hasFixed {run out.append(b",\"t_bytes32\":{\"encoding\":\"inplace\",\"label\":\"bytes32\",\"numberOfBytes\":\"32\"}")}
+  run types.write(&mut out.*)
   i=0
   while i<shapes.length() {
     let shape=&shapes.asSlice()[i]
@@ -1145,7 +1160,7 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
         run out.append(b"\",\"offset\":")
         run number(&mut out.*,member.offset)
         run out.append(b",\"type\":\"")
-        run out.append(if member.width==20 {b"t_address"} else if member.width==1 {b"t_bool"} else {b"t_uint256"})
+        run out.append(member.scalar().storageId())
         run out.append(b"\"}")
         j=j+1
       }
