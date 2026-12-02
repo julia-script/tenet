@@ -2521,18 +2521,18 @@ def check_maps(artifact, project, init_statements=()):
     runtime = bytes.fromhex(artifact["deployedBytecode"][2:])
     creation = bytes.fromhex(artifact["bytecode"][2:])
     initializer = creation[:-len(runtime)]
-    stores = []
+    statements = []
     for pc, (start, size, idx) in zip(instructions(initializer), spans(artifact["sourceMap"]), strict=True):
-        if initializer[pc] == 0x55:  # SSTORE
-            assert idx >= 0
+        opcode = initializer[pc]
+        if idx < 0:
+            assert (start, size, idx) == (-1, -1, -1) and opcode != 0x55
+            continue
+        # CODECOPY, CODESIZE and the final RETURN belong to generated construction code.
+        assert opcode not in (0x38, 0x39, 0xf3)
+        if opcode in (0x55, 0xfd):  # SSTORE or a source guard's REVERT
             path = project / unquote(artifact["sourceUris"][idx])
-            stores.append(path.read_bytes()[start:start + size].decode().strip())
-        elif idx >= 0:
-            # ABI validation and copying the deployed image are generated.
-            assert initializer[pc] not in (0x38, 0x39, 0xf3, 0xfd)
-        else:
-            assert (start, size, idx) == (-1, -1, -1)
-    assert stores == list(init_statements)
+            statements.append(path.read_bytes()[start:start + size].decode().strip())
+    assert statements == list(init_statements)
     locations = set()
     for pc, (start, size, idx) in zip(instructions(runtime), spans(artifact["deployedSourceMap"]), strict=True):
         if idx >= 0:
@@ -3572,7 +3572,13 @@ def preserve?(~A: Data,x: A) -> A: x
         run("build","--release")
         artifact = project / "tenet-artifact.json"
         previous = artifact.read_bytes()
-        check_guarded_init(json.loads(previous))
+        guarded = json.loads(previous)
+        check_guarded_init(guarded)
+        check_maps(guarded, project, [
+            "self.amount := requested",
+            "accepted: U256.LE(requested,max) <- Tx.need(U256.check_le(requested,max), AboveLimit{requested,max})",
+            "self.limit := max", "self.paid := Tx.value()",
+        ])
         path = project / "cap.tenet"
         original = path.read_text()
         for before,after in [("requested,max","max,requested"),("check_le(requested,max)","check_le(max,requested)"),("AboveLimit{requested,max}","AboveLimit{max,requested}"),
