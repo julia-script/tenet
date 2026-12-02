@@ -773,6 +773,9 @@ def check_conditional_writes(artifact):
     assert call("assign(bool,uint256)", 1, 12) == (12, 4, 8, 0)
     current = call("assign(bool,uint256)", 0, 17)
     assert current == (12, 17, 8, 0)
+    assert call("same(bool,uint256)", 1, 12) == current
+    current = call("same(bool,uint256)", 0, 33)
+    assert current == (33, 17, 8, 0)
     assert call("route(bool,uint256)", 2, 99, fail=True) == current
     assert call("route(bool,uint256)", 1, 99, static=True, fail=True) == current
 
