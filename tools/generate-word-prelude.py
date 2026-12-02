@@ -11,6 +11,51 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE_SHA256 = "88187bc8e1154f7db5687acf91d93394371470155417732a02aef5c5b8313d18"
 
 
+def library_templates():
+    """Authenticate the source-level forwarders of template arguments to checked core helpers."""
+    rows = []
+    for module, ext, public in [
+        ("segments", "bend", "MoveRule"), ("runtime", "tenet", "construct_clear"),
+        ("runtime", "tenet", "initial_clear"), ("runtime", "tenet", "initial"),
+    ]:
+        source = (ROOT / "base" / f"{module}.{ext}").read_text()
+
+        def definition(name):
+            match = re.search(r"^def " + name + r"\((.+?)(?:\n\n|\Z)", source, re.M | re.S)
+            if not match:
+                raise SystemExit(f"missing forwarding definition {module}.{name}")
+            header, _, body = match[1].partition(":\n")
+            binders = []
+            start, depth = 0, 0
+            for i, ch in enumerate(header):
+                if depth == 0 and ch in ",)":
+                    binders.append(header[start:i].strip())
+                    start = i + 1
+                    if ch == ")":
+                        return binders, header[start:], body
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            raise SystemExit(f"malformed forwarding signature {module}.{name}")
+
+        binders, result, body = definition(public)
+        helper = public + "_body"
+        helper_binders, helper_result, _ = definition(helper)
+        names = [re.fullmatch(r"([~+\-]?)([A-Za-z_][A-Za-z0-9_]*):.+", x.strip(), re.S)
+                 for x in binders]
+        if any(x is None for x in names):
+            raise SystemExit(f"unsupported forwarding signature {module}.{public}")
+        count = sum(x[1] == "~" for x in names)
+        if (not 0 < count < 10 or any(x[1] != "~" for x in names[:count])
+                or helper_binders != [x.replace("~", "-") for x in binders] or helper_result != result
+                or body.strip() != f"{helper}({','.join(x[2] for x in names)})"):
+            raise SystemExit(f"{module}.{public} must forward its full signature and all arguments to {helper}")
+        prefix = module + "_3a_"
+        rows.append((prefix + public.replace("_", "__"), prefix + helper.replace("_", "__"), count))
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bend", required=True, type=Path)
@@ -41,8 +86,9 @@ def main():
         "def tenetProbeShiftRight(n: Nat,x: Word(n)) -> Word(n): Word.shr(n,x)",
     ])
     library_shapes = []
+    templates = library_templates()
 
-    def export(roots, stateful=False, public_modules=()):
+    def export(roots, stateful=False, public_modules=(), extra_symbols=()):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
             if stateful:
@@ -62,6 +108,10 @@ def main():
             names = {block.split(" : ", 1)[0].removeprefix("opaque "): block for block in blocks}
             prefixes = tuple(module.replace("_", "__") + "_3a_" for module in public_modules)
             live = {name for name in names if name.startswith(("tenetProbe", *prefixes))}
+            for symbol in extra_symbols:
+                if symbol not in names:
+                    raise SystemExit(f"missing checked template body {symbol}")
+                live.add(symbol)
             pending = list(live)
             while pending:
                 body = names[pending.pop()].split(" : ", 1)[1]
@@ -123,12 +173,13 @@ def main():
         "def tenetProbeNext(-T: Data,h: List<&2,Word(256n)>,k: Word(256n) -> List<&2,Word(256n)> -> T,v: T) -> T: R.next_word(T,h,k,v)",
         "def tenetProbeEnd(-T: Data,h: List<&2,Word(256n)>,yes: T,no: T) -> T: R.end_words(T,h,yes,no)",
     ]
-    entry = export(frame_roots, stateful=True)
+    entry = export(frame_roots, stateful=True, extra_symbols=[h for _, h, _ in templates if h.startswith("runtime_3a_")])
     proof_modules = ["segments", "algebra", "cancel", "debits", "checked_words", "word_exact", "word_map",
-                     "storage", "sums", "surface", "shifts", "boolean_abi"]
+                     "storage", "sums", "surface", "shifts", "boolean_abi", "reply_bounds"]
     proof_imports = [f"import ./{name}.bend as Library{i}" for i, name in enumerate(proof_modules)]
     proof = export([frame_roots[0], *proof_imports, *frame_roots[1:]], stateful=True,
-                   public_modules=proof_modules+["numbers", "abi", "chain", "trace", "runtime"])
+                   public_modules=proof_modules+["numbers", "abi", "chain", "trace", "runtime"],
+                   extra_symbols=[h for _, h, _ in templates])
     proof_versions = fingerprints(frame_modules+proof_modules)
     # The core dependency slice omits unused Base declarations. The surface
     # parser still reserves their names, with separate tables for constructors
@@ -143,6 +194,7 @@ def main():
     ], text=True)
     for filename, content in (
         ("words.bendtt", result), ("stateful.bendtt", entry), ("stateful-sources.txt", fingerprint_text),
+        ("library-templates.txt", "".join(f"{public} {helper} {count}\n" for public, helper, count in templates)),
         ("library.bendtt", proof), ("library-sources.txt", proof_versions),
         ("library-patterns.txt", "\n".join(library_shapes) + "\n"), ("base-names.txt", symbols),
     ):

@@ -112,6 +112,16 @@ def check_templates(run, project, no_tools):
         result = vm.apply_message(state, Message(500_000, account, sender, 0, payload, runtime, is_static=True), tx)
         assert not result.is_error and result.output == word
 
+    library = ROOT / "tools/fixtures/library-templates.tenet"
+    run("prove", "--check-only", library, env=no_tools)
+    run("prove", "--verdict", library)
+    altered = project / "changed-template-rule.tenet"
+    source = library.read_text()
+    altered.write_text(source.replace("o: F.Out) -> Type: Unit", "o: F.Out) -> Type: Empty"))
+    assert "native type check rejected movement" in run("prove", "--check-only", altered, env=no_tools, success=False)
+    altered.write_text(source + "\ndef open_rule(x: C.Entry(Unit)) -> Type: M.MoveRule(Unit,Unit,inv,clear,transition_rule,x)\n")
+    run("prove", "--check-only", altered, env=no_tools, success=False)
+
     checker = Path(os.environ["TENET_BEND"]) / "bend2/main.ts"
     path = project / "template-parity.bend"
     recursive = ("def repeat(~v: Bool,n: Nat) -> Bool:\n  match n:\n"

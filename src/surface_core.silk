@@ -413,10 +413,17 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
   }
   let path=run resolve(&st.*,m,&mut c.*,name.asSlice())
   let ix=lookupName(&st.book,path.asSlice())
-  if ix==usize.MAX {fail ElabError.Unsupported}
+  let d=if ix==usize.MAX {usize.MAX} else {definition(&st.book,NameId{index:usize.toU32(ix)})}
+  if d==usize.MAX {
+    let forwarded=libraryTemplate(path.asSlice())
+    let helper=lookupName(&st.book,forwarded.helper)
+    if forwarded.count==0 || helper==usize.MAX {fail ElabError.Unsupported}
+    let decl=definition(&st.book,NameId{index:usize.toU32(helper)})
+    if decl>=st.baseCount {fail ElabError.Unsupported}
+    let publicName=run intern(&mut st.book,path.asSlice())
+    return run templateCall(&mut st.*,m,&mut c.*,&mut scope.*,depth,decl,Template{name:publicName,count:forwarded.count})
+  }
   let ref=NameId{index:usize.toU32(ix)}
-  let d=definition(&st.book,ref)
-  if d==usize.MAX {fail ElabError.Unsupported}
   let ty=st.book.defs.asSlice()[d].annotation
   let value=run add(&mut st.book,Term.Ref{name:ref})
   let mut k:usize=0
@@ -649,6 +656,26 @@ effect fn templateSelf(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List
   return run remainingArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,value,ty)
 }
 
+struct LibraryTemplate { helper:&'static [u8], count:usize }
+// The generator checks that each authenticated public template passes its
+// entire parameter list to an ordinary definition with the same erased type.
+fn libraryTemplate(name:&[u8]) -> LibraryTemplate {
+  let rows=Source.read("base/kernel/library-templates.txt")
+  let mut start:usize=0
+  while start<rows.length {
+    let mut sep=start
+    while sep<rows.length && rows[sep]!=32 {sep=sep+1}
+    let mut end=sep+1
+    while end<rows.length && rows[end]!=32 {end=end+1}
+    if end+2>=rows.length || rows[end+2]!=10 || rows[end+1]<49 || rows[end+1]>57 {break}
+    if equal(name,Slice.view(rows,start,sep-start)) {
+      return LibraryTemplate{helper:Slice.view(rows,sep+1,end-sep-1),count:u8.toUsize(rows[end+1]-48)}
+    }
+    start=end+3
+  }
+  return LibraryTemplate{helper:b"",count:0}
+}
+
 effect fn templateCall(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,decl:usize,template:Template) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   run need(&mut c.*,b"(")
@@ -691,7 +718,7 @@ effect fn templateCall(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List
       if st.instances.asSlice()[j].template.index==template.name.index {generic=false}
       j=j+1
     }
-    if generic {drop run makeInstance(&mut st.*,decl,template,values.asSlice(),true)}
+    if generic && st.book.defs.asSlice()[decl].name.index==template.name.index {drop run makeInstance(&mut st.*,decl,template,values.asSlice(),true)}
     name=run makeInstance(&mut st.*,decl,template,values.asSlice(),false)
     run st.instances.append(Instance{template:template.name,key:move key,name:name})
   }
@@ -734,12 +761,14 @@ effect fn makeInstance(st:&mut State,decl:usize,template:Template,values:&[TermI
   let fresh=run instanceName(&st.*,template.name,if generic {b".generic"} else {b""},0)
   let name=run intern(&mut st.book,fresh.asSlice())
   let mut ty=st.book.defs.asSlice()[decl].annotation
-  let mut value=st.book.defs.asSlice()[decl].body
+  let helper=st.book.defs.asSlice()[decl].name
+  let linked=helper.index!=template.name.index
+  let mut value=if linked {run add(&mut st.book,Term.Ref{name:helper})} else {st.book.defs.asSlice()[decl].body}
   let mut i:usize=0
   while i<template.count {
     let argName=run instanceName(&st.*,template.name,if generic {b".parameter"} else {b".arg"},i)
     match get(&st.book,ty) {
-      Term.All{quantity:_,domain,codomain} => {
+      Term.All{quantity,domain,codomain} => {
         // Even an unused argument must independently check against its actual domain.
         let argument=if values.length==0 {run parameterModel(&mut st.*,domain)} else {values[i]}
         run register(&mut st.*,argName.asSlice(),domain,argument,false)
@@ -750,10 +779,15 @@ effect fn makeInstance(st:&mut State,decl:usize,template:Template,values:&[TermI
         let ref=run add(&mut st.book,Term.Ref{name:ax})
         let mut replacement=Replacement{value:ref,template:template,target:name,rewriteCalls:false}
         ty=run substitute(&mut st.book,codomain,replacement,0,0)
-        replacement.rewriteCalls=i==0
-        match get(&st.book,value) {
-          Term.Lam{quantity:_,body} => {value=run substitute(&mut st.book,body,replacement,0,0)}
-          _ => {fail ElabError.Unsupported}
+        if linked {
+          if quantity!=Quantity.Erased {fail ElabError.Invalid}
+          value=run add(&mut st.book,Term.App{quantity:quantity,function:value,argument:ref})
+        } else {
+          replacement.rewriteCalls=i==0
+          match get(&st.book,value) {
+            Term.Lam{quantity:_,body} => {value=run substitute(&mut st.book,body,replacement,0,0)}
+            _ => {fail ElabError.Unsupported}
+          }
         }
       }
       _ => {fail ElabError.Invalid}

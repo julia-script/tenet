@@ -41,9 +41,12 @@ def At(~S: Data,~R: Law(S),~entry: C.Entry(S),p: Focus<S>,s: S,+b: N.U256,job: C
     case Reply{+r,rest} C.Frame{F.Ask{+st,q,next}}: At(S,R,entry,rest,st,b,C.Frame{next(st,b,r)},e,d,st)
     case any work: Unit
 
-def MoveRule(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~R: Law(S),~entry: C.Entry(S)) -> Type:
+def MoveRule_body(-S: Data,-T: Data,-I: S -> N.U256 -> Type,-tr: S -> T,-R: Law(S),-entry: C.Entry(S)) -> Type:
   @s: S -> @b: N.U256 -> @e: C.Env -> @d: F.Bytes -> N.U256.Fits(b,C.pay(e)) -> I(s,b) ->
   F.Moves(S,T,I,tr,R(e,d),s,N.U256.add_wrap(b,C.pay(e)),entry(s,N.U256.add_wrap(b,C.pay(e)),e,d))
+
+def MoveRule(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~R: Law(S),~entry: C.Entry(S)) -> Type:
+  MoveRule_body(S,T,I,tr,R,entry)
 
 def Ready(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~R: Law(S),s: S,b: N.U256,job: C.Job<S>,t0: T,e: C.Env,d: F.Bytes,a: S) -> Type:
   match job:
