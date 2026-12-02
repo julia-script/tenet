@@ -1,5 +1,9 @@
 //! Specialize a checked definition at symbolic ABI inputs. The kernel reducer handles
 //! applications, let bindings, and case trees. Word primitives stay neutral until selection.
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import flat { Program }
+import evm { AssemblyError }
 import kernel { Book, NameId }
 import kernel_core as K { Core, CheckError }
 import pipeline as Pipeline
@@ -41,13 +45,7 @@ fn importedModule<'a>(imports:&'a [u8],alias:&[u8]) -> &'a [u8] {
   return b""
 }
 
-effect fn lower(c:&mut Core,book:&Book,module:&[u8],imports:&[u8],method:&mut Method,site:usize) -> ()
-  ! CheckError | OutOfMemoryError ? &mut Allocator {
-  let helper=&method.helpers.asSlice()[site]
-  let mut dot:usize=0
-  while dot<helper.name.length() && helper.name.asSlice()[dot]!=46 {dot=dot+1}
-  let owner=if dot==helper.name.length() {module} else {importedModule(imports,Slice.view(helper.name.asSlice(),0,dot))}
-  if owner.length==0 {fail CheckError.UnknownName}
+effect fn symbol(book:&Book,owner:&[u8],local:&[u8]) -> NameId ! CheckError | OutOfMemoryError ? &mut Allocator {
   let mut name=Bytes.make()
   let mut j:usize=0
   while j<owner.length {
@@ -55,15 +53,26 @@ effect fn lower(c:&mut Core,book:&Book,module:&[u8],imports:&[u8],method:&mut Me
     j=j+1
   }
   run name.append(b"_3a_")
-  j=if dot==helper.name.length() {0} else {dot+1}
-  while j<helper.name.length() {
-    let ch=helper.name.asSlice()[j]
-    if ch==95 {run name.append(b"__")} else {run name.append(&[ch])}
+  j=0
+  while j<local.length {
+    if local[j]==95 {run name.append(b"__")} else {run name.append(&[local[j]])}
     j=j+1
   }
   let id=Words.nameId(book,name.asSlice())
   if id==K.NONE {fail CheckError.UnknownName}
-  let program=run Pipeline.specialize(book,&mut c.*,NameId{index:usize.toU32(id)},helper.args.asSlice())
+  return NameId{index:usize.toU32(id)}
+}
+
+effect fn lower(c:&mut Core,book:&Book,module:&[u8],imports:&[u8],method:&mut Method,site:usize) -> ()
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let helper=&method.helpers.asSlice()[site]
+  let mut dot:usize=0
+  while dot<helper.name.length() && helper.name.asSlice()[dot]!=46 {dot=dot+1}
+  let owner=if dot==helper.name.length() {module} else {importedModule(imports,Slice.view(helper.name.asSlice(),0,dot))}
+  if owner.length==0 {fail CheckError.UnknownName}
+  let start=if dot==helper.name.length() {0} else {dot+1}
+  let id=run symbol(book,owner,Slice.view(helper.name.asSlice(),start,helper.name.length()-start))
+  let program=run Pipeline.specialize(book,&mut c.*,id,helper.args.asSlice())
   run method.helpers.asMutSlice()[site].owner.append(owner)
   if !(run Views.installHelper(&mut method.*,site,&program)) {fail CheckError.Mismatch}
 }
@@ -71,7 +80,12 @@ effect fn lower(c:&mut Core,book:&Book,module:&[u8],imports:&[u8],method:&mut Me
 pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
   ! CheckError | FormatError | OutOfMemoryError ? &mut Allocator {
   let mut first:usize=0
-  while first<contract.methods.length() && contract.methods.asSlice()[first].helpers.length()==0 {first=first+1}
+  let words=contract.wordStorage()
+  while first<contract.methods.length() {
+    let method=&contract.methods.asSlice()[first]
+    if method.helpers.length()!=0 || (words && method.simpleWrites()) {break}
+    first=first+1
+  }
   if first==contract.methods.length() {return}
   let mut offset:usize=0
   let book=run Text.parse(text,&mut offset)
@@ -87,6 +101,26 @@ pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
         site=site+1
       }
       run Views.finishHelpers(&mut method.*,root)
+    }
+    if words && method.simpleWrites() {
+      let entry=run symbol(&book,module,method.name.asSlice())
+      let ctor=run symbol(&book,module,contract.name.asSlice())
+      let result=run Effect.result(Pipeline.lowerState(&book,&mut c,entry,ctor,contract.slots.asSlice(),contract.transients.asSlice(),method.args.length(),method.payable))
+      match move result {
+        Result<Program,CheckError | OutOfMemoryError>.Success{value} => {
+          let selected=run Effect.result(Pipeline.selectState(&value,&mut method.checkedWrites))
+          if let Result<(),AssemblyError | OutOfMemoryError>.Failure{error}=move selected {
+            match move error {
+              OutOfMemoryError e => {fail move e}
+              AssemblyError e => {if e!=AssemblyError.InvalidProgram {fail CheckError.Mismatch}}
+            }
+          }
+        }
+        Result<Program,CheckError | OutOfMemoryError>.Failure{error} => match move error {
+          OutOfMemoryError e => {fail move e}
+          CheckError e => {if e!=CheckError.Mismatch && e!=CheckError.OutOfFuel {fail e}}
+        }
+      }
     }
     first=first+1
   }

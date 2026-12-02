@@ -1699,6 +1699,11 @@ def check_transient(artifact):
 
 
 def check_register(artifact):
+    # Both entry bodies use the checked state transformer. The two getters
+    # write their ABI results to memory. The captured old field stays on stack.
+    runtime_bytes = bytes.fromhex(artifact["deployedBytecode"][2:])
+    ops = [runtime_bytes[pc] for pc in instructions(runtime_bytes)]
+    assert ops.count(0x55) == 3 and ops.count(0x52) == 2 and 0x51 not in ops
     check_solc_layout(artifact, "uint256 value; uint256 previous;")
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     layout = artifact["storageLayout"]["storage"]
@@ -1732,6 +1737,22 @@ def check_register(artifact):
     assert not call("credit()", value=17).is_error
     assert state.get_balance(account) == 17 and state.get_balance(sender) == 83
     assert state.get_storage(account, 0) == (old + 17) % 2**256
+
+
+def check_state_swap(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    def invoke(entry, static=False):
+        data = keccak(entry.encode())[:4]
+        return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=static), tx)
+    for a, b in ((19, 7), ((1 << 255) + 5, 0), (42, 42)):
+        state.set_storage(account, 0, a)
+        state.set_storage(account, 1, b)
+        assert invoke("swap()", True).is_error
+        assert not invoke("swap()").is_error
+        assert (state.get_storage(account, 0), state.get_storage(account, 1)) == (b, a)
+        assert invoke("preserve()", True).is_error
+        assert not invoke("preserve()").is_error
+        assert state.get_storage(account, 0) == b
 
 
 def check_word_keys(artifact):
@@ -2552,6 +2573,23 @@ def main():
         image = artifact.read_bytes()
         check_maps(json.loads(image), project)
         check_register(json.loads(image))
+        register = project / "register.tenet"
+        initial = register.read_text()
+        register.write_text(initial + """
+  entry swap():
+    do Tx<Register, Unit>:
+      old: U256 <- self.previous
+      self.previous := self.value
+      self.value := old
+
+  entry preserve():
+    do Tx<Register, Unit>:
+      self.value := self.value
+""")
+        run("build", "--release")
+        check_state_swap(json.loads(artifact.read_bytes()))
+        register.write_text(initial)
+        image = artifact.read_bytes()
         source = project / "register.tenet"
         original = source.read_text()
         for before, after in [("+old:", "old:"), ("return Unit{}", "returnUnit{}"),

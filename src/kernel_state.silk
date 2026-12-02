@@ -1,0 +1,89 @@
+//! Reduce a checked, infallible state transformer on a symbolic pre-state.
+//! Every residual field is a word expression over the original storage and ABI
+//! inputs. There are no call or log observations between these writes.
+import kernel { Book, NameId }
+import kernel_core as K { Core, CheckError }
+import kernel_eval as Eval
+import kernel_words as Words
+import model_evaluation as Model
+import flat { Flat, Program, Fact }
+import word { Word }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool) -> Program
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if slots.length==0 || slots.length>64 || transient.length!=slots.length {fail CheckError.Mismatch}
+  let id=u32.toUsize(method.index)
+  let tag=u32.toUsize(constructor.index)
+  if id>=c.indices.length() || tag>=book.names.length() {fail CheckError.UnknownName}
+  let def=c.indices.get(id)
+  if def==K.NONE {fail CheckError.UnknownName}
+  let mut budget:usize=1000000
+  let labels=Model.labels(book)
+  let mut fields=List<usize>.make()
+  let mut program=Program.make()
+  let mut i:usize=0
+  while i<slots.length {
+    run fields.append(run c.put(K.VAR,1,arguments+i,0,0))
+    drop run program.add(Flat.Constant{value:Word.fromU64(usize.toU64(slots[i]))})
+    i=i+1
+  }
+  let initial=run Model.data(&mut c.*,&labels,tag,fields.asSlice())
+  let mut term=run c.put(K.REF,1,id,0,0)
+  let mut ty=c.defs.get(def).ty
+  let paid:usize=if payable {1} else {0}
+  let count=1+arguments+paid
+  i=0
+  while i<count {
+    let head=run Model.head(&mut c.*,ty,&mut budget)
+    let binder=c.nodes.get(head)
+    if binder.op!=K.ALL {fail CheckError.ExpectedType}
+    let value=if i==0 {initial} else {run c.put(K.VAR,1,if i>arguments {arguments+slots.length} else {i-1},0,0)}
+    term=run c.put(K.APP,binder.q,term,value,0)
+    ty=run Eval.inst(&mut c.*,binder.b,value)
+    i=i+1
+  }
+  let mut result=run Model.tagged(&mut c.*,term,&mut budget)
+  if result.tag!=tag {fail CheckError.Mismatch}
+  let inputs=arguments+slots.length+paid
+  let width=run Words.natural(&mut c.*,book,256,&mut budget)
+  let mut writes=List<Flat>.make()
+  i=0
+  while i<slots.length {
+    let field=run Model.take(&mut c.*,&mut result.fields,&mut budget)
+    let id=run Words.wordTerm(&mut c.*,book,field,inputs,width,&mut budget,&mut program)
+    let prior=match program.nodes.get(u32.toUsize(id)) {
+      Flat.Parameter{index} => u32.toUsize(index)==arguments+i
+      _ => false
+    }
+    if !prior {
+      let slot=usize.toU32(i)
+      run writes.append(if transient[i] {Flat.TransientStore{slot:slot,value:id}} else {Flat.Store{slot:slot,value:id}})
+    }
+    i=i+1
+  }
+  run Model.end(&mut c.*,&labels,result.fields,&mut budget)
+  // A syntactic write can fault in a static frame even when its final value
+  // is identical. Let the ordinary validated path retain that write.
+  if writes.length()==0 {fail CheckError.Mismatch}
+  i=slots.length
+  while i<program.nodes.length() {
+    if let Flat.Parameter{index}=program.nodes.get(i) {
+      let input=u32.toUsize(index)
+      if input>=arguments+slots.length {
+        program.nodes.set(i,Flat.Environment{fact:Fact.Value})
+      } else if input>=arguments {
+        let field=input-arguments
+        let slot=usize.toU32(field)
+        program.nodes.set(i,if transient[field] {Flat.TransientLoad{slot:slot}} else {Flat.Load{slot:slot}})
+      }
+    }
+    i=i+1
+  }
+  run program.nodes.appendSlice(writes.asSlice())
+  program.parameters=arguments
+  return move program
+}
