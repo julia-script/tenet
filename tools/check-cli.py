@@ -22,7 +22,7 @@ from eth_hash.auto import keccak
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def deploy_cancun(artifact, constructor_data=b"", value=0):
+def deploy_cancun(artifact, constructor_data=b"", value=0, *, reject_trailing=True):
     context = ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0)
     state = CancunVM.get_state_class()(AtomicDB(), context, BLANK_ROOT_HASH)
     account = (0x1234).to_bytes(20, "big")
@@ -38,7 +38,8 @@ def deploy_cancun(artifact, constructor_data=b"", value=0):
                                                        create_address=account), tx).is_error
     assert state.get_code(account) == runtime
     bad_init = Message(5_000_000, b"", sender, 0, b"", init + b"\0", create_address=(1235).to_bytes(20, "big"))
-    assert vm.apply_create_message(state, bad_init, tx).is_error
+    if reject_trailing:
+        assert vm.apply_create_message(state, bad_init, tx).is_error
     return state, account, sender, tx, vm, runtime
 
 
@@ -579,18 +580,24 @@ def check_flash_loan(artifact):
     assert locked.is_error and locked.output == keccak(b"Locked()")[:4] and not observations
 
 
-def check_solc_layout(artifact, declarations):
+def check_solc_layout(artifact, declarations, *, bytecode=False):
     compiler = os.environ.get("TENET_SOLC")
     if not compiler:
         return
     name = artifact["contractName"]
     source = f"// SPDX-License-Identifier: MIT\npragma solidity 0.8.30; contract {name} {{ {declarations} }}"
+    outputs = ["storageLayout", "transientStorageLayout"]
+    if bytecode:
+        outputs += ["evm.bytecode.object", "evm.deployedBytecode.object"]
     query = {
         "language": "Solidity",
         "sources": {"layout.sol": {"content": source}},
-        "settings": {"evmVersion": "cancun", "outputSelection": {"*": {"*": ["storageLayout", "transientStorageLayout"]}}},
+        "settings": {"evmVersion": "cancun", "outputSelection": {"*": {"*": outputs}}},
     }
-    output = subprocess.check_output([compiler, "--standard-json"], input=json.dumps(query), text=True)
+    with tempfile.TemporaryFile(mode="w+") as stream:
+        subprocess.run([compiler, "--standard-json"], input=json.dumps(query), text=True, stdout=stream, check=True)
+        stream.seek(0)
+        output = stream.read()
     reference = json.loads(output[output.index("{"):])["contracts"]["layout.sol"][name]
     for key in ("storageLayout", "transientStorageLayout"):
         if key not in artifact:
@@ -600,6 +607,10 @@ def check_solc_layout(artifact, declarations):
         fields = [{k: f[k] for k in ("label", "slot", "offset", "type")} for f in reference[key]["storage"]]
         assert actual["storage"] == fields
         assert actual["types"] == (reference[key]["types"] or {})
+    if bytecode:
+        image = reference["evm"]
+        return {"bytecode": "0x" + image["bytecode"]["object"],
+                "deployedBytecode": "0x" + image["deployedBytecode"]["object"]}
 
 
 def check_addition(artifact):
@@ -629,6 +640,75 @@ def check_addition(artifact):
                 expected = (bytes.fromhex("4e487b71") + (17).to_bytes(32, "big") if signature == b"divide(uint256)"
                             else keccak(b"TooLarge(uint256,uint256)")[:4] + bytes(64))
                 assert result.is_error and result.output == expected and state.get_storage(account, 0) == value
+
+
+def check_packed_fields(artifact):
+    reference = check_solc_layout(artifact, """
+        uint256 first; address owner; bool enabled; bool paused; uint256 counter; bool transient active;
+        function configure(address who, bool on) external { owner = who; enabled = on; }
+        function toggle(bool on) external { paused = on; }
+        function pause() external { paused = true; }
+        function mark(bool on) external { bool old = active; active = on; counter = active ? 1 : 0; active = old; }
+        function set_first(uint256 x) external { first = x; }
+        function set_counter(uint256 x) external { counter = x; }
+        function owner_address() external view returns (address) { return owner; }
+        function enabled_flag() external view returns (bool) { return enabled; }
+        function paused_flag() external view returns (bool) { return paused; }
+        function running() external view returns (bool) { return !paused && enabled; }
+        function active_flag() external view returns (bool) { return active; }
+        function first_word() external view returns (uint256) { return first; }
+        function count() external view returns (uint256) { return counter; }
+    """, bytecode=True)
+    worlds = [deploy_cancun(artifact)]
+    if reference:
+        worlds.append(deploy_cancun(reference, reject_trailing=False))
+
+    full = 2**256 - 1
+    address = 2**159 + 0x1234
+    encoded = lambda n: n.to_bytes(32, "big")
+    for state, account, *_ in worlds:
+        assert state.get_storage(account, 1) == 0
+        # A noncanonical boolean byte and nonzero neighboring padding must survive
+        # an unrelated write, and the getter must interpret any nonzero byte as true.
+        state.set_storage(account, 1, full)
+        state.set_transient_storage(account, 0, encoded((full ^ 255) | 1))
+
+    def call(signature, args=(), expected=None, *, fail=False):
+        results = []
+        for state, account, sender, tx, vm, runtime in worlds:
+            data = keccak(signature.encode())[:4] + b"".join(encoded(n) for n in args)
+            frame = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime), tx)
+            assert frame.is_error == fail, signature
+            assert frame.output == (encoded(expected) if expected is not None else b""), signature
+            slots = [state.get_storage(account, n) for n in range(3)]
+            transient = int.from_bytes(state.get_transient_storage(account, 0), "big")
+            results.append((slots, transient))
+        assert all(item == results[0] for item in results), signature
+        return results[0]
+
+    call("enabled_flag()", expected=1)
+    call("paused_flag()", expected=1)
+    call("running()", expected=0)
+    call("set_first(uint256)", [77])
+    call("set_counter(uint256)", [99])
+    slots, transient = call("configure(address,bool)", [address, 0])
+    tail = (full >> 168) << 168
+    assert slots == [77, tail | address, 99] and transient == (full ^ 255) | 1
+    call("owner_address()", expected=address)
+    call("enabled_flag()", expected=0)
+    slots, _ = call("toggle(bool)", [0])
+    assert slots[1] == ((full >> 176) << 176) | address
+    call("pause()")
+    call("paused_flag()", expected=1)
+    slots, transient = call("mark(bool)", [0])
+    assert slots[2] == 0 and transient == (full ^ 255) | 1
+    call("active_flag()", expected=1)
+    slots, transient = call("mark(bool)", [1])
+    assert slots[2] == 1 and transient == (full ^ 255) | 1
+    call("mark(bool)", [2], fail=True)
+    call("configure(address,bool)", [2**160, 1], fail=True)
+    call("first_word()", expected=77)
+    call("count()", expected=1)
 
 
 def check_transient(artifact):
@@ -1127,6 +1207,56 @@ def main():
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project = work / "packed-fields"
+        shutil.copytree(ROOT / "examples/packed-fields", project)
+        run("build", "--release")
+        check_packed_fields(json.loads((project / "tenet-artifact.json").read_bytes()))
+
+        project = work / "packed-constructor"
+        project.mkdir()
+        source = project / "boot.tenet"
+        original = """import Base
+contract Boot:
+  state:
+    owner: Address
+    enabled: Bool
+    adjacent: Bool
+
+  init():
+    do Tx<Boot, Unit>:
+      self.enabled := True{}
+      self.adjacent := False{}
+
+  view flag() -> Bool:
+    self.enabled
+"""
+        source.write_text(original)
+        (project / "LAWS.tenet").write_text("""import Base
+import ./boot.tenet as V
+law initialized:
+  for +payment: Word(256n)
+  {V.initial_state(payment) == V.Boot{Word.zero(160n),True{},False{}} : V.Boot}
+""")
+        (project / "PROOF.tenet").write_text("""import Base
+import ./LAWS.tenet as L
+def L.initialized(payment): {==}
+""")
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        state, account, *_ = deploy_cancun(json.loads(image))
+        assert state.get_storage(account, 0) == 1 << 160
+        for before, after in [
+            ("self.enabled := True{}", "self.enabled := U256.one()"),
+            ("self.enabled := True{}", "self.enabled := False{}"),
+            ("self.adjacent := False{}", "self.owner := U256.zero()"),
+            ("view flag() -> Bool", "view flag() -> U256"),
+            ("    self.enabled\n", "    self.owner\n"),
+        ]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
+
         project = work / "checked-add"
         shutil.copytree(ROOT / "examples/checked-add", project)
         run("build", "--release")

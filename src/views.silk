@@ -9,6 +9,8 @@ import frame_inputs as FrameInputs
 import syntax as Syntax { Diagnostic, Form }
 import evm { Instruction, Label, Opcode, AssemblyError, assemble }
 import word { Word }
+import storage_codegen as PackedCode
+import storage_layout as Packed { StorageCursor }
 import decimal { number }
 import word_text { wordLiteral }
 import keccak { keccak256 }
@@ -190,13 +192,13 @@ impl CallSite {
 }
 struct Interface {name:Bytes, methods:List<Method>}
 pub struct Helper {pub name:Bytes,pub args:List<Argument>,pub result:usize}
-pub struct Method { literals:List<Word>,pub helpers:List<Helper>,pub lowered:bool,orderedGuards:bool,pub receive:bool,transfers:List<CallSite>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub resultScalar:ScalarKind,pub argScalars:List<ScalarKind>, pub argBytes:List<bool>,pub returnsBytes:bool,pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
+pub struct Method { fieldWidths:List<usize>,localBools:List<bool>,literals:List<Word>,pub helpers:List<Helper>,pub lowered:bool,orderedGuards:bool,pub receive:bool,transfers:List<CallSite>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub resultScalar:ScalarKind,pub argScalars:List<ScalarKind>, pub argBytes:List<bool>,pub returnsBytes:bool,pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
 struct Witness {sum:bool,name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
 struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
 pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
 pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pub signature:Word}
-pub struct Contract { pub imports:Bytes,pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<u8>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
+pub struct Contract { pub imports:Bytes,pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub packing:List<Packed.Member>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<u8>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 impl Method {
   pub fn usesLiteral(self:&Self,value:Word) -> bool {
@@ -216,6 +218,7 @@ impl Method {
   }
   fn scalarExpr(self:&Self,i:usize) -> ScalarKind {
     let e=self.expr.get(i)
+    if (e.op==Op.Field && self.fieldWidths.get(e.a)==1) || (e.op==Op.Local && self.localBools.get(e.a)) {return ScalarKind.Flag}
     if e.op==Op.Argument {return self.argScalars.get(e.a)}
     if e.op==Op.FromWord {return ScalarKind.Bytes32}
     if e.op==Op.FromSignedWord {return ScalarKind.Signed}
@@ -292,6 +295,15 @@ impl Method {
 }
 
 impl Contract {
+  pub fn zeroField(self:&Self,field:usize) -> &'static [u8] {
+    let width=self.packing.get(field).width
+    return if width==1 {b"False{}"} else if width==20 {b"Word.zero(160n)"} else {b"Word.zero(256n)"}
+  }
+  pub fn fieldType(self:&Self,field:usize) -> &'static [u8] {
+    let width=self.packing.get(field).width
+    return if width==1 {b"Bool"} else if width==20 {b"Word(160n)"} else {b"Word(256n)"}
+  }
+
   pub fn receiveIndex(self:&Self) -> usize {
     let mut i:usize=0
     while i<self.methods.length() {
@@ -336,7 +348,14 @@ impl Contract {
     }
     return false
   }
-  pub fn hasBool(self:&Self) -> bool {return self.usesOperation(Op.BoolWord,Op.PickFlag) || self.hasScalar(ScalarKind.Flag)}
+  pub fn hasBool(self:&Self) -> bool {
+    let mut field:usize=0
+    while field<self.packing.length() {
+      if self.packing.get(field).width==1 {return true}
+      field=field+1
+    }
+    return self.usesOperation(Op.BoolWord,Op.PickFlag) || self.hasScalar(ScalarKind.Flag)
+  }
   pub fn hasBytes32(self:&Self) -> bool {return self.usesOperation(Op.FromWord,Op.ToWord) || self.hasScalar(ScalarKind.Bytes32)}
   pub fn hasSigned(self:&Self) -> bool {return self.usesOperation(Op.FromSignedWord,Op.ToSignedWord) || self.usesOperation(Op.PickSignedLess,Op.PickSignedGreater) || self.usesOperation(Op.SignedLessBool,Op.SignedGreaterBool) || self.hasScalar(ScalarKind.Signed)}
   fn hasScalar(self:&Self,kind:ScalarKind) -> bool {
@@ -678,6 +697,7 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     let name = run ident(&mut c.*)
     node.op = Op.Field
     node.a = run fieldIndex(fields, name.asSlice())
+    node.address=m.fieldWidths.get(node.a)==20
     if maps.get(node.a)!=0 {
       node.b=run mapKeys(&mut c.*,&mut m.*,fields,maps,maps.get(node.a),depth)
       node.op=Op.MapGet
@@ -928,7 +948,7 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
   let mut i: usize = 0
   while i < 4 { selector = selector * 256 + u8.toU64(hash[i])
     i = i + 1 }
-  return Method { literals:List<Word>.make(),helpers:List<Helper>.make(),lowered:false,orderedGuards:false,receive:receive,transfers:List<CallSite>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,resultScalar:resultScalar,argScalars:move argScalars,argBytes:move argBytes,returnsBytes:returnsBytes,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable || receive, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
+  return Method { fieldWidths:List<usize>.make(),localBools:List<bool>.make(),literals:List<Word>.make(),helpers:List<Helper>.make(),lowered:false,orderedGuards:false,receive:receive,transfers:List<CallSite>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,resultScalar:resultScalar,argScalars:move argScalars,argBytes:move argBytes,returnsBytes:returnsBytes,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable || receive, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
 }
 
 effect fn txBlock(text: &[u8], contract: &[u8]) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
@@ -1118,6 +1138,9 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
   let mut maps=List<u8>.make()
   let mut transients=List<bool>.make()
   let mut slots=List<usize>.make()
+  let mut packing=List<Packed.Member>.make()
+  let mut storageCursor=StorageCursor.make()
+  let mut transientCursor=StorageCursor.make()
   let mut transientCount:usize=0
   let mut transientBlock=Syntax.ROOT
   let mut events=List<Event>.make()
@@ -1201,7 +1224,6 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     } else if n.parent!=Syntax.ROOT && (n.parent==state || n.parent==transientBlock) && n.form==Form.Statement {
       let transient=n.parent==transientBlock
       run transients.append(transient)
-      run slots.append(if transient {transientCount} else {fields.length()-transientCount})
       if transient {transientCount=transientCount+1}
       let field = run ident(&mut c)
       run need(&mut c, b":")
@@ -1213,9 +1235,15 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         run need(&mut c,b"Address")
         run need(&mut c,b",")
       }
-      run need(&mut c,b"U256")
+      let width:usize=if levels==0 && take(&mut c,b"Address") {20}
+        else if levels==0 && take(&mut c,b"Bool") {1}
+        else {run need(&mut c,b"U256")
+          32}
       if levels==2 {run need(&mut c,b">")}
       if levels!=0 {run need(&mut c,b">")}
+      let placed=if transient {transientCursor.place(width)} else {storageCursor.place(width)}
+      run slots.append(placed.slot)
+      run packing.append(placed.member)
       run maps.append(levels)
       run end(&mut c)
       let mut j: usize = 0
@@ -1272,13 +1300,16 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
           run need(&mut stmt,b".")
           let field=run ident(&mut stmt)
           let slot=run fieldIndex(fields.asSlice(),field.asSlice())
-          if maps.get(slot)!=0 || transients.get(slot) {fail SourceError.UnsupportedExpression}
+          if maps.get(slot)!=0 || transients.get(slot) || packing.get(slot).width==20 {fail SourceError.UnsupportedExpression}
           run need(&mut stmt,b":=")
           ws(&mut stmt)
           let mut src=Source.Arg
           let mut index:usize=0
           let mut literal=Word.zero()
-          if startsNumber(&stmt) {
+          if packing.get(slot).width==1 {
+            src=Source.Literal
+            if take(&mut stmt,b"True{}") {literal=Word.fromU64(1)} else {run need(&mut stmt,b"False{}")}
+          } else if startsNumber(&stmt) {
             literal=run readNumber(&mut stmt)
             src=Source.Literal
           } else {
@@ -1309,6 +1340,11 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     } else if (n.form == Form.View || n.form == Form.Entry || n.form == Form.Receive) && n.parent == root && root != Syntax.ROOT {
       let writes = n.form != Form.View
       let mut method = run parseHeader(text,writes,false)
+      let mut f:usize=0
+      while f<packing.length() {
+        run method.fieldWidths.append(packing.get(f).width)
+        f=f+1
+      }
       method.start = n.start
       let mut j: usize = 0
       while j < methods.length() {
@@ -1339,6 +1375,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         let mut key=Syntax.ROOT
         let mut field: usize = 0
         let mut address=method.returnsAddress
+        let mut expected=method.resultScalar
         let mut bytesResult=false
         let mut local = false
         let mut copyable = false
@@ -1393,6 +1430,8 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             run need(&mut term,b".")
             let dest=run ident(&mut term)
             field=run fieldIndex(fields.asSlice(),dest.asSlice())
+            address=packing.get(field).width==20
+            expected=if packing.get(field).width==1 {ScalarKind.Flag} else {ScalarKind.Word}
             if maps.get(field)!=0 {
               key=run mapKeys(&mut term,&mut method,fields.asSlice(),&maps,maps.get(field),0)
             }
@@ -1451,6 +1490,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
                 run method.statements.append(Statement{send:true,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:false,slot:site,expr:0})
               }
               run method.locals.append(move binding)
+              run method.localBools.append(false)
               run method.localAddresses.append(false)
               continue
             }
@@ -1463,12 +1503,13 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             }
             term.at=ty
             bytesResult=take(&mut term,b"Bytes")
-            if !bytesResult {address=run addressType(&mut term)}
+            let flag=!bytesResult && take(&mut term,b"Bool")
+            if flag {expected=ScalarKind.Flag} else if !bytesResult {address=run addressType(&mut term)}
             run need(&mut term,b"<-")
           }
         } else if method.expr.length() != 0 { fail SourceError.UnsupportedContract }
         if body.block {
-          if !local || address || !method.raw || method.matched {fail SourceError.UnsupportedContract}
+          if !local || expected==ScalarKind.Flag || address || !method.raw || method.matched {fail SourceError.UnsupportedContract}
           run need(&mut term,b"match")
           let reply=run ident(&mut term)
           if !Syntax.equal(reply.asSlice(),method.locals.asSlice()[method.replySlot].asSlice()) {fail SourceError.UnsupportedExpression}
@@ -1497,6 +1538,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
           let expr=method.expr.length()
           run method.expr.append(Expr{op:Op.ReplyChoice,a:arms[0],b:arms[1],address:false,witness:method.transfers.length()-1})
           run method.locals.append(move binding)
+          run method.localBools.append(false)
           run method.localAddresses.append(false)
           run method.statements.append(Statement{send:false,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:true,copyable:copyable,slot:field,expr:expr})
           method.matched=true
@@ -1506,8 +1548,10 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         if local && take(&mut term,b"Tx") && take(&mut term,b".") {
           let query=callName(&mut term,b"ask")
           if query || callName(&mut term,b"call") {
+            if expected==ScalarKind.Flag {fail SourceError.UnsupportedExpression}
             run foreign(&mut term,&mut method,&interfaces,fields.asSlice(),&maps,query,false,address,copyable,false,bytesResult)
             run method.locals.append(move binding)
+            run method.localBools.append(false)
             run method.localAddresses.append(address)
             continue
           }
@@ -1522,10 +1566,11 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
           term.at=start
           run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
         }
-        if method.resultScalar!=method.scalarExpr(expr) {fail SourceError.UnsupportedExpression}
+        if expected!=method.scalarExpr(expr) {fail SourceError.UnsupportedExpression}
         if !writes && method.returnsBytes!=(method.expr.get(expr).op==Op.BlobArg) {fail SourceError.UnsupportedExpression}
         if address!=method.expr.get(expr).address {fail SourceError.UnsupportedExpression}
         if local {run method.locals.append(move binding)
+          run method.localBools.append(expected==ScalarKind.Flag)
           run method.localAddresses.append(address)}
         if writes {run method.statements.append(Statement {send:false,witness:Syntax.ROOT,guarded:guarded,emission:Syntax.ROOT,key:key,local:local,copyable:copyable,slot:field,expr:expr})}
         run end(&mut term)
@@ -1538,7 +1583,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     i = i + 1
   }
   if root == Syntax.ROOT || methods.length() == 0 { fail SourceError.UnsupportedContract }
-  return Contract {imports:run importsOf(source),init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
+  return Contract {imports:run importsOf(source),init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,packing:move packing,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
 }
 
 effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -1812,7 +1857,8 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
     while k < count {
       if k != 0 { run out.append(b", ") }
       run out.append(contract.fields.asSlice()[k].asSlice())
-      run out.append(if contract.maps.get(k)==2 {b": NestedMap"} else if contract.maps.get(k)==1 {b": AddressMap"} else {b": Word(256n)"})
+      run out.append(b": ")
+      run out.append(if contract.maps.get(k)==2 {b"NestedMap"} else if contract.maps.get(k)==1 {b"AddressMap"} else {contract.fieldType(k)})
       k = k + 1
     }
     run out.append(b"}\n")
@@ -1927,7 +1973,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
       run indexed(&mut out,b"\ndef resumed_field",field)
       run out.append(b"(s: ")
       run out.append(contract.name.asSlice())
-      run out.append(if contract.maps.get(field)==2 {b") -> NestedMap:"} else if contract.maps.get(field)==1 {b") -> AddressMap:"} else {b") -> Word(256n):"})
+      run out.append(b") -> ")
+      run out.append(if contract.maps.get(field)==2 {b"NestedMap"} else if contract.maps.get(field)==1 {b"AddressMap"} else {contract.fieldType(field)})
+      run out.append(b":")
       run out.append(b"\n  match s:\n    case ")
       run out.append(contract.name.asSlice())
       run out.append(b"{")
@@ -2193,7 +2241,11 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         }
         if store.local {
           run indexed(&mut out,if store.copyable {b"+local"} else {b"local"},store.slot)
-        } else {run indexed(&mut out,b"+field",count+j)}
+          if view.localBools.get(store.slot) {run out.append(b": Bool")}
+        } else {
+          run indexed(&mut out,b"+field",count+j)
+          if contract.packing.get(store.slot).width==1 {run out.append(b": Bool")}
+        }
         run out.append(b" = ")
         if store.key!=Syntax.ROOT {
           run out.append(if view.expr.get(store.key).op==Op.MapKeys {b"nested_put("} else {b"map_put("})
@@ -2341,7 +2393,8 @@ effect fn wordNode(contract:&Contract,m:&Method,index:usize,depth:usize,memo:&mu
     run p.add(Flat.Local{slot:usize.toU32(e.a)})
   } else if e.op==Op.Field {
     let slot=run p.add(Flat.Constant{value:Word.fromU64(usize.toU64(contract.slots.get(e.a)))})
-    run p.add(if contract.transients.get(e.a) {Flat.TransientLoad{slot:slot}} else {Flat.Load{slot:slot}})
+    let raw=run p.add(if contract.transients.get(e.a) {Flat.TransientLoad{slot:slot}} else {Flat.Load{slot:slot}})
+    run PackedCode.projectWord(&mut p.*,raw,contract.packing.get(e.a))
   } else if e.op==Op.Environment || e.op==Op.Caller || e.op==Op.CallValue {
     let fact=if e.op==Op.Caller {Fact.Caller} else if e.op==Op.CallValue {Fact.Value}
       else if e.a==0 {Fact.Balance} else if e.a==1 {Fact.Timestamp} else if e.a==2 {Fact.Number}
@@ -2471,7 +2524,8 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
   }
   if e.op == Op.Field {
     run push(&mut code.*, usize.toU64(contract.slots.get(e.a)))
-    return run op(&mut code.*, if contract.transients.get(e.a) {Opcode.Tload} else {Opcode.Sload})
+    run op(&mut code.*, if contract.transients.get(e.a) {Opcode.Tload} else {Opcode.Sload})
+    return run PackedCode.read(&mut code.*,contract.packing.get(e.a))
   }
   if e.op==Op.LocalLength || e.op==Op.BlobLocal {
     run push(&mut code.*,usize.toU64(64+32*e.a))
@@ -2997,9 +3051,12 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
           run push(&mut code,usize.toU64(64+32*store.slot))
           run op(&mut code,Opcode.Mstore)
         } else {
-          if store.key!=Syntax.ROOT {run mappingSlot(contract,view,store.key,store.slot,&mut code)}
-          else {run push(&mut code,usize.toU64(contract.slots.get(store.slot)))}
-          run op(&mut code,if contract.transients.get(store.slot) {Opcode.Tstore} else {Opcode.Sstore})
+          if store.key!=Syntax.ROOT {
+            run mappingSlot(contract,view,store.key,store.slot,&mut code)
+            run op(&mut code,Opcode.Sstore)
+          } else {
+            run PackedCode.store(&mut code,contract.slots.get(store.slot),contract.packing.get(store.slot),contract.transients.get(store.slot))
+          }
         }
         j = j + 1
       }
