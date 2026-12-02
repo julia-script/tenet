@@ -373,7 +373,7 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
       let storage=run currentSlots(accounts,&snapshot,owner,false)
       let transient=run currentSlots(accounts,&snapshot,owner,true)
       let receipt=run frame(program,Slice.view(m.memory.asSlice(),args.start,args.size),storage.asSlice(),transient.asSlice(),
-        &child,&mut fuel.*,replies,foreign,false,depth+1,move snapshot,initialSlots(accounts,owner),accounts)
+        &child,&mut fuel.*,replies,foreign,false,depth+1,move snapshot,initialSlots(accounts,owner),accounts,false)
       childGas=receipt.meter.left
       succeeded=!receipt.reverted
       if succeeded {
@@ -406,7 +406,7 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
           timestamp:ctx.timestamp,number:ctx.number,chain:ctx.chain,readOnly:staticContext}
         let flat = List<Reply>.make()
         let receipt = run frame(code,Slice.view(m.memory.asSlice(),args.start,args.size),m.storage.asSlice(),m.transient.asSlice(),
-          &child,&mut fuel.*,flat.asSlice(),inner,true,depth+1,Meter.make(false,0),m.storage.asSlice(),accounts)
+          &child,&mut fuel.*,flat.asSlice(),inner,true,depth+1,Meter.make(false,0),m.storage.asSlice(),accounts,false)
         succeeded = !receipt.reverted
         if succeeded {
           m.storage = move receipt.storage
@@ -469,7 +469,7 @@ effect fn callbacks(m: &mut Machine, code: &[u8], parent: &Context, staticContex
     if credited.compare(balance) < 0 { fail VmError.InvalidSchedule }
     let child = Context { address:parent.address, caller:spec.caller, value:spec.value, balance:credited,
       timestamp:parent.timestamp, number:parent.number, chain:parent.chain, readOnly:staticContext || spec.readOnly }
-    let result = run frame(code,spec.data,storage.asSlice(),transient.asSlice(),&child,&mut fuel.*,flat.asSlice(),spec.calls,true,depth+2,Meter.make(false,0),storage.asSlice(),&[])
+    let result = run frame(code,spec.data,storage.asSlice(),transient.asSlice(),&child,&mut fuel.*,flat.asSlice(),spec.calls,true,depth+2,Meter.make(false,0),storage.asSlice(),&[],false)
     if !result.reverted {
       balance = result.balance
       storage = move result.storage
@@ -501,14 +501,21 @@ pub effect fn executeWithReplies(code: &[u8], calldata: &[u8], initial: &[Slot],
   ! VmError | OutOfMemoryError ? &mut Allocator {
   let plan = List<CallPlan>.make()
   let mut fuel = steps
-  return run frame(code,calldata,initial,transient,ctx,&mut fuel,replies,plan.asSlice(),false,0,Meter.make(false,0),initial,&[])
+  return run frame(code,calldata,initial,transient,ctx,&mut fuel,replies,plan.asSlice(),false,0,Meter.make(false,0),initial,&[],false)
 }
 
 pub effect fn executeNested(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slot], ctx: &Context, steps: usize, plan: &[CallPlan<'_>]) -> FrameResult
   ! VmError | OutOfMemoryError ? &mut Allocator {
   let replies = List<Reply>.make()
   let mut fuel = steps
-  return run frame(code,calldata,initial,transient,ctx,&mut fuel,replies.asSlice(),plan,true,0,Meter.make(false,0),initial,&[])
+  return run frame(code,calldata,initial,transient,ctx,&mut fuel,replies.asSlice(),plan,true,0,Meter.make(false,0),initial,&[],false)
+}
+
+/// Preserve observed calls when the outer scripted frame halts exceptionally.
+pub effect fn executeObserved(code:&[u8],calldata:&[u8],initial:&[Slot],transient:&[Slot],ctx:&Context,steps:usize,plan:&[CallPlan<'_>]) -> FrameResult
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut fuel=steps
+  return run frame(code,calldata,initial,transient,ctx,&mut fuel,&[],plan,true,0,Meter.make(false,0),initial,&[],true)
 }
 
 /// Standalone frame under a caller-specified execution gas limit. The resource
@@ -555,7 +562,7 @@ effect fn allocated(accounts:&[Account],calldata:&[u8],ctx:&Context,gas:u64,mess
   let builtin=message && ctx.address.byteLength()!=0 && ctx.address.compare(Word.fromU64(10))<=0
   let accountCode=codeAt(accounts,ctx.address)
   let code=Slice.view(accountCode,0,if builtin {0} else {accountCode.length})
-  let mut result=run frame(code,calldata,original,&[],&entered,&mut fuel,&[],&[],false,0,move meter,original,accounts)
+  let mut result=run frame(code,calldata,original,&[],&entered,&mut fuel,&[],&[],false,0,move meter,original,accounts,false)
   if builtin {
     let mut spent=Word.zero()
     if run precompile(ctx.address,Word.fromU64(gas),0,calldata,&mut result.data,&mut spent) {
@@ -578,7 +585,7 @@ effect fn allocated(accounts:&[Account],calldata:&[u8],ctx:&Context,gas:u64,mess
 }
 
 effect fn frame(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slot], ctx: &Context, fuel: &mut usize,
-                replies: &[Reply<'_>], plan: &[CallPlan<'_>], scripted: bool, depth: usize, meter:Meter,original:&[Slot],accounts:&[Account]) -> FrameResult
+                replies: &[Reply<'_>], plan: &[CallPlan<'_>], scripted: bool, depth: usize, meter:Meter,original:&[Slot],accounts:&[Account],observeFault:bool) -> FrameResult
   ! VmError | OutOfMemoryError ? &mut Allocator {
   if depth >= 1024 { fail VmError.ResourceLimit }
   if ctx.readOnly && ctx.value.byteLength() != 0 { fail VmError.InvalidSchedule }
@@ -596,7 +603,7 @@ effect fn frame(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slo
     Result<bool, VmError | OutOfMemoryError>.Failure {error} => match move error {
       OutOfMemoryError oom => { fail move oom }
       VmError fault => {
-        if (!metered && (!scripted || depth==0)) || !(fault==VmError.OutOfGas || fault == VmError.StackUnderflow || fault == VmError.StackOverflow ||
+        if (!metered && !observeFault && (!scripted || depth==0)) || !(fault==VmError.OutOfGas || fault == VmError.StackUnderflow || fault == VmError.StackOverflow ||
            fault == VmError.BadJump || fault == VmError.WriteInStaticFrame || fault == VmError.InvalidInstruction ||
            fault == VmError.ReturnDataBounds) { fail fault }
         exceptional=true
