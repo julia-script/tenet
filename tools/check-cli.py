@@ -836,6 +836,28 @@ def main():
         run("build", "-o", "native.json", env=no_tools)
         assert (project / "native.json").read_bytes() == image
         run("prove", "--check-only", "PROOF.tenet", env=no_tools)
+        # Exercise a user-defined data type across an import and reduce both
+        # arms in law bodies without the source bootstrap.
+        (project / "choice.bend").write_text(
+            "import Base\ntype Choice is Data:\n  Empty{}\n  Mark{word: Word(256n), active: Bool}\n"
+        )
+        match_source = (
+            "import Base\nimport ./choice.bend as T\n"
+            "def active(c: T.Choice) -> Bool:\n  match c:\n"
+            "    case T.Empty{}: False{}\n    case T.Mark{w,a}: a\n"
+            "def yes() -> {active(T.Mark{Word.zero(256n),True{}}) == True{} : Bool}: {==}\n"
+            "def no() -> {active(T.Empty{}) == False{} : Bool}: {==}\n"
+        )
+        match_path = project / "match.bend"
+        match_path.write_text(match_source)
+        run("prove", "--check-only", match_path.name, env=no_tools)
+        for rejected in (match_source.replace("case T.Empty{}: False{}", "case T.Empty{}: True{}"),
+                         match_source.replace("    case T.Empty{}: False{}\n", ""),
+                         match_source.replace("case T.Mark{w,a}: a", "case T.Empty{}: False{}"),
+                         match_source.replace("T.Mark{Word.zero(256n),True{}}", "T.Mark{True{}}")):
+            match_path.write_text(rejected)
+            run("prove", "--check-only", match_path.name, env=no_tools, success=False)
+        match_path.write_text(match_source)
         proof_path = project / "PROOF.tenet"
         original_proof = proof_path.read_text()
         for proof in (original_proof.replace("{==}", "False{}"),
@@ -873,6 +895,7 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        run("prove", "--verdict", match_path.name, env=verified_env)
         invocations.unlink(missing_ok=True)
         run("prove", "--verdict", "PROOF.tenet", env=verified_env)
         assert len(invocations.read_text().splitlines()) == 1
