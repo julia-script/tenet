@@ -683,6 +683,37 @@ def check_register(artifact):
     assert state.get_storage(account, 0) == (old + 17) % 2**256
 
 
+def check_allowances(artifact):
+    check_solc_layout(artifact, "uint256 revision; mapping(address => mapping(address => uint256)) allowances;")
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    alice, bob, carol = 2**159 + 7, 2**160 - 1, 0xdead
+    assert artifact["manifest"]["validationScope"] == "nested-address-mapping-storage-v1"
+
+    def call(signature, *args, static=False):
+        data = keccak(signature)[:4] + b"".join(value.to_bytes(32, "big") for value in args)
+        return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=static), tx)
+
+    def location(owner, spender):
+        row = keccak(owner.to_bytes(32, "big") + (1).to_bytes(32, "big"))
+        return int.from_bytes(keccak(spender.to_bytes(32, "big") + row), "big")
+
+    expected = {}
+    state.set_storage(account, 0, 73)
+    for owner, spender, amount in [(alice, bob, 17), (bob, alice, 29), (alice, carol, 2**255), (alice, bob, 0)]:
+        assert call(b"approve(address,address,uint256)", owner, spender, amount, static=True).is_error
+        outcome = call(b"approve(address,address,uint256)", owner, spender, amount)
+        assert not outcome.is_error and not outcome.output
+        expected[owner, spender] = amount
+        for pair in [(alice, bob), (bob, alice), (alice, carol), (carol, alice)]:
+            word = expected.get(pair, 0)
+            read = call(b"allowance(address,address)", *pair, static=True)
+            assert not read.is_error and read.output == word.to_bytes(32, "big")
+            assert state.get_storage(account, location(*pair)) == word
+        assert state.get_storage(account, 0) == 73 and state.get_storage(account, 1) == 0
+    assert call(b"approve(address,address,uint256)", 2**160, bob, 1).is_error
+    assert call(b"approve(address,address,uint256)", alice, 2**160, 1).is_error
+
+
 def check_deposits(artifact):
     check_solc_layout(artifact, "mapping(address => uint256) credits;")
     state, account, first, tx, vm, runtime = deploy_cancun(artifact)
@@ -1053,6 +1084,20 @@ def main():
         source.write_text(original.replace("Tx.fit(self.credits[who] +? value)", "U256.add_wrap(self.credits[who], value)"))
         run("build",success=False)
         assert artifact.read_bytes()==image
+        project = work / "allowances"
+        shutil.copytree(ROOT / "examples/allowances", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_allowances(json.loads(image))
+        source = project / "allowances.tenet"
+        original = source.read_text()
+        for before, after in [("[owner][spender] :=", "[spender][owner] :="),
+                              ("[owner][spender] :=", "[owner] :="),
+                              ("[owner][spender] :=", "[owner][amount] :=")]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
         project = work / "transient"
         shutil.copytree(ROOT / "examples/transient", project)
         run("build", "--release")
