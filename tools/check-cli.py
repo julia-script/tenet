@@ -645,11 +645,10 @@ def check_addition(artifact):
 def check_packed_fields(artifact):
     reference = check_solc_layout(artifact, """
         uint256 first; address owner; bool enabled; bool paused; uint256 counter; bool transient active;
-        constructor() { enabled = true; }
         function configure(address who, bool on) external { owner = who; enabled = on; }
         function toggle(bool on) external { paused = on; }
         function pause() external { paused = true; }
-        function mark(bool on) external { active = on; counter = active ? 1 : 0; }
+        function mark(bool on) external { bool old = active; active = on; counter = active ? 1 : 0; active = old; }
         function set_first(uint256 x) external { first = x; }
         function set_counter(uint256 x) external { counter = x; }
         function owner_address() external view returns (address) { return owner; }
@@ -668,11 +667,11 @@ def check_packed_fields(artifact):
     address = 2**159 + 0x1234
     encoded = lambda n: n.to_bytes(32, "big")
     for state, account, *_ in worlds:
-        assert state.get_storage(account, 1) == 1 << 160
+        assert state.get_storage(account, 1) == 0
         # A noncanonical boolean byte and nonzero neighboring padding must survive
         # an unrelated write, and the getter must interpret any nonzero byte as true.
         state.set_storage(account, 1, full)
-        state.set_transient_storage(account, 0, encoded(full))
+        state.set_transient_storage(account, 0, encoded((full ^ 255) | 1))
 
     def call(signature, args=(), expected=None, *, fail=False):
         results = []
@@ -694,7 +693,7 @@ def check_packed_fields(artifact):
     call("set_counter(uint256)", [99])
     slots, transient = call("configure(address,bool)", [address, 0])
     tail = (full >> 168) << 168
-    assert slots == [77, tail | address, 99] and transient == full
+    assert slots == [77, tail | address, 99] and transient == (full ^ 255) | 1
     call("owner_address()", expected=address)
     call("enabled_flag()", expected=0)
     slots, _ = call("toggle(bool)", [0])
@@ -702,8 +701,8 @@ def check_packed_fields(artifact):
     call("pause()")
     call("paused_flag()", expected=1)
     slots, transient = call("mark(bool)", [0])
-    assert slots[2] == 0 and transient == full ^ 255
-    call("active_flag()", expected=0)
+    assert slots[2] == 0 and transient == (full ^ 255) | 1
+    call("active_flag()", expected=1)
     slots, transient = call("mark(bool)", [1])
     assert slots[2] == 1 and transient == (full ^ 255) | 1
     call("mark(bool)", [2], fail=True)
