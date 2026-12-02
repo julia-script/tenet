@@ -213,6 +213,43 @@ def check_helpers(artifact):
         assert state.get_storage(account, 0) == expected
 
 
+def check_signed(artifact):
+    from eth_abi import decode, encode
+
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    methods = {item["name"]: item for item in artifact["abi"] if item["type"] == "function"}
+    assert [p["type"] for p in methods["least"]["inputs"]] == ["int256", "int256"]
+    assert methods["least"]["outputs"][0]["type"] == "int256"
+    assert methods["bits"]["outputs"][0]["type"] == "uint256"
+
+    def invoke(name, args, static=True):
+        method = methods[name]
+        types = [p["type"] for p in method["inputs"]]
+        signature = f"{name}({','.join(types)})"
+        calldata = keccak(signature.encode())[:4] + encode(types, args)
+        result = vm.apply_message(state, Message(500_000, account, sender, 0, calldata, runtime, is_static=static), tx)
+        assert not result.is_error
+        return decode([p["type"] for p in method["outputs"]], result.output)
+
+    modulus = 1 << 256
+    edge_values = [-(1 << 255), -(1 << 255) + 1, -2, -1, 0, 1, 1 << 200, (1 << 255) - 1]
+    for x in edge_values:
+        assert invoke("bits", [x]) == (x % modulus,)
+        assert invoke("save", [x], False) == ()
+        assert state.get_storage(account, 0) == x % modulus
+        assert invoke("stored", []) == (x,)
+        expected = (x + 33 + (1 << 255)) % modulus - (1 << 255)
+        assert invoke("with_length", [x, bytes(33), bytes(20)]) == (expected,)
+        for y in edge_values:
+            assert invoke("least", [x, y]) == (min(x, y),)
+            assert invoke("greater", [x, y]) == (int(x > y),)
+
+    for data in [keccak(b"least(uint256,uint256)")[:4] + bytes(64),
+                 keccak(b"least(int256,int256)")[:4] + bytes(63)]:
+        result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
+        assert result.is_error
+
+
 def check_bytes32(artifact):
     from eth_abi import encode
 
@@ -1034,6 +1071,29 @@ def main():
         library.write_text(library.read_text().replace("a,Word.zero(256n)", "a,a"))
         run("build", success=False)
         assert artifact.read_bytes() == previous
+        project = work / "signed"
+        shutil.copytree(ROOT / "examples/signed", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        native = json.loads(artifact.read_bytes())
+        check_signed(native)
+        run("build", "--release")
+        image = artifact.read_bytes()
+        assert json.loads(image)["deployedBytecode"] == native["deployedBytecode"]
+        source = project / "order.tenet"
+        original = source.read_text()
+        for before, after in [
+            ("self.saved := I256.to_word(value)", "self.saved := value"),
+            ("I256.from_word(self.saved)", "I256.to_word(self.saved)"),
+            ("I256.from_word(self.saved)", "I256.to_word(Bytes32.from_word(self.saved))"),
+            ("I256.lt(x,y)", "U256.lt(x,y)"),
+            ("I256.gt(x,y)", "I256.gt(x,I256.to_word(y))"),
+            ("I256.gt(x,y)", "I256.lt(x,y)"),
+            ("view bits(value: I256)", "view bits(value: Bytes32)"),
+        ]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
         project = work / "bytes32"
         shutil.copytree(ROOT / "examples/bytes32", project)
         run("build")
