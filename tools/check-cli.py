@@ -271,6 +271,11 @@ def check_tagged(artifact):
         result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
         expected = a + b if a < b else ~a
         assert not result.is_error and int.from_bytes(result.output, "big") == expected % modulus
+        for pivot in (b, (b + 1) % modulus):
+            data = keccak(b"nested(uint256,uint256,uint256)")[:4] + encode(["uint256"] * 3, [a, b, pivot])
+            result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
+            expected = a + b if pivot == b else ~(a if a < b else b)
+            assert not result.is_error and int.from_bytes(result.output, "big") == expected % modulus
 
 
 def check_signed(artifact):
