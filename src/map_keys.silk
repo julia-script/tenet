@@ -10,15 +10,36 @@ import silk.collections.list { List }
 import silk.collections.slice { Slice }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
-pub enum Key { Address, U256, Bytes32 }
-
+pub enum Key { Address, U256, Bytes32, Signed, Flag }
 impl Key {
-  pub fn width(self:Self) -> usize {return if self==Key.Address {160} else {256}}
-  pub fn bits(self:Self) -> &'static [u8] {return if self==Key.Address {b"160n"} else {b"256n"}}
-  pub fn label(self:Self) -> &'static [u8] {return if self==Key.Address {b"address"} else if self==Key.Bytes32 {b"bytes32"} else {b"uint256"}}
-  pub fn id(self:Self) -> &'static [u8] {return if self==Key.Address {b"t_address"} else if self==Key.Bytes32 {b"t_bytes32"} else {b"t_uint256"}}
-  pub fn model(self:Self) -> &'static [u8] {return if self==Key.Address {b"Word(160n)"} else if self==Key.Bytes32 {b"B32.Bytes32"} else {b"Word(256n)"}}
-  pub fn accepts(self:Self,w:Word) -> bool {return self!=Key.Address || w.byteLength()<=20}
+  pub fn fromScalar(scalar:Scalar) -> Self {
+    if scalar.address {return Key.Address}
+    return match scalar.kind {
+      ScalarKind.Word => Key.U256
+      ScalarKind.Bytes32 => Key.Bytes32
+      ScalarKind.Signed => Key.Signed
+      ScalarKind.Flag => Key.Flag
+    }
+  }
+  pub fn scalar(self:Self) -> Scalar {
+    let kind=match self {
+      Key.Signed => ScalarKind.Signed
+      Key.Bytes32 => ScalarKind.Bytes32
+      Key.Flag => ScalarKind.Flag
+      _ => ScalarKind.Word
+    }
+    return Scalar{kind:kind,address:self==Key.Address}
+  }
+  pub fn width(self:Self) -> usize {return self.scalar().bits()}
+  pub fn bits(self:Self) -> &'static [u8] {return if self==Key.Address {b"160n"} else if self==Key.Flag {b"1n"} else {b"256n"}}
+  pub fn label(self:Self) -> &'static [u8] {return self.scalar().kind.abi(self==Key.Address)}
+  pub fn id(self:Self) -> &'static [u8] {return self.scalar().storageId()}
+  pub fn model(self:Self) -> &'static [u8] {return self.scalar().kind.ty(self==Key.Address)}
+  pub fn accepts(self:Self,w:Word) -> bool {
+    if self==Key.Address {return w.byteLength()<=20}
+    if self==Key.Flag {return w.compare(Word.fromU64(1))<=0}
+    return true
+  }
 }
 
 pub struct Shape {pub keys:List<Key>,pub value:Scalar,pub record:Records.Definition}
@@ -69,7 +90,7 @@ impl Shape {
       i=i+1}
     return false
   }
-  pub fn legacy(self:&Self) -> bool {return self.wordValue() && self.depth()>0 && self.depth()<=2 && !self.uses(Key.U256) && !self.uses(Key.Bytes32)}
+  pub fn legacy(self:&Self) -> bool {return self.wordValue() && (self.depth()==1 || self.depth()==2) && self.key(0)==Key.Address && (self.depth()==1 || self.key(1)==Key.Address)}
   pub effect fn write(self:&Self,kind:Name,prefix:&[u8],suffix:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
     run out.append(prefix)
     if self.legacy() {
@@ -278,7 +299,12 @@ effect fn namePart(out:&mut Bytes,name:&[u8]) -> () ! OutOfMemoryError ? &mut Al
 }
 
 effect fn rawKey(out:&mut Bytes,key:Key) -> () ! OutOfMemoryError ? &mut Allocator {
-  run out.append(if key==Key.Bytes32 {b"B32.to_word(k0)"} else {b"k0"})
+  run out.append(match key {
+    Key.Bytes32 => b"B32.to_word(k0)"
+    Key.Signed => b"Signed.to_word(k0)"
+    Key.Flag => b"WCon{k0,WNil{}}"
+    _ => b"k0"
+  })
 }
 effect fn tyHelper(out:&mut Bytes,ty:&[u8],prefix:&[u8],suffix:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
   run out.append(prefix)

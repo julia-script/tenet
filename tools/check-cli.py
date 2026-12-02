@@ -1424,6 +1424,60 @@ def check_word_keys(artifact):
     if reference: assert observe(reference)==actual
 
 
+def check_signed_map_keys(artifact):
+    reference = check_solc_layout(artifact, """
+        mapping(int256=>mapping(bool=>uint256)) numbers;
+        mapping(bool=>mapping(int256=>uint256)) flags;
+        function put(int256 i,bool b,uint256 v) external {numbers[i][b]=v; flags[b][i]=v;}
+        function by_number(int256 i,bool b) external view returns(uint256) {return numbers[i][b];}
+        function by_flag(bool b,int256 i) external view returns(uint256) {return flags[b][i];}
+    """, bytecode=True)
+    assert artifact["manifest"]["validationScope"] == "typed-mapping-keys-v2"
+    mask = 2**256-1
+    minimum = -(2**255)
+    cases = [(minimum+17,0,13), (17,0,29), (minimum+17,1,41), (-1,1,mask),
+             (2**255-1,1,7), (0,0,3), (minimum,1,53), (minimum+17,0,0)]
+    def location(path, base):
+        word = base.to_bytes(32,"big")
+        for key in path:
+            word = keccak((key & mask).to_bytes(32,"big") + word)
+        return int.from_bytes(word,"big")
+
+    def observe(image):
+        state,account,sender,tx,vm,runtime=deploy_cancun(image,reject_trailing=False)
+        def call(signature,args,static=False):
+            data=keccak(signature)[:4]+b"".join((w & mask).to_bytes(32,"big") for w in args)
+            return vm.apply_message(state,Message(800_000,account,sender,0,data,runtime,is_static=static),tx)
+        expected={}
+        snapshots=[]
+        for index,flag,value in cases:
+            args=[index,flag,value]
+            assert call(b"put(int256,bool,uint256)",args,True).is_error
+            assert not call(b"put(int256,bool,uint256)",args).is_error
+            expected[index,flag]=value
+            snapshot=[]
+            for i,b,_ in cases:
+                want=expected.get((i,b),0)
+                for slot,sig,params in [(location((i,b),0),b"by_number(int256,bool)",[i,b]),
+                                        (location((b,i),1),b"by_flag(bool,int256)",[b,i])]:
+                    assert state.get_storage(account,slot)==want
+                    result=call(sig,params,True)
+                    assert not result.is_error and result.output==want.to_bytes(32,"big")
+                    snapshot.append(want)
+            snapshots.append(snapshot)
+        for invalid in (2,256,2**255,mask):
+            assert call(b"put(int256,bool,uint256)",[minimum,invalid,99]).is_error
+            assert call(b"by_number(int256,bool)",[minimum,invalid],True).is_error
+            assert call(b"by_flag(bool,int256)",[invalid,minimum],True).is_error
+            for slot in (location((minimum,invalid),0),location((invalid,minimum),1)):
+                assert state.get_storage(account,slot)==0
+        return snapshots
+
+    actual=observe(artifact)
+    if reference:
+        assert observe(reference)==actual
+
+
 def check_map_records(artifact):
     reference = check_solc_layout(artifact, """
         struct Position { address owner; bool open; uint256 amount; bytes32 digest; }
@@ -2198,6 +2252,18 @@ def main():
             source.write_text(original.replace(before,after))
             run("build",success=False)
             assert artifact.read_bytes()==prior
+        project = work / "signed-map-keys"
+        shutil.copytree(ROOT / "examples/signed-map-keys", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        prior = artifact.read_bytes()
+        check_signed_map_keys(json.loads(prior))
+        source = project / "sides.tenet"
+        original = source.read_text()
+        for before, after in [("[index][side] :=", "[value][side] :="), ("[side][index] :=", "[value][index] :=")]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == prior
         project = work / "map-records"
         shutil.copytree(ROOT / "examples/map-records", project)
         run("build", "--release")
