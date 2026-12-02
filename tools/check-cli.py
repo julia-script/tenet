@@ -137,6 +137,40 @@ def check_interfaces(artifact):
     assert call("acknowledge(address)", [target], bytes.fromhex("60ab5f5360015ffd")).output == b"\xab"
 
 
+def check_flash_loan(artifact):
+    state, lender, sender, tx, vm, runtime = deploy_cancun(artifact)
+    borrower = (0xcafe).to_bytes(20, "big")
+    state.set_balance(lender, 50)
+    observations = []
+
+    class Observer(vm):
+        @classmethod
+        def apply_computation(cls, state, message, transaction_context, parent_computation=None):
+            if message.to == borrower:
+                observations.append((state.get_balance(lender), state.get_transient_storage(lender, 0)))
+            return super().apply_computation(state, message, transaction_context, parent_computation)
+
+    def loan(callback):
+        state.set_code(borrower, callback)
+        data = keccak(b"loan(address,uint256)")[:4] + borrower.rjust(32,b"\0") + (7).to_bytes(32,"big")
+        return Observer.apply_message(state, Message(1_000_000,lender,sender,0,data,runtime),tx)
+
+    repay = (b"\x63" + keccak(b"repay()")[:4] + bytes.fromhex("60e01b5f525f5f60045f34")
+             + b"\x73" + lender + bytes.fromhex("5af100"))
+    assert not loan(repay).is_error
+    assert observations == [(43, b"\x01")]
+    assert state.get_balance(lender) == 50 and int.from_bytes(state.get_transient_storage(lender,0),"big") == 0
+    unpaid = loan(b"\x00")
+    assert unpaid.is_error and unpaid.output == (keccak(b"Underpaid(uint256,uint256)")[:4]
+                                                + (50).to_bytes(32,"big") + (43).to_bytes(32,"big"))
+    assert state.get_balance(lender) == 50 and state.get_balance(borrower) == 0
+    assert int.from_bytes(state.get_transient_storage(lender,0),"big") == 0
+    state.set_transient_storage(lender,0,b"\x01")
+    observations.clear()
+    locked = loan(b"\x00")
+    assert locked.is_error and locked.output == keccak(b"Locked()")[:4] and not observations
+
+
 def check_solc_layout(artifact, declarations):
     compiler = os.environ.get("TENET_SOLC")
     if not compiler:
@@ -498,6 +532,17 @@ def main():
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project = work / "flash-loan"
+        shutil.copytree(ROOT / "examples/flash-loan", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        image = checked.read_bytes()
+        check_flash_loan(json.loads(image))
+        source = project / "lender.tenet"
+        source.write_text(source.read_text().replace("U256.LE(before, after)", "U256.LE(before, before)")
+                          .replace("U256.check_le(before, after)", "U256.check_le(before, before)"))
+        run("build", success=False)
+        assert checked.read_bytes() == image
         project = work / "interfaces"
         shutil.copytree(ROOT / "examples/interfaces", project)
         run("build", "--release")
