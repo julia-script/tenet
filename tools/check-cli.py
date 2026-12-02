@@ -892,6 +892,58 @@ def check_conditional_writes(artifact):
     assert announce(0, 0, 12, [(0,41), (0,41)]) == (33,12,41,0)
     assert announce(1, 1, 90, [], static=True) == (33,12,41,0)
 
+    recipient = (0xcafe).to_bytes(20, "big")
+    address = int.from_bytes(recipient, "big")
+    state.set_balance(account, 25)
+    observed = []
+
+    class Observer(vm):
+        @classmethod
+        def apply_computation(cls, state, message, transaction_context, parent_computation=None):
+            if message.to == recipient:
+                prior_logs = list(parent_computation.get_log_entries())
+                observed.append((message.value, bytes(message.data), state.get_balance(account),
+                                 state.get_storage(account, 2), prior_logs))
+            return super().apply_computation(state, message, transaction_context, parent_computation)
+
+    def transfer(signature, *args, static=False):
+        payload = keccak(signature.encode())[:4] + b"".join(x.to_bytes(32, "big") for x in args)
+        return Observer.apply_message(state, Message(1_000_000, account, sender, 0, payload, runtime, is_static=static), tx)
+
+    def event(flag, value):
+        return (account, (topic, address, flag), value.to_bytes(32, "big"))
+
+    selected = "pay_if(bool,address,uint256)"
+    nested = "pay_else(bool,bool,address,uint256)"
+    dry = transfer(selected, 0, address, 17)
+    assert not dry.is_error and not dry.children and not observed
+    assert list(dry.get_log_entries()) == [event(0, 17)] and state.get_balance(account) == 25
+    paid = transfer(selected, 1, address, 7)
+    assert not paid.is_error and len(paid.children) == 1
+    assert observed == [(7, b"", 18, 7, [event(1, 7)])]
+    assert list(paid.get_log_entries()) == [event(1, 7)] and state.get_balance(recipient) == 7
+
+    state.set_code(recipient, bytes.fromhex("63deadbeef5f526004601cfd"))
+    observed.clear()
+    failed = transfer(selected, 1, address, 3)
+    assert failed.is_error and failed.output == bytes.fromhex("deadbeef")
+    assert observed == [(3, b"", 15, 3, [event(1, 3)])] and not failed.get_log_entries()
+    assert state.get_storage(account, 2) == 7 and state.get_balance(account) == 18
+    assert state.get_balance(recipient) == 7
+    state.set_code(recipient, b"\x00")
+    observed.clear()
+    # Only the nested else path issues a call. A mutation-free zero-value call is static-safe.
+    assert not transfer(nested, 1, 0, address, 9).is_error and not observed
+    assert not transfer(nested, 0, 1, address, 8).is_error and not observed
+    static_call = transfer(nested, 0, 0, address, 0, static=True)
+    assert not static_call.is_error and observed == [(0, b"", 18, 7, [])]
+    observed.clear()
+    assert transfer(nested, 0, 0, address, 1, static=True).is_error and not observed
+    assert transfer(nested, 0, 1, address, 0, static=True).is_error and not observed
+    assert transfer(selected, 1, address, 0, static=True).is_error and not observed
+    assert transfer(selected, 0, address, 0, static=True).is_error and not observed
+
+
 def check_records(artifact):
     reference = check_solc_layout(artifact, """
         struct Position { uint256 credits; address owner; bool live; }
@@ -1673,6 +1725,8 @@ def main():
         original = router.read_text()
         for source in (
             original.replace("if on:", "if amount:"),
+            original.replace("Tx.send(to, value)\n", "Tx.send(to, value)\n        self.total := value\n", 1),
+            original.replace("Tx.send(to, value)\n", "Tx.send(to, U256.zero())\n", 1),
             original.replace("self.left := value", "self.left := U256.add_wrap(value, value)"),
             original.replace("U256.sub_wrap(self.left, self.right)", "U256.add_wrap(self.left, self.right)"),
         ):
