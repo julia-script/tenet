@@ -3,7 +3,7 @@
 import map_keys as Mapping { Shape, Key, Name }
 import storage_layout { Member }
 import records as Records
-import initializer as Init
+import initializer as Init { Source }
 import projection as Projection
 import pipeline as Pipeline
 import kernel { NameId }
@@ -1362,7 +1362,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   if contract.hasBytes32() {run goals.append(b"import ./bytes32.bend as B32\n")}
   if contract.hasDivision() {run goals.append(b"import ./division.bend as TenetDivision\n")}
   if contract.hasShifts() {run goals.append(b"import ./shifts.bend as TenetShifts\n")}
-  if contract.hasInterfaces() || contract.hasBatch() || contract.hasComposed() || contract.hasBytes() || contract.init.guards.length()!=0 {run goals.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\n")}
+  if contract.hasInterfaces() || contract.hasBatch() || contract.hasComposed() || contract.hasBytes() || contract.init.guards.length()!=0 || contract.init.emissions.length()!=0 {run goals.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\n")}
   else if contract.hasReplyBoundary() {run goals.append(b"import ./trace.bend as F\n")}
   if contract.hasBytes() {run goals.append(b"import ./dynamic_abi.bend as DABI\n")}
   if contract.hasComposed() {run goals.append(b"import ./checked_words.bend as CheckedWords\n")}
@@ -1401,7 +1401,32 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
       if !(run declaredSlot(contract,hashes,created.storage.get(i).key,false)) {fail BackendError.OutcomeMismatch}
       i=i+1
     }
-    if created.logs.length()!=0 || created.calls.length()!=0 || created.transient.length()!=0 ||
+    if created.logs.length()!=contract.init.emissions.length() {fail BackendError.OutcomeMismatch}
+    i=0
+    while i<created.logs.length() {
+      let source=&contract.init.emissions.asSlice()[i]
+      let observed=&created.logs.asSlice()[i]
+      let mut data=Bytes.make()
+      let mut topic:usize=1
+      if observed.topics.length()==0 || observed.topics.get(0).compare(source.signature)!=0 {fail BackendError.OutcomeMismatch}
+      let mut a:usize=0
+      while a<source.operands.length() {
+        let operand=source.operands.get(a)
+        let value=match operand.value.source {
+          Source.Arg => initSample(&contract.init,operand.value.arg)
+          Source.Payment => samplePayment
+          Source.Literal => operand.value.literal
+        }
+        if operand.indexed {
+          if topic>=observed.topics.length() || observed.topics.get(topic).compare(value)!=0 {fail BackendError.OutcomeMismatch}
+          topic=topic+1
+        } else {run appendWord(&mut data,value)}
+        a=a+1
+      }
+      if topic!=observed.topics.length() || !Syntax.equal(observed.data.asSlice(),data.asSlice()) {fail BackendError.OutcomeMismatch}
+      i=i+1
+    }
+    if created.calls.length()!=0 || created.transient.length()!=0 ||
        created.balance.compare(samplePayment)!=0 {fail BackendError.OutcomeMismatch}
     run goals.append(b"\ndef deployed_image() -> {projectedInitial() == ")
     run stateLiteral(&mut goals,contract,hashes,created.storage.asSlice(),created.transient.asSlice())

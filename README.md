@@ -74,6 +74,8 @@ Constructor arguments accept `U256`, `Address`, `Bool`, `I256`, and `Bytes32` in
 
 A constructor can bind one `U256.LE(lo,hi)` witness with `Tx.need(U256.check_le(lo,hi), Error{lo,hi})`. Both operands must be distinct, copyable `U256` constructor arguments. The guard can follow storage writes. On failure CREATE returns the declared two-word error and rolls back earlier writes and payment. The example proves the stored amount stays within its limit for every deployment input, including pre-funded addresses and malformed payloads. [Guarded constructor example](examples/guarded-init)
 
+A constructor can also emit declared events. Indexed and nonindexed fields accept the same fixed scalar arguments, literals, explicit conversions and `Tx.value()` as initializer assignments. Emission order follows the source. The creation receipt discards all logs when a later guard reverts, including when the factory catches the error. [Constructor event example](examples/constructor-events)
+
 Events and custom errors accept `U256`, `Address`, `Bool`, `I256`, and `Bytes32` fields. Event fields may be indexed, up to three per event. The payload uses canonical Solidity ABI words, including zero or one for booleans and two’s-complement bits for signed values. [Typed events and custom errors](examples/typed-events)
 
 Public methods accept Solidity `bool` parameters as `Bool`, and views can return `Bool`. The decoder accepts exactly 0 and 1, including in signatures with dynamic byte strings. Use `True{}`, `False{}`, `U256.lt`, and `U256.eq` in expressions, and use a boolean as the condition of a view's `if` expression. `Bool.to_word(flag)` produces its unsigned ABI word. [Boolean example and laws](examples/bool)

@@ -1723,6 +1723,30 @@ effect fn storageScalar(c:&mut Cursor<'_>) -> Scalar ! SourceError | OutOfMemory
   return Scalar{kind:kind,address:address}
 }
 
+effect fn initEvent(c:&mut Cursor<'_>,plan:&mut Init.Plan,events:&List<Event>,used:&mut List<bool>,start:usize,limit:usize) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
+  run need(&mut c.*,b".")
+  run need(&mut c.*,b"emit")
+  run need(&mut c.*,b"(")
+  let name=run ident(&mut c.*)
+  let mut id:usize=0
+  while id<events.length() && !Syntax.equal(name.asSlice(),events.asSlice()[id].name.asSlice()) {id=id+1}
+  if id==events.length() {fail SourceError.UnsupportedContract}
+  let event=&events.asSlice()[id]
+  run need(&mut c.*,b"{")
+  let mut operands=List<Init.Operand>.make()
+  let mut i:usize=0
+  while i<event.fields.length() {
+    if i!=0 {run need(&mut c.*,b",")}
+    let f=&event.fields.asSlice()[i]
+    let value=run constructorStore(&mut c.*,&plan.*,&mut used.*,i,Scalar{kind:f.kind,address:f.address})
+    run operands.append(Init.Operand{value:value,indexed:f.indexed})
+    i=i+1
+  }
+  run need(&mut c.*,b"}")
+  run need(&mut c.*,b")")
+  run plan.emissions.append(Init.Emission{event:id,signature:event.signature,operands:move operands,after:plan.stores.length(),start:start,end:limit})
+}
+
 effect fn initGuard(c:&mut Cursor<'_>,plan:&mut Init.Plan,errors:&List<Event>,start:usize,limit:usize) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
   if plan.guards.length()!=0 {fail SourceError.UnsupportedContract}
   let binding=run ident(&mut c.*)
@@ -2583,7 +2607,8 @@ pub effect fn parseWithDomains(source:&[u8],domains:&[Domain]) -> Contract ! Sou
           run need(&mut stmt,b":=")
           let store=run constructorStore(&mut stmt,&init,&mut used,slot,packing.get(slot).scalar())
           run init.stores.append(Init.Assignment{value:store,start:body.start,end:body.end})
-        } else {run initGuard(&mut stmt,&mut init,&errors,body.start,body.end)}
+        } else if take(&mut stmt,b"Tx") {run initEvent(&mut stmt,&mut init,&events,&mut used,body.start,body.end)}
+        else {run initGuard(&mut stmt,&mut init,&errors,body.start,body.end)}
         run end(&mut stmt)
       }
       if owner==i {fail SourceError.UnsupportedContract}

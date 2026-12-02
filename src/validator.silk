@@ -13,7 +13,7 @@ import helper_proofs as HelperProofs
 import scalar { wordType, ScalarKind }
 import views { REPLY_LIMIT, CallSite, Contract, Event, EventField, Method }
 import decimal { number }
-import chain_model { template }
+import chain_model { initialLog, template }
 import word_text { wordLiteral }
 import syntax { equal }
 import keccak { keccak256 }
@@ -1729,6 +1729,85 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   return true
 }
 
+fn eventOperand(r:&mut Reader<'_>,count:usize,item:&mut Store) -> bool {
+  if byte(&mut r.*,0x34) {item.source=Source.Payment
+    return true}
+  let mut value=Word.zero()
+  if !pushedWord(&mut r.*,&mut value) {return false}
+  if !byte(&mut r.*,0x51) {item.source=Source.Literal
+    item.literal=value
+    return true}
+  if value.compare(Word.fromU64(usize.toU64(count*32)))>=0 || value.limbs[0]%32!=0 {return false}
+  item.source=Source.Arg
+  item.arg=u64.toUsize(value.limbs[0]/32)
+  return true
+}
+effect fn initialWord(c:&Contract,value:Store,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  if value.source==Source.Literal {return run wordLiteral(&mut out.*,value.literal,256)}
+  if value.source==Source.Payment {return run out.append(b"payment")}
+  let arg=value.arg
+  let ty=c.init.types.get(arg)
+  if ty.address {run out.append(b"RT.wide(")} else {run out.append(ty.kind.toWord())}
+  run out.append(b"a")
+  run number(&mut out.*,arg)
+  if ty.address || ty.kind!=ScalarKind.Word {run out.append(b")")}
+}
+
+effect fn deploymentLog(r:&mut Reader<'_>,c:&Contract,id:usize,goals:&mut Bytes) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let emission=&c.init.emissions.asSlice()[id]
+  let event=&c.events.asSlice()[emission.event]
+  let count=c.init.args.length()
+  let mut data=List<Store>.make()
+  let dataCount=event.fields.length()+1-event.topics
+  while data.length()<dataCount {
+    let mut value=Store{source:Source.Literal,field:0,arg:0,literal:Word.zero()}
+    if !eventOperand(&mut r.*,count,&mut value) || immediate(&mut r.*)!=32*(count+data.length()) || !byte(&mut r.*,0x52) {return false}
+    run data.append(value)
+  }
+  let mut topics=List<Store>.make()
+  while topics.length()+1<event.topics {
+    let mut value=Store{source:Source.Literal,field:0,arg:0,literal:Word.zero()}
+    if !eventOperand(&mut r.*,count,&mut value) {return false}
+    run topics.append(value)
+  }
+  let mut signature=Word.zero()
+  if !pushedWord(&mut r.*,&mut signature) || immediate(&mut r.*)!=32*dataCount || immediate(&mut r.*)!=32*count ||
+     !byte(&mut r.*,usize.toU8(0xa0+event.topics)) {return false}
+  run goals.append(b"\ndef constructor_log_")
+  run number(&mut goals.*,id)
+  run goals.append(b"(")
+  run Init.params(&mut goals.*,&c.init,true)
+  run goals.append(b") -> {F.Log{Con{")
+  run wordLiteral(&mut goals.*,signature,256)
+  run goals.append(b",")
+  let mut i=topics.length()
+  while i>0 {
+    i=i-1
+    run goals.append(b"Con{")
+    run initialWord(c,topics.get(i),&mut goals.*)
+    run goals.append(b",")
+  }
+  run goals.append(b"Nil{}")
+  i=0
+  while i<event.topics {run goals.append(b"}")
+    i=i+1}
+  run goals.append(b",")
+  i=0
+  while i<data.length() {
+    run goals.append(b"RT.bytes(")
+    run initialWord(c,data.get(i),&mut goals.*)
+    run goals.append(b",")
+    i=i+1
+  }
+  run goals.append(b"Nil{}")
+  while i>0 {run goals.append(b")")
+    i=i-1}
+  run goals.append(b"} == ")
+  run initialLog(&mut goals.*,c,emission,b"V.",false)
+  run goals.append(b" : F.Log}: {==}\n")
+  return true
+}
+
 // Recover constructor stores from initcode. ABI data lives after the end
 // of the unmodified image. Only fixed word loads from that copy are accepted.
 effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> bool
@@ -1750,7 +1829,16 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
   run fields.appendRepeated(Store{field:0,source:Source.Literal,arg:0,literal:Word.zero()},c.fields.length())
   let mut stores:usize=0
   let mut guards:usize=0
+  let mut emitted:usize=0
   while r.pc<image.length {
+    if emitted<c.init.emissions.length() {
+      let event=&c.init.emissions.asSlice()[emitted]
+      if stores==event.after && (guards==c.init.guards.length() || event.start<c.init.guards.get(guards).start) {
+        if !(run deploymentLog(&mut r,c,emitted,&mut goals.*)) {return false}
+        emitted=emitted+1
+        continue
+      }
+    }
     let at=r.pc
     let mut v=Store{field:0,source:Source.Payment,arg:0,literal:Word.zero()}
     if !byte(&mut r,0x34) {
@@ -1833,7 +1921,7 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
     fields.set(field,v)
     stores=stores+1
   }
-  if guards!=c.init.guards.length() || r.pc>=image.length {return false}
+  if emitted!=c.init.emissions.length() || guards!=c.init.guards.length() || r.pc>=image.length {return false}
   run goals.append(b"\ndef constructor_image(")
   run Init.params(&mut goals.*,&c.init,true)
   run goals.append(b") -> {V.")

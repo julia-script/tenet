@@ -17,6 +17,7 @@ import kernel_text as KernelText { FormatError }
 import silk.num.usize
 import flat { Program, Flat, Operator }
 import views as Views { SourceError }
+import initializer as Init
 import validator as Validator
 import silk.collections.bytes { Bytes }
 import vault as Vault
@@ -665,9 +666,34 @@ effect fn corruptBranchBound() -> () ! SourceError | AssertionError<'static> | A
   run Testing.expect(false,"locate the branch-local custom error")
 }
 
+effect fn corruptInitLog() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let c=run Views.parse(b"event Created{key: indexed U256,value: U256}\ncontract Logbook:\n  state:\n    saved: U256\n  init(key: U256,value: U256):\n    do Tx<Logbook, Unit>:\n      Tx.emit(Created{key,value})\n  view read() -> U256:\n    self.saved\n")
+  let code=run Views.runtime(&c)
+  let mut origins=List<Init.Origin>.make()
+  let mut image=run Init.creationWithOrigins(&c.init,&c.slots,&c.packing,code.asSlice(),&mut origins)
+  let mut valid=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&c,image.asSlice(),code.asSlice(),&mut valid,&mut starts),"recover creation log")
+  let region=origins.get(0)
+  let opcode=region.limit-1
+  image.set(opcode,0xa1)
+  let mut changed=Bytes.make()
+  run Testing.expect(!(run Validator.verify(&c,image.asSlice(),code.asSlice(),&mut changed,&mut starts)),"reject missing creation log topic")
+  image.set(opcode,0xa2)
+  let argument=region.first+4
+  run Testing.expect(image.get(argument)==32,"locate second initializer argument")
+  image.set(argument,1)
+  run Testing.expect(!(run Validator.verify(&c,image.asSlice(),code.asSlice(),&mut changed,&mut starts)),"reject misaligned constructor log operand")
+  image.set(argument,0)
+  let mut recovered=Bytes.make()
+  run Testing.expect(run Validator.verify(&c,image.asSlice(),code.asSlice(),&mut recovered,&mut starts),"recover mutated in-bounds operand")
+  run Testing.expect(!same(valid.asSlice(),recovered.asSlice()),"changed event operand must change the kernel equality")
+}
+
 test effect fn translationValidation() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError {
   let mut allocator = Allocator.systemAllocatorProvider()
   run corruptTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptInitLog() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptPrecompile() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptMappingMasks() |> Effect.provideMut<Allocator>(&mut allocator)
   run corruptEntryBranch() |> Effect.provideMut<Allocator>(&mut allocator)

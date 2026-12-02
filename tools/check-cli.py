@@ -275,6 +275,86 @@ def check_typed_constructor(artifact):
                 assert failed.is_error and not state.get_code(target) and state.get_storage(target, 0) == 0
 
 
+def check_constructor_events(artifact):
+    from eth._utils.address import generate_contract_address
+    from eth_abi import decode, encode
+
+    reference = check_solc_layout(artifact, """
+        uint256 saved;
+        event Proposed(address indexed owner,uint256 amount,bool approved,bytes32 indexed digest,int256 indexed delta);
+        event Committed(uint256 indexed limit,int256 delta);
+        event LaunchComplete();
+        event Funded(uint256 payment,bool marker,bytes32 fixedWord,int256 baseline);
+        error AboveLimit(uint256 requested,uint256 limit);
+        constructor(uint256 n,uint256 cap,address owner,bool approved,bytes32 digest,int256 delta) payable {
+            emit Proposed(owner,n,approved,digest,delta);
+            saved=n;
+            if (n>cap) revert AboveLimit(n,cap);
+            emit Committed(cap,delta);
+            emit LaunchComplete();
+            emit Funded(msg.value,true,bytes32(uint256(1)),int256(0));
+        }
+        function current() external view returns(uint256) {return saved;}
+        function spawn(bytes memory image,bool bubble) external payable returns (address target,bytes memory reason) {
+            assembly { target := create(callvalue(),add(image,32),mload(image)) }
+            if (target==address(0)) {
+                assembly {
+                    reason := mload(0x40)
+                    mstore(reason,returndatasize())
+                    returndatacopy(add(reason,32),0,returndatasize())
+                    mstore(0x40,add(add(reason,32),and(add(returndatasize(),31),not(31))))
+                    if bubble { revert(add(reason,32),mload(reason)) }
+                }
+            }
+        }
+    """,bytecode=True)
+    kinds=["uint256","uint256","address","bool","bytes32","int256"]
+    owner=(2**159+29).to_bytes(20,"big")
+    digest=keccak(b"creation log")
+    state,_,sender,tx,vm,_=deploy_cancun(artifact,encode(kinds,[0,0,owner,False,digest,0]))
+    state.set_balance(sender,10_000)
+    if not reference:
+        return
+    factory=bytes.fromhex("55"*20)
+    factory_code=bytes.fromhex(reference["deployedBytecode"][2:])
+    state.set_code(factory,factory_code)
+    def topic(sig):
+        return int.from_bytes(keccak(sig.encode()),"big")
+    def attempt(image,data,bubble,pay):
+        target=generate_contract_address(factory,state.get_nonce(factory))
+        state.set_balance(target,7)
+        payload=keccak(b"spawn(bytes,bool)")[:4]+encode(["bytes","bool"],[bytes.fromhex(image["bytecode"][2:])+data,bubble])
+        result=vm.apply_message(state,Message(2_000_000,factory,sender,pay,payload,factory_code),tx)
+        assert len(result.children)==1 and result.children[0].msg.storage_address==target
+        return target,result
+    for image in (artifact,reference):
+        for n,cap,flag,delta in [(0,0,False,0),(1,4,True,-1),(2**256-1,2**256-1,False,-(2**255))]:
+            data=encode(kinds,[n,cap,owner,flag,digest,delta])
+            target,result=attempt(image,data,False,13)
+            assert not result.is_error and decode(["address","bytes"],result.output)==("0x"+target.hex(),b"")
+            expected=(
+                (target,(topic("Proposed(address,uint256,bool,bytes32,int256)"),int.from_bytes(owner,"big"),
+                         int.from_bytes(digest,"big"),delta%(2**256)),encode(["uint256","bool"],[n,flag])),
+                (target,(topic("Committed(uint256,int256)"),cap),encode(["int256"],[delta])),
+                (target,(topic("LaunchComplete()"),),b""),
+                (target,(topic("Funded(uint256,bool,bytes32,int256)"),),encode(["uint256","bool","bytes32","int256"],[13,True,(1).to_bytes(32,"big"),0])),
+            )
+            assert result.get_log_entries()==expected and result.children[0].get_log_entries()==expected
+            assert state.get_storage(target,0)==n and state.get_balance(target)==20
+            assert state.get_code(target)==bytes.fromhex(image["deployedBytecode"][2:])
+        for bubble in (False,True):
+            bad=encode(kinds,[3,2,owner,True,digest,17]); target,result=attempt(image,bad,bubble,13)
+            reason=keccak(b"AboveLimit(uint256,uint256)")[:4]+encode(["uint256","uint256"],[3,2])
+            assert result.children[0].is_error and result.children[0].output==reason
+            assert result.is_error==bubble and result.output==(reason if bubble else encode(["address","bytes"],[bytes(20),reason]))
+            assert result.get_log_entries()==() and result.children[0].get_log_entries()==()
+            assert state.get_storage(target,0)==0 and state.get_balance(target)==7 and state.get_code(target)==b""
+        dirty=bytearray(encode(kinds,[1,2,owner,False,digest,5]))
+        dirty[3*32+31]=2
+        _,failure=attempt(image,bytes(dirty),True,0)
+        assert failure.is_error and failure.output==b"" and failure.get_log_entries()==()
+
+
 def check_guarded_init(artifact):
     from eth._utils.address import generate_contract_address
     from eth_abi import encode
@@ -3617,6 +3697,22 @@ def preserve?(~A: Data,x: A) -> A: x
                 assert "rejected witness" in native
                 assert "SOME PROOFS FAIL" in official.stdout and "In witness:" in official.stdout
         assert (project / "module0.bend.source").read_text() == marked
+
+        project = work / "constructor-events"
+        shutil.copytree(ROOT / "examples/constructor-events",project)
+        run("build","--release")
+        artifact = project / "tenet-artifact.json"
+        previous = artifact.read_bytes()
+        check_constructor_events(json.loads(previous))
+        path = project / "launch.tenet"
+        original = path.read_text()
+        for before, after in [("Proposed{owner,n,approved,digest,delta}","Proposed{owner,n,approved,delta,digest}"),
+                              ("Tx.emit(Committed{cap,delta})","Tx.emit(Committed{cap,owner})"),
+                              ("Tx.emit(LaunchComplete{})","Tx.send(owner,n)"),("+delta: I256","delta: I256"),
+                              ("Tx.emit(Committed{cap,delta})\n      Tx.emit(LaunchComplete{})","Tx.emit(LaunchComplete{})\n      Tx.emit(Committed{cap,delta})")]:
+            path.write_text(original.replace(before,after))
+            run("build",success=False)
+            assert artifact.read_bytes()==previous
 
         project = work / "guarded-init"
         shutil.copytree(ROOT / "examples/guarded-init",project)
