@@ -68,7 +68,7 @@ Use `Tx.fit(a *? b)` to multiply with a Solidity arithmetic panic on overflow. F
 
 A checked pure helper can construct a user-defined tagged value, pass it to another function, and match its constructor to compute a word. Helpers accept runtime Boolean choices alongside symbolic word fields. A word-returning view can pass a comparison directly to such a helper. The compiler verifies the bytecode for both constructor cases. [Tagged operation example](examples/tagged)
 
-A transparent helper can deconstruct a 256-bit input word, move input bits to new positions, and fill other positions with constants. The compiler groups bits by shift distance and emits EVM shifts, masks and ORs. A structural proof covers every input word, including permutations that use several shifts. [Bit layout example](examples/bit-layout)
+A transparent helper can deconstruct one or two 256-bit input words, move bits to new positions, combine them with Boolean AND, OR, XOR and NOT, and fill positions with constants. The compiler groups output positions that use the same Boolean expression and shifts, so a pointwise XOR across all 256 positions emits one EVM XOR. A structural proof checks the emitted word operations for every input. [Bit layout example](examples/bit-layout)
 
 Public methods accept `Bytes32` parameters, and views can return `Bytes32`. Convert explicitly with `Bytes32.from_word(value)` and `Bytes32.to_word(value)`. The ABI uses Solidity `bytes32` with all 32 bytes inline, including in mixed signatures with dynamic byte strings. Laws can import the distinct proof type from `Tenet.Bytes32`. [Fixed-size bytes example](examples/bytes32)
 

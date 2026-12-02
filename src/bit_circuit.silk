@@ -1,0 +1,115 @@
+//! Lift per-output Boolean circuits to parallel EVM word operations. The
+//! input of a lane is identified by its argument and displacement from the
+//! output position. Equal circuits at different positions share an opcode.
+import flat { Flat, Operator, Program }
+import word { Word }
+import silk.collections.hash { Hash, HashKey, HashSeed }
+import silk.collections.hash_map { HashMap }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+
+pub enum(u8) Gate { Input, Zero, One, And, Or, Xor, Not }
+
+struct Shape {
+  gate: Gate,
+  a: usize,
+  b: usize,
+}
+impl Copy for Shape {}
+impl Shape {
+  fn same(x:&Shape,y:&Shape) -> bool {return x.gate==y.gate && x.a==y.a && x.b==y.b}
+  fn hash(x:&Shape,s:&HashSeed) -> u64 {
+    return Hash.mix(s,u8.toU64(Gate.value(x.gate))) |> Hash.combine(usize.toU64(x.a)) |> Hash.combine(usize.toU64(x.b))
+  }
+}
+impl HashKey for Shape {
+  equals: Shape.same
+  hash: Shape.hash
+}
+
+pub struct Circuit { shapes:List<Shape>, masks:List<Word>, ids:HashMap<Shape,usize> }
+
+impl Circuit {
+  pub fn make() -> Circuit {
+    return Circuit{shapes:List<Shape>.make(),masks:List<Word>.make(),ids:HashMap<Shape,usize>.make(HashSeed{value:0})}
+  }
+
+  pub effect fn intern(self:&mut Self,gate:Gate,a:usize,b:usize) -> usize ! OutOfMemoryError ? &mut Allocator {
+    let shape=Shape{gate:gate,a:a,b:b}
+    if let Option<usize>.Some{value}=self.ids.get(shape) {return value}
+    let index=self.shapes.length()
+    run self.shapes.append(shape)
+    run self.masks.append(Word.zero())
+    drop run self.ids.insert(shape,index)
+    return index
+  }
+
+  pub fn output(self:&mut Self,index:usize,position:usize) -> () {
+    let mask=self.masks.get(index).bitOr(Word.fromU64(1).shiftLeft(Word.fromU64(usize.toU64(position))))
+    self.masks.set(index,mask)
+  }
+
+  pub effect fn compile(self:&Self) -> Program ! OutOfMemoryError ? &mut Allocator {
+    let mut code=Program.make()
+    code.destructuredWord=true
+    let all=Word.zero().bitNot()
+    let mut expressions=List<u32>.make()
+    let mut result:u32=0
+    let mut haveBits=false
+    let mut ones=Word.zero()
+    let mut i:usize=0
+    while i<self.shapes.length() {
+      let lane=self.shapes.get(i)
+      let mask=self.masks.get(i)
+      let mut reachable=all
+      let expr=match lane.gate {
+        Gate.Input => {
+          let input=run code.add(Flat.Parameter{index:usize.toU32(lane.a)})
+          if lane.b==255 {input} else {
+            let left=lane.b>255
+            let distance=Word.fromU64(usize.toU64(if left {lane.b-255} else {255-lane.b}))
+            let amount=run code.add(Flat.Constant{value:distance})
+            reachable=if left {all.shiftLeft(distance)} else {all.shiftRight(distance)}
+            run code.apply(if left {Operator.ShiftLeft} else {Operator.ShiftRight},&[input,amount])
+          }
+        }
+        Gate.Zero | Gate.One => {run code.add(Flat.Constant{value:if lane.gate==Gate.One {all} else {Word.zero()}})}
+        Gate.Not => {run code.apply(Operator.Not,&[expressions.get(lane.a)])}
+        Gate.And | Gate.Or | Gate.Xor => {
+          let op=if lane.gate==Gate.And {Operator.And} else if lane.gate==Gate.Or {Operator.Or} else {Operator.Xor}
+          run code.apply(op,&[expressions.get(lane.a),expressions.get(lane.b)])
+        }
+      }
+      run expressions.append(expr)
+      if lane.gate==Gate.One {ones=ones.bitOr(mask)}
+      else if lane.gate!=Gate.Zero && mask.byteLength()!=0 {
+        let group=if mask.compare(reachable)==0 {expr} else {
+          let keep=run code.add(Flat.Constant{value:mask})
+          run code.apply(Operator.And,&[keep,expr])
+        }
+        if haveBits {
+          result=run code.apply(Operator.Or,&[group,result])
+          code.mergedWordBits=code.mergedWordBits.bitOr(mask)
+        } else {
+          result=group
+          haveBits=true
+        }
+      }
+      i=i+1
+    }
+    if !haveBits {drop run code.add(Flat.Constant{value:ones})}
+    else if ones.byteLength()!=0 {
+      let set=run code.add(Flat.Constant{value:ones})
+      drop run code.apply(Operator.Or,&[set,result])
+    } else if usize.toU32(code.nodes.length()-1)!=result {
+      let answer=code.nodes.get(u32.toUsize(result))
+      drop run code.add(answer)
+    }
+    return move code
+  }
+}

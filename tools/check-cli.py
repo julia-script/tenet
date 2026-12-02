@@ -246,9 +246,20 @@ def check_constructor(artifact, payable):
             assert vm.apply_create_message(state, msg, tx).is_error
 
 
+def instructions(code):
+    pc = 0
+    while pc < len(code):
+        yield pc
+        op = code[pc]
+        pc += 1 + (op - 0x5f if 0x60 <= op <= 0x7f else 0)
+
+
 def check_bit_layout(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     maximum = 2**256 - 1
+    opcodes = [runtime[pc] for pc in instructions(runtime)]
+    assert opcodes.count(0x18) == 2  # One XOR for blend and one for sample.
+    assert opcodes.count(0x19) == 2  # One NOT for each, independent of word width.
     words = [0, maximum, int("a5" * 32, 16), int("5a" * 32, 16)] + [1 << i for i in range(256)]
     for x in words:
         expected = {
@@ -264,8 +275,21 @@ def check_bit_layout(artifact):
             result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
             assert not result.is_error and int.from_bytes(result.output, "big") == value
 
+        # Exercise every input position on each side and independently vary
+        # the two low bits that feed the cross-position sample circuit.
+        for y in (x, maximum ^ x, (x >> 1) | ((x & 1) << 255)):
+            results = {
+                "blend": (x & y) ^ (maximum ^ (x | y)),
+                "sample": ((x >> 1 ^ y) & 1) | ((~x & 1) << 1),
+            }
+            for name, value in results.items():
+                data = keccak(f"{name}(uint256,uint256)".encode())[:4] + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+                msg = Message(500_000, account, sender, 0, data, runtime, is_static=True)
+                result = vm.apply_message(state, msg, tx)
+                assert not result.is_error and result.output == value.to_bytes(32, "big")
 
-def check_helpers(artifact, low_bit_source=0):
+
+def check_helpers(artifact, low_bit=lambda x: x & 1):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     modulus = 1 << 256
 
@@ -284,7 +308,7 @@ def check_helpers(artifact, low_bit_source=0):
         assert int.from_bytes(invoke("shifted(uint256,uint256,uint256)", [x, left, right], True), "big") == value
     alternating = int("55" * 32, 16)
     for word in (0, 1, 2, 3, 1 << 255, modulus - 1, alternating, alternating ^ (modulus - 1)):
-        assert int.from_bytes(invoke("low_bit(uint256)", [word], True), "big") == ((word >> low_bit_source) & 1)
+        assert int.from_bytes(invoke("low_bit(uint256)", [word], True), "big") == low_bit(word)
         assert int.from_bytes(invoke("flagged_alternating(uint256)", [word], True), "big") == ((word & alternating) | 1)
     state.set_storage(account, 0, 17)
     expected = 17
@@ -837,12 +861,7 @@ def check_multiplication(artifact):
         data = selector + a.to_bytes(32, "big") + b.to_bytes(32, "big")
         return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=static), tx)
 
-    opcodes = []
-    pc = 0
-    while pc < len(runtime):
-        op = runtime[pc]
-        opcodes.append(op)
-        pc += 1 + (op - 0x5f if 0x60 <= op <= 0x7f else 0)
+    opcodes = [runtime[pc] for pc in instructions(runtime)]
     assert opcodes.count(0x02) == 3  # One result MUL per method.
     assert opcodes.count(0x04) == 2  # One overflow bound DIV per checked method.
 
@@ -1838,13 +1857,6 @@ def check_deposits(artifact):
 
 
 def check_maps(artifact, project):
-    def instructions(code):
-        pc = 0
-        while pc < len(code):
-            yield pc
-            op = code[pc]
-            pc += 1 + (op - 0x5f if 0x60 <= op <= 0x7f else 0)
-
     def spans(encoded):
         current = None
         for entry in encoded.split(";"):
@@ -2966,10 +2978,14 @@ def L.initialized(payment): {==}
         image = artifact.read_bytes()
         assert json.loads(image)["deployedBytecode"] == native["deployedBytecode"]
         source = project / "layouts.tenet"
-        source.write_text(source.read_text().replace("WCon{third,WCon{first,WCon{second,tail}}}",
-                                                     "WCon{second,WCon{first,WCon{third,tail}}}"))
-        run("build", success=False)
-        assert artifact.read_bytes() == image
+        layouts = source.read_text()
+        for before, after in (
+            ("WCon{third,WCon{first,WCon{second,tail}}}", "WCon{second,WCon{first,WCon{third,tail}}}"),
+            ("Bool.xor(y,z)", "Bool.or(y,z)"),
+        ):
+            source.write_text(layouts.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
         project = work / "helpers"
         shutil.copytree(ROOT / "examples/helpers", project)
         run("build", "--release")
@@ -2982,14 +2998,19 @@ def L.initialized(payment): {==}
         moved_bit = "WCon{first,WCon{second,tail}}: WCon{second,Word.zero(255n)}"
         operators.write_text(checked_operators.replace(original_bit, moved_bit))
         run("build")
-        check_helpers(json.loads(artifact.read_bytes()), low_bit_source=1)
-        moved_image = artifact.read_bytes()
-        # A bit that depends on two symbolic inputs is outside positional lowering.
+        check_helpers(json.loads(artifact.read_bytes()), low_bit=lambda x: x >> 1 & 1)
         combined = "WCon{first,WCon{second,tail}}: WCon{Bool.xor(first,second),Word.zero(255n)}"
         operators.write_text(checked_operators.replace(original_bit, combined))
+        run("build", "--release")
+        combined_image = artifact.read_bytes()
+        check_helpers(json.loads(combined_image), low_bit=lambda x: (x ^ (x >> 1)) & 1)
+        # A data-dependent eliminator whose branches return different words
+        # does not expose a word spine or pointwise Boolean circuit.
+        unsupported = "WCon{first,WCon{second,tail}}: Bool.pick(Word(256n),first,Word.zero(256n),WCon{second,Word.zero(255n)})"
+        operators.write_text(checked_operators.replace(original_bit, unsupported))
         run("prove", "--check-only", "PROOF.tenet")
         assert "could not be lowered" in run("build", success=False)
-        assert artifact.read_bytes() == moved_image
+        assert artifact.read_bytes() == combined_image
         operators.write_text(checked_operators)
         run("build", "--release")
         assert artifact.read_bytes() == previous

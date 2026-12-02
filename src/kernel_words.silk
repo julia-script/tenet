@@ -3,6 +3,7 @@
 import kernel { Book, NameId }
 import kernel_core as K { Core, Node, CheckError }
 import kernel_eval as Eval { Relation }
+import bit_circuit { Circuit, Gate }
 import flat { Flat, Operator, Program }
 import word { Word }
 import syntax { equal }
@@ -239,9 +240,68 @@ effect fn boolean(c:&mut Core,book:&Book,value:bool) -> usize ! CheckError | Out
   return run c.put(K.TUP,1,label,fields,0)
 }
 
-// Open a 256-bit input into WCon constructors with a distinct neutral Bool at
-// every position. Only the checked case trees determine which bits survive.
-effect fn positionalWord(c:&mut Core,book:&Book,term:usize,budget:&mut usize) -> Program
+// Keep only the four Base gates neutral while inspecting a bit. Transparent
+// user functions can produce the expression, and the two kernels subsequently
+// check the complete Base gate definitions against the emitted word program.
+struct Gates { names:[usize;4], definitions:[usize;4], opaque:[bool;4] }
+
+fn gates(c:&Core,book:&Book) -> Gates {
+  let names=[nameId(book,b"Bool.and"),nameId(book,b"Bool.or"),nameId(book,b"Bool.xor"),nameId(book,b"Bool.not")]
+  let mut result=Gates{names:names,definitions:[K.NONE;4],opaque:[false;4]}
+  let mut i:usize=0
+  while i<4 {
+    if names[i]!=K.NONE {
+      let ix=c.indices.get(names[i])
+      result.definitions[i]=ix
+      if ix!=K.NONE {result.opaque[i]=c.defs.get(ix).opaque}
+    }
+    i=i+1
+  }
+  return move result
+}
+
+fn stopGates(c:&mut Core,g:&Gates,stop:bool) -> () {
+  let mut i:usize=0
+  while i<4 {
+    let ix=g.definitions[i]
+    if ix!=K.NONE {
+      let mut d=c.defs.get(ix)
+      d.opaque=stop || g.opaque[i]
+      c.defs.set(ix,d)
+    }
+    i=i+1
+  }
+}
+
+effect fn bitExpression(c:&mut Core,g:&Gates,circuit:&mut Circuit,term:usize,bit:usize,inputs:usize,
+                        no:usize,yes:usize,budget:&mut usize,depth:usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if depth>=256 || budget.*==0 {fail CheckError.OutOfFuel}
+  budget.*=budget.*-1
+  let mode=Eval.Mode{closed:false,transparent:false,rigid:false}
+  let id=run Eval.head(&mut c.*,mode,&mut budget.*,term)
+  let n=c.nodes.get(id)
+  if id==no || id==yes {return run circuit.intern(if id==no {Gate.Zero} else {Gate.One},0,0)}
+  if n.op==K.VAR && n.a/256<inputs {return run circuit.intern(Gate.Input,n.a/256,bit+255-n.a%256)}
+  if n.op!=K.APP {fail CheckError.Mismatch}
+  let f=c.nodes.get(n.a)
+  if f.op==K.REF && f.a==g.names[3] {
+    let a=run bitExpression(&mut c.*,g,&mut circuit.*,n.b,bit,inputs,no,yes,&mut budget.*,depth+1)
+    return run circuit.intern(Gate.Not,a,0)
+  }
+  if f.op!=K.APP {fail CheckError.Mismatch}
+  let op=c.nodes.get(f.a)
+  if op.op!=K.REF {fail CheckError.Mismatch}
+  let gate=if op.a==g.names[0] {Gate.And} else if op.a==g.names[1] {Gate.Or}
+    else if op.a==g.names[2] {Gate.Xor} else {fail CheckError.Mismatch}
+  let a=run bitExpression(&mut c.*,g,&mut circuit.*,f.b,bit,inputs,no,yes,&mut budget.*,depth+1)
+  let b=run bitExpression(&mut c.*,g,&mut circuit.*,n.b,bit,inputs,no,yes,&mut budget.*,depth+1)
+  return run circuit.intern(gate,a,b)
+}
+
+// Open word arguments into WCon spines. Neutral Bool variables encode both
+// the argument and its bit position, without enumerating any input values.
+effect fn positionalWord(c:&mut Core,book:&Book,term:usize,inputs:usize,budget:&mut usize) -> Program
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   let mode=Eval.Mode{closed:false,transparent:false,rigid:false}
   let wnil=nameId(book,b"WNil")
@@ -252,24 +312,28 @@ effect fn positionalWord(c:&mut Core,book:&Book,term:usize,budget:&mut usize) ->
   let empty=run c.put(K.LAB,1,wnil,0,0)
   let cons=run c.put(K.LAB,1,wcon,0,0)
   let nil=run c.put(K.TUP,1,empty,end,0)
-  let mut spine=nil
-  let mut bit:usize=256
-  while bit>0 {
-    bit=bit-1
-    let v=run c.put(K.VAR,1,bit,0,0)
-    let tail=run c.put(K.TUP,1,spine,end,0)
-    let fields=run c.put(K.TUP,1,v,tail,0)
-    spine=run c.put(K.TUP,1,cons,fields,0)
+  let mut env=List<usize>.make()
+  let mut arg=inputs
+  while arg>0 {
+    arg=arg-1
+    let mut spine=nil
+    let mut j:usize=256
+    while j>0 {
+      j=j-1
+      let v=run c.put(K.VAR,1,arg*256+j,0,0)
+      let tail=run c.put(K.TUP,1,spine,end,0)
+      let fields=run c.put(K.TUP,1,v,tail,0)
+      spine=run c.put(K.TUP,1,cons,fields,0)
+    }
+    run env.append(spine)
   }
   let no=run boolean(&mut c.*,book,false)
   let yes=run boolean(&mut c.*,book,true)
   let zero=nameId(book,b"Word.zero")
-  let mut tail=run Eval.inst(&mut c.*,term,spine)
-  // Bits with equal displacement share one EVM shift. Masks describe
-  // destinations, so disjoint groups may be combined with word OR.
-  let mut groups:[Word;511]=[Word.zero();511]
-  let mut set=Word.zero()
-  bit=0
+  let mut tail=run Eval.sub(&mut c.*,term,env.asSlice(),0,K.NONE,0)
+  let g=gates(&c.*,book)
+  let mut circuit=Circuit.make()
+  let mut bit:usize=0
   while true {
     let t=run Eval.head(&mut c.*,mode,&mut budget.*,tail)
     let n=c.nodes.get(t)
@@ -289,59 +353,21 @@ effect fn positionalWord(c:&mut Core,book:&Book,term:usize,budget:&mut usize) ->
     if fields.op!=K.TUP {fail CheckError.Mismatch}
     let rest=c.nodes.get(fields.b)
     if rest.op!=K.TUP || rest.b!=end {fail CheckError.Mismatch}
-    let b=run Eval.head(&mut c.*,mode,&mut budget.*,fields.a)
-    let x=c.nodes.get(b)
-    let mask=Word.fromU64(1).shiftLeft(Word.fromU64(usize.toU64(bit)))
-    if x.op==K.VAR && x.a<256 {
-      let delta=bit+255-x.a
-      groups[delta]=groups[delta].bitOr(mask)
+    stopGates(&mut c.*,&g,true)
+    let expression=run Effect.result(bitExpression(&mut c.*,&g,&mut circuit,fields.a,bit,inputs,no,yes,&mut budget.*,0))
+    stopGates(&mut c.*,&g,false)
+    match move expression {
+      Result<usize,CheckError | OutOfMemoryError>.Success{value} => {circuit.output(value,bit)}
+      Result<usize,CheckError | OutOfMemoryError>.Failure{error} => {fail move error}
     }
-    else if b==yes {set=set.bitOr(mask)} else if b!=no {fail CheckError.Mismatch}
     tail=rest.a
     bit=bit+1
   }
-  let mut code=Program.make()
-  code.destructuredWord=true
-  let input=run code.add(Flat.Parameter{index:0})
-  let all=Word.zero().bitNot()
-  let mut haveBits=false
-  let mut result=input
-  let mut delta:usize=0
-  while delta<511 {
-    let mask=groups[delta]
-    if mask.byteLength()!=0 {
-      let mut shifted=input
-      let mut reachable=all
-      if delta!=255 {
-        let left=delta>255
-        let distance=Word.fromU64(usize.toU64(if left {delta-255} else {255-delta}))
-        let amount=run code.add(Flat.Constant{value:distance})
-        shifted=run code.apply(if left {Operator.ShiftLeft} else {Operator.ShiftRight},&[input,amount])
-        reachable=if left {all.shiftLeft(distance)} else {all.shiftRight(distance)}
-      }
-      if mask.compare(reachable)!=0 {
-        let keep=run code.add(Flat.Constant{value:mask})
-        shifted=run code.apply(Operator.And,&[keep,shifted])
-      }
-      if haveBits {
-        result=run code.apply(Operator.Or,&[shifted,result])
-        code.mergedWordBits=code.mergedWordBits.bitOr(mask)
-      } else {
-        result=shifted
-        haveBits=true
-      }
-    }
-    delta=delta+1
-  }
-  if !haveBits {drop run code.add(Flat.Constant{value:set})}
-  else if set.byteLength()!=0 {
-    let ones=run code.add(Flat.Constant{value:set})
-    drop run code.apply(Operator.Or,&[ones,result])
-  }
-  return move code
+  return run circuit.compile()
 }
 
 pub const MAX_FLAGS:usize=8
+pub const MAX_STRUCTURAL_WORDS:usize=2
 
 effect fn selectCases(c:&mut Core,book:&Book,term:usize,inputs:usize,wordBits:usize,budget:&mut usize,
                       flags:&[usize],at:usize,env:&mut List<usize>,code:&mut Program) -> u32
@@ -426,8 +452,8 @@ effect fn residual(book:&Book,c:&mut Core,entry:NameId,arguments:&[Argument],atC
       match move error {
         OutOfMemoryError oom => {fail move oom}
         CheckError reason => {
-          if inputs!=1 || reason!=CheckError.Mismatch {fail reason}
-          program=run positionalWord(&mut c.*,book,term,&mut budget)
+          if inputs==0 || inputs>MAX_STRUCTURAL_WORDS || reason!=CheckError.Mismatch {fail reason}
+          program=run positionalWord(&mut c.*,book,term,inputs,&mut budget)
         }
       }
     }
