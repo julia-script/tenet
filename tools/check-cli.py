@@ -188,6 +188,10 @@ def check_helpers(artifact):
     assert int.from_bytes(invoke("maximum()", [], True), "big") == modulus - 1
     assert int.from_bytes(invoke("five()", [], True), "big") == 5
     assert int.from_bytes(invoke("mask()", [], True), "big") == modulus - (1 << 32) + 0x12345678
+    x = (1 << 255) + 3
+    for left, right in [(0, 0), (0, 255), (7, 1), (255, 255), (256, 3), (2, 256), (modulus - 1, 0)]:
+        value = 0 if left >= 256 or right >= 256 else ((x << left) % modulus) >> right
+        assert int.from_bytes(invoke("shifted(uint256,uint256,uint256)", [x, left, right], True), "big") == value
     state.set_storage(account, 0, 17)
     expected = 17
     for x, y in [(7, 3), (0, 1), (modulus - 1, modulus - 1), (19, 1 << 255)]:
