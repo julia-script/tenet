@@ -1386,6 +1386,16 @@ def L.initialized(payment): {==}
             source.write_text(invalid)
             run("build", success=False)
             assert artifact.read_bytes() == certified
+        source.write_text(original)
+        source = project / "calc.tenet"
+        original = source.read_text()
+        for invalid in [
+            original.replace("U256.lt(a,b)", "U256.eq(a,b)"),
+            original.replace("Ops.evaluate(raise,a,b)", "Ops.evaluate(a,a,b)"),
+        ]:
+            source.write_text(invalid)
+            run("build", success=False)
+            assert artifact.read_bytes() == certified
         project = work / "signed"
         shutil.copytree(ROOT / "examples/signed", project)
         run("build")

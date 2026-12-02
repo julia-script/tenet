@@ -50,6 +50,8 @@ The [guarded flash loan](examples/flash-loan) uses transient storage to lock bef
 
 Public methods accept Solidity `bool` parameters as `Bool`, and views can return `Bool`. The decoder accepts exactly 0 and 1, including in signatures with dynamic byte strings. Use `True{}`, `False{}`, `U256.lt`, and `U256.eq` in expressions, and use a boolean as the condition of a view's `if` expression. `Bool.to_word(flag)` produces its unsigned ABI word. [Boolean example and laws](examples/bool)
 
+A checked pure helper can construct a user-defined tagged value, pass it to another function, and match its constructor to compute a word. Helpers accept runtime Boolean choices alongside symbolic word fields. A word-returning view can pass a comparison directly to such a helper. The compiler verifies the bytecode for both constructor cases. [Tagged operation example](examples/tagged)
+
 Public methods accept `Bytes32` parameters, and views can return `Bytes32`. Convert explicitly with `Bytes32.from_word(value)` and `Bytes32.to_word(value)`. The ABI uses Solidity `bytes32` with all 32 bytes inline, including in mixed signatures with dynamic byte strings. Laws can import the distinct proof type from `Tenet.Bytes32`. [Fixed-size bytes example](examples/bytes32)
 
 Public methods accept Solidity ABI `int256` as `I256`, and views can return it. `I256.from_word` and `I256.to_word` preserve all 256 two’s-complement bits. `I256.lt(x,y)` and `I256.gt(x,y)` return a `Bool` that a view can return or branch on. Laws can import the signed type and its comparison functions from `Tenet.I256`. [Signed ordering example](examples/signed)
