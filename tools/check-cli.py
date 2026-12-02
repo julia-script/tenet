@@ -1125,6 +1125,15 @@ def check_conditional_writes(artifact):
     skipped = render(False, b"")
     assert not skipped.is_error and not skipped.children and state.get_storage(account, 2) == 0
 
+    snapshot = "remember_if(bool,address)"
+    state.set_storage(account,0,6)
+    state.set_code(recipient,copy_calldata + relay + callback_data)
+    taken = transfer(snapshot,1,address)
+    assert not taken.is_error and not taken.children[0].children[0].is_error
+    assert state.get_storage(account,0) == 81 and state.get_storage(account,2) == 87
+    state.set_storage(account,1,42)
+    skipped = transfer(snapshot,0,address)
+    assert not skipped.is_error and not skipped.children and state.get_storage(account,2) == 42
 
 def check_nominal_storage(artifact, transient=False):
     declarations = """
