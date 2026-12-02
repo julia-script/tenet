@@ -248,6 +248,30 @@ def main():
             source.write_text(original.replace(before, after))
             run("build", success=False)
             assert artifact.read_bytes() == image
+        source.write_text(original + """
+  view addressEcho(who: Address) -> Address:
+    who
+
+  entry touch():
+    do Tx<Register, Unit>:
+      who: Address <- Tx.caller()
+      self.value := U256.one()
+""")
+        run("build", "--release")
+        addresses = json.loads(artifact.read_bytes())
+        method = next(m for m in addresses["abi"] if m.get("name") == "addressEcho")
+        assert method["inputs"][0]["type"] == method["outputs"][0]["type"] == "address"
+        state, account, sender, tx, vm, runtime = deploy_cancun(addresses)
+        selector = keccak(b"addressEcho(address)")[:4]
+        for who in [0, 0x2345, 2**160 - 1, 2**160, 2**256 - 1]:
+            data = selector + who.to_bytes(32, "big")
+            result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime), tx)
+            assert result.is_error == (who >= 2**160)
+            if who < 2**160:
+                assert result.output == data[4:]
+        source.write_text(source.read_text().replace("who: Address <-", "who: U256 <-"))
+        run("build", success=False)
+        artifact.write_bytes(image)
         source.write_text(original.replace("self.previous := old", "self.previous := self.value"))
         run("build", success=False)
         assert artifact.read_bytes() == image

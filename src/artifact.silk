@@ -3,7 +3,7 @@
 import decimal { number }
 import validator
 import syntax as Syntax
-import views { Contract, runtime }
+import views { abiType, Contract, runtime }
 import machine as VM { Context, Slot, VmError }
 import evm { AssemblyError, creationForViews }
 import word { Word }
@@ -69,9 +69,18 @@ pub effect fn lawHashes(source: &[u8], module: usize, out: &mut Bytes) -> () ! O
 }
 
 effect fn literal(out: &mut Bytes, w: Word) -> () ! OutOfMemoryError ? &mut Allocator {
-  let invert = w.negative()
-  let small = if invert { w.bitNot() } else { w }
-  if invert { run out.append(b"Word.not(256n, ") }
+  return run wordLiteral(&mut out.*,w,256)
+}
+
+fn mask(width:usize) -> Word {
+  return Word.zero().bitNot().shiftRight(Word.fromU64(usize.toU64(256-width)))
+}
+effect fn wordLiteral(out:&mut Bytes,w:Word,width:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let invert = w.bit(width-1)
+  let small = if invert { w.bitNot().bitAnd(mask(width)) } else { w }
+  if invert {run out.append(b"Word.not(")
+    run number(&mut out.*,width)
+    run out.append(b"n, ")}
   let mut used = u8.toUsize(small.byteLength()) * 8
   while used > 0 && !small.bit(used - 1) { used = used - 1 }
   let mut i: usize = 0
@@ -80,7 +89,7 @@ effect fn literal(out: &mut Bytes, w: Word) -> () ! OutOfMemoryError ? &mut Allo
     i = i + 1
   }
   run out.append(b"Word.zero(")
-  run number(&mut out.*, 256 - used)
+  run number(&mut out.*, width - used)
   run out.append(b"n)")
   while i > 0 { run out.append(b"}")
     i = i - 1 }
@@ -145,9 +154,10 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     if contract.fields.length() != 0 { run stateLiteral(&mut goals.*, contract, slots.asSlice()) }
     j = 0
     while j < view.args.length() {
-      let value = sample(which, j)
+      let width:usize=if view.argAddresses.get(j) {160} else {256}
+      let value=sample(which,j).bitAnd(mask(width))
       if j != 0 || contract.fields.length() != 0 { run goals.append(b", ") }
-      run literal(&mut goals.*, value)
+      run wordLiteral(&mut goals.*,value,width)
       i = 32
       while i > 0 { i = i - 1
         run calldata.append(&[value.lowByte(i)]) }
@@ -158,6 +168,11 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       ctx.balance=ctx.value
       if contract.fields.length()!=0 || j!=0 {run goals.append(b", ")}
       run literal(&mut goals.*,ctx.value)
+    }
+    if view.readsCaller {
+      ctx.caller=sample(which,j+1).bitAnd(mask(160))
+      if contract.fields.length()!=0 || j!=0 || view.payable {run goals.append(b", ")}
+      run wordLiteral(&mut goals.*,ctx.caller,160)
     }
     run goals.append(b") == ")
     ctx.readOnly = !view.writes && which % 2 == 0
@@ -185,8 +200,11 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       }
       let mut bytes: [u8; 32] = [0; 32]
       Slice.copyInto(&mut bytes, 0, actual.data.asSlice())
-      run literal(&mut goals.*, Word.fromBytes(&bytes))
-      run goals.append(b" : Word(256n)")
+      let value=Word.fromBytes(&bytes)
+      let width:usize=if view.returnsAddress {160} else {256}
+      if value.byteLength()>20 && view.returnsAddress {fail BackendError.OutcomeMismatch}
+      run wordLiteral(&mut goals.*,value,width)
+      run goals.append(if view.returnsAddress {b" : Word(160n)"} else {b" : Word(256n)"})
     }
     run goals.append(b"}:\n  {==}\n")
     if which == 1 {
@@ -216,12 +234,14 @@ effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &
     let mut j: usize = 0
     while j < view.args.length() {
       if j != 0 { run out.append(b",") }
-      run out.append(b"{\"type\":\"uint256\",\"name\":\"")
+      run out.append(b"{\"type\":\"")
+      run out.append(abiType(view.argAddresses.get(j)))
+      run out.append(b"\",\"name\":\"")
       run out.append(view.args.asSlice()[j].asSlice())
       run out.append(b"\"}")
       j = j + 1
     }
-    run out.append(if view.writes { b"],\"outputs\":[]}" } else { b"],\"outputs\":[{\"type\":\"uint256\",\"name\":\"\"}]}" })
+    run out.append(if view.writes { b"],\"outputs\":[]}" } else if view.returnsAddress { b"],\"outputs\":[{\"type\":\"address\",\"name\":\"\"}]}" } else { b"],\"outputs\":[{\"type\":\"uint256\",\"name\":\"\"}]}" })
     i = i + 1
   }
 }

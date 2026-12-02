@@ -2,7 +2,7 @@
 //! the final creation and runtime image. Only the ABI and field layout come
 //! from the contract. Each decoded method generates a universally quantified
 //! Bend equality against the definition used by the project's original laws.
-import views { Contract, Method }
+import views { Contract, Method, wordType, abiType }
 import decimal { number }
 import syntax { equal }
 import keccak { keccak256 }
@@ -65,7 +65,7 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
   let mut i: usize = 0
   while i < method.args.length() {
     if i != 0 { run signature.append(b",") }
-    run signature.append(b"uint256")
+    run signature.append(abiType(method.argAddresses.get(i)))
     i = i + 1
   }
   run signature.append(b")")
@@ -88,13 +88,18 @@ effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mu
   return true
 }
 
-effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, fields:usize,method:&Method) -> () ! OutOfMemoryError ? &mut Allocator {
   let mut i = start
   while i < end {
     if i != start { run out.append(b", ") }
     run out.append(if typed { b"+x" } else { b"x" })
     run number(&mut out.*, i)
-    if typed { run out.append(b": Word(256n)") }
+    if typed {
+      let arg=i>=fields && i-fields<method.argAddresses.length()
+      let address=(arg && method.argAddresses.get(i-fields)) || (method.readsCaller && i==end-1)
+      run out.append(b": ")
+      run out.append(wordType(address))
+    }
     i = i + 1
   }
 }
@@ -119,7 +124,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   ! OutOfMemoryError ? &mut Allocator {
   let fieldCount = contract.fields.length()
   let valueInputs:usize=if method.payable {1} else {0}
-  let count = fieldCount + method.args.length() + valueInputs
+  let callerInputs:usize=if method.readsCaller {1} else {0}
+  let count = fieldCount + method.args.length() + valueInputs + callerInputs
   let mut initial = List<Value>.make()
   let mut fields = List<Value>.make()
   let mut i: usize = 0
@@ -132,11 +138,11 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   run out.append(b"\ndef decoded")
   run number(&mut out.*, index)
   run out.append(b"(")
-  run params(&mut out.*, 0, count, true)
+  run params(&mut out.*, 0, count, true,fieldCount,method)
   run out.append(b") -> ")
   if method.writes { run out.append(b"V.")
     run out.append(contract.name.asSlice()) }
-  else { run out.append(b"Word(256n)") }
+  else { run out.append(wordType(method.returnsAddress)) }
   run out.append(b":\n  ")
   let mut stack = List<Value>.make()
   let mut temp: usize = 0
@@ -155,9 +161,12 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
     if op == 0x00 {
       if !method.writes || size != 0 || !(run record(&mut out.*, contract, &fields)) { return false }
       finished = true
+    } else if op==0x33 {
+      if size>=1024 || !method.readsCaller {return false}
+      run stack.append(Value {kind:Kind.Input,n:count-1})
     } else if op==0x34 {
       if size>=1024 {return false}
-      let value=if method.payable {Value {kind:Kind.Input,n:count-1}} else {Value {kind:Kind.Constant,n:0}}
+      let value=if method.payable {Value {kind:Kind.Input,n:fieldCount+method.args.length()}} else {Value {kind:Kind.Constant,n:0}}
       run stack.append(value)
     } else if op == 0x35 || op == 0x54 {
       if size == 0 { return false }
@@ -216,23 +225,23 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   run out.append(b"\n\ndef refinement")
   run number(&mut out.*, index)
   run out.append(b"(")
-  run params(&mut out.*, 0, count, true)
+  run params(&mut out.*, 0, count, true,fieldCount,method)
   run out.append(b") -> {decoded")
   run number(&mut out.*, index)
   run out.append(b"(")
-  run params(&mut out.*, 0, count, false)
+  run params(&mut out.*, 0, count, false,fieldCount,method)
   run out.append(b") == V.")
   run out.append(method.name.asSlice())
   run out.append(b"(")
   if fieldCount != 0 {
     if !(run record(&mut out.*, contract, &initial)) { return false }
-    if method.args.length() != 0 || method.payable { run out.append(b", ") }
+    if method.args.length() != 0 || method.payable || method.readsCaller { run out.append(b", ") }
   }
-  run params(&mut out.*, fieldCount, count, false)
+  run params(&mut out.*, fieldCount, count, false,fieldCount,method)
   run out.append(b") : ")
   if method.writes { run out.append(b"V.")
     run out.append(contract.name.asSlice()) }
-  else { run out.append(b"Word(256n)") }
+  else { run out.append(wordType(method.returnsAddress)) }
   run out.append(b"}:\n  {==}\n")
   return true
 }
@@ -279,6 +288,14 @@ pub effect fn verify(contract: &Contract, init: &[u8], runtime: &[u8], out: &mut
     if !byte(&mut r,0x36) {return false}
     if immediate(&mut r) != 4 + method.args.length() * 32 || !byte(&mut r, 0x14) ||
        !byte(&mut r, 0x15) || immediate(&mut r) != bad || !byte(&mut r, 0x57) { return false }
+    let mut arg:usize=0
+    while arg<method.args.length() {
+      if method.argAddresses.get(arg) {
+        if immediate(&mut r)!=4+arg*32 || !byte(&mut r,0x35) || immediate(&mut r)!=160 ||
+          !byte(&mut r,0x1c) || immediate(&mut r)!=bad || !byte(&mut r,0x57) {return false}
+      }
+      arg=arg+1
+    }
     if !(run methodBody(&mut r, contract, method, i, &mut out.*)) { return false }
     i = i + 1
   }
