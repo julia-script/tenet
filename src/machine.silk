@@ -633,18 +633,19 @@ pub effect fn executeMetered(code:&[u8],calldata:&[u8],initial:&[Slot],ctx:&Cont
   run account.storage.appendSlice(initial)
   let mut accounts=List<Account>.make()
   run accounts.append(move account)
-  return run allocated(accounts.asSlice(),calldata,ctx,gas,false)
+  return run allocated(accounts.asSlice(),calldata,ctx,Meter.make(true,gas),false)
 }
 
 /// Execute a message against its pre-state, including the entry value transfer.
 pub effect fn applyMessage(accounts:&[Account],calldata:&[u8],ctx:&Context,gas:u64) -> FrameResult
   ! VmError | OutOfMemoryError ? &mut Allocator {
-  return run allocated(accounts,calldata,ctx,gas,true)
+  return run allocated(accounts,calldata,ctx,Meter.make(true,gas),true)
 }
 
-effect fn allocated(accounts:&[Account],calldata:&[u8],ctx:&Context,gas:u64,message:bool) -> FrameResult
+pub effect fn allocated(accounts:&[Account],calldata:&[u8],ctx:&Context,initial:Meter,message:bool) -> FrameResult
   ! VmError | OutOfMemoryError ? &mut Allocator {
-  let mut meter=Meter.make(true,gas)
+  let mut meter=move initial
+  let gas=meter.left
   run meter.begin(ctx.caller,ctx.address)
   let mut i:usize=0
   while i<accounts.length {
@@ -862,9 +863,23 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
         run push(&mut m.*,observed)
       }
     } else if m.meter.enabled && (op==0x32 || op==0x3a || op==0x40 || op==0x41 || op==0x44 || op==0x45 || op==0x48 || op==0x49 || op==0x4a) {
-      if op==0x40 || op==0x49 {drop run pop(&mut m.*)}
-      // A zero-context frame starts at block zero, without blobs or historical blocks.
-      let fact=if op==0x4a {Word.fromU64(1)} else if op==0x32 {m.meter.origin} else {Word.zero()}
+      let mut fact=Word.zero()
+      if op==0x40 {
+        let wanted=run pop(&mut m.*)
+        let age=ctx.number.wrappingSub(wanted)
+        if wanted.compare(ctx.number)<0 && age.compare(Word.fromU64(usize.toU64(m.meter.history.length())))<=0 {
+          fact=m.meter.history.get(m.meter.history.length()-u64.toUsize(age.limbs[0]))
+        }
+      } else if op==0x49 {
+        let index=run pop(&mut m.*)
+        if index.compare(Word.fromU64(usize.toU64(m.meter.blobs.length())))<0 {fact=m.meter.blobs.get(u64.toUsize(index.limbs[0]))}
+      } else if op==0x32 {fact=m.meter.origin}
+      else if op==0x3a {fact=m.meter.header.gasPrice}
+      else if op==0x41 {fact=m.meter.header.coinbase}
+      else if op==0x44 {fact=m.meter.header.prevRandao}
+      else if op==0x45 {fact=m.meter.header.gasLimit}
+      else if op==0x48 {fact=m.meter.header.baseFee}
+      else {fact=m.meter.header.blobBaseFee}
       run push(&mut m.*,fact)
     } else if op >= 0x51 && op <= 0x53 {
       let offset = run pop(&mut m.*)

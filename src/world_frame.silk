@@ -1,5 +1,6 @@
 //! Native Cancun message execution against an Ethereum-style allocation.
 import machine as Machine { Account, Context, FrameResult, Slot, VmError }
+import frame_gas { Meter }
 import word { Word }
 import decimal { number }
 import syntax { equal }
@@ -206,9 +207,53 @@ effect fn receipt(result:&FrameResult,accounts:&[Account]) -> Bytes ! OutOfMemor
   return move out
 }
 
+effect fn array<'a>(field:Option<&'a Value>) -> &'a [Value] ! VmError {
+  if let Option<&Value>.Some{value:v}=field {
+    return match &v.* {Value.Array{values} => values.asSlice()
+      _ => {fail VmError.InvalidSchedule}}
+  }
+  return &[]
+}
+
+effect fn words(field:Option<&Value>,out:&mut List<Word>,max:usize) -> () ! VmError | OutOfMemoryError ? &mut Allocator {
+  let values=run array(field)
+  if values.length>max {fail VmError.InvalidSchedule}
+  let mut i:usize=0
+  while i<values.length {run out.append(run scalar(Option<&Value>.some(&values[i]),32))
+    i=i+1}
+}
+
+effect fn configure(value:&Value,meter:&mut Meter) -> u64 ! VmError | OutOfMemoryError ? &mut Allocator {
+  meter.header.coinbase=run scalar(Json.field(value,"coinbase"),20)
+  meter.header.gasPrice=run scalar(Json.field(value,"gasPrice"),32)
+  meter.header.gasLimit=run scalar(Json.field(value,"gasLimit"),32)
+  meter.header.prevRandao=run scalar(Json.field(value,"prevRandao"),32)
+  meter.header.baseFee=run scalar(Json.field(value,"baseFee"),32)
+  if Json.field(value,"blobBaseFee").isSome() {meter.header.blobBaseFee=run scalar(Json.field(value,"blobBaseFee"),32)}
+  run words(Json.field(value,"blockHashes"),&mut meter.history,256)
+  run words(Json.field(value,"blobHashes"),&mut meter.blobs,6)
+  let accesses=run array(Json.field(value,"accessList"))
+  let mut cost:u64=0
+  let mut i:usize=0
+  while i<accesses.length {
+    let entry=&accesses[i]
+    run fields(entry,&[b"address",b"storageKeys"])
+    if !Json.field(entry,"address").isSome() {fail VmError.InvalidSchedule}
+    let address=run scalar(Json.field(entry,"address"),20)
+    let keys=run array(Json.field(entry,"storageKeys"))
+    cost=cost+2400+1900*usize.toU64(keys.length)
+    run meter.touch(address)
+    let mut k:usize=0
+    while k<keys.length {run meter.touchSlot(address,run scalar(Option<&Value>.some(&keys[k]),32))
+      k=k+1}
+    i=i+1
+  }
+  return cost
+}
+
 pub effect fn execute(input:&[u8]) -> Bytes ! JsonError | VmError | OutOfMemoryError ? &mut Allocator {
   let value=run Json.parse(input)
-  run fields(&value,&[b"alloc",b"to",b"gas",b"caller",b"value",b"data",b"timestamp",b"number",b"chainId",b"static"])
+  run fields(&value,&[b"alloc",b"to",b"gas",b"caller",b"value",b"data",b"timestamp",b"number",b"chainId",b"static",b"coinbase",b"gasPrice",b"gasLimit",b"prevRandao",b"baseFee",b"blobBaseFee",b"blockHashes",b"blobHashes",b"accessList"])
   let accountField=Json.field(&value,"alloc")
   let to=Json.field(&value,"to")
   let limit=Json.field(&value,"gas")
@@ -230,6 +275,8 @@ pub effect fn execute(input:&[u8]) -> Bytes ! JsonError | VmError | OutOfMemoryE
   context.chain=run scalar(Json.field(&value,"chainId"),32)
   let data=run binary(Json.field(&value,"data"))
   let gas=run scalar(limit,8)
-  let result=run Machine.applyMessage(accounts.asSlice(),data.asSlice(),&context,gas.limbs[0])
+  let mut meter=Meter.make(true,gas.limbs[0])
+  drop run configure(&value,&mut meter)
+  let result=run Machine.allocated(accounts.asSlice(),data.asSlice(),&context,move meter,true)
   return run receipt(&result,accounts.asSlice())
 }

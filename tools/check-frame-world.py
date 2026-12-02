@@ -50,7 +50,11 @@ def account(code=b"", balance=0, nonce=0, storage=None):
 
 def expected(spec, extra_accounts=()):
     sender, to = (address(int(spec[f], 16)) for f in ("caller", "to"))
-    ctx = ExecutionContext(bytes(20), 0, 0, 0, bytes(32), 0, [], 0, 0, 0)
+    coinbase = address(spec.get("coinbase", 0))
+    history = [bytes.fromhex(x[2:]) for x in reversed(spec.get("blockHashes", []))]
+    ctx = ExecutionContext(coinbase, spec.get("timestamp", 0), spec.get("number", 0), 0,
+                           spec.get("prevRandao", 0).to_bytes(32, "big"), spec.get("gasLimit", 0),
+                           history, spec.get("chainId", 0), spec.get("baseFee", 0), 0)
     state = CancunVM.get_state_class()(AtomicDB(), ctx, BLANK_ROOT_HASH)
     watched = {address(int(x, 16)) for x in spec["alloc"]} | {address(EMPTY)} | set(extra_accounts)
     for key, acct in spec["alloc"].items():
@@ -61,12 +65,18 @@ def expected(spec, extra_accounts=()):
         for slot, value in acct["storage"].items():
             state.set_storage(addr, int(slot, 16), int(value, 16))
     state.persist()
-    for addr in (sender, to, bytes(20)):
+    for entry in spec.get("accessList", []):
+        addr = address(entry["address"])
+        state.mark_address_warm(addr)
+        for key in entry["storageKeys"]:
+            state.mark_storage_warm(addr, key)
+    for addr in (sender, to, coinbase):
         state.mark_address_warm(addr)
     msg = Message(spec["gas"], to, sender, spec["value"], bytes.fromhex(spec["data"][2:]), state.get_code(to),
                   is_static=spec.get("static", False))
     result = state.computation_class.apply_message(
-        state, msg, CancunTransactionContext(0, sender, blob_versioned_hashes=[]))
+        state, msg, CancunTransactionContext(spec.get("gasPrice", 0), sender,
+                                              blob_versioned_hashes=[bytes.fromhex(x[2:]) for x in spec.get("blobHashes", [])]))
     deleted = set(result.get_accounts_for_deletion())
     for addr in deleted:
         state.delete_account(addr)
@@ -225,6 +235,16 @@ def main():
                     "gas": 100}
             compare("top-level precompile", spec)
             compare("top-level precompile OOG", dict(spec, gas=1))
+        facts = dict(number=120, timestamp=123, gasLimit=4_000_000, coinbase=C, baseFee=40,
+                     gasPrice=41, prevRandao=456, chainId=11, blockHashes=[word(42), word(89)],
+                     blobHashes=[word(812)], accessList=[{"address": B, "storageKeys": [1]}])
+        env_code = b"".join(bytes([op]) + save(i) for i, op in enumerate([0x32,0x3a,0x41,0x42,0x43,0x44,0x45,0x46,0x48,0x4a]))
+        env_code += push(119) + b"\x40" + save(10) + push(118) + b"\x40" + save(11)
+        env_code += push(0) + b"\x49" + save(12) + push(1) + b"\x49" + save(13)
+        env_code += push(1) + b"\x54" + b"\x50" + push(C) + b"\x31\x50" + push(0) + b"\x31\x50"
+        compare("nested block context and access-list warmth",
+                dict(static, **facts, static=False, gas=900_000,
+                     alloc={hex(A): account(call(B, gas=700_000)), hex(B): account(env_code)}))
         creation_cases(compare)
         for malformed in [dict(static, alloc={hex(A): {"nonce": -1}}),
                           dict(static, alloc={"0x01": {}, "0x1": {}}),

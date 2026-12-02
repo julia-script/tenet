@@ -19,8 +19,19 @@ pub struct NewContract {pub address:Word,pub runtime:List<u8>,pub destroyed:bool
 struct AccessedSlot {address:Word,key:Word}
 impl Copy for AccessedSlot {}
 
+pub struct Header {
+  pub coinbase:Word,pub gasPrice:Word,pub gasLimit:Word,pub prevRandao:Word,pub baseFee:Word,pub blobBaseFee:Word,
+}
+impl Copy for Header {}
+impl Header {
+  pub fn empty() -> Header {
+    let z=Word.zero()
+    return Header{coinbase:z,gasPrice:z,gasLimit:z,prevRandao:z,baseFee:z,blobBaseFee:Word.fromU64(1)}
+  }
+}
+
 pub struct Meter {
-  pub origin:Word,
+  pub origin:Word,pub header:Header,pub history:List<Word>,pub blobs:List<Word>,
   pub writes:List<ChangedSlot>, nonces:List<AccountNonce>, pub created:List<NewContract>,
   pub enabled:bool,
   pub left:u64,
@@ -29,11 +40,14 @@ pub struct Meter {
 }
 impl Meter {
   pub fn make(enabled:bool,gas:u64) -> Meter {
-    return Meter{enabled:enabled,left:gas,refund:0,origin:Word.zero(),writes:List<ChangedSlot>.make(),nonces:List<AccountNonce>.make(),created:List<NewContract>.make(),warm:List<AccessedSlot>.make(),accounts:List<Word>.make(),balances:List<AccountBalance>.make()}
+    return Meter{enabled:enabled,left:gas,refund:0,origin:Word.zero(),header:Header.empty(),history:List<Word>.make(),blobs:List<Word>.make(),writes:List<ChangedSlot>.make(),nonces:List<AccountNonce>.make(),created:List<NewContract>.make(),warm:List<AccessedSlot>.make(),accounts:List<Word>.make(),balances:List<AccountBalance>.make()}
   }
   pub effect fn child(self:&Self,gas:u64) -> Meter ! OutOfMemoryError ? &mut Allocator {
     let mut next=Meter.make(true,gas)
     next.origin=self.origin
+    next.header=self.header
+    run next.history.appendSlice(self.history.asSlice())
+    run next.blobs.appendSlice(self.blobs.asSlice())
     run next.writes.appendSlice(self.writes.asSlice())
     run next.nonces.appendSlice(self.nonces.asSlice())
     let mut i:usize=0
@@ -120,11 +134,16 @@ impl Meter {
       run self.charge(2600)
     } else {run self.charge(warmCost)}
   }
+  pub effect fn touchSlot(self:&mut Self,address:Word,key:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.warm.append(AccessedSlot{address:address,key:key})
+  }
   pub effect fn begin(self:&mut Self,caller:Word,account:Word) -> () ! OutOfMemoryError ? &mut Allocator {
     self.origin=caller
     run self.accounts.append(caller)
     run self.accounts.append(account)
-    let mut precompile:u64=0
+    let beneficiary=self.header.coinbase
+    run self.touch(beneficiary)
+    let mut precompile:u64=1
     while precompile<=10 {run self.accounts.append(Word.fromU64(precompile))
       precompile=precompile+1}
   }
