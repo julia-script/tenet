@@ -1214,6 +1214,11 @@ def check_conditional_calls(artifact):
     assert overflow.is_error and overflow.output == bytes.fromhex("4e487b71")+(17).to_bytes(32,"big")
     assert tuple(state.get_storage(account,k) for k in range(2)) == (7,7)
 
+    for outer,inner,expected in [(1,1,(3,70)),(1,0,(9,3)),(0,1,(4,70))]:
+        reset()
+        frame = send("once(bool,bool,uint256,uint256)",outer,inner,4,7)
+        assert not frame.is_error and tuple(state.get_storage(account,k) for k in range(2)) == expected
+
     combine = "combine(bool,uint256,uint256)"
     for on,value in [(1,12),(0,7)]:
         assert not send(combine,on,3,4).is_error and state.get_storage(account,1) == value
@@ -2707,6 +2712,7 @@ def main():
             ("self.current := U256.add_wrap(self.current,U256.one())", "self.current := U256.zero()"),
             ("self.settled := U256.add(a,b,bound)", "self.settled := U256.mul(a,b,bound)"),
             ("self.settled := U256.add(a,b,bound)", "self.settled := U256.add(a,b,bound)\n      self.current := U256.add(a,b,bound)"),
+            ("self.current := U256.sub(b,a,witness)", "self.current := U256.sub(b,a,witness)\n          self.settled := U256.sub(b,a,witness)"),
             ("Tx.need(U256.check_le(v,old), Short{old,v})", "Tx.need(U256.check_le(old,v), Short{old,v})"),
         ]:
             contract.write_text(original.replace(before,after,1))
