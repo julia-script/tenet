@@ -73,10 +73,10 @@ def native_tool(options, source, scratch, require_native):
     class NativeFork(ForkLoad):
         def process_transaction(self, block_env, block_output, tx, index):
             env, out = block_env, block_output
-            if (not tx.to or isinstance(tx, fork.BlobTransaction) or int(tx.gas) >= 2**64
+            if (isinstance(tx, fork.BlobTransaction) or int(tx.gas) >= 2**64
                     or int(env.block_gas_limit) >= 2**64):
                 if require_native:
-                    raise ValueError("native signed execution requires a legacy, access-list or fee-market message within uint64 gas")
+                    raise ValueError("native signed execution requires a legacy, access-list or fee-market transaction within uint64 gas")
                 return super().process_transaction(env, out, tx, index)
             # The transaction trie includes parsed but rejected transactions, just as in pinned t8n.
             key = rlp.encode(index)
@@ -90,7 +90,9 @@ def native_tool(options, source, scratch, require_native):
                 raise
             before = tool.alloc.to_json()
             envelope = dict(nonce=hex(tx.nonce), blockGasRemaining=hex(env.block_gas_limit - out.block_gas_used))
-            frame = dict(transaction=envelope, alloc=before, to=hx(tx.to), caller=hx(sender), gas=hex(tx.gas),
+            if not tx.to:
+                envelope["create"] = True
+            frame = dict(transaction=envelope, alloc=before, to=hx(tx.to or bytes(20)), caller=hx(sender), gas=hex(tx.gas),
                          value=hex(tx.value), data=hx(tx.data), timestamp=hex(env.time), number=hex(env.number),
                          coinbase=hx(env.coinbase), gasLimit=hex(env.block_gas_limit), baseFee=hex(env.base_fee_per_gas),
                          prevRandao=hx(env.prev_randao), chainId=hex(env.chain_id),

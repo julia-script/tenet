@@ -306,7 +306,7 @@ fn addressWord(hash:&[u8;32]) -> Word {
 }
 
 // CREATE hashes RLP([creator, nonce]); CREATE2 hashes its fixed-width preimage.
-fn creationAddress(sender:Word,nonce:u64,deterministic:bool,salt:Word,init:&[u8]) -> Word {
+pub fn creationAddress(sender:Word,nonce:u64,deterministic:bool,salt:Word,init:&[u8]) -> Word {
   if deterministic {
     let digest=keccak256(init)
     let mut input:[u8;85]=[0;85]
@@ -341,6 +341,32 @@ fn creationAddress(sender:Word,nonce:u64,deterministic:bool,salt:Word,init:&[u8]
   return addressWord(&hash)
 }
 
+effect fn collision(accounts:&[Account],meter:&Meter,address:Word) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if meter.nonce(address)!=0 || codeAt(accounts,meter,address).length!=0 {return true}
+  let slots=run currentSlots(accounts,meter,address,false)
+  let mut i:usize=0
+  while i<slots.length() {if slots.get(i).value.byteLength()!=0 {return true}
+    i=i+1}
+  return false
+}
+
+effect fn install(result:&mut FrameResult,index:usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let size=result.data.length()
+  let deposit=200*usize.toU64(size)
+  if size>24576 || (size!=0 && result.data.get(0)==0xef) || result.meter.left<deposit {
+    result.data.clear()
+    result.logs.clear()
+    result.meter.left=0
+    result.exceptional=true
+    result.reverted=true
+    return false
+  }
+  result.meter.left=result.meter.left-deposit
+  let contract=&mut result.meter.created.asMutSlice()[index]
+  run contract.runtime.appendBytes(result.data.asSlice())
+  return true
+}
+
 effect fn create(m:&mut Machine,deterministic:bool,ctx:&Context,fuel:&mut usize,depth:usize,accounts:&[Account]) -> ()
   ! VmError | OutOfMemoryError ? &mut Allocator {
   if ctx.readOnly {fail VmError.WriteInStaticFrame}
@@ -361,13 +387,7 @@ effect fn create(m:&mut Machine,deterministic:bool,ctx:&Context,fuel:&mut usize,
   run m.meter.charge(gas)
   run m.meter.touch(address)
   run m.meter.setNonce(ctx.address,nonce+1)
-  if m.meter.nonce(address)!=0 || codeAt(accounts,&m.meter,address).length!=0 {return run push(&mut m.*,Word.zero())}
-  let oldSlots=run currentSlots(accounts,&m.meter,address,false)
-  let mut i:usize=0
-  while i<oldSlots.length() {
-    if oldSlots.get(i).value.byteLength()!=0 {return run push(&mut m.*,Word.zero())}
-    i=i+1
-  }
+  if run collision(accounts,&m.meter,address) {return run push(&mut m.*,Word.zero())}
   let mut snapshot=run m.meter.child(gas)
   let remaining=m.balance.wrappingSub(value)
   run snapshot.setBalance(ctx.address,remaining)
@@ -381,19 +401,14 @@ effect fn create(m:&mut Machine,deterministic:bool,ctx:&Context,fuel:&mut usize,
   let child=Context{address:address,caller:ctx.address,value:value,balance:balance,timestamp:ctx.timestamp,
     number:ctx.number,chain:ctx.chain,readOnly:false}
   let mut receipt=run frame(init,b"",&[],&[],&child,&mut fuel.*,&[],&[],false,depth+1,move snapshot,&[],accounts,false)
+  if !receipt.reverted {drop run install(&mut receipt,index)}
   run m.calls.appendList(move receipt.calls)
   if receipt.reverted {
     m.meter.left=m.meter.left+receipt.meter.left
     m.returnData=move receipt.data
     return run push(&mut m.*,Word.zero())
   }
-  let length=receipt.data.length()
-  if length>24576 || (length!=0 && receipt.data.get(0)==0xef) || receipt.meter.left<200*usize.toU64(length) {
-    return run push(&mut m.*,Word.zero())
-  }
-  receipt.meter.left=receipt.meter.left-200*usize.toU64(length)+m.meter.left
-  let installed=&mut receipt.meter.created.asMutSlice()[index]
-  installed.runtime=move receipt.data
+  receipt.meter.left=receipt.meter.left+m.meter.left
   m.meter=move receipt.meter
   m.balance=m.meter.balance(ctx.address)
   m.storage=run currentSlots(accounts,&m.meter,ctx.address,false)
@@ -633,16 +648,16 @@ pub effect fn executeMetered(code:&[u8],calldata:&[u8],initial:&[Slot],ctx:&Cont
   run account.storage.appendSlice(initial)
   let mut accounts=List<Account>.make()
   run accounts.append(move account)
-  return run allocated(accounts.asSlice(),calldata,ctx,Meter.make(true,gas),false)
+  return run allocated(accounts.asSlice(),calldata,ctx,Meter.make(true,gas),false,false)
 }
 
 /// Execute a message against its pre-state, including the entry value transfer.
 pub effect fn applyMessage(accounts:&[Account],calldata:&[u8],ctx:&Context,gas:u64) -> FrameResult
   ! VmError | OutOfMemoryError ? &mut Allocator {
-  return run allocated(accounts,calldata,ctx,Meter.make(true,gas),true)
+  return run allocated(accounts,calldata,ctx,Meter.make(true,gas),true,false)
 }
 
-pub effect fn allocated(accounts:&[Account],calldata:&[u8],ctx:&Context,initial:Meter,message:bool) -> FrameResult
+pub effect fn allocated<'a>(accounts:&'a [Account],calldata:&'a [u8],ctx:&Context,initial:Meter,message:bool,creating:bool) -> FrameResult
   ! VmError | OutOfMemoryError ? &mut Allocator {
   let mut meter=move initial
   let gas=meter.left
@@ -667,10 +682,17 @@ pub effect fn allocated(accounts:&[Account],calldata:&[u8],ctx:&Context,initial:
   entered.balance=meter.balance(ctx.address)
   let mut fuel:usize=10000000
   let original=initialSlots(accounts,ctx.address)
-  let builtin=message && ctx.address.byteLength()!=0 && ctx.address.compare(Word.fromU64(10))<=0
-  let accountCode=originalCode(accounts,ctx.address)
-  let code=Slice.view(accountCode,0,if builtin {0} else {accountCode.length})
-  let mut result=run frame(code,calldata,original,&[],&entered,&mut fuel,&[],&[],false,0,move meter,original,accounts,false)
+  let builtin=message && !creating && ctx.address.byteLength()!=0 && ctx.address.compare(Word.fromU64(10))<=0
+  let occupied=creating && (run collision(accounts,&meter,ctx.address))
+  if creating && !occupied {
+    run meter.setBalance(ctx.address,entered.balance)
+    run meter.setNonce(ctx.address,1)
+    run meter.created.append(NewContract{address:ctx.address,runtime:List<u8>.make(),destroyed:false})
+  }
+  let code:&[u8]=if creating && !occupied {calldata} else if occupied {b"\xfe"} else if builtin {b""} else {originalCode(accounts,ctx.address)}
+  let input=if !creating {calldata} else {b""}
+  let mut result=run frame(code,input,original,&[],&entered,&mut fuel,&[],&[],false,0,move meter,original,accounts,false)
+  if creating && !result.reverted {drop run install(&mut result,0)}
   if builtin {
     let mut spent=Word.zero()
     if run precompile(ctx.address,Word.fromU64(gas),0,calldata,&mut result.data,&mut spent) {

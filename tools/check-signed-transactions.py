@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 
 from eth.vm.forks.cancun import CancunVM
+from eth._utils.address import generate_contract_address
 from eth_keys import keys
 import rlp
 
@@ -85,6 +86,18 @@ def main():
         compare([tx(0, 0, to=SENDER), tx(2, 1, to=MINER), tx(1, 2, to=bytes(19)+b"\x04", data=b"hello")])
         # Environment observations affect storage roots, net gas and accounts.
         compare([tx(2, 0, access=[(TARGET, [1])])], code="3a5f554160015544600255486003556002406004554a600555")
+        # Fund a future address, deploy a runtime, then invoke it in a later transaction.
+        created = generate_contract_address(SENDER, 0)
+        init = bytes.fromhex("6004600a5f3960045ff3") + bytes.fromhex("60015f55")
+        compare([tx(2, 0, to=b"", data=init), tx(1, 1, to=created),
+                 tx(0, 2, to=b"", data=bytes.fromhex("5f5ffd")), tx(0, 3, to=b"", data=b"\xfe"),
+                 tx(0, 4, to=b"", data=bytes.fromhex("60ef5f5360015ff3")),
+                 tx(0, 5, to=b"", gas=54_000, data=bytes.fromhex("6104005ff3")),
+                 tx(0, 6, to=b"", data=bytes([0xff])*49153, gas=1_000_000),
+                 tx(0, 6, to=b"", data=bytes([0x73])+MINER+bytes([0xff]))],
+                alloc={hx(created): {"balance": "0x5"}})
+        for occupied in ({"nonce": "0x1"}, {"code": "0x00"}, {"balance": "0x1", "storage": {hx(bytes(32)): "0x1"}}):
+            compare([tx(0, 0, to=b"", data=init)], alloc={hx(created): occupied})
         # Existing block path fallback remains compatible for top-level creation and blob transactions.
         compare([tx(0, 0, to=b"", data=bytes.fromhex("60015ff3")), tx(3, 1)], native=False)
     print(f"Compared {count} signed Cancun transactions with EELS, including mixed blocks and rejected indexes.")

@@ -263,19 +263,26 @@ effect fn rejection(reason:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
 // execution rollback preserves both the sender nonce and the gas purchase.
 effect fn transaction(tx:&Value,accounts:&mut List<Account>,data:&[u8],ctx:&Context,initial:Meter,accessCost:u64)
   -> Bytes ! VmError | OutOfMemoryError ? &mut Allocator {
-  run fields(tx,&[b"nonce",b"blockGasRemaining",b"maxFeePerGas",b"maxPriorityFeePerGas"])
+  run fields(tx,&[b"nonce",b"blockGasRemaining",b"maxFeePerGas",b"maxPriorityFeePerGas",b"create"])
   let mut meter=move initial
   let limit=meter.left
   let remaining=run scalar(Json.field(tx,"blockGasRemaining"),8)
   let nonce=run scalar(Json.field(tx,"nonce"),32)
   let sender=ctx.caller
+  let mut creating=false
+  if let Option<&Value>.Some{value:flag}=Json.field(tx,"create") {
+    creating=match &flag.* {Value.Bool{value:b} => b
+      _ => {fail VmError.InvalidSchedule}}
+  }
   let mut intrinsic:u64=21000+accessCost
+  if creating {intrinsic=intrinsic+32000+2*((usize.toU64(data.length)+31)/32)}
   let mut i:usize=0
   while i<data.length {let byteCost:u64=if data[i]==0 {4} else {16}
     intrinsic=intrinsic+byteCost
     i=i+1}
   if intrinsic>limit {return run rejection(b"intrinsicGas")}
   if nonce.compare(Word.fromU64(18446744073709551615))>=0 {return run rejection(b"nonceOverflow")}
+  if creating && data.length>49152 {return run rejection(b"initCodeSize")}
   if limit>remaining.limbs[0] {return run rejection(b"blockGas")}
   let index=Machine.accountIndex(accounts.asSlice(),sender)
   if index==accounts.length() {run accounts.append(Account.empty(sender))}
@@ -302,7 +309,9 @@ effect fn transaction(tx:&Value,accounts:&mut List<Account>,data:&[u8],ctx:&Cont
   meter.left=limit-intrinsic
   let tip=price.wrappingSub(meter.header.baseFee)
   let beneficiary=meter.header.coinbase
-  let mut result=run Machine.allocated(accounts.asSlice(),data,ctx,move meter,true)
+  let mut entered=ctx.*
+  if creating {entered.address=Machine.creationAddress(sender,nonce.limbs[0],false,Word.zero(),b"")}
+  let mut result=run Machine.allocated(accounts.asSlice(),data,&entered,move meter,true,creating)
   let used=limit-result.meter.left
   let credited=if result.meter.refund<used/5 {result.meter.refund} else {used/5}
   let billed=used-credited
@@ -346,6 +355,6 @@ pub effect fn execute(input:&[u8]) -> Bytes ! JsonError | VmError | OutOfMemoryE
   if let Option<&Value>.Some{value:tx}=Json.field(&value,"transaction") {
     return run transaction(tx,&mut accounts,data.asSlice(),&context,move meter,accessCost)
   }
-  let result=run Machine.allocated(accounts.asSlice(),data.asSlice(),&context,move meter,true)
+  let result=run Machine.allocated(accounts.asSlice(),data.asSlice(),&context,move meter,true,false)
   return run receipt(&result,accounts.asSlice())
 }
