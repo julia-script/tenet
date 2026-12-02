@@ -72,7 +72,7 @@ Entries and checked views can return a `Bytes` input. Entries can also return th
 
 Constructor arguments accept `U256`, `Address`, `Bool`, `I256`, and `Bytes32` in any order. Deployment validates each encoded address and boolean before initializing storage, including unused arguments. Assign scalar constructor arguments directly to fields and record members of the same type. Use `Bytes32.to_word`, `I256.to_word`, or `Bool.to_word` when initializing a `U256` field from one of those types. [Constructor example and laws](examples/typed-constructor)
 
-A constructor can bind one `U256.LE(lo,hi)` witness with `Tx.need(U256.check_le(lo,hi), Error{lo,hi})`. Both operands must be distinct, copyable `U256` constructor arguments. The guard can follow storage writes. On failure CREATE returns the declared two-word error and rolls back earlier writes and payment. [Guarded constructor example](examples/guarded-init)
+A constructor can bind one `U256.LE(lo,hi)` witness with `Tx.need(U256.check_le(lo,hi), Error{lo,hi})`. Both operands must be distinct, copyable `U256` constructor arguments. The guard can follow storage writes. On failure CREATE returns the declared two-word error and rolls back earlier writes and payment. The example proves the stored amount stays within its limit for every deployment input, including pre-funded addresses and malformed payloads. [Guarded constructor example](examples/guarded-init)
 
 Events and custom errors accept `U256`, `Address`, `Bool`, `I256`, and `Bytes32` fields. Event fields may be indexed, up to three per event. The payload uses canonical Solidity ABI words, including zero or one for booleans and two’s-complement bits for signed values. [Typed events and custom errors](examples/typed-events)
 
