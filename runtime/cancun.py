@@ -41,7 +41,7 @@ def native_tool(options, source, scratch, require_native):
     from ethereum_spec_tools.evm_tools.loaders.fork_loader import ForkLoad
     from ethereum_spec_tools.evm_tools.t8n import ForkCache, T8N
     from ethereum_types.bytes import Bytes32
-    from ethereum_types.numeric import U256, Uint
+    from ethereum_types.numeric import U64, U256, Uint
 
     def hx(x):
         return "0x" + x.hex()
@@ -73,10 +73,9 @@ def native_tool(options, source, scratch, require_native):
     class NativeFork(ForkLoad):
         def process_transaction(self, block_env, block_output, tx, index):
             env, out = block_env, block_output
-            if (isinstance(tx, fork.BlobTransaction) or int(tx.gas) >= 2**64
-                    or int(env.block_gas_limit) >= 2**64):
+            if int(tx.gas) >= 2**64 or int(env.block_gas_limit) >= 2**64:
                 if require_native:
-                    raise ValueError("native signed execution requires a legacy, access-list or fee-market transaction within uint64 gas")
+                    raise ValueError("native signed execution requires a uint64 block gas limit")
                 return super().process_transaction(env, out, tx, index)
             # The transaction trie includes parsed but rejected transactions, just as in pinned t8n.
             key = rlp.encode(index)
@@ -98,10 +97,14 @@ def native_tool(options, source, scratch, require_native):
                          prevRandao=hx(env.prev_randao), chainId=hex(env.chain_id),
                          blobBaseFee=hex(fork.calculate_blob_gas_price(env.excess_blob_gas)),
                          blockHashes=[hx(x or bytes(32)) for x in env.block_hashes])
-            if isinstance(tx, fork.FeeMarketTransaction):
+            if isinstance(tx, (fork.FeeMarketTransaction, fork.BlobTransaction)):
                 envelope.update(maxFeePerGas=hex(tx.max_fee_per_gas), maxPriorityFeePerGas=hex(tx.max_priority_fee_per_gas))
             else:
                 frame["gasPrice"] = hex(tx.gas_price)
+            if isinstance(tx, fork.BlobTransaction):
+                envelope.update(maxFeePerBlobGas=hex(tx.max_fee_per_blob_gas),
+                                blobGasRemaining=hex(fork.MAX_BLOB_GAS_PER_BLOCK - out.blob_gas_used))
+                frame["blobHashes"] = [hx(h) for h in tx.blob_versioned_hashes]
             if hasattr(tx, "access_list"):
                 frame["accessList"] = [dict(address=hx(x.account), storageKeys=[hx(k) for k in x.slots])
                                        for x in tx.access_list]
@@ -124,6 +127,7 @@ def native_tool(options, source, scratch, require_native):
             receipt = native["receipt"]
             install(env.state, before, receipt["accounts"], env.coinbase)
             out.block_gas_used += Uint(native["gasUsed"])
+            out.blob_gas_used += U64(native["blobGasUsed"])
             logs = tuple(Log(Address(raw(log["address"])), tuple(Bytes32(raw(t)) for t in log["topics"]),
                              raw(log["data"])) for log in receipt["logs"])
             error = None if receipt["status"] == "success" else ExceptionalHalt()

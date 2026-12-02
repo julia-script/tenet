@@ -64,6 +64,14 @@ def check(test, post, path):
     logs = [[raw(x["address"]), [raw(topic) for topic in x["topics"]], raw(x["data"])] for x in result["logs"]]
     assert keccak(rlp.encode(logs)) == raw(post["logs"])
 
+    # Run the published signed bytes through the real fee/nonce/receipt path.
+    block_env = dict(env, withdrawals=[], parentBeaconBlockRoot="0x" + "00" * 32)
+    body = "0x" + rlp.encode([rlp.decode(raw(post["txbytes"]))]).hex()
+    path.write_text(json.dumps(dict(alloc=test["pre"], env=block_env, txs=body)))
+    signed = json.loads(subprocess.check_output([RUNNER, "execute", "--native", path]))
+    assert signed["result"]["stateRoot"] == post["hash"] and signed["result"]["logsHash"] == post["logs"]
+    assert not signed["result"]["rejected"] and int(signed["result"]["gasUsed"], 16) == billed
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

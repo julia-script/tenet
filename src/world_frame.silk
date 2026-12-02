@@ -231,7 +231,7 @@ effect fn configure(value:&Value,meter:&mut Meter) -> u64 ! VmError | OutOfMemor
   meter.header.baseFee=run scalar(Json.field(value,"baseFee"),32)
   if Json.field(value,"blobBaseFee").isSome() {meter.header.blobBaseFee=run scalar(Json.field(value,"blobBaseFee"),32)}
   run words(Json.field(value,"blockHashes"),&mut meter.history,256)
-  run words(Json.field(value,"blobHashes"),&mut meter.blobs,6)
+  run words(Json.field(value,"blobHashes"),&mut meter.blobs,if Json.field(value,"transaction").isSome() {usize.MAX} else {6})
   let accesses=run array(Json.field(value,"accessList"))
   let mut cost:u64=0
   let mut i:usize=0
@@ -263,7 +263,7 @@ effect fn rejection(reason:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
 // execution rollback preserves both the sender nonce and the gas purchase.
 effect fn transaction(tx:&Value,accounts:&mut List<Account>,data:&[u8],ctx:&Context,initial:Meter,accessCost:u64)
   -> Bytes ! VmError | OutOfMemoryError ? &mut Allocator {
-  run fields(tx,&[b"nonce",b"blockGasRemaining",b"maxFeePerGas",b"maxPriorityFeePerGas",b"create"])
+  run fields(tx,&[b"nonce",b"blockGasRemaining",b"maxFeePerGas",b"maxPriorityFeePerGas",b"create",b"maxFeePerBlobGas",b"blobGasRemaining"])
   let mut meter=move initial
   let limit=meter.left
   let remaining=run scalar(Json.field(tx,"blockGasRemaining"),8)
@@ -284,6 +284,12 @@ effect fn transaction(tx:&Value,accounts:&mut List<Account>,data:&[u8],ctx:&Cont
   if nonce.compare(Word.fromU64(18446744073709551615))>=0 {return run rejection(b"nonceOverflow")}
   if creating && data.length>49152 {return run rejection(b"initCodeSize")}
   if limit>remaining.limbs[0] {return run rejection(b"blockGas")}
+  let blob=Json.field(tx,"maxFeePerBlobGas").isSome()
+  let blobGas:u64=if blob {131072*usize.toU64(meter.blobs.length())} else {0}
+  if blob {
+    let available=run scalar(Json.field(tx,"blobGasRemaining"),8)
+    if blobGas>available.limbs[0] {return run rejection(b"blockBlobGas")}
+  }
   let index=Machine.accountIndex(accounts.asSlice(),sender)
   if index==accounts.length() {run accounts.append(Account.empty(sender))}
   let envelopePrice=meter.header.gasPrice
@@ -297,14 +303,31 @@ effect fn transaction(tx:&Value,accounts:&mut List<Account>,data:&[u8],ctx:&Cont
     let allowance=cap.wrappingSub(meter.header.baseFee)
     price=meter.header.baseFee.wrappingAdd(if priority.compare(allowance)<0 {priority} else {allowance})
   } else if price.compare(meter.header.baseFee)<0 {return run rejection(b"baseFee")}
+  let mut blobCap=Word.zero()
+  if blob {
+    if creating || meter.blobs.length()==0 {return run rejection(b"blobTargetOrCount")}
+    let mut k:usize=0
+    while k<meter.blobs.length() {
+      if meter.blobs.get(k).lowByte(31)!=1 {return run rejection(b"blobVersion")}
+      k=k+1
+    }
+    blobCap=run scalar(Json.field(tx,"maxFeePerBlobGas"),32)
+    if blobCap.compare(meter.header.blobBaseFee)<0 {return run rejection(b"blobFee")}
+  }
   let account=&mut accounts.asMutSlice()[index]
   if account.nonce!=nonce.limbs[0] {return run rejection(b"nonce")}
-  if ctx.value.compare(account.balance)>0 || cap.compare(account.balance.wrappingSub(ctx.value).divMod(Word.fromU64(limit)).quotient)>0 {
-    return run rejection(b"funds")
+  if ctx.value.compare(account.balance)>0 {return run rejection(b"funds")}
+  let mut spendable=account.balance.wrappingSub(ctx.value)
+  if blob {
+    let units=Word.fromU64(blobGas)
+    if blobCap.compare(spendable.divMod(units).quotient)>0 {return run rejection(b"funds")}
+    spendable=spendable.wrappingSub(blobCap.wrappingMul(units))
   }
+  if cap.compare(spendable.divMod(Word.fromU64(limit)).quotient)>0 {return run rejection(b"funds")}
   if account.code.length()!=0 {return run rejection(b"senderCode")}
   account.nonce=account.nonce+1
   account.balance=account.balance.wrappingSub(price.wrappingMul(Word.fromU64(limit)))
+  account.balance=account.balance.wrappingSub(meter.header.blobBaseFee.wrappingMul(Word.fromU64(blobGas)))
   meter.header.gasPrice=price
   meter.left=limit-intrinsic
   let tip=price.wrappingSub(meter.header.baseFee)
@@ -319,6 +342,8 @@ effect fn transaction(tx:&Value,accounts:&mut List<Account>,data:&[u8],ctx:&Cont
   run result.meter.deposit(beneficiary,tip.wrappingMul(Word.fromU64(billed)))
   let mut answer=run Bytes.copy(b"{\"gasUsed\":")
   run number(&mut answer,u64.toUsize(billed))
+  run answer.append(b",\"blobGasUsed\":")
+  run number(&mut answer,u64.toUsize(blobGas))
   run answer.append(b",\"receipt\":")
   let frame=run receipt(&result,accounts.asSlice())
   run answer.append(frame.asSlice())

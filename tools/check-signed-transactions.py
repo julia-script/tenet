@@ -25,7 +25,7 @@ def hx(value):
     return "0x" + value.hex()
 
 
-def tx(kind, nonce, *, gas=140_000, to=TARGET, value=9, data=b"", price=17, priority=6, access=(), key=KEY, chain=1):
+def tx(kind, nonce, *, gas=140_000, to=TARGET, value=9, data=b"", price=17, priority=6, access=(), key=KEY, chain=1, hashes=None, blob_fee=2):
     fields = dict(gas=gas, nonce=nonce, to=to, value=value, data=data)
     if kind == 0:
         unsigned = BUILDER.create_unsigned_transaction(**fields, gas_price=price)
@@ -37,8 +37,8 @@ def tx(kind, nonce, *, gas=140_000, to=TARGET, value=9, data=b"", price=17, prio
                          max_fee_per_gas=price, chain_id=chain, access_list=access)
     else:
         unsigned = BUILDER.new_unsigned_blob_transaction(**fields, max_priority_fee_per_gas=priority,
-                         max_fee_per_gas=price, chain_id=chain, access_list=access, max_fee_per_blob_gas=2,
-                         blob_versioned_hashes=[bytes([1]) + bytes(31)])
+                         max_fee_per_gas=price, chain_id=chain, access_list=access, max_fee_per_blob_gas=blob_fee,
+                         blob_versioned_hashes=hashes if hashes is not None else [bytes([1]) + bytes(31)])
     return unsigned.as_signed_transaction(key).encode()
 
 
@@ -98,8 +98,16 @@ def main():
                 alloc={hx(created): {"balance": "0x5"}})
         for occupied in ({"nonce": "0x1"}, {"code": "0x00"}, {"balance": "0x1", "storage": {hx(bytes(32)): "0x1"}}):
             compare([tx(0, 0, to=b"", data=init)], alloc={hx(created): occupied})
-        # Existing block path fallback remains compatible for top-level creation and blob transactions.
-        compare([tx(0, 0, to=b"", data=bytes.fromhex("60015ff3")), tx(3, 1)], native=False)
+        # All envelopes share state, cumulative gas and blob gas accounting.
+        hashes = [bytes([1]) + bytes([n])*31 for n in range(7)]
+        compare([tx(0, 0, to=b"", data=bytes.fromhex("60015ff3")), tx(3, 1, hashes=hashes[:2]), tx(1, 2),
+                 tx(3, 3, hashes=hashes[:5]), tx(3, 3, hashes=hashes[:4]), tx(3, 4), tx(2, 4)],
+                code="5f495f556001496001554a600255")
+        compare([tx(3, 0, hashes=[]), tx(3, 0, hashes=[bytes(32)]), tx(3, 0, blob_fee=0),
+                 tx(3, 0, blob_fee=2**240), tx(3, 0, hashes=hashes), tx(3, 0, to=b""),
+                 tx(3, 0, hashes=hashes[:1])])
+        env["currentExcessBlobGas"] = hex(40_000_000)
+        compare([tx(3, 0), tx(3, 0, blob_fee=10**9)], code="4a5f555f495f52")
     print(f"Compared {count} signed Cancun transactions with EELS, including mixed blocks and rejected indexes.")
 
 
