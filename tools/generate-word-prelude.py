@@ -40,7 +40,9 @@ def main():
         "def tenetProbeShiftLeft(n: Nat,x: Word(n)) -> Word(n): Word.shl(n,x)",
         "def tenetProbeShiftRight(n: Nat,x: Word(n)) -> Word(n): Word.shr(n,x)",
     ])
-    def export(roots, stateful=False):
+    library_shapes = []
+
+    def export(roots, stateful=False, public_modules=()):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
             if stateful:
@@ -50,11 +52,16 @@ def main():
             (work / "roots.bend").write_text("\n".join(roots) + "\n")
             subprocess.run(["bun", frontend / "main.ts", "roots.bend", "-o", "roots.bendtt"], cwd=work, check=True)
             text = (work / "roots.bendtt").read_text()
+            if public_modules:
+                shapes = subprocess.check_output(["bun", ROOT / "tools/library-shapes.mjs", frontend,
+                                                  work / "roots.bend"], cwd=work, text=True).splitlines()
+
         # Each blank-line-delimited block defines one externally checked symbol.
         blocks = text.strip().split("\n\n")
         if stateful:
             names = {block.split(" : ", 1)[0].removeprefix("opaque "): block for block in blocks}
-            live = {name for name in names if name.startswith("tenetProbe")}
+            prefixes = tuple(module.replace("_", "__") + "_3a_" for module in public_modules)
+            live = {name for name in names if name.startswith(("tenetProbe", *prefixes))}
             pending = list(live)
             while pending:
                 body = names[pending.pop()].split(" : ", 1)[1]
@@ -63,29 +70,36 @@ def main():
                         live.add(token)
                         pending.append(token)
             blocks = [block for name, block in names.items() if name in live]
+            if public_modules:
+                library_shapes.extend(row for row in shapes if row.split()[0] in live)
         blocks = [block for block in blocks if not re.match(r"^tenetProbe\w+ :", block)]
         result = "\n\n".join(blocks) + "\n"
         if "tenetProbe" in result or "Word.add :" not in result:
             raise SystemExit("unexpected BendTT export")
         return result
 
-    pending = ["runtime", "trace", "abi", "chain", "numbers"]
-    fingerprints = {}
-    while pending:
-        module = pending.pop()
-        if module in fingerprints:
-            continue
-        candidates = list((ROOT / "base").glob(module + ".*"))
-        if len(candidates) != 1:
-            raise SystemExit("ambiguous or missing library source for " + module)
-        body = candidates[0].read_bytes().replace(b".tenet as", b".bend as")
-        fingerprints[module] = hashlib.sha256(body).hexdigest()
-        pending.extend(re.findall(r"^import \./([^./]+)\.bend as", body.decode(), re.MULTILINE))
-    fingerprint_text = "".join(f"{digest} {name}.bend\n" for name, digest in sorted(fingerprints.items()))
+    def fingerprints(modules):
+        pending = list(modules)
+        fingerprints = {}
+        while pending:
+            module = pending.pop()
+            if module in fingerprints:
+                continue
+            candidates = list((ROOT / "base").glob(module + ".*"))
+            if len(candidates) != 1:
+                raise SystemExit("ambiguous or missing library source for " + module)
+            body = candidates[0].read_bytes().replace(b".tenet as", b".bend as")
+            fingerprints[module] = hashlib.sha256(body).hexdigest()
+            pending.extend(re.findall(r"^import \./([^./]+)\.bend as", body.decode(), re.MULTILINE))
+        return "".join(f"{digest} {name}.bend\n" for name, digest in sorted(fingerprints.items()))
+    frame_modules = ["runtime", "trace", "abi", "chain", "numbers"]
+    fingerprint_text = fingerprints(frame_modules)
     result = export(source)
     imports = ["import ./runtime.bend as R", "import ./abi.bend as A", "import ./trace.bend as F",
-               "import ./chain.bend as C"]
-    entry = export([source[0], *imports, *source[1:],
+               "import ./chain.bend as C", "import ./boolean_abi.bend as BooleanABI"]
+    frame_roots = [source[0], *imports, *source[1:],
+        "def tenetProbeBoolean(v: Bool) -> Word(256n): BooleanABI.word(v)",
+        "def tenetProbeDecodeBoolean(v: Word(256n)) -> Maybe<&2,Bool>: BooleanABI.decode(v)",
         "def tenetProbeEmptyArgs(-S: Data,x: Maybe<&2,List<&2,Word(256n)>>,ok: Bool,s: S) -> C.Tx(S,F.Bytes): R.empty_args(S,x,ok,s)",
         "def tenetProbeEmptyInit(-S: Data,d: F.Bytes,ok: Bool,f: @+v: Word(256n) -> S) -> C.Tx(S,F.Bytes): R.empty_constructor(S,d,ok,f)",
         "def tenetProbeRun(-S: Data,t: F.Run<S>) -> F.Run<S>: t",
@@ -108,7 +122,14 @@ def main():
         "def tenetProbeUnpack(-T: Data,h: Maybe<&2,List<&2,Word(256n)>>,k: List<&2,Word(256n)> -> T,v: T) -> T: R.unpack_words(T,h,k,v)",
         "def tenetProbeNext(-T: Data,h: List<&2,Word(256n)>,k: Word(256n) -> List<&2,Word(256n)> -> T,v: T) -> T: R.next_word(T,h,k,v)",
         "def tenetProbeEnd(-T: Data,h: List<&2,Word(256n)>,yes: T,no: T) -> T: R.end_words(T,h,yes,no)",
-    ], stateful=True)
+    ]
+    entry = export(frame_roots, stateful=True)
+    proof_modules = ["segments", "algebra", "cancel", "debits", "checked_words", "word_exact", "word_map",
+                     "storage", "sums", "surface", "shifts", "boolean_abi"]
+    proof_imports = [f"import ./{name}.bend as Library{i}" for i, name in enumerate(proof_modules)]
+    proof = export([frame_roots[0], *proof_imports, *frame_roots[1:]], stateful=True,
+                   public_modules=proof_modules+["numbers", "abi", "chain", "trace", "runtime"])
+    proof_versions = fingerprints(frame_modules+proof_modules)
     # The core dependency slice omits unused Base declarations. The surface
     # parser still reserves their names, with separate tables for constructors
     # and top-level functions, laws and datatypes.
@@ -120,7 +141,11 @@ def main():
         "for(const name of Object.keys(table).sort()) console.log(tag+' '+name);",
         str(frontend / "bend.ts"), str(frontend / "base.bend"),
     ], text=True)
-    for filename, content in (("words.bendtt", result), ("stateful.bendtt", entry), ("stateful-sources.txt", fingerprint_text), ("base-names.txt", symbols)):
+    for filename, content in (
+        ("words.bendtt", result), ("stateful.bendtt", entry), ("stateful-sources.txt", fingerprint_text),
+        ("library.bendtt", proof), ("library-sources.txt", proof_versions),
+        ("library-patterns.txt", "\n".join(library_shapes) + "\n"), ("base-names.txt", symbols),
+    ):
         target = ROOT / "base/kernel" / filename
         if args.check:
             if target.read_text() != content:

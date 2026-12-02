@@ -2713,6 +2713,19 @@ def main():
         records_proof = ROOT / "examples/records/PROOF.tenet"
         run("build", records_proof, "-o", "offline-records.json", env=no_tools)
         check_records(json.loads((project / "offline-records.json").read_bytes()))
+        allowance_proof = ROOT / "examples/allowances/PROOF.tenet"
+        run("build", allowance_proof, "-o", "offline-allowances.json", env=no_tools)
+        check_allowances(json.loads((project / "offline-allowances.json").read_bytes()))
+        map_proof = project / "word-map-proof.bend"
+        map_law = (
+            "import Base\nimport Tenet.WordMap as M\nimport Tenet.Maps as W\nimport Tenet.Numbers as N\n"
+            "def store_reads_back(+table: W.Table,+key: Word(160n),+value: N.U256) ->\n"
+            "    {W.get(W.put(table,key,value),key) == value : N.U256}:\n  M.updated(table,key,value)\n"
+        )
+        map_proof.write_text(map_law)
+        run("prove", "--check-only", map_proof.name, env=no_tools)
+        map_proof.write_text(map_law.replace(" == value :", " == Word.inc(256n,value) :"))
+        assert "native type check rejected" in run("prove", "--check-only", map_proof.name, env=no_tools, success=False)
         arrows = project / "arrows.bend"
         arrows.write_text("import Base\ndef choose() ->\n    Bool -> Bool -> Bool:\n  x => y =>\n"
                           "    keep = x\n    keep\ndef first() -> {choose(True{},False{}) == True{} : Bool}: {==}\n")
