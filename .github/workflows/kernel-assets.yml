@@ -1,0 +1,47 @@
+name: Build verification kernels
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['.github/workflows/kernel-assets.yml']
+permissions:
+  contents: read
+jobs:
+  kernel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, platform: x86_64-linux, lean: linux, sha256: caaa98356098c85dc0fcbbd28e1ec66f39eb6551829972b752ff20e1286b646b}
+          - {runner: ubuntu-24.04-arm, platform: aarch64-linux, lean: linux_aarch64, sha256: 40b04fdb7fb849d3c80e10c3bbeebc7b7354b6d3f07450b9168c2149b40d2a82}
+          - {runner: macos-15, platform: aarch64-darwin, lean: darwin_aarch64, sha256: 69f263fa6e21bbc2466bbfb1affcd92479ee2714c883a07de548e099a5922932}
+          - {runner: macos-15-intel, platform: x86_64-darwin, lean: darwin, sha256: e90afe84c0a2aa3583f3ecd08e51fb7eeebb84d36f99b7cac5d3c067fa8640b0}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: bendlang/bend
+          ref: 6180be5b21c4af6895395b27ad3cde026909364e
+      - name: Compile and exercise the pinned verifier
+        env:
+          LEAN_TARGET: ${{ matrix.lean }}
+          LEAN_HASH: ${{ matrix.sha256 }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          cd "$RUNNER_TEMP"
+          archive="lean-4.34.0-$LEAN_TARGET"
+          curl -fLsS --retry 3 -o lean.tar.zst "https://github.com/leanprover/lean4/releases/download/v4.34.0/$archive.tar.zst"
+          echo "$LEAN_HASH  lean.tar.zst" | shasum -a 256 -c -
+          tar -xf lean.tar.zst
+          cp "$GITHUB_WORKSPACE/bend2/bendtt.lean" .
+          echo '3e9b678d00a754fc6f4281584e470f7c677093b03eccfc244085afdee8e020a6  bendtt.lean' | shasum -a 256 -c -
+          "$RUNNER_TEMP/$archive/bin/lean" -c bendtt.c bendtt.lean
+          "$RUNNER_TEMP/$archive/bin/leanc" -O3 -DNDEBUG bendtt.c -o "bendtt-$PLATFORM"
+          echo 'ok : <yes> = .yes' > good.bendtt
+          echo 'bad : <yes> = .no' > bad.bendtt
+          test "$(./bendtt-"$PLATFORM" good.bendtt)" = "ALL PROOFS CHECK"
+          if ./bendtt-"$PLATFORM" bad.bendtt; then exit 1; fi
+          shasum -a 256 "bendtt-$PLATFORM"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bendtt-${{ matrix.platform }}
+          path: ${{ runner.temp }}/bendtt-${{ matrix.platform }}
