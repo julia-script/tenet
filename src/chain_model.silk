@@ -222,6 +222,16 @@ effect fn interpreter(out: &mut Bytes, c: &Contract) -> ()
     }
     if c.hasPostChecks() {run template(&mut out.*,b"    case Deferred{st,to,v,data,$0err}: F.Stop{error_bytes(err)}\n",&[prefix])}
     run out.append(b"    case other: F.Stop{Nil{}}\n")
+    if c.hasRaw() {
+      let action=b"RT.gate($0,Bool.not(Bool.and(static,Bool.or(changed,Bool.not(RT.zero(v))))),RT.logs($0,$2,RT.raw_call($0,st,to,v,data,balance,next)))\n"
+      run template(&mut out.*,b"def start_raw(+balance: Word(256n),+static: Bool,changed: Bool,result: Checked,next: $0 -> Word(256n) -> F.Reply -> F.Run<$0>) -> F.Run<$0>:\n  match result:\n    case Foreign{st,to,+v,data,final$1}: ",&[state,tail])
+      run template(&mut out.*,action,&[state,tail,before])
+      if c.hasPostChecks() {
+        run template(&mut out.*,b"    case Deferred{st,to,+v,data,$0err}: ",&[prefix])
+        run template(&mut out.*,action,&[state,tail,before])
+      }
+      run out.append(b"    case other: interpret(static,changed,other)\n")
+    }
     if c.hasInterfaces() {
       run template(&mut out.*,b"def start_foreign(+static: Bool,changed: Bool,query: Bool,result: Checked,next: $0 -> Word(256n) -> F.Reply -> F.Run<$0>) -> F.Run<$0>:\n  match result:\n    case Foreign{st,to,+v,data,final$1}: RT.gate($0,Bool.not(Bool.and(static,Bool.or(changed,Bool.not(RT.zero(v))))),RT.logs($0,$2,RT.issue($0,query,st,to,v,data,next)))\n",&[state,tail,before])
       if c.hasPostChecks() {run template(&mut out.*,b"    case Deferred{st,to,+v,data,$1err}: RT.gate($0,Bool.not(Bool.and(static,Bool.or(changed,Bool.not(RT.zero(v))))),RT.logs($0,$2,RT.issue($0,query,st,to,v,data,next)))\n",&[state,prefix,before])}
@@ -253,6 +263,7 @@ effect fn invoke(out: &mut Bytes, m: &Method, returned:bool) -> ()
     env=env+1
   }
   if m.resumes {run out.append(if returned {b",back,liquid"} else {b",s,Word.zero(256n)"})}
+  if m.raw {run out.append(if returned {b",reply"} else {b",F.Good{Nil{}}"})}
   if m.typed && !m.unit {
     run out.append(if returned {b",answer"} else if m.replyAddress {b",Word.zero(160n)"} else {b",Word.zero(256n)"})
   }
@@ -264,7 +275,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
   ? &mut Allocator {
   let state = c.name.asSlice()
   let name = m.name.asSlice()
-  run template(&mut out.*, b"\ndef run_$0(+s: $1,+e: C.Env$2", &[name, state,if m.environment[FrameInputs.BALANCE] {b",+b: Word(256n)"} else {b""}])
+  run template(&mut out.*, b"\ndef run_$0(+s: $1,+e: C.Env$2", &[name, state,if m.needsBalance() {b",+b: Word(256n)"} else {b""}])
   let mut j: usize = 0
   while j < m.args.length() {
     run indexed(&mut out.*, if m.resumes {b",+x"} else {b",x"}, j)
@@ -277,7 +288,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     run template(&mut out.*, b"RT.gate($0,RT.zero(C.pay(e)),", &[state])
   }
   if m.fallible {
-    run out.append(if m.typed {b"start_foreign(RT.frozen(e),"} else if m.resumes {b"start_continued(RT.frozen(e),"} else {b"interpret(RT.frozen(e),"})
+    run out.append(if m.raw {b"start_raw(b,RT.frozen(e),"} else if m.foreignRequest() {b"start_foreign(RT.frozen(e),"} else if m.resumes {b"start_continued(RT.frozen(e),"} else {b"interpret(RT.frozen(e),"})
     run out.append(
       if (m.sends && m.changedBeforeSend) || (!m.sends && m.mutates) {
         b"True{},"
@@ -285,11 +296,11 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
         b"False{},"
       },
     )
-    if m.typed {run out.append(if m.query {b"True{},"} else {b"False{},"})}
+    if m.typed && !m.raw {run out.append(if m.query {b"True{},"} else {b"False{},"})}
     run invoke(&mut out.*, m,false)
     if m.resumes {
       run out.append(b",back => liquid => ")
-      if m.typed {
+      if m.raw {run out.append(b"reply => ")} else if m.typed {
         let ty=if m.unit {b"Unit"} else {wordType(m.replyAddress)}
         let decoder=if m.unit {b"RT.unit_result"} else if m.replyAddress {b"RT.address_result"} else {b"A.Abi.word"}
         run template(&mut out.*,b"reply => RT.decode_reply($0,$1,$2,reply,answer => ",&[state,ty,decoder])
@@ -297,7 +308,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
       run out.append(b"finish_continued(RT.frozen(e),")
       run out.append(if m.writesAfter || m.hasTrailingLogs() {b"True{},"} else {b"False{},"})
       run invoke(&mut out.*,m,true)
-      run out.append(if m.typed {b"))"} else {b")"})
+      run out.append(if m.typed && !m.raw {b"))"} else {b")"})
     }
     run out.append(b")")
   } else if m.emits {
@@ -539,7 +550,7 @@ pub effect fn append(out: &mut Bytes, c: &Contract) -> ()
       run indexed(&mut out.*, b"x", j)
       j = j + 1
     }
-    run template(&mut out.*, b"}: run_$0(s,e$1", &[m.name.asSlice(),if m.environment[FrameInputs.BALANCE] {b",b"} else {b""}])
+    run template(&mut out.*, b"}: run_$0(s,e$1", &[m.name.asSlice(),if m.needsBalance() {b",b"} else {b""}])
     j = 0
     while j < m.args.length() {
       run indexed(&mut out.*, b",x", j)

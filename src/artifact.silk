@@ -379,7 +379,9 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     let replyWord=Word.fromU64(usize.toU64(which+17))
     let mut replyData:[u8;32]=[0;32]
     replyData[31]=replyWord.lowByte(0)
-    let accepted=VM.Reply {ok:true,data:Slice.view(&replyData,0,if view.typed && !view.unit {32} else {0}),gift:Word.zero()}
+    let rawSize=which+1
+    let ok= !view.raw || which%2==0
+    let accepted=VM.Reply {ok:ok,data:Slice.view(&replyData,0,if view.raw {rawSize} else if view.typed && !view.unit {32} else {0}),gift:Word.zero()}
     let actual=run VM.executeWithReplies(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,100000,&[move accepted])
     if view.resumes {
       run goals.append(b",")
@@ -387,11 +389,21 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
         let observed=&actual.calls.asSlice()[0]
         run stateLiteral(&mut goals.*,contract,keys.asSlice(),observed.storage.asSlice(),observed.transient.asSlice())
         run goals.append(b",")
-        run literal(&mut goals.*,observed.balance)
+        run literal(&mut goals.*,if ok {observed.balance} else {ctx.balance})
       } else {
         run stateLiteral(&mut goals.*,contract,keys.asSlice(),slots.asSlice(),transient.asSlice())
         run goals.append(b",Word.zero(256n)")
       }
+    }
+    if view.raw {
+      run goals.append(if ok {b",F.Good{"} else {b",F.Bad{"})
+      let mut n:usize=0
+      while n<rawSize {run goals.append(b"Con{Word.zero(8n),")
+        n=n+1}
+      run goals.append(b"Nil{}")
+      while n>0 {run goals.append(b"}")
+        n=n-1}
+      run goals.append(b"}")
     }
     if view.typed && !view.unit {run goals.append(b",")
       run wordLiteral(&mut goals.*,replyWord,if view.replyAddress {160} else {256})}
@@ -434,8 +446,8 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       cut=call.logCount
       if call.readOnly!=view.query || (!view.typed && call.data.length()!=0) || cut>actual.logs.length() ||
          (!view.resumes && (!sameSlots(call.storage.asSlice(),actual.storage.asSlice()) || !sameSlots(call.transient.asSlice(),actual.transient.asSlice()))) || call.balance.compare(ctx.balance.wrappingSub(call.value))!=0 ||
-         actual.balance.compare(call.balance)!=0 {fail BackendError.OutcomeMismatch}
-      run failedPayment(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx)
+         actual.balance.compare(if ok {call.balance} else {ctx.balance})!=0 {fail BackendError.OutcomeMismatch}
+      if !view.raw {run failedPayment(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx)}
     }
     j = 0
     while j < actual.storage.length() {
@@ -450,7 +462,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     }
     if view.writes {
       if actual.data.length() != 0 { fail BackendError.OutcomeMismatch }
-      if view.typed {run goals.append(b"V.Foreign{")} else if view.resumes {run goals.append(b"V.Continued{")} else if view.sends {run goals.append(b"V.Payment{")} else if view.fallible {run goals.append(b"V.Succeeded{")} else if view.emits {run goals.append(b"V.Emitted{")}
+      if view.foreignRequest() {run goals.append(b"V.Foreign{")} else if view.resumes {run goals.append(b"V.Continued{")} else if view.sends {run goals.append(b"V.Payment{")} else if view.fallible {run goals.append(b"V.Succeeded{")} else if view.emits {run goals.append(b"V.Emitted{")}
       if view.resumes {
         let call=&actual.calls.asSlice()[0]
         run stateLiteral(&mut goals.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
@@ -462,7 +474,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
         run goals.append(b", ")
         run literal(&mut goals.*,call.value)
         if view.typed {run goals.append(b",")
-          run callLiteral(&mut goals.*,call.data.asSlice())}
+          run callLiteral(&mut goals.*,call.data.asSlice())} else if view.raw {run goals.append(b",Nil{}")}
         if view.resumes {
           run goals.append(b",")
           run stateLiteral(&mut goals.*,contract,keys.asSlice(),actual.storage.asSlice(),actual.transient.asSlice())

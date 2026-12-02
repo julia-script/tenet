@@ -137,6 +137,29 @@ def check_interfaces(artifact):
     assert call("acknowledge(address)", [target], bytes.fromhex("60ab5f5360015ffd")).output == b"\xab"
 
 
+def check_raw_replies(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    target = (0xcafe).to_bytes(20, "big")
+    state.set_balance(account, 6)
+
+    def run(signature, args, child_code):
+        data = keccak(signature.encode())[:4] + target.rjust(32,b"\0") + args
+        state.set_code(target, child_code)
+        result = vm.apply_message(state, Message(500_000,account,sender,0,data,runtime),tx)
+        assert not result.is_error
+        return state.get_storage(account,0)
+
+    assert run("request(address)", b"", bytes.fromhex("602a5f5260205ff3")) == 42
+    assert run("request(address)", b"", bytes.fromhex("602a5f5360015ff3")) == 1
+    assert run("request(address)", b"", bytes.fromhex("602a5f5360015ffd")) == 0
+    assert run("pay(address,uint256)", (4).to_bytes(32,"big"), bytes.fromhex("60035ffd")) == 3
+    assert state.get_balance(account) == 6
+    assert run("pay(address,uint256)", (9).to_bytes(32,"big"), b"\x00") == 0
+    assert state.get_balance(target) == 0
+    assert run("pay(address,uint256)", (4).to_bytes(32,"big"), b"\x00") == 1
+    assert state.get_balance(target) == 4
+
+
 def check_flash_loan(artifact):
     state, lender, sender, tx, vm, runtime = deploy_cancun(artifact)
     borrower = (0xcafe).to_bytes(20, "big")
@@ -532,6 +555,17 @@ def main():
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project = work / "raw-replies"
+        shutil.copytree(ROOT / "examples/raw-replies", project)
+        run("build", "--release")
+        source = project / "recorder.tenet"
+        checked = project / "tenet-artifact.json"
+        check_raw_replies(json.loads(checked.read_bytes()))
+        original = source.read_text()
+        source.write_text(original.replace("case Bad{reason}: U256.zero()", "case Good{reason}: U256.zero()"))
+        run("build", success=False)
+        source.write_text(original[:original.index("      marker:")])
+        run("build", success=False)
         project = work / "flash-loan"
         shutil.copytree(ROOT / "examples/flash-loan", project)
         run("build", "--release")

@@ -80,7 +80,7 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
   return ((u8.toUsize(digest[0]) * 256 + u8.toUsize(digest[1])) * 256 + u8.toUsize(digest[2])) * 256 + u8.toUsize(digest[3])
 }
 
-enum Kind { Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
+enum Kind { ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
 struct Value { kind: Kind, n: usize }
 impl Copy for Value {}
 struct Comparison {name:usize,lo:Value,hi:Value,complement:bool}
@@ -91,6 +91,9 @@ struct MapKey {field:usize,index:Value}
 impl Copy for MapKey {}
 
 effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if v.kind==Kind.Status {return false}
+  if v.kind==Kind.ReplySize {run out.append(b"RT.reply_size(rawReply)")
+    return true}
   if v.kind==Kind.Answer {run out.append(b"answer")
     return true}
   if v.kind==Kind.MappingSlot || v.kind==Kind.Topic {return false}
@@ -134,6 +137,7 @@ effect fn returnedParams(out:&mut Bytes,contract:&Contract,m:&Method,typed:bool)
     if typed {run out.append(if i<contract.fields.length() && contract.maps.get(i) {b": V.AddressMap"} else {b": Word(256n)"})}
     i=i+1
   }
+  if m.raw {run out.append(if typed {b",+rawReply: F.Reply"} else {b",rawReply"})}
   if m.typed && !m.unit {
     run out.append(if typed {b",+answer: "} else {b",answer"})
     if typed {run out.append(wordType(m.replyAddress))}
@@ -405,7 +409,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
           }
           i=i+1
         }
-        run out.append(if method.typed {b"V.Foreign{"} else if method.resumes {b"V.Continued{"} else if paid {b"V.Payment{"} else {b"V.Succeeded{"})
+        run out.append(if method.foreignRequest() {b"V.Foreign{"} else if method.resumes {b"V.Continued{"} else if paid {b"V.Payment{"} else {b"V.Succeeded{"})
       } else if method.emits {run out.append(b"V.Emitted{")}
       if method.resumes {if !(run record(&mut out.*,contract,&handoff)) {return false}}
       else if !(run record(&mut out.*,contract,&fields)) {return false}
@@ -414,7 +418,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         if !(run printValue(&mut out.*,recipient)) {return false}
         run out.append(b", ")
         if !(run printValue(&mut out.*,payment)) {return false}
-        if method.typed {run out.append(b",payload")}
+        if method.typed {run out.append(b",payload")} else if method.raw {run out.append(b",Nil{}")}
         if method.resumes {
           run out.append(b",")
           if !(run record(&mut out.*,contract,&fields)) {return false}
@@ -512,19 +516,27 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       }
       payment=if method.query {Value{kind:Kind.Constant,n:0}} else {stack.get(4)}
       recipient=stack.get(expected-1)
-      let success=immediate(&mut r.*)
-      if !byte(&mut r.*,0x57) || !byte(&mut r.*,0x3d) || immediate(&mut r.*)!=0 || immediate(&mut r.*)!=0 ||
-         !byte(&mut r.*,0x3e) || !byte(&mut r.*,0x3d) || immediate(&mut r.*)!=0 || !byte(&mut r.*,0xfd) ||
-         r.pc!=success || !byte(&mut r.*,0x5b) {return false}
-      if method.typed {
-        let resultSize:usize=if method.unit {0} else {32}
-        if !byte(&mut r.*,0x3d) || immediate(&mut r.*)!=resultSize || !byte(&mut r.*,0x14) || !guardSuccess(&mut r.*) {return false}
-        if !method.unit {
-          if immediate(&mut r.*)!=32 || immediate(&mut r.*)!=0 {return false}
-          let local=immediate(&mut r.*)
-          if local!=64+32*method.replySlot || !byte(&mut r.*,0x3e) || method.replySlot>=locals.length() {return false}
-          if method.replyAddress && (immediate(&mut r.*)!=local || !byte(&mut r.*,0x51) || immediate(&mut r.*)!=160 || !byte(&mut r.*,0x1c) || !byte(&mut r.*,0x15) || !guardSuccess(&mut r.*)) {return false}
-          locals.set(method.replySlot,Value{kind:Kind.Answer,n:0})
+      if method.raw {
+        let slot=method.replySlot
+        if immediate(&mut r.*)!=64+32*slot || !byte(&mut r.*,0x52) {return false}
+        let count=locals.length()
+        if slot>=count {run locals.appendRepeated(Value{kind:Kind.Constant,n:0},slot+1-count)}
+        locals.set(slot,Value{kind:Kind.Status,n:0})
+      } else {
+        let success=immediate(&mut r.*)
+        if !byte(&mut r.*,0x57) || !byte(&mut r.*,0x3d) || immediate(&mut r.*)!=0 || immediate(&mut r.*)!=0 ||
+           !byte(&mut r.*,0x3e) || !byte(&mut r.*,0x3d) || immediate(&mut r.*)!=0 || !byte(&mut r.*,0xfd) ||
+           r.pc!=success || !byte(&mut r.*,0x5b) {return false}
+        if method.typed {
+          let resultSize:usize=if method.unit {0} else {32}
+          if !byte(&mut r.*,0x3d) || immediate(&mut r.*)!=resultSize || !byte(&mut r.*,0x14) || !guardSuccess(&mut r.*) {return false}
+          if !method.unit {
+            if immediate(&mut r.*)!=32 || immediate(&mut r.*)!=0 {return false}
+            let local=immediate(&mut r.*)
+            if local!=64+32*method.replySlot || !byte(&mut r.*,0x3e) || method.replySlot>=locals.length() {return false}
+            if method.replyAddress && (immediate(&mut r.*)!=local || !byte(&mut r.*,0x51) || immediate(&mut r.*)!=160 || !byte(&mut r.*,0x1c) || !byte(&mut r.*,0x15) || !guardSuccess(&mut r.*)) {return false}
+            locals.set(method.replySlot,Value{kind:Kind.Answer,n:0})
+          }
         }
       }
       cut=logs
@@ -541,6 +553,43 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       }
       paid=true
       stack.clear()
+    } else if op==0x3d && method.raw && paid {
+      let start=r.pc
+      if immediate(&mut r.*)==32 && byte(&mut r.*,0x14) {
+        // A canonical 32-byte reply is copied. All other lengths copy zero bytes.
+        if size<1 || size>1020 || !byte(&mut r.*,0x80) || immediate(&mut r.*)!=32 || !byte(&mut r.*,0x02) ||
+           immediate(&mut r.*)!=0 || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x3e) ||
+           immediate(&mut r.*)!=0 || !byte(&mut r.*,0x51) || !byte(&mut r.*,0x90) || immediate(&mut r.*)!=0 ||
+           !byte(&mut r.*,0x03) || !byte(&mut r.*,0x90) || !byte(&mut r.*,0x82) || !byte(&mut r.*,0x18) ||
+           !byte(&mut r.*,0x16) || !byte(&mut r.*,0x18) {return false}
+        run out.append(b"+v")
+        run number(&mut out.*,temp)
+        run out.append(b" = RT.reply_word_or(rawReply,")
+        if !(run printValue(&mut out.*,stack.get(size-1))) {return false}
+        run out.append(b")\n  ")
+        stack.set(size-1,Value{kind:Kind.Temp,n:temp})
+        temp=temp+1
+      } else {
+        r.pc=start
+        if size>=1024 {return false}
+        run stack.append(Value{kind:Kind.ReplySize,n:0})
+      }
+    } else if op==0x80 && method.raw && paid {
+      // bad XOR ((good XOR bad) AND -success) selects the matching word.
+      if size<2 || size>=1024 || !byte(&mut r.*,0x91) || !byte(&mut r.*,0x18) {return false}
+      let addr=immediate(&mut r.*)
+      if addr!=64+32*method.replySlot || locals.get(method.replySlot).kind!=Kind.Status || !byte(&mut r.*,0x51) ||
+         immediate(&mut r.*)!=0 || !byte(&mut r.*,0x03) || !byte(&mut r.*,0x16) || !byte(&mut r.*,0x18) {return false}
+      run out.append(b"+v")
+      run number(&mut out.*,temp)
+      run out.append(b" = RT.pick_reply(rawReply,")
+      if !(run printValue(&mut out.*,stack.get(size-2))) {return false}
+      run out.append(b",")
+      if !(run printValue(&mut out.*,stack.get(size-1))) {return false}
+      run out.append(b")\n  ")
+      drop stack.pop()
+      stack.set(size-2,Value{kind:Kind.Temp,n:temp})
+      temp=temp+1
     } else if op>=0xa1 && op<=0xa4 {
       if !method.emits || !(run readLog(&mut out.*,contract,&mut stack,&locals,u8.toUsize(op-0xa0),logs)) {return false}
       mutates=true
@@ -674,6 +723,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
     if !(run record(&mut out.*,contract,&resumed)) {return false}
     run out.append(b",back")
     run number(&mut out.*,fieldCount)
+    if method.raw {run out.append(b",rawReply")}
     if method.typed && !method.unit {run out.append(b",answer")}
   }
   run out.append(b") : ")
