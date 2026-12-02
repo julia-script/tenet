@@ -1100,24 +1100,29 @@ effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &
 
 // Solidity source-map entries are indexed by instruction, skipping PUSH data.
 // An empty entry inherits the previous span. Generated code uses file -1.
-effect fn sourceMap(out: &mut Bytes, code: &[u8], contract: &Contract, module: usize, starts: &[usize]) -> ()
+effect fn sourceMap(out: &mut Bytes, code: &[u8], module: usize, origins: &[Init.Origin]) -> ()
   ! OutOfMemoryError ? &mut Allocator {
-  let mut pc: usize = 0
-  let mut method: usize = 0
-  while pc < code.length {
-    if pc == 0 { run out.append(b"-1:-1:-1") } else { run out.append(b";") }
-    if method < starts.length && starts[method] == pc {
-      let item = &contract.methods.asSlice()[method]
-      run number(&mut out.*, item.start)
+  let mut pc:usize=0
+  let mut index:usize=0
+  let mut mapped=false
+  while pc<code.length {
+    if pc!=0 {run out.append(b";")}
+    if index<origins.length && pc==origins[index].limit {index=index+1}
+    if index<origins.length && pc==origins[index].first {
+      let origin=origins[index]
+      run number(&mut out.*,origin.start)
       run out.append(b":")
-      run number(&mut out.*, item.end - item.start)
+      run number(&mut out.*,origin.end-origin.start)
       run out.append(b":")
-      run number(&mut out.*, module)
-      method = method + 1
+      run number(&mut out.*,module)
+      mapped=true
+    } else if pc==0 || (mapped && (index==origins.length || pc<origins[index].first)) {
+      run out.append(b"-1:-1:-1")
+      mapped=false
     }
-    let op = code[pc]
-    pc = pc + 1
-    if op >= 0x60 && op <= 0x7f { pc = pc + u8.toUsize(op - 0x5f) }
+    let op=code[pc]
+    pc=pc+1
+    if op>=0x60 && op<=0x7f {pc=pc+u8.toUsize(op-0x5f)}
   }
 }
 
@@ -1266,7 +1271,8 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   ! BackendError | VmError | AssemblyError | OutOfMemoryError ? &mut Allocator {
   let code = run runtime(contract)
   if code.length() > 24576 { fail BackendError.CodeTooLarge }
-  let init = run Init.creation(&contract.init,&contract.slots,&contract.packing,code.asSlice())
+  let mut initOrigins=List<Init.Origin>.make()
+  let init = run Init.creationWithOrigins(&contract.init,&contract.slots,&contract.packing,code.asSlice(),&mut initOrigins)
   let length=init.length()+32*contract.init.args.length()
   if length>49152 {fail BackendError.CodeTooLarge}
   let mut image=Bytes.make()
@@ -1391,10 +1397,17 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run out.append(b"\",\"sourceUris\":[")
   run out.append(sourceUris)
   run out.append(b"],\"sourceMap\":\"")
-  let empty = List<usize>.make()
-  run sourceMap(&mut out, Slice.view(init.asSlice(), 0, init.length() - code.length()), contract, module, empty.asSlice())
+  run sourceMap(&mut out, Slice.view(init.asSlice(), 0, init.length() - code.length()), module, initOrigins.asSlice())
   run out.append(b"\",\"deployedSourceMap\":\"")
-  run sourceMap(&mut out, code.asSlice(), contract, module, starts.asSlice())
+  let mut methodOrigins=List<Init.Origin>.make()
+  let mut methodIndex:usize=0
+  while methodIndex<starts.length() {
+    let m=&contract.methods.asSlice()[methodIndex]
+    let limit=if methodIndex+1<starts.length() {starts.get(methodIndex+1)} else {code.length()}
+    run methodOrigins.append(Init.Origin{first:starts.get(methodIndex),limit:limit,start:m.start,end:m.end})
+    methodIndex=methodIndex+1
+  }
+  run sourceMap(&mut out, code.asSlice(), module, methodOrigins.asSlice())
   run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"kernels\":[")
   run out.append(if verdict {b"\"silk\",\"lean-bendtt\""} else {b"\"silk\""})
   run out.append(b"],\"validationScope\":\"")

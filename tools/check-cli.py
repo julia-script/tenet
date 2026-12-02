@@ -2088,7 +2088,7 @@ def check_deposits(artifact):
     assert before == (state.get_balance(account),state.get_balance(first))
 
 
-def check_maps(artifact, project):
+def check_maps(artifact, project, init_statements=()):
     def spans(encoded):
         current = None
         for entry in encoded.split(";"):
@@ -2098,8 +2098,19 @@ def check_maps(artifact, project):
 
     runtime = bytes.fromhex(artifact["deployedBytecode"][2:])
     creation = bytes.fromhex(artifact["bytecode"][2:])
-    for pc, src in zip(instructions(creation[:-len(runtime)]), spans(artifact["sourceMap"]), strict=True):
-        assert src == (-1, -1, -1)
+    initializer = creation[:-len(runtime)]
+    stores = []
+    for pc, (start, size, idx) in zip(instructions(initializer), spans(artifact["sourceMap"]), strict=True):
+        if initializer[pc] == 0x55:  # SSTORE
+            assert idx >= 0
+            path = project / unquote(artifact["sourceUris"][idx])
+            stores.append(path.read_bytes()[start:start + size].decode().strip())
+        elif idx >= 0:
+            # ABI validation and copying the deployed image are generated.
+            assert initializer[pc] not in (0x38, 0x39, 0xf3, 0xfd)
+        else:
+            assert (start, size, idx) == (-1, -1, -1)
+    assert stores == list(init_statements)
     locations = set()
     for pc, (start, size, idx) in zip(instructions(runtime), spans(artifact["deployedSourceMap"]), strict=True):
         if idx >= 0:
@@ -3037,6 +3048,11 @@ def preserve?(~A: Data,x: A) -> A: x
         artifact = project / "tenet-artifact.json"
         native = json.loads(artifact.read_bytes())
         check_typed_constructor(native)
+        check_maps(native, project, [
+            "self.neighbor := True{}", "self.owner := who", "self.enabled := on",
+            "self.bits := Bytes32.to_word(digest)", "self.signed := I256.to_word(offset)",
+            "self.amount := n", "self.flag_word := Bool.to_word(on)",
+        ])
         run("build", "--release")
         image = artifact.read_bytes()
         released = json.loads(image)
@@ -3222,7 +3238,12 @@ def L.initialized(payment): {==}
         shutil.copytree(ROOT / "examples/constructor", project)
         run("build", "--release")
         artifact = project / "tenet-artifact.json"
-        check_constructor(json.loads(artifact.read_bytes()), True)
+        built = json.loads(artifact.read_bytes())
+        check_constructor(built, True)
+        check_maps(built, project, [
+            "self.first := start", "self.second := start", "self.second := end",
+            "self.mask := 0x" + "ff" * 32, "self.paid := Tx.value()",
+        ])
         source = project / "main.tenet"
         original = source.read_text()
         source.write_text(original.replace("payable init", "init"))

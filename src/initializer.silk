@@ -16,11 +16,17 @@ import silk.num.usize
 pub enum Source { Arg, Literal, Payment }
 pub struct Store {pub field:usize,pub source:Source,pub arg:usize,pub literal:Word}
 impl Copy for Store {}
+pub struct Assignment { pub value:Store, pub start:usize, pub end:usize }
+impl Copy for Assignment {}
+
+// An instruction interval in the image and the original byte span that produced it.
+pub struct Origin { pub first:usize, pub limit:usize, pub start:usize, pub end:usize }
+impl Copy for Origin {}
 pub struct Plan {
-  pub args:List<Bytes>,pub types:List<Scalar>, pub copies:List<bool>, pub stores:List<Store>, pub payable:bool
+  pub args:List<Bytes>,pub types:List<Scalar>, pub copies:List<bool>, pub stores:List<Assignment>, pub payable:bool
 }
 impl Plan {
-  pub fn make() -> Plan {return Plan{types:List<Scalar>.make(),args:List<Bytes>.make(),copies:List<bool>.make(),stores:List<Store>.make(),payable:false}}
+  pub fn make() -> Plan {return Plan{types:List<Scalar>.make(),args:List<Bytes>.make(),copies:List<bool>.make(),stores:List<Assignment>.make(),payable:false}}
   pub fn typed(self:&Self) -> bool {
     let mut i:usize=0
     while i<self.types.length() {
@@ -47,6 +53,12 @@ fn patch(out:&mut List<u8>,offset:usize,value:usize) -> () {
 }
 
 pub effect fn creation(plan:&Plan,slots:&List<usize>,packing:&List<Member>,runtime:&[u8]) -> List<u8>
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let mut origins=List<Origin>.make()
+  return run creationWithOrigins(plan,slots,packing,runtime,&mut origins)
+}
+
+pub effect fn creationWithOrigins(plan:&Plan,slots:&List<usize>,packing:&List<Member>,runtime:&[u8],origins:&mut List<Origin>) -> List<u8>
   ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   if !plan.custom() {return run creationForViews(runtime)}
   let mut code=List<u8>.make()
@@ -78,7 +90,9 @@ pub effect fn creation(plan:&Plan,slots:&List<usize>,packing:&List<Member>,runti
   }
   i=0
   while i<plan.stores.length() {
-    let item=plan.stores.get(i)
+    let assignment=plan.stores.get(i)
+    let item=assignment.value
+    let first=code.length()
     match item.source {
       Source.Arg => {run push4(&mut code,32*item.arg)
         run code.append(0x51)}
@@ -94,6 +108,7 @@ pub effect fn creation(plan:&Plan,slots:&List<usize>,packing:&List<Member>,runti
       let bytes=run assemble(&store)
       run code.appendBytes(bytes.asSlice())
     }
+    run origins.append(Origin{first:first,limit:code.length(),start:assignment.start,end:assignment.end})
     i=i+1
   }
   run push4(&mut code,runtime.length)
