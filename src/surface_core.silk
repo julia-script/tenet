@@ -8,6 +8,7 @@ import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
 import silk.core.ownership { Copy }
+import silk.core.option { Option }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.system.filesystem { FileSystem, FileError, Path }
 import silk.num.u8
@@ -127,13 +128,16 @@ fn owner<'a>(m:&'a Module,alias:&[u8]) -> &'a [u8] {
   return b""
 }
 fn baseName(name:&[u8]) -> bool {
-  return equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Bool") || equal(name,b"Unit")
+  return equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
 }
 fn baseMember(name:&[u8],member:&[u8]) -> bool {
+  if equal(name,b"Cmp") {return equal(member,b"is_lt") || equal(member,b"is_eq")}
   if !equal(name,b"Word") && !equal(name,b"Bool") {return false}
+  if equal(name,b"Bool") && equal(member,b"pick") {return true}
   if equal(member,b"and") || equal(member,b"or") || equal(member,b"xor") || equal(member,b"not") {return true}
   return equal(name,b"Word") && (equal(member,b"zero") || equal(member,b"inc") ||
-    equal(member,b"add") || equal(member,b"sub") || equal(member,b"mul"))
+    equal(member,b"add") || equal(member,b"sub") || equal(member,b"mul") || equal(member,b"cmp") ||
+    equal(member,b"shl") || equal(member,b"shr"))
 }
 effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! ElabError | OutOfMemoryError ? &mut Allocator {
   if take(&mut c.*,b".") {
@@ -143,7 +147,11 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
     if !baseMember(name,member.asSlice()) {fail ElabError.Unsupported}
     let mut path=run Bytes.copy(name)
     run path.append(b".")
-    run path.append(member.asSlice())
+    let mut i:usize=0
+    while i<member.length() {
+      if member.asSlice()[i]==95 {run path.append(b"__")} else {run path.append(Slice.view(member.asSlice(),i,1))}
+      i=i+1
+    }
     return move path
   }
   let local=run qualified(st,m.name.asSlice(),name)
@@ -357,7 +365,7 @@ effect fn register(st:&mut State,key:&[u8],ty:TermId,body:TermId,law:bool) -> ()
   run st.book.defs.append(Def{name:name,annotation:ty,body:body,opaque:false,emission:Emission.None})
   run st.pending.append(law)
 }
-// Match the final function parameter directly, so the kernel sees the same
+// Match a function parameter directly, so the kernel sees the same
 // structurally smaller fields and the same motive as the source declaration.
 effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize,last:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
@@ -366,10 +374,13 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
   let input=run ident(&mut matchLine)
   run need(&mut matchLine,b":")
   run end(&mut matchLine)
+  let mut later=List<Binding>.make()
+  while scope.length()!=0 && !equal(scope.asSlice()[scope.length()-1].name.asSlice(),input.asSlice()) {
+    if let Option<Binding>.Some{value}=move scope.pop() {run later.append(move value)}
+  }
   if scope.length()==0 {fail ElabError.Unsupported}
   let paramType=scope.asSlice()[scope.length()-1].typeId
-  let matched=&scope.asSlice()[scope.length()-1]
-  if !equal(matched.name.asSlice(),input.asSlice()) || matched.q!=Quantity.Affine {fail ElabError.Unsupported}
+  if scope.asSlice()[scope.length()-1].q==Quantity.Erased {fail ElabError.Unsupported}
   let parent=match get(&st.book,paramType) {
     Term.Ref{name} => name
     _ => {fail ElabError.Unsupported}
@@ -393,7 +404,8 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       if module.length==0 {fail ElabError.Unsupported}
       let name=run symbolName(&mut arm)
       run qualified(&st.*,module,name.asSlice())
-    } else {run qualified(&st.*,m.name.asSlice(),alias.asSlice())}
+    } else if baseCtor(alias.asSlice())!=usize.MAX {run Bytes.copy(alias.asSlice())}
+      else {run qualified(&st.*,m.name.asSlice(),alias.asSlice())}
     let index=ctorIndex(&st.*,key.asSlice())
     if index==usize.MAX {fail ElabError.Unsupported}
     let spec=&st.ctors.asSlice()[index]
@@ -424,8 +436,23 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       i=i+1
       arm=Cursor{text:line(m,i),at:0}
     }
-    let value=run expression(&mut st.*,m,&mut arm,&mut scope.*,0)
+    // Parameters following the discriminant become lambdas inside each arm.
+    // Keep their original order and restore the pattern scope before splitting
+    // the fields, since the latter are bound outside those lambdas.
+    let patternScope=scope.length()
+    j=later.length()
+    while j>0 {j=j-1
+      let item=&later.asSlice()[j]
+      run fresh(&scope.*,item.name.asSlice())
+      run scope.append(Binding{name:run Bytes.copy(item.name.asSlice()),typeId:item.typeId,q:item.q})
+    }
+    let mut value=run expression(&mut st.*,m,&mut arm,&mut scope.*,0)
     run end(&mut arm)
+    while scope.length()>patternScope {
+      let quantity=scope.asSlice()[scope.length()-1].q
+      drop scope.pop()
+      value=run add(&mut st.book,Term.Lam{quantity:quantity,body:value})
+    }
     let unit=run intern(&mut st.book,b"()")
     let empty=run add(&mut st.book,Term.Efq)
     let mut body=run add(&mut st.book,Term.Mat{label:unit,handler:value,otherwise:empty})
@@ -729,6 +756,13 @@ effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Modu
   run modules.append(move module)
 }
 
+effect fn basePattern(st:&mut State,owner:&[u8],tag:&[u8],arity:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut fields=List<Quantity>.make()
+  run fields.appendRepeated(Quantity.Affine,arity)
+  let parent=run intern(&mut st.book,owner)
+  let label=run intern(&mut st.book,tag)
+  run st.ctors.append(Ctor{parent:parent,tag:label,fields:move fields})
+}
 /// The staged module graph uses immutable names assigned by the snapshotter.
 /// The base book contains only definitions exported from the pinned Bend Base.
 pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
@@ -740,6 +774,11 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
   let baseCount=prelude.defs.length()
   let mut state=State{ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
   run state.pending.appendRepeated(false,state.book.defs.length())
+  run basePattern(&mut state,b"Unit",b"Unit",0)
+  run basePattern(&mut state,b"Bool",b"True",0)
+  run basePattern(&mut state,b"Bool",b"False",0)
+  run basePattern(&mut state,b"Nat",b"Zero",0)
+  run basePattern(&mut state,b"Nat",b"Succ",1)
   let mut m:usize=0
   while m<modules.length() {
     let mod=&modules.asSlice()[m]

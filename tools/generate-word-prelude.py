@@ -27,6 +27,13 @@ def main():
         args_decl = "a: Word(n), b: Word(n)" if more else "a: Word(n)"
         operands = "a,b" if more else "a"
         source.append(f"def tenetProbe{op}(+n: Nat,{args_decl}) -> Word(n): Word.{op}(n,{operands})")
+    source.extend([
+        "def tenetProbePick(-A: Type,flag: Bool,x: A,y: A) -> A: Bool.pick(A,flag,x,y)",
+        "def tenetProbeLt(n: Nat,x: Word(n),y: Word(n)) -> Bool: Cmp.is_lt(Word.cmp(n,x,y))",
+        "def tenetProbeEq(n: Nat,x: Word(n),y: Word(n)) -> Bool: Cmp.is_eq(Word.cmp(n,x,y))",
+        "def tenetProbeShiftLeft(n: Nat,x: Word(n)) -> Word(n): Word.shl(n,x)",
+        "def tenetProbeShiftRight(n: Nat,x: Word(n)) -> Word(n): Word.shr(n,x)",
+    ])
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         (work / "roots.bend").write_text("\n".join(source) + "\n")

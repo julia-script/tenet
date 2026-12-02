@@ -1027,6 +1027,10 @@ def main():
             "def keep(-A: Type,x: A) -> A: x\n"
             "def apply(-A: Type,f: A -> A,x: A) -> A: f(x)\n"
             "def curried(-A: Type,f: A -> A) -> A -> A: x => apply(A,f,x)\n"
+            "def choose(-A: Type,flag: Bool,x: A,y: A) -> A:\n  match flag:\n"
+            "    case True{}: x\n    case False{}: y\n"
+            "def lt(x: Word(256n),y: Word(256n)) -> Bool: Cmp.is_lt(Word.cmp(256n,x,y))\n"
+            "def branch() -> {choose(Bool,True{},False{},True{}) == False{} : Bool}: {==}\n"
             "def ordering() -> {curried(Bool,Bool.not,keep(Bool,True{})) == False{} : Bool}: {==}\n"
             "def identity() -> {apply(Bool,x => x,True{}) == True{} : Bool}: {==}\n"
         )
