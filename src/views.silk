@@ -403,7 +403,11 @@ fn qualifiedOrCall(c:&mut Cursor<'_>) -> bool {
   return c.at<c.text.length && (c.text[c.at]==40 || c.text[c.at]==46)
 }
 
-effect fn wordNumber(c:&mut Cursor<'_>,m:&mut Method) -> usize ! SourceError | OutOfMemoryError ? &mut Allocator {
+fn startsNumber(c:&Cursor<'_>) -> bool {
+  return c.at<c.text.length && c.text[c.at]>=48 && c.text[c.at]<=57
+}
+
+effect fn readNumber(c:&mut Cursor<'_>) -> Word ! SourceError {
   let radix:u8=if take(&mut c.*,b"0x") {16} else {10}
   let start=c.at
   let base=Word.fromU64(u8.toU64(radix))
@@ -420,6 +424,11 @@ effect fn wordNumber(c:&mut Cursor<'_>,m:&mut Method) -> usize ! SourceError | O
     c.at=c.at+1
   }
   if c.at==start {fail SourceError.UnsupportedExpression}
+  return value
+}
+
+effect fn wordNumber(c:&mut Cursor<'_>,m:&mut Method) -> usize ! SourceError | OutOfMemoryError ? &mut Allocator {
+  let value=run readNumber(&mut c.*)
   let literal=m.literals.length()
   run m.literals.append(value)
   let index=m.expr.length()
@@ -431,7 +440,7 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
   ! OutOfMemoryError | SourceError ? &mut Allocator {
   if depth > 128 { fail SourceError.UnsupportedExpression }
   ws(&mut c.*)
-  if c.at<c.text.length && c.text[c.at]>=48 && c.text[c.at]<=57 {return run wordNumber(&mut c.*,&mut m.*)}
+  if startsNumber(&c.*) {return run wordNumber(&mut c.*,&mut m.*)}
   let mut id = run ident(&mut c.*)
   let mut node = Expr { witness:Syntax.ROOT,address:false, op: Op.Argument, a: 0, b: 0 }
   if Syntax.equal(id.asSlice(),b"Bytes") {
@@ -1089,25 +1098,33 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
           let slot=run fieldIndex(fields.asSlice(),field.asSlice())
           if maps.get(slot) || transients.get(slot) {fail SourceError.UnsupportedExpression}
           run need(&mut stmt,b":=")
-          let val=run ident(&mut stmt)
+          ws(&mut stmt)
           let mut src=Source.Arg
           let mut index:usize=0
-          if Syntax.equal(val.asSlice(),b"Tx") || Syntax.equal(val.asSlice(),b"U256") {
-            run need(&mut stmt,b".")
-            if Syntax.equal(val.asSlice(),b"Tx") {
-              run need(&mut stmt,b"value")
-              src=Source.Payment
-            } else if take(&mut stmt,b"one") {src=Source.One}
-            else {run need(&mut stmt,b"zero")
-              src=Source.Zero}
-            run need(&mut stmt,b"(")
-            run need(&mut stmt,b")")
+          let mut literal=Word.zero()
+          if startsNumber(&stmt) {
+            literal=run readNumber(&mut stmt)
+            src=Source.Literal
           } else {
-            index=run fieldIndex(init.args.asSlice(),val.asSlice())
-            if used.get(index) && !init.copies.get(index) {fail SourceError.UnsupportedExpression}
-            used.set(index,true)
+            let val=run ident(&mut stmt)
+            if Syntax.equal(val.asSlice(),b"Tx") || Syntax.equal(val.asSlice(),b"U256") {
+              run need(&mut stmt,b".")
+              if Syntax.equal(val.asSlice(),b"Tx") {
+                run need(&mut stmt,b"value")
+                src=Source.Payment
+              } else {
+                src=Source.Literal
+                if take(&mut stmt,b"one") {literal=Word.fromU64(1)} else {run need(&mut stmt,b"zero")}
+              }
+              run need(&mut stmt,b"(")
+              run need(&mut stmt,b")")
+            } else {
+              index=run fieldIndex(init.args.asSlice(),val.asSlice())
+              if used.get(index) && !init.copies.get(index) {fail SourceError.UnsupportedExpression}
+              used.set(index,true)
+            }
           }
-          run init.stores.append(Store{field:slot,source:src,arg:index})
+          run init.stores.append(Store{field:slot,source:src,arg:index,literal:literal})
         }
         run end(&mut stmt)
       }

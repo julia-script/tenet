@@ -16,6 +16,7 @@ import silk.collections.slice { Slice }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u8
+import silk.num.u64
 import silk.num.usize
 
 struct Reader<'a> { code: &'a [u8], pc: usize }
@@ -306,15 +307,19 @@ effect fn customFailure(r:&mut Reader<'_>,contract:&Contract,m:&Method,locals:&L
   return immediate(&mut r.*)==4+32*i && immediate(&mut r.*)==0 && byte(&mut r.*,0xfd) && r.pc==target && byte(&mut r.*,0x5b)
 }
 
-effect fn pushTopic(r:&mut Reader<'_>,contract:&Contract,word:&mut Word) -> usize ! OutOfMemoryError ? &mut Allocator {
+fn pushedWord(r:&mut Reader<'_>,word:&mut Word) -> bool {
+  if r.pc>=r.code.length || r.code[r.pc]<0x5f || r.code[r.pc]>0x7f {return false}
   let width=u8.toUsize(r.code[r.pc]-0x5f)
   r.pc=r.pc+1
-  if width>r.code.length-r.pc {return INVALID}
+  if width>r.code.length-r.pc {return false}
   let mut bytes:[u8;32]=[0;32]
   Slice.copyInto(&mut bytes,32-width,Slice.view(r.code,r.pc,width))
   r.pc=r.pc+width
-  let value=Word.fromBytes(&bytes)
-  word.*=value
+  word.*=Word.fromBytes(&bytes)
+  return true
+}
+
+effect fn eventTopic(contract:&Contract,value:Word) -> usize ! OutOfMemoryError ? &mut Allocator {
   let mut i:usize=0
   while i<contract.events.length() {
     if value.compare(run digest(&contract.events.asSlice()[i]))==0 {return i}
@@ -470,10 +475,9 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       continue
     }
     if op>0x63 && op<=0x7f {
-      let width=u8.toUsize(op-0x5f)
-      if width>r.code.length-r.pc-1 || stack.length()>=1024 {return false}
       let mut value=Word.zero()
-      let topic=run pushTopic(&mut r.*,contract,&mut value)
+      if stack.length()>=1024 || !pushedWord(&mut r.*,&mut value) {return false}
+      let topic=run eventTopic(contract,value)
       if topic==INVALID {
         run out.append(b"+v")
         run number(&mut out.*,temp)
@@ -1055,26 +1059,28 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
   if immediate(&mut r)!=image.length+32*n || !sequence(&mut r,b"\x38\x14") || !guardSuccess(&mut r) ||
      immediate(&mut r)!=32*n || immediate(&mut r)!=image.length || !sequence(&mut r,b"\x5f\x39") {return false}
   let mut fields=List<Store>.make()
-  run fields.appendRepeated(Store{field:0,source:Source.Zero,arg:0},c.fields.length())
+  run fields.appendRepeated(Store{field:0,source:Source.Literal,arg:0,literal:Word.zero()},c.fields.length())
   while r.pc<image.length {
     let at=r.pc
-    let mut v=Store{field:0,source:Source.Payment,arg:0}
+    let mut v=Store{field:0,source:Source.Payment,arg:0,literal:Word.zero()}
     if !byte(&mut r,0x34) {
-      let arg=immediate(&mut r)
-      if arg==INVALID {return false}
+      let mut value=Word.zero()
+      if !pushedWord(&mut r,&mut value) {return false}
       if byte(&mut r,0x80) {
-        if arg!=runtime.length {return false}
+        if value.compare(Word.fromU64(usize.toU64(runtime.length)))!=0 {return false}
         let offset=immediate(&mut r)
         if !sequence(&mut r,b"\x5f\x39\x5f\xf3") || offset!=r.pc || image.length-offset!=runtime.length ||
             !equal(Slice.view(image,offset,runtime.length),runtime) {return false}
         break
       }
       if byte(&mut r,0x51) {
-        if arg%32!=0 || arg/32>=n {return false}
+        if value.compare(Word.fromU64(usize.toU64(32*n)))>=0 || value.limbs[0]%32!=0 {return false}
         v.source=Source.Arg
-        v.arg=arg/32
-      } else if arg<=1 {v.source=if arg==0 {Source.Zero} else {Source.One}}
-      else {return false}
+        v.arg=u64.toUsize(value.limbs[0]/32)
+      } else {
+        v.source=Source.Literal
+        v.literal=value
+      }
     }
     let slot=immediate(&mut r)
     let field=c.lookupSlot(slot,false)

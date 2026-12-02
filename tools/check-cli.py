@@ -162,7 +162,7 @@ def check_constructor(artifact, payable):
         data = encode(["uint256", "uint256"], [a, b])
         value = 19 if payable else 0
         state, account, sender, tx, vm, _ = deploy_cancun(artifact, data, value)
-        assert [state.get_storage(account, i) for i in range(3)] == [a, b, value]
+        assert [state.get_storage(account, i) for i in range(4)] == [a, b, value, 2**256 - 1]
         assert state.get_balance(account) == value
         for invalid in (b"", data[:-1], data + bytes(32)):
             msg = Message(5_000_000, b"", sender, 0, b"", raw + invalid,
