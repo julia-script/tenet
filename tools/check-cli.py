@@ -450,6 +450,88 @@ def check_signed(artifact):
         assert result.is_error
 
 
+def check_kernel_send(artifact):
+    code = bytes.fromhex(artifact["deployedBytecode"][2:])
+    ops = [code[pc] for pc in instructions(code)]
+    # The checked payment is evaluated on symbolic pre-state. Its captured
+    # amount stays on the stack through the store, then uses the common CALL.
+    assert ops.index(0xa1) < ops.index(0x55) < ops.index(0xf1) and 0x51 not in ops
+    reference = check_solc_layout(artifact, """
+        uint256 marker;
+        event Prepared(uint256 marker);
+        function pay(address payable to, uint256 delta) external payable {
+            uint256 prior = marker;
+            unchecked { marker = prior + delta; }
+            emit Prepared(marker);
+            send_(to,prior);
+        }
+        function relay(address payable to, uint256 amount) external { send_(to,amount); }
+        function touch(address payable to) external { marker = marker; send_(to,0); }
+        function set(uint256 v) external { marker = v; }
+        function send_(address payable to, uint256 amount) private {
+            (bool ok,bytes memory reason) = to.call{value:amount}("");
+            if (reason.length > 4096) revert();
+            if (!ok) assembly { revert(add(reason,32),mload(reason)) }
+        }
+    """, bytecode=True)
+    for image in [artifact] + ([reference] if reference else []):
+        state, account, sender, tx, vm, runtime = deploy_cancun(image, reject_trailing=image is artifact)
+        peer = (0xcafe).to_bytes(20, "big")
+        prepared = int.from_bytes(keccak(b"Prepared(uint256)"), "big")
+        observations = []
+
+        class Observer(vm):
+            @classmethod
+            def apply_computation(cls, state, message, transaction_context, parent_computation=None):
+                if message.to == peer:
+                    observations.append((message.data_as_bytes, message.value, message.is_static,
+                                         state.get_storage(account, 0), state.get_balance(account),
+                                         state.get_balance(peer), parent_computation.get_log_entries()))
+                return super().apply_computation(state, message, transaction_context, parent_computation)
+
+        def call(name, args, *, static=False, value=0):
+            observations.clear()
+            data = keccak(name.encode())[:4] + peer.rjust(32, b"\0")
+            data += b"".join(a.to_bytes(32, "big") for a in args)
+            msg = Message(1_000_000, account, sender, value, data, runtime, is_static=static)
+            return Observer.apply_message(state, msg, tx)
+
+        state.set_balance(sender, 100)
+        state.set_balance(account, 40)
+        state.set_storage(account, 0, 5)
+        # The recipient calls back to replace the stored marker with 17.
+        child = (b"\x63" + keccak(b"set(uint256)")[:4] + bytes.fromhex("60e01b5f526011600452") +
+                 bytes.fromhex("5f5f60245f5f") + b"\x73" + account + bytes.fromhex("5af15000"))
+        state.set_code(peer, child)
+        result = call("pay(address,uint256)", [8], value=3)
+        event = (account, (prepared,), (13).to_bytes(32,"big"))
+        assert not result.is_error and result.get_log_entries() == (event,)
+        assert observations == [(b"",5,False,13,38,5,(event,))]
+        assert state.get_storage(account,0) == 17 and state.get_balance(account) == 38
+
+        # A failed recipient runs against the new marker and the debited
+        # balance, then its revert restores the parent state, logs and funds.
+        state.set_code(peer, bytes.fromhex("60ab5f5360015ffd"))
+        result = call("pay(address,uint256)", [2])
+        event = (account, (prepared,), (19).to_bytes(32,"big"))
+        assert result.is_error and result.output == b"\xab" and not result.get_log_entries()
+        assert observations == [(b"",17,False,19,21,22,(event,))]
+        assert state.get_storage(account,0) == 17 and state.get_balance(peer) == 5
+        assert call("relay(address,uint256)", [39]).is_error and not observations
+        state.set_code(peer,b"\x00")
+        assert not call("relay(address,uint256)", [0], static=True).is_error
+        assert observations == [(b"",0,True,17,38,5,())]
+        assert call("relay(address,uint256)", [1], static=True).is_error and not observations
+        assert call("touch(address)", [], static=True).is_error and not observations
+        for size in (4096, 4097):
+            for failed in (False, True):
+                stop = 0xfd if failed else 0xf3
+                state.set_code(peer, b"\x61" + size.to_bytes(2,"big") + bytes((0x5f, stop)))
+                result = call("relay(address,uint256)", [0])
+                assert result.is_error == (failed or size > 4096)
+                assert result.output == (bytes(size) if failed and size == 4096 else b"")
+
+
 def check_event_history(artifact):
     # Both logs and storage are lowered from record's checked Emitted value.
     code = bytes.fromhex(artifact["deployedBytecode"][2:])
@@ -3782,6 +3864,16 @@ def L.initialized(payment): {==}
             source.write_text(original.replace(before, after))
             run("build", success=False)
             assert artifact.read_bytes() == image
+        project = work / "checked-send"
+        shutil.copytree(ROOT / "examples/checked-send", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_kernel_send(json.loads(image))
+        source = project / "wallet.tenet"
+        source.write_text(source.read_text().replace("Tx.send(target, prior)", "Tx.send(target, self.marker)"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image
         project = work / "event-history"
         shutil.copytree(ROOT / "examples/event-history", project)
         run("build", "--release")

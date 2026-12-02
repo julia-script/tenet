@@ -206,13 +206,20 @@ pub struct Contract {replyConsumers:bool, pub records:List<Records.Definition>,p
 
 impl Method {
   pub fn simpleWrites(self:&Self) -> bool {
-    if !self.writes || !self.returnsUnit || (!self.mutates && !self.emits) || self.fallible || self.sends || self.readsCaller || self.branching() {return false}
+    if !self.writes || !self.returnsUnit || self.readsCaller || self.branching() {return false}
+    if self.sends {
+      if self.transferCount()!=1 || self.raw || self.typed || self.resumes || self.witnesses.length()!=0 ||
+         self.statements.length()==0 || !self.statements.get(self.statements.length()-1).send {return false}
+      let mut j:usize=0
+      while j<self.statements.length() {if self.statements.get(j).guarded {return false}
+        j=j+1}
+    } else if !self.mutates || self.fallible {return false}
     let mut i:usize=0
     while i<FrameInputs.COUNT {if self.environment[i] {return false}
       i=i+1}
     i=0
     while i<self.args.length() {
-      if self.argBytes.get(i) || self.argAddresses.get(i) || self.argScalars.get(i)!=ScalarKind.Word {return false}
+      if self.argBytes.get(i) || (!self.sends && self.argAddresses.get(i)) || self.argScalars.get(i)!=ScalarKind.Word {return false}
       i=i+1
     }
     return true
@@ -4413,6 +4420,38 @@ effect fn captureBlob(site:CallSite,bad:usize,code:&mut List<Instruction>) -> ()
   run jumpIf(&mut code.*,bad)
 }
 
+effect fn callOperands(contract:&Contract,view:&Method,site:CallSite,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let buffer=view.calldataBuffer()
+  if site.typed {
+    run push(&mut code.*,site.selector)
+    run push(&mut code.*,usize.toU64(buffer))
+    run op(&mut code.*,Opcode.Mstore)
+    let mut k:usize=0
+    while k<site.count {
+      run emit(contract,view,view.foreignArgs.get(site.args+k),&mut code.*)
+      run push(&mut code.*,usize.toU64(buffer+32+32*k))
+      run op(&mut code.*,Opcode.Mstore)
+      k=k+1
+    }
+  }
+  if site.dynamicArgs {run packCall(view,site,&mut code.*)}
+  run push(&mut code.*,0)
+  run push(&mut code.*,0)
+  if site.dynamicArgs {
+    run loadMemory(&mut code.*,32)
+    run push(&mut code.*,4)
+    run op(&mut code.*,Opcode.Add)
+    run loadMemory(&mut code.*,0)
+    run push(&mut code.*,28)
+    run op(&mut code.*,Opcode.Add)
+  } else {
+    run push(&mut code.*,if site.typed {usize.toU64(4+32*site.count)} else {0})
+    run push(&mut code.*,if site.typed {usize.toU64(buffer+28)} else {0})
+  }
+  if !site.query {run emit(contract,view,site.value,&mut code.*)}
+  run emit(contract,view,site.to,&mut code.*)
+}
+
 pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let mut check:usize=0
   while check<contract.methods.length() {
@@ -4486,14 +4525,16 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
     }
     if view.checkedWrites.length()!=0 {
       run code.appendSlice(view.checkedWrites.asSlice())
-      i=i+1
-      continue
+      if !view.sends {i=i+1
+        continue}
     }
     if view.actionBody() {
       let branchLabels=nextLabel
       nextLabel=nextLabel+2*view.branchCount
       let mut boundary:usize=0
-      let mut j: usize = 0
+      // A selected terminal payment executed CALL after its handoff effects.
+      // Resume at the shared receipt handling with its status on the stack.
+      let mut j:usize=if view.checkedWrites.length()!=0 {view.statements.length()-1} else {0}
       while j<=view.statements.length() {
         while boundary<view.branches.length() && view.branches.get(boundary).at==j {
           let branch=view.branches.get(boundary)
@@ -4514,37 +4555,10 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
         let store = view.statements.get(j)
         if store.send {
           let site=view.site(store.slot)
-          let buffer=view.calldataBuffer()
-          if site.typed {
-            run push(&mut code,site.selector)
-            run push(&mut code,usize.toU64(buffer))
-            run op(&mut code,Opcode.Mstore)
-            let mut k:usize=0
-            while k<site.count {
-              run emit(contract,view,view.foreignArgs.get(site.args+k),&mut code)
-              run push(&mut code,usize.toU64(buffer+32+32*k))
-              run op(&mut code,Opcode.Mstore)
-              k=k+1
-            }
+          if view.checkedWrites.length()==0 {
+            run callOperands(contract,view,site,&mut code)
+            run Pipeline.invoke(&mut code,site.query)
           }
-          if site.dynamicArgs {run packCall(view,site,&mut code)}
-          run push(&mut code,0)
-          run push(&mut code,0)
-          if site.dynamicArgs {
-            run loadMemory(&mut code,32)
-            run push(&mut code,4)
-            run op(&mut code,Opcode.Add)
-            run loadMemory(&mut code,0)
-            run push(&mut code,28)
-            run op(&mut code,Opcode.Add)
-          } else {
-            run push(&mut code,if site.typed {usize.toU64(4+32*site.count)} else {0})
-            run push(&mut code,if site.typed {usize.toU64(buffer+28)} else {0})
-          }
-          if !site.query {run emit(contract,view,site.value,&mut code)}
-          run emit(contract,view,site.to,&mut code)
-          run op(&mut code,Opcode.Gas)
-          run op(&mut code,if site.query {Opcode.Staticcall} else {Opcode.Call})
           run boundReply(&mut code,reject)
           if site.raw {
             run push(&mut code,usize.toU64(64+32*site.result))

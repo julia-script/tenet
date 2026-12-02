@@ -105,9 +105,9 @@ pub effect fn lower(book:&Book,core:&mut Core,entry:NameId) -> Program
   return run WordLowering.lower(book,&mut core.*,entry)
 }
 
-pub effect fn lowerState(book:&Book,core:&mut Core,entry:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool,events:StateLowering.Events<'_>) -> Program
+pub effect fn lowerState(book:&Book,core:&mut Core,entry:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool,shape:StateLowering.ResultShape<'_>) -> Program
   ! CheckError | OutOfMemoryError ? &mut Allocator {
-  return run StateLowering.lower(book,&mut core.*,entry,constructor,slots,transient,arguments,payable,move events)
+  return run StateLowering.lower(book,&mut core.*,entry,constructor,slots,transient,arguments,payable,move shape)
 }
 
 pub effect fn specialize(book:&Book,core:&mut Core,entry:NameId,arguments:&[Argument]) -> Program
@@ -291,6 +291,12 @@ pub effect fn select(program:&Program,code:&mut List<Instruction>) -> ()
   run code.appendSlice(selected.asSlice())
 }
 
+/// Forward the remaining gas for a prepared Cancun CALL or STATICCALL.
+pub effect fn invoke(code:&mut List<Instruction>,query:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  run plain(&mut code.*,Opcode.Gas)
+  run plain(&mut code.*,if query {Opcode.Staticcall} else {Opcode.Call})
+}
+
 effect fn selectLog(p:&Program,first:usize,topics:u32,count:u32,data:u32,words:u32,budget:&mut usize,code:&mut List<Instruction>) -> ()
   ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let n=u32.toUsize(count)
@@ -320,7 +326,11 @@ effect fn selectLog(p:&Program,first:usize,topics:u32,count:u32,data:u32,words:u
 /// right-hand side before committing any store, preserving captured old values.
 pub effect fn selectState(program:&Program,code:&mut List<Instruction>) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let n=program.nodes.length()
-  let mut first=n
+  // The last node can hand off control. The status from its CALL enters
+  // the same bounded-reply and revert handling as every outbound request.
+  let send=n!=0 && match program.nodes.get(n-1) {Flat.Send{..} => true _ => false}
+  let end=if send {n-1} else {n}
+  let mut first=end
   while first>0 {
     match program.nodes.get(first-1) {
       Flat.Log{..} => {}
@@ -338,14 +348,23 @@ pub effect fn selectState(program:&Program,code:&mut List<Instruction>) -> () ! 
   // independently reconstructed from the same symbolic pre-state. LOG cannot
   // change storage, and frame failure rolls back both effects.
   let mut stores=first
-  while stores<n {
+  while stores<end {
     if let Flat.Log{topics,count,data,words}=program.nodes.get(stores) {
       run selectLog(program,first,topics,count,data,words,&mut budget,&mut selected)
     } else {break}
     stores=stores+1
   }
-  if n-stores>64 {fail AssemblyError.InvalidProgram}
-  let mut i=n
+  if send {
+    if let Flat.Send{target,amount}=program.nodes.get(end) {
+      let mut zero:usize=0
+      while zero<4 {run push(&mut selected,0)
+        zero=zero+1}
+      run emitNode(program,u32.toUsize(amount),first,0,&mut budget,&mut selected)
+      run emitNode(program,u32.toUsize(target),first,0,&mut budget,&mut selected)
+    }
+  }
+  if end-stores>64 {fail AssemblyError.InvalidProgram}
+  let mut i=end
   while i>stores {
     i=i-1
     let value=match program.nodes.get(i) {
@@ -355,7 +374,7 @@ pub effect fn selectState(program:&Program,code:&mut List<Instruction>) -> () ! 
     }
     run emitNode(program,u32.toUsize(value),first,0,&mut budget,&mut selected)
   }
-  while i<n {
+  while i<end {
     let slot=match program.nodes.get(i) {
       Flat.Store{slot,value:_} => slot
       Flat.TransientStore{slot,value:_} => slot
@@ -370,7 +389,7 @@ pub effect fn selectState(program:&Program,code:&mut List<Instruction>) -> () ! 
     run plain(&mut selected,op)
     i=i+1
   }
-  run plain(&mut selected,Opcode.Stop)
+  if send {run invoke(&mut selected,false)} else {run plain(&mut selected,Opcode.Stop)}
   run code.appendSlice(selected.asSlice())
 }
 

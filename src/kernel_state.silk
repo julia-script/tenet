@@ -1,7 +1,7 @@
 //! Reduce a checked, infallible state transformer on a symbolic pre-state.
 //! Every residual field is a word expression over the original storage and ABI
 //! inputs. Event lists retain their own evaluated payloads. This stage handles
-//! entries that make no external handoffs.
+//! infallible local effects and the state and request of a single terminal send.
 import kernel { Book, NameId }
 import kernel_core as K { Core, CheckError }
 import kernel_eval as Eval
@@ -17,7 +17,7 @@ import silk.num.usize
 /// The ABI specifies the indexed positions. Constructor tags identify events
 /// in the checked result independently of which Tx.emit statements were parsed.
 pub struct Event {pub tag:usize,pub signature:Word,pub indexed:List<bool>,pub supported:bool}
-pub struct Events<'a> {pub emitted:usize,pub declarations:&'a [Event]}
+pub struct ResultShape<'a> {pub emitted:usize,pub payment:usize,pub mustMutate:bool,pub declarations:&'a [Event]}
 
 effect fn lowerLogs(book:&Book,c:&mut Core,labels:&Model.Labels,list:usize,events:&[Event],inputs:usize,width:usize,budget:&mut usize,
                     program:&mut Program,effects:&mut List<Flat>) -> () ! CheckError | OutOfMemoryError ? &mut Allocator {
@@ -56,7 +56,7 @@ effect fn lowerLogs(book:&Book,c:&mut Core,labels:&Model.Labels,list:usize,event
   }
 }
 
-pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool,events:Events<'_>) -> Program
+pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool,shape:ResultShape<'_>) -> Program
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   if slots.length==0 || slots.length>64 || transient.length!=slots.length {fail CheckError.Mismatch}
   let id=u32.toUsize(method.index)
@@ -93,12 +93,31 @@ pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slot
   let inputs=arguments+slots.length+paid
   let width=run Words.natural(&mut c.*,book,256,&mut budget)
   let mut effects=List<Flat>.make()
-  if events.emitted!=K.NONE {
-    if result.tag!=events.emitted {fail CheckError.Mismatch}
+  let mut target:u32=0
+  let mut amount:u32=0
+  if shape.payment!=K.NONE {
+    if result.tag!=shape.payment {fail CheckError.Mismatch}
+    let state=run Model.take(&mut c.*,&mut result.fields,&mut budget)
+    let to=run Model.take(&mut c.*,&mut result.fields,&mut budget)
+    let value=run Model.take(&mut c.*,&mut result.fields,&mut budget)
+    target=run Words.wordTerm(&mut c.*,book,to,inputs,width,&mut budget,&mut program)
+    amount=run Words.wordTerm(&mut c.*,book,value,inputs,width,&mut budget,&mut program)
+    if shape.declarations.length!=0 {
+      let before=run Model.take(&mut c.*,&mut result.fields,&mut budget)
+      let after=run Model.take(&mut c.*,&mut result.fields,&mut budget)
+      run lowerLogs(book,&mut c.*,&labels,before,shape.declarations,inputs,width,&mut budget,&mut program,&mut effects)
+      let tail=run Model.tagged(&mut c.*,after,&mut budget)
+      if tail.tag!=Words.nameId(book,b"Nil") {fail CheckError.Mismatch}
+      run Model.end(&mut c.*,&labels,tail.fields,&mut budget)
+    }
+    run Model.end(&mut c.*,&labels,result.fields,&mut budget)
+    result=run Model.tagged(&mut c.*,state,&mut budget)
+  } else if shape.emitted!=K.NONE {
+    if result.tag!=shape.emitted {fail CheckError.Mismatch}
     let state=run Model.take(&mut c.*,&mut result.fields,&mut budget)
     let logs=run Model.take(&mut c.*,&mut result.fields,&mut budget)
     run Model.end(&mut c.*,&labels,result.fields,&mut budget)
-    run lowerLogs(book,&mut c.*,&labels,logs,events.declarations,inputs,width,&mut budget,&mut program,&mut effects)
+    run lowerLogs(book,&mut c.*,&labels,logs,shape.declarations,inputs,width,&mut budget,&mut program,&mut effects)
     if effects.length()==0 {fail CheckError.Mismatch}
     result=run Model.tagged(&mut c.*,state,&mut budget)
   }
@@ -120,7 +139,8 @@ pub effect fn lower(book:&Book,c:&mut Core,method:NameId,constructor:NameId,slot
   run Model.end(&mut c.*,&labels,result.fields,&mut budget)
   // A syntactic write can fault in a static frame even when its final value
   // is identical. Let the ordinary validated path retain that write.
-  if effects.length()==0 {fail CheckError.Mismatch}
+  if effects.length()==0 && (shape.payment==K.NONE || shape.mustMutate) {fail CheckError.Mismatch}
+  if shape.payment!=K.NONE {run effects.append(Flat.Send{target:target,amount:amount})}
   i=slots.length
   while i<program.nodes.length() {
     if let Flat.Parameter{index}=program.nodes.get(i) {
