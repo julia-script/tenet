@@ -77,7 +77,11 @@ pub effect fn installHelper(m:&mut Method,index:usize,program:&Program) -> bool
   let mut actuals=List<usize>.make()
   let mut j:usize=0
   while j<helper.args.length() {
-    if let Argument.Runtime{expression} = helper.args.get(j) {run actuals.append(expression)}
+    match helper.args.get(j) {
+      Argument.Runtime{expression} => {run actuals.append(expression)}
+      Argument.Flag{expression} => {run actuals.append(expression)}
+      _ => {}
+    }
     j=j+1
   }
   if program.parameters!=actuals.length() || program.nodes.length()==0 {return false}
@@ -133,11 +137,13 @@ pub effect fn installHelper(m:&mut Method,index:usize,program:&Program) -> bool
           Flat.Primitive{operator,arguments:_,count:_} => {
             if operator==Operator.Less {Op.PickLess} else if operator==Operator.Equal {Op.PickEqual} else {return false}
           }
+          Flat.Parameter{index:_} => {if !m.boolExpr(ids.get(test)) {return false}
+            Op.PickFlag}
           _ => {return false}
         }
         let comparison=m.expr.get(ids.get(test))
-        expr.a=comparison.a
-        expr.b=comparison.b
+        expr.a=if expr.op==Op.PickFlag {ids.get(test)} else {comparison.a}
+        expr.b=if expr.op==Op.PickFlag {ids.get(test)} else {comparison.b}
         expr.witness=m.expr.length()
         run m.expr.append(Expr{op:Op.Alternatives,a:ids.get(u32.toUsize(yes)),b:ids.get(u32.toUsize(no)),address:false,witness:Syntax.ROOT})
       }
@@ -229,6 +235,23 @@ impl Method {
   fn nominalExpr(self:&Self,i:usize) -> bool {return self.scalarExpr(i)!=ScalarKind.Word}
   fn boolExpr(self:&Self,i:usize) -> bool {return self.scalarExpr(i)==ScalarKind.Flag}
   pub fn flagArgument(self:&Self,i:usize) -> bool {return self.argScalars.get(i)==ScalarKind.Flag}
+  pub fn splitsFlag(self:&Self,arg:usize) -> bool {
+    if !self.flagArgument(arg) {return false}
+    let mut i:usize=0
+    while i<self.helpers.length() {
+      let args=self.helpers.asSlice()[i].args.asSlice()
+      let mut j:usize=0
+      while j<args.length {
+        if let Argument.Flag{expression} = args[j] {
+          let e=self.expr.get(expression)
+          if e.op==Op.Argument && e.a==arg {return true}
+        }
+        j=j+1
+      }
+      i=i+1
+    }
+    return false
+  }
   pub fn flagResult(self:&Self) -> bool {return self.resultScalar==ScalarKind.Flag}
   fn unsignedExpr(self:&Self,i:usize) -> bool {
     let e=self.expr.get(i)
@@ -724,8 +747,11 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
         } else {
           c.at=start
           let arg=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
-          if !m.unsignedExpr(arg) {fail SourceError.UnsupportedExpression}
-          run args.append(Argument.Runtime{expression:arg})
+          let e=m.expr.get(arg)
+          if e.op==Op.TrueFlag || e.op==Op.FalseFlag {run args.append(Argument.KnownFlag{value:e.op==Op.TrueFlag})}
+          else if m.boolExpr(arg) {run args.append(Argument.Flag{expression:arg})}
+          else if m.unsignedExpr(arg) {run args.append(Argument.Runtime{expression:arg})}
+          else {fail SourceError.UnsupportedExpression}
         }
         if take(&mut c.*,b")") {break}
         run need(&mut c.*,b",")
@@ -1647,6 +1673,8 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
       if i!=0 {run out.append(b",")}
       match helper.args.get(i) {
         Argument.Runtime{expression} => {run term(view,expression,bindings,&mut out.*)}
+        Argument.Flag{expression} => {run term(view,expression,bindings,&mut out.*)}
+        Argument.KnownFlag{value} => {run out.append(if value {b"True{}"} else {b"False{}"})}
         Argument.Natural{value} => {
           run number(&mut out.*,value)
           run out.append(b"n")

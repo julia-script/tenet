@@ -214,6 +214,24 @@ def check_helpers(artifact):
         assert state.get_storage(account, 0) == expected
 
 
+def check_tagged(artifact):
+    from eth_abi import encode
+
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    modulus = 1 << 256
+    for a, b in [(0, 0), (1, 3), (3, 1), (1 << 255, 1 << 255), (modulus - 1, 3)]:
+        for flag in (False, True):
+            data = keccak(b"evaluate(bool,uint256,uint256)")[:4] + encode(["bool", "uint256", "uint256"], [flag, a, b])
+            message = Message(500_000, account, sender, 0, data, runtime, is_static=True)
+            result = vm.apply_message(state, message, tx)
+            expected = a + b if flag else ~a
+            assert not result.is_error and int.from_bytes(result.output, "big") == expected % modulus
+        data = keccak(b"ordered(uint256,uint256)")[:4] + encode(["uint256", "uint256"], [a, b])
+        result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
+        expected = a + b if a < b else ~a
+        assert not result.is_error and int.from_bytes(result.output, "big") == expected % modulus
+
+
 def check_signed(artifact):
     from eth_abi import decode, encode
 
@@ -1350,6 +1368,24 @@ def L.initialized(payment): {==}
         library.write_text(library.read_text().replace("a,Word.zero(256n)", "a,a"))
         run("build", success=False)
         assert artifact.read_bytes() == previous
+        project = work / "tagged"
+        shutil.copytree(ROOT / "examples/tagged", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        native = json.loads(artifact.read_bytes())
+        check_tagged(native)
+        run("build", "--release")
+        certified = artifact.read_bytes()
+        assert json.loads(certified)["deployedBytecode"] == native["deployedBytecode"]
+        source = project / "effects.tenet"
+        original = source.read_text()
+        for invalid in [
+            original.replace("Word.add(256n,before,delta)", "Word.sub(256n,before,delta)"),
+            original.replace("apply(operation(raise,a,b))", "operation(raise,a,b)"),
+        ]:
+            source.write_text(invalid)
+            run("build", success=False)
+            assert artifact.read_bytes() == certified
         project = work / "signed"
         shutil.copytree(ROOT / "examples/signed", project)
         run("build")
