@@ -18,40 +18,16 @@ import kernel_text { FormatError }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import word { Word }
-import machine as VM { CallPlan, Callback, Context, Reply, Slot, VmError }
+import machine as VM { Context, Reply, Slot, VmError }
 import model_evaluation as Model
+import frame_script as Script
+import silk.collections.slice { Slice }
 
 /// Persistent and transient projections use the same slots as the native VM.
 pub type Cell = Slot
 
-/// The answer to one call out, as the adversary of the chain model gives it.
-pub struct Answer {
-  /// False: the call failed and was rolled back; `gift` and `inner` are then unused.
-  pub ok: bool,
-  /// The bytes returned, or the bytes of the revert.
-  pub data: List<u8>,
-  /// ETH forced in while the call ran. Zero for the answer to a read-only call.
-  pub gift: Word,
-  /// How many of the frames that follow in the case run inside this call, before it returns.
-  /// Inside a read-only call they are read-only too.
-  pub inner: u32,
-}
-
-/// One call into the contract: what the frame is told, and the answers to its calls out.
-pub struct Frame {
-  /// A new transaction starts with empty transient storage. Otherwise this
-  /// frame sees the supplied projection or the preceding frame's transient state.
-  pub newTransaction: bool,
-  pub caller: Word,
-  pub value: Word,
-  /// True for a frame entered by a read-only call: a write, a log or a call that pays reverts
-  /// it, and a call that pays nothing runs read-only. Such a frame is sent no value.
-  pub readOnly: bool,
-  pub timestamp: Word,
-  pub number: Word,
-  pub calldata: List<u8>,
-  pub answers: List<Answer>,
-}
+pub type Answer = Script.Answer
+pub type Frame = Script.Frame
 
 /// One test: a contract state, as a closed term of the book, a balance, and the frames run on
 /// it in order. The state is a term and not a list of slots because a map's slot is a hash of
@@ -325,12 +301,9 @@ pub fn observe(frame:VM.FrameResult, priorBalance:Word) -> Outcome {
   }
 }
 
-/// Run an already entered, gas-abstracted frame. The case supplies a strict
-/// schedule for foreign contracts; the VM computes precompile answers itself.
-/// A nested callback schedule needs exit-state receipts for *every* inner
-/// frame, which the VM does not yet supply. Reject it before producing a trace.
-pub effect fn executeFrame(runtime:&[u8],storage:&[Cell],transient:&[Cell],address:Word,chain:Word,
-                           before:Word,frame:&Frame) -> Outcome
+/// Run a gas-abstracted frame with its flat pre-order callback subtree.
+effect fn executeTree(runtime:&[u8],storage:&[Cell],transient:&[Cell],address:Word,chain:Word,
+                      before:Word,frame:&Frame,children:&[Frame]) -> VM.FrameResult
   ! VmError | OutOfMemoryError ? &mut Allocator {
   if address.byteLength()>20 || frame.caller.byteLength()>20 || (frame.readOnly && frame.value.byteLength()!=0) {
     fail VmError.InvalidSchedule
@@ -340,21 +313,40 @@ pub effect fn executeFrame(runtime:&[u8],storage:&[Cell],transient:&[Cell],addre
   if (selfCall && frame.value.compare(before)>0) || credited.compare(before)<0 {fail VmError.InvalidSchedule}
   let ctx=VM.Context{address:address,chain:chain,caller:frame.caller,value:frame.value,
     readOnly:frame.readOnly,timestamp:frame.timestamp,number:frame.number,balance:credited}
-  let callbacks=List<Callback>.make()
+  let replies=run VM.scriptPlan(frame,children)
   let empty=List<Cell>.make()
-  let mut replies=List<CallPlan>.make()
-  let mut i:usize=0
-  while i<frame.answers.length() {
-    let answer=&frame.answers.asSlice()[i]
-    if answer.inner!=0 {fail VmError.InvalidSchedule}
-    run replies.append(CallPlan.Foreign{
-      reply:VM.Reply{ok:answer.ok,data:answer.data.asSlice(),gift:answer.gift},callbacks:callbacks.asSlice(),
-    })
-    i=i+1
-  }
   let start=if frame.newTransaction {empty.asSlice()} else {transient}
-  let result=run VM.executeObserved(runtime,frame.calldata.asSlice(),storage,start,&ctx,100000,replies.asSlice())
+  return run VM.executeObserved(runtime,frame.calldata.asSlice(),storage,start,&ctx,100000,replies.asSlice())
+}
+
+pub effect fn executeFrame(runtime:&[u8],storage:&[Cell],transient:&[Cell],address:Word,chain:Word,
+                           before:Word,frame:&Frame) -> Outcome ! VmError | OutOfMemoryError ? &mut Allocator {
+  let result=run executeTree(runtime,storage,transient,address,chain,before,frame,&[])
   return observe(move result,before)
+}
+
+/// Append the root receipt followed by its callbacks in entry order.
+pub effect fn executeBranch(runtime:&[u8],storage:&[Cell],transient:&[Cell],address:Word,chain:Word,
+                            before:Word,frame:&Frame,children:&[Frame],out:&mut List<Outcome>) -> ()
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let result=run executeTree(runtime,storage,transient,address,chain,before,frame,children)
+  let mut receipts=move result.callbacks
+  // Keep the root's effect journal separate from the callback exit snapshots.
+  let root=Outcome{reverted:result.reverted,output:move result.data,storage:move result.storage,
+    transient:move result.transient,balance:if result.reverted {before} else {result.balance},
+    trace:Trace{logs:move result.logs,calls:move result.calls}}
+  run out.append(move root)
+  let mut pending=List<Outcome>.make()
+  while receipts.length()>0 {
+    let last=receipts.length()-1
+    let receipt=receipts.remove(last)
+    run pending.append(Outcome{reverted:receipt.reverted,output:move receipt.data,storage:move receipt.storage,transient:move receipt.transient,
+      balance:receipt.balance,trace:Trace{logs:move receipt.logs,calls:move receipt.calls}})
+  }
+  while pending.length()>0 {
+    let last=pending.length()-1
+    run out.append(move pending.remove(last))
+  }
 }
 
 /// Run one case from the independently projected state. A failed case
@@ -364,20 +356,25 @@ pub effect fn execute(runtime:&[u8],storage:&[Cell],transient:&[Cell],case:&Case
   ! VmError | OutOfMemoryError ? &mut Allocator {
   let mut results=List<Outcome>.make()
   let mut i:usize=0
+  let mut previous:usize=0
   while i<case.frames.length() {
     let frame=&case.frames.asSlice()[i]
-    let result=if i==0 {
-      run executeFrame(runtime,storage,transient,case.address,case.chain,case.balance,frame)
+    let n=Script.descendants(frame,case.frames.length()-i-1)
+    if n>case.frames.length()-i-1 {fail VmError.InvalidSchedule}
+    let children=Slice.view(case.frames.asSlice(),i+1,n)
+    let mut branch=List<Outcome>.make()
+    if i==0 {
+      run executeBranch(runtime,storage,transient,case.address,case.chain,case.balance,frame,children,&mut branch)
     } else {
-      let previous=&case.frames.asSlice()[i-1]
-      if !frame.newTransaction && (frame.number.compare(previous.number)!=0 || frame.timestamp.compare(previous.timestamp)!=0) {
-        fail VmError.InvalidSchedule
-      }
-      let prior=&results.asSlice()[i-1]
-      run executeFrame(runtime,prior.storage.asSlice(),prior.transient.asSlice(),case.address,case.chain,prior.balance,frame)
+      let last=&case.frames.asSlice()[previous]
+      if !frame.newTransaction && (frame.number.compare(last.number)!=0 || frame.timestamp.compare(last.timestamp)!=0) {fail VmError.InvalidSchedule}
+      let prior=&results.asSlice()[previous]
+      run executeBranch(runtime,prior.storage.asSlice(),prior.transient.asSlice(),case.address,case.chain,prior.balance,frame,children,&mut branch)
     }
-    run results.append(move result)
-    i=i+1
+    if branch.length()!=n+1 {fail VmError.InvalidSchedule}
+    previous=i
+    i=i+n+1
+    run results.appendList(move branch)
   }
   run out.appendList(move results)
 }

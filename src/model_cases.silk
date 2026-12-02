@@ -4,6 +4,7 @@ import kernel { Book, NameId }
 import kernel_core as K { Core, CheckError }
 import kernel_words as Words
 import kernel_text as Text { FormatError }
+import model_evaluation as Model
 import pipeline as Pipeline
 import projection { Layout }
 import views { Contract, Method }
@@ -89,30 +90,52 @@ fn logsEqual(left:&[Event],right:&[Event]) -> bool {
   return true
 }
 
-pub struct Account { pub state:usize, pub balance:Word }
+pub struct Account { pub state:usize, pub balance:Word, pub consumed:usize }
 
 pub effect fn compareFrame(book:&Book,c:&mut Core,entry:NameId,state:usize,ctor:NameId,layout:&Layout<'_>,
                            code:&[u8],ctx:&Context,input:&[u8],replies:&[Reply<'_>]) -> Account
   ! CheckError | VmError | OutOfMemoryError ? &mut Allocator {
+  return run compareScheduled(book,&mut c.*,entry,state,ctor,layout,code,ctx,input,replies,&[],&[])
+}
+
+pub effect fn compareScheduled(book:&Book,c:&mut Core,entry:NameId,state:usize,ctor:NameId,layout:&Layout<'_>,
+                                code:&[u8],ctx:&Context,input:&[u8],replies:&[Reply<'_>],spans:&[Pipeline.Answer],children:&[Pipeline.Frame]) -> Account
+  ! CheckError | VmError | OutOfMemoryError ? &mut Allocator {
   let original=run Pipeline.project(book,&mut c.*,state,ctor,layout)
-  let model=run Pipeline.evaluate(book,&mut c.*,entry,state,ctx,input,replies)
-  let finalState=run Pipeline.project(book,&mut c.*,model.state,ctor,layout)
+  let mut fuel:usize=100000000
+  let mut model=if children.length==0 {
+    run Pipeline.evaluate(book,&mut c.*,entry,state,ctx,input,replies)
+  } else {
+    run Model.scheduled(book,&mut c.*,entry,state,ctx,input,replies,spans,children,0,&mut fuel)
+  }
   let before=if ctx.caller.compare(ctx.address)==0 {ctx.balance} else {ctx.balance.wrappingSub(ctx.value)}
+  if model.reverted {model.balance=before}
   let mut frame=Pipeline.Frame{caller:ctx.caller,value:ctx.value,readOnly:ctx.readOnly,timestamp:ctx.timestamp,
     number:ctx.number,newTransaction:false,calldata:List<u8>.make(),answers:List<Pipeline.Answer>.make()}
   run frame.calldata.appendBytes(input)
-  // A guard or an earlier rejection may end a schedule before later answers.
   let mut n:usize=0
-  while n<model.calls.length() {
+  while n<model.consumed {
     let mut bytes=List<u8>.make()
     run bytes.appendBytes(replies[n].data)
-    run frame.answers.append(Pipeline.Answer{ok:replies[n].ok,data:move bytes,gift:replies[n].gift,inner:0})
+    run frame.answers.append(Pipeline.Answer{ok:replies[n].ok,data:move bytes,gift:replies[n].gift,inner:if n<spans.length {spans[n].inner} else {0}})
     n=n+1
   }
-  let vm=run Pipeline.executeFrame(code,original.storage.asSlice(),original.transient.asSlice(),ctx.address,ctx.chain,before,&frame)
-  let finalBalance=if model.reverted {before} else {model.balance}
+  let mut observed=List<Pipeline.Outcome>.make()
+  run Pipeline.executeBranch(code,original.storage.asSlice(),original.transient.asSlice(),ctx.address,ctx.chain,before,&frame,children,&mut observed)
+  let mut cursor:usize=0
+  run compareReceipts(book,&mut c.*,ctor,layout,&model,observed.asSlice(),&mut cursor)
+  if cursor!=observed.length() {fail CheckError.Mismatch}
+  return Account{state:model.state,balance:model.balance,consumed:model.consumed}
+}
+
+effect fn compareReceipts(book:&Book,c:&mut Core,ctor:NameId,layout:&Layout<'_>,model:&Model.Outcome,frames:&[Pipeline.Outcome],cursor:&mut usize) -> ()
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if cursor.*>=frames.length {fail CheckError.Mismatch}
+  let vm=&frames[cursor.*]
+  cursor.*=cursor.*+1
+  let finalState=run Pipeline.project(book,&mut c.*,model.state,ctor,layout)
   if model.reverted!=vm.reverted || !equal(model.output.asSlice(),vm.output.asSlice()) ||
-    finalBalance.compare(vm.balance)!=0 || !slotsEqual(finalState.storage.asSlice(),vm.storage.asSlice()) ||
+    model.balance.compare(vm.balance)!=0 || !slotsEqual(finalState.storage.asSlice(),vm.storage.asSlice()) ||
     !slotsEqual(finalState.transient.asSlice(),vm.transient.asSlice()) || !logsEqual(model.logs.asSlice(),vm.trace.logs.asSlice()) ||
     model.calls.length()!=vm.trace.calls.length() {fail CheckError.Mismatch}
   let mut i:usize=0
@@ -120,14 +143,18 @@ pub effect fn compareFrame(book:&Book,c:&mut Core,entry:NameId,state:usize,ctor:
     let a=&model.calls.asSlice()[i]
     let b=&vm.trace.calls.asSlice()[i]
     let back=run Pipeline.project(book,&mut c.*,a.state,ctor,layout)
-    if b.depth!=0 || a.readOnly!=b.readOnly || a.target.compare(b.target)!=0 || a.value.compare(b.value)!=0 ||
+    if b.depth!=a.depth || a.readOnly!=b.readOnly || a.target.compare(b.target)!=0 || a.value.compare(b.value)!=0 ||
       !equal(a.data.asSlice(),b.data.asSlice()) || a.balance.compare(b.balance)!=0 || a.accepted!=b.accepted ||
       a.returnedBalance.compare(b.returnedBalance)!=0 || !equal(a.output.asSlice(),b.output.asSlice()) ||
       b.logCount!=a.priorLogs.length() || !logsEqual(a.priorLogs.asSlice(),b.priorLogs.asSlice()) ||
       !slotsEqual(back.storage.asSlice(),b.storage.asSlice()) || !slotsEqual(back.transient.asSlice(),b.transient.asSlice()) {fail CheckError.Mismatch}
     i=i+1
   }
-  return Account{state:model.state,balance:finalBalance}
+  i=0
+  while i<model.children.length() {
+    run compareReceipts(book,&mut c.*,ctor,layout,&model.children.asSlice()[i],frames,&mut cursor.*)
+    i=i+1
+  }
 }
 
 pub effect fn check(text:&[u8],module:&[u8],contract:&Contract,code:&[u8]) -> ()
@@ -151,6 +178,7 @@ pub effect fn check(text:&[u8],module:&[u8],contract:&Contract,code:&[u8]) -> ()
   ctx.timestamp=Word.fromU64(11)
   ctx.balance=Word.fromU64(19)
   // A partial selector cannot identify a method, including the receive entry.
+  let mut sampledCallback=false
   let mut account=run compareFrame(&book,&mut c,entry,state,ctor,&layout,code,&ctx,b"\x55",&[])
   let mut i:usize=0
   while i<contract.methods.length() {
@@ -182,7 +210,31 @@ pub effect fn check(text:&[u8],module:&[u8],contract:&Contract,code:&[u8]) -> ()
     let readonly=Context{address:ctx.address,caller:ctx.caller,value:Word.zero(),balance:account.balance,
       timestamp:ctx.timestamp,number:ctx.number,chain:ctx.chain,readOnly:true}
     drop run compareFrame(&book,&mut c,entry,account.state,ctor,&layout,code,&readonly,bytes.asSlice(),staticReplies.asSlice())
-    account=run compareFrame(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),replies.asSlice())
+    let next=run compareFrame(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),replies.asSlice())
+    if next.consumed!=0 && !sampledCallback {
+      // Re-enter before the first foreign answer. Prefer an entry which writes
+      // without another call; a view can still observe the handed-off state.
+      let mut childInput=run Bytes.copy(b"\x55")
+      let mut j:usize=0
+      while j<contract.methods.length() {
+        let member=&contract.methods.asSlice()[j]
+        if !member.sends {
+          childInput=run calldata(member)
+          if member.writes {break}
+        }
+        j=j+1
+      }
+      let mut callback=Pipeline.Frame{caller:Word.fromU64(0x401),value:Word.zero(),newTransaction:false,readOnly:false,
+        timestamp:ctx.timestamp,number:ctx.number,calldata:List<u8>.make(),answers:List<Pipeline.Answer>.make()}
+      run callback.calldata.appendBytes(childInput.asSlice())
+      let span=Pipeline.Answer{ok:true,data:List<u8>.make(),gift:Word.zero(),inner:1}
+      let children=[move callback]
+      let spans=[move span]
+      drop run compareScheduled(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),replies.asSlice(),&spans,&children)
+      drop run compareScheduled(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),refused.asSlice(),&spans,&children)
+      sampledCallback=true
+    }
+    account=move next
     i=i+1
   }
 }

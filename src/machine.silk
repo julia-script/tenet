@@ -1,5 +1,7 @@
 //! Cancun frame interpreter. Metered messages use an immutable allocation and
 //! per-call state snapshots. Source proofs can supply independent scripted callbacks.
+import frame_script as Script
+import silk.num.u32
 import frame_gas as Gas { Meter, NewContract }
 import cancun_spec as Cancun { ProviderError }
 import word { Word }
@@ -84,12 +86,16 @@ pub struct Reply<'a> { pub ok: bool, pub data: &'a [u8], pub gift: Word }
 // the account before it returns. All share one instruction budget.
 pub union CallPlan<'a> {
   Foreign { pub reply: Reply<'a>, pub callbacks: &'a [Callback<'a>] },
+  Frames { pub reply: Reply<'a>, pub batch: &'a [Script.Frame] },
   SelfCall { pub inner: &'a [CallPlan<'a>] },
 }
 pub struct Callback<'a> {
   pub caller: Word, pub value: Word, pub data: &'a [u8], pub readOnly: bool, pub calls: &'a [CallPlan<'a>],
 }
-pub struct Receipt { pub depth: usize, pub reverted: bool, pub data: List<u8> }
+pub struct Receipt {
+  pub depth:usize, pub reverted:bool, pub data:List<u8>, pub balance:Word,
+  pub storage:List<Slot>, pub transient:List<Slot>, pub logs:List<Event>, pub calls:List<ExternalCall>
+}
 pub struct Event { pub address:Word, pub topics: List<Word>, pub data: List<u8> }
 pub struct ExternalCall {
   pub accepted:bool, pub output:List<u8>, pub returnedBalance:Word,
@@ -517,7 +523,15 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
         succeeded = reply.ok
         gift = reply.gift
         if (!succeeded || staticContext) && gift.byteLength() != 0 { fail VmError.InvalidSchedule }
-        run callbacks(&mut m.*, code, ctx, staticContext, afterPayment, batch, succeeded, &mut fuel.*, depth)
+        run callbacks(&mut m.*, code, ctx, staticContext, afterPayment, batch, &[], succeeded, &mut fuel.*, depth)
+        run m.returnData.appendBytes(reply.data)
+      }
+      CallPlan.Frames {reply,batch} => {
+        if target.compare(ctx.address)==0 {fail VmError.InvalidSchedule}
+        succeeded=reply.ok
+        gift=reply.gift
+        if (!succeeded || staticContext) && gift.byteLength()!=0 {fail VmError.InvalidSchedule}
+        run callbacks(&mut m.*,code,ctx,staticContext,afterPayment,&[],batch,succeeded,&mut fuel.*,depth)
         run m.returnData.appendBytes(reply.data)
       }
       CallPlan.SelfCall {inner} => {
@@ -573,7 +587,56 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
   return run push(&mut m.*, flag(succeeded))
 }
 
-effect fn callbacks(m: &mut Machine, code: &[u8], parent: &Context, staticContext: bool, paid: Word, batch: &[Callback<'_>], succeeded: bool, fuel: &mut usize, depth: usize) -> ()
+pub effect fn scriptPlan<'a>(frame:&'a Script.Frame,children:&'a [Script.Frame]) -> List<CallPlan<'a>>
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut plans=List<CallPlan<'a>>.make()
+  let mut cursor:usize=0
+  let mut i:usize=0
+  while i<frame.answers.length() {
+    let a=&frame.answers.asSlice()[i]
+    let count=u32.toUsize(a.inner)
+    if count>children.length-cursor {fail VmError.InvalidSchedule}
+    run plans.append(CallPlan.Frames{reply:Reply{ok:a.ok,gift:a.gift,data:a.data.asSlice()},batch:Slice.view(children,cursor,count)})
+    cursor=cursor+count
+    i=i+1
+  }
+  if cursor!=children.length {fail VmError.InvalidSchedule}
+  return move plans
+}
+
+pub effect fn copyLogs(events:&[Event]) -> List<Event> ! OutOfMemoryError ? &mut Allocator {
+  let mut logs=List<Event>.make()
+  let mut i:usize=0
+  while i<events.length {
+    let a=&events[i]
+    let mut log=Event{address:a.address,topics:List<Word>.make(),data:List<u8>.make()}
+    run log.topics.appendSlice(a.topics.asSlice())
+    run log.data.appendBytes(a.data.asSlice())
+    run logs.append(move log)
+    i=i+1
+  }
+  return move logs
+}
+
+effect fn copyCalls(events:&[ExternalCall]) -> List<ExternalCall> ! OutOfMemoryError ? &mut Allocator {
+  let mut calls=List<ExternalCall>.make()
+  let mut i:usize=0
+  while i<events.length {
+    let a=&events[i]
+    let mut call=ExternalCall{accepted:a.accepted,output:List<u8>.make(),returnedBalance:a.returnedBalance,
+      logCount:a.logCount,priorLogs:run copyLogs(a.priorLogs.asSlice()),depth:a.depth,readOnly:a.readOnly,
+      target:a.target,value:a.value,data:List<u8>.make(),storage:List<Slot>.make(),transient:List<Slot>.make(),balance:a.balance}
+    run call.data.appendBytes(a.data.asSlice())
+    run call.output.appendBytes(a.output.asSlice())
+    run call.storage.appendSlice(a.storage.asSlice())
+    run call.transient.appendSlice(a.transient.asSlice())
+    run calls.append(move call)
+    i=i+1
+  }
+  return move calls
+}
+
+effect fn callbacks(m: &mut Machine, code: &[u8], parent: &Context, staticContext: bool, paid: Word, batch: &[Callback<'_>], listed:&[Script.Frame], succeeded: bool, fuel: &mut usize, depth: usize) -> ()
   ! VmError | OutOfMemoryError ? &mut Allocator {
   let mut storage = List<Slot>.make()
   let mut transient = List<Slot>.make()
@@ -583,13 +646,36 @@ effect fn callbacks(m: &mut Machine, code: &[u8], parent: &Context, staticContex
   let mut balance = paid
   let mut i: usize = 0
   let flat = List<Reply>.make()
-  while i < batch.length {
-    let spec = &batch[i]
-    let credited = balance.wrappingAdd(spec.value)
-    if credited.compare(balance) < 0 { fail VmError.InvalidSchedule }
-    let child = Context { address:parent.address, caller:spec.caller, value:spec.value, balance:credited,
-      timestamp:parent.timestamp, number:parent.number, chain:parent.chain, readOnly:staticContext || spec.readOnly }
-    let result = run frame(code,spec.data,storage.asSlice(),transient.asSlice(),&child,&mut fuel.*,flat.asSlice(),spec.calls,true,depth+2,Meter.make(false,0),storage.asSlice(),&[],false)
+  while i<batch.length || i<listed.length {
+    let mut plans=List<CallPlan>.make()
+    let mut count:usize=1
+    if listed.length!=0 {
+      let spec=&listed[i]
+      let available=listed.length-i-1
+      let n=Script.descendants(spec,available)
+      if n>available || spec.newTransaction || spec.timestamp.compare(parent.timestamp)!=0 || spec.number.compare(parent.number)!=0 {
+        fail VmError.InvalidSchedule
+      }
+      plans=run scriptPlan(spec,Slice.view(listed,i+1,n))
+      count=count+n
+    }
+    let spec=if listed.length==0 {
+      let a=&batch[i]
+      Callback{caller:a.caller,value:a.value,readOnly:a.readOnly,data:a.data,calls:a.calls}
+    } else {
+      let a=&listed[i]
+      Callback{caller:a.caller,value:a.value,readOnly:a.readOnly,data:a.calldata.asSlice(),calls:plans.asSlice()}
+    }
+    let credited=balance.wrappingAdd(spec.value)
+    if credited.compare(balance)<0 || spec.caller.byteLength()>20 || ((staticContext || spec.readOnly) && spec.value.byteLength()!=0) {fail VmError.InvalidSchedule}
+    let child=Context{address:parent.address,caller:spec.caller,value:spec.value,balance:credited,
+      timestamp:parent.timestamp,number:parent.number,chain:parent.chain,readOnly:staticContext || spec.readOnly}
+    let result=run frame(code,spec.data,storage.asSlice(),transient.asSlice(),&child,&mut fuel.*,flat.asSlice(),spec.calls,true,depth+2,Meter.make(false,0),storage.asSlice(),&[],true)
+    let mut receipt=Receipt{depth:depth+2,reverted:result.reverted,data:move result.data,balance:if result.reverted {balance} else {result.balance},
+      storage:List<Slot>.make(),transient:List<Slot>.make(),logs:run copyLogs(result.logs.asSlice()),calls:run copyCalls(result.calls.asSlice())}
+    run receipt.storage.appendSlice(result.storage.asSlice())
+    run receipt.transient.appendSlice(result.transient.asSlice())
+    run m.callbacks.append(move receipt)
     if !result.reverted {
       balance = result.balance
       storage = move result.storage
@@ -597,9 +683,8 @@ effect fn callbacks(m: &mut Machine, code: &[u8], parent: &Context, staticContex
       run logs.appendList(move result.logs)
     }
     run m.calls.appendList(move result.calls)
-    run m.callbacks.append(Receipt {depth:depth+2,reverted:result.reverted,data:move result.data})
     run m.callbacks.appendList(move result.callbacks)
-    i = i + 1
+    i = i + count
   }
   if succeeded {
     m.balance = balance

@@ -127,8 +127,36 @@ effect fn environment() -> () ! VmError | OutOfMemoryError | AssertionError<'sta
   run Testing.expect(run rejects(b"", &frame,VmError.InvalidSchedule),"a reply without a matching handoff is rejected")
 }
 
+effect fn nestedSchedule(accepted:bool) -> () ! VmError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut case=fixture()
+  let mut outer=run input(0,b"",false,false)
+  run outer.answers.append(Answer{ok:accepted,gift:w(0),inner:2,data:List<u8>.make()})
+  let mut inner=run input(0,b"",false,false)
+  run inner.answers.append(Answer{ok:true,gift:w(2),inner:1,data:List<u8>.make()})
+  let leaf=run input(1,b"write",false,false)
+  run case.frames.append(move outer)
+  run case.frames.append(move inner)
+  run case.frames.append(move leaf)
+  // Empty input calls out and reads slot zero. Nonempty input writes one.
+  let mut results=List<Outcome>.make()
+  run P.execute(b"\x36\x60\x16\x57\x5f\x5f\x5f\x5f\x5f\x60\x20\x5a\xf1\x50\x5f\x54\x5f\x52\x60\x20\x5f\xf3\x5b\x60\x01\x5f\x55\x5f\x54\x5f\x52\x60\x20\x5f\xf3",&[],&[],&case,&mut results)
+  run Testing.expect(results.length()==3,"root, inner, and leaf receipts are in entry order")
+  let root=&results.asSlice()[0]
+  let callback=&results.asSlice()[1]
+  let deepest=&results.asSlice()[2]
+  let expected:u8=if accepted {1} else {0}
+  run Testing.expect(!root.reverted && root.output.get(31)==expected &&
+    hasState(root,if accepted {1} else {0},0,if accepted {8} else {5}),"rejected foreign frame rolls back both callbacks")
+  run Testing.expect(!callback.reverted && callback.output.get(31)==1 && hasState(callback,1,0,8) &&
+    callback.trace.calls.length()==1,"intermediate exit preserves its nested call, paid ETH, and gift")
+  run Testing.expect(!deepest.reverted && deepest.output.get(31)==1 && hasState(deepest,1,0,6) &&
+    deepest.trace.calls.length()==0,"leaf exit is observable even if the enclosing call later rejects")
+}
+
 pub effect fn runCases() -> () ! VmError | OutOfMemoryError | AssertionError<'static> {
   let mut allocator=Allocator.systemAllocatorProvider()
+  run nestedSchedule(true) |> Effect.provideMut<Allocator>(&mut allocator)
+  run nestedSchedule(false) |> Effect.provideMut<Allocator>(&mut allocator)
   run script() |> Effect.provideMut<Allocator>(&mut allocator)
   run handoff() |> Effect.provideMut<Allocator>(&mut allocator)
   run environment() |> Effect.provideMut<Allocator>(&mut allocator)
