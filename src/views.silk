@@ -16,7 +16,7 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
+enum Op { ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
 struct Expr { witness:usize, address:bool, op: Op, a: usize, b: usize }
 impl Copy for Expr {}
 struct Statement { send:bool,witness:usize, guarded:bool, emission:usize, key:usize, local: bool, copyable: bool, slot: usize, expr: usize }
@@ -25,7 +25,7 @@ struct Transfer {to:usize,value:usize,logs:usize}
 impl Copy for Transfer {}
 struct Interface {name:Bytes, methods:List<Method>}
 pub struct Method { pub receive:bool,transfers:List<Transfer>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
-struct Witness {name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
+struct Witness {sum:bool,name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
 struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
 pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
@@ -196,21 +196,24 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     let name = op.asSlice()
     node.op = if Syntax.equal(name, b"zero") { Op.Zero } else if Syntax.equal(name, b"one") { Op.One }
       else if Syntax.equal(name, b"add_wrap") { Op.Add } else if Syntax.equal(name, b"sub_wrap") { Op.Sub }
-      else if Syntax.equal(name,b"sub") {Op.ProvenSub} else if Syntax.equal(name, b"mul_wrap") { Op.Mul } else { fail SourceError.UnsupportedExpression }
+      else if Syntax.equal(name,b"add") {Op.ProvenAdd} else if Syntax.equal(name,b"sub") {Op.ProvenSub} else if Syntax.equal(name, b"mul_wrap") { Op.Mul } else { fail SourceError.UnsupportedExpression }
     run need(&mut c.*, b"(")
     if node.op != Op.One && node.op != Op.Zero {
       node.a = run expression(&mut c.*, &mut m.*, fields, maps, depth + 1)
       run need(&mut c.*, b",")
       node.b = run expression(&mut c.*, &mut m.*, fields, maps, depth + 1)
       if m.expr.get(node.a).address || m.expr.get(node.b).address {fail SourceError.UnsupportedExpression}
-      if node.op==Op.ProvenSub {
+      if node.op==Op.ProvenSub || node.op==Op.ProvenAdd {
         run need(&mut c.*,b",")
         let cap=run ident(&mut c.*)
         let mut i:usize=0
         while i<m.witnesses.length() && !Syntax.equal(m.witnesses.asSlice()[i].name.asSlice(),cap.asSlice()) {i=i+1}
         if i==m.witnesses.length() {fail SourceError.UnsupportedExpression}
         let w=&m.witnesses.asSlice()[i]
-        if !sameAtom(m.expr.get(node.a),m.expr.get(w.hi)) || !sameAtom(m.expr.get(node.b),m.expr.get(w.lo)) {fail SourceError.UnsupportedExpression}
+        if w.sum!=(node.op==Op.ProvenAdd) {fail SourceError.UnsupportedExpression}
+        let left=if w.sum {w.lo} else {w.hi}
+        let right=if w.sum {m.expr.get(w.hi).b} else {w.lo}
+        if !sameAtom(m.expr.get(node.a),m.expr.get(left)) || !sameAtom(m.expr.get(node.b),m.expr.get(right)) {fail SourceError.UnsupportedExpression}
         node.witness=i
       }
     }
@@ -280,7 +283,7 @@ effect fn inequality(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<
   if m.expr.get(lo).address || m.expr.get(hi).address {fail SourceError.UnsupportedExpression}
   return [lo,hi]
 }
-effect fn needStatement(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<bool>,errors:&List<Event>,name:Bytes,copyable:bool) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+effect fn needStatement(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<bool>,errors:&List<Event>,name:Bytes,copyable:bool,sum:bool) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
   if (!m.sends && m.mutates) || (m.sends && (m.writesAfter || m.hasTrailingLogs())) {fail SourceError.UnsupportedContract}
   if m.sends {m.postCheck=true}
   let annotation=run inequality(&mut c.*,&mut m.*,fields,maps)
@@ -291,7 +294,7 @@ effect fn needStatement(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&Li
   run need(&mut c.*,b"(")
   run need(&mut c.*,b"U256")
   run need(&mut c.*,b".")
-  run need(&mut c.*,b"check_le")
+  run need(&mut c.*,if sum {b"check_fits"} else {b"check_le"})
   let tested=run inequality(&mut c.*,&mut m.*,fields,maps)
   if !sameAtom(m.expr.get(annotation[0]),m.expr.get(tested[0])) || !sameAtom(m.expr.get(annotation[1]),m.expr.get(tested[1])) {fail SourceError.UnsupportedExpression}
   run need(&mut c.*,b",")
@@ -315,7 +318,10 @@ effect fn needStatement(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&Li
   run need(&mut c.*,b")")
   run end(&mut c.*)
   let index=m.witnesses.length()
-  run m.witnesses.append(Witness {name:move name,lo:tested[0],hi:tested[1],copyable:copyable,error:id,arguments:first})
+  // An unsigned addition fits precisely when its wrapped sum is at least the left operand.
+  let upper=if sum {m.expr.length()} else {tested[1]}
+  if sum {run m.expr.append(Expr{op:Op.Add,a:tested[0],b:tested[1],address:false,witness:Syntax.ROOT})}
+  run m.witnesses.append(Witness {sum:sum,name:move name,lo:tested[0],hi:upper,copyable:copyable,error:id,arguments:first})
   run m.statements.append(Statement {send:false,witness:index,guarded:false,emission:Syntax.ROOT,key:Syntax.ROOT,local:false,copyable:false,slot:0,expr:0})
   m.fallible=true
 }
@@ -806,8 +812,10 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
               continue
             }
             term.at=ty
-            if take(&mut term,b"U256") && take(&mut term,b".") && take(&mut term,b"LE") {
-              run needStatement(&mut term,&mut method,fields.asSlice(),&maps,&errors,move binding,copyable)
+            if take(&mut term,b"U256") && take(&mut term,b".") {
+              let sum=take(&mut term,b"Fits")
+              if !sum {run need(&mut term,b"LE")}
+              run needStatement(&mut term,&mut method,fields.asSlice(),&maps,&errors,move binding,copyable,sum)
               continue
             }
             term.at=ty
@@ -903,8 +911,8 @@ effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMem
 
 effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
   let e = view.expr.get(index)
-  if e.op==Op.ProvenSub {
-    run out.append(b"CheckedWords.subtract(")
+  if e.op==Op.ProvenSub || e.op==Op.ProvenAdd {
+    run out.append(if e.op==Op.ProvenAdd {b"CheckedWords.sum("} else {b"CheckedWords.subtract("})
     run term(view,e.a,bindings,&mut out.*)
     run out.append(b", ")
     run term(view,e.b,bindings,&mut out.*)
@@ -1484,7 +1492,7 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
   if e.op == Op.Zero || e.op == Op.One { return run push(&mut code.*, if e.op == Op.One { 1 } else { 0 }) }
   run emit(contract,view, e.b, &mut code.*)
   run emit(contract,view, e.a, &mut code.*)
-  run op(&mut code.*, if e.op == Op.Add { Opcode.Add } else if e.op == Op.Sub || e.op==Op.ProvenSub { Opcode.Sub } else { Opcode.Mul })
+  run op(&mut code.*, if e.op == Op.Add || e.op==Op.ProvenAdd { Opcode.Add } else if e.op == Op.Sub || e.op==Op.ProvenSub { Opcode.Sub } else { Opcode.Mul })
 }
 
 effect fn emitLog(contract:&Contract,m:&Method,emission:Emission,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {

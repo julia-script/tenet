@@ -268,6 +268,22 @@ def check_solc_layout(artifact, declarations):
         assert actual["types"] == (reference[key]["types"] or {})
 
 
+def check_addition(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    maximum = 2**256 - 1
+
+    def increase(delta):
+        data = keccak(b"increase(uint256)")[:4] + delta.to_bytes(32, "big")
+        return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime), tx)
+
+    for value in (0, maximum):
+        assert not increase(value).is_error and state.get_storage(account, 0) == value
+    for delta in (1, maximum):
+        failed = increase(delta)
+        assert failed.is_error and state.get_storage(account, 0) == maximum
+        assert failed.output == keccak(b"TooLarge(uint256,uint256)")[:4] + maximum.to_bytes(32, "big") + delta.to_bytes(32, "big")
+
+
 def check_transient(artifact):
     check_solc_layout(artifact, "uint256 transient scratch; uint256 saved;")
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
@@ -606,6 +622,20 @@ def main():
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project = work / "checked-add"
+        shutil.copytree(ROOT / "examples/checked-add", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        image = checked.read_bytes()
+        check_addition(json.loads(image))
+        source = project / "counter.tenet"
+        original = source.read_text()
+        for change in (("U256.add(old, delta, fits)", "U256.add(delta, delta, fits)"),
+                       ("U256.check_fits(old, delta)", "U256.check_le(old, delta)"),
+                       ("U256.add(old, delta, fits)", "U256.sub(delta, old, fits)")):
+            source.write_text(original.replace(*change))
+            run("build", success=False)
+            assert checked.read_bytes() == image
         project = work / "batch-payments"
         shutil.copytree(ROOT / "examples/batch-payments", project)
         run("build", "--release")

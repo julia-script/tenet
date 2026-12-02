@@ -25,6 +25,8 @@ The [word-views example](examples/word-views) has two methods. Its law relates `
 
 The [register example](examples/register) stores two words in consecutive Solidity slots. Its entry binds the original value, writes the new value, and then copies the saved value into the previous slot. A payable entry adds the call value to the register. Three universally quantified laws check these updates. Run `tenet build examples/register/PROOF.tenet -o /tmp/register.json` to build it.
 
+The [checked-add example](examples/checked-add) uses `Tx.need(U256.check_fits(a, b), error)` to obtain the evidence for `U256.add(a, b, fits)`. It proves the unbounded sum on success and the overflow condition and error arguments on rejection.
+
 The [deposits example](examples/deposits) accumulates ETH per caller in a Solidity-compatible `Map<Address, U256>`. Its source law quantifies over the entire prior map, caller and payment. The release validator checks the actual 64-byte Keccak preimage and every storage access against the transparent trie operations. As in the Solidity layout, the projection assumes distinct mapping locations and declaration slots do not collide. The law covers `Panic(0x11)` on arithmetic overflow and fixes the order and payload of the emitted events on success. The independent Cancun test funds two callers, interleaves deposits, checks the log topics and data, and reads both balances through the ABI and by storage key.
 
 The [vault release](examples/vault) records the hashes of all four original declarations in its manifest. The CI artifact `tenet-vault-cancun` contains its ABI, layout, creation and runtime bytecode, and source maps.
