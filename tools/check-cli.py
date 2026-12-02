@@ -980,6 +980,54 @@ def check_register(artifact):
     assert state.get_storage(account, 0) == (old + 17) % 2**256
 
 
+def check_word_keys(artifact):
+    reference = check_solc_layout(artifact, """
+        mapping(uint256=>uint256) numbers;
+        mapping(bytes32=>uint256) digests;
+        mapping(address=>mapping(uint256=>uint256)) accounts;
+        mapping(bytes32=>mapping(address=>uint256)) pairs;
+        function mark(uint256 i, bytes32 d, address a, uint256 v) external {
+            unchecked { numbers[i+1]=v; } digests[d]=v; accounts[a][i]=v; pairs[d][a]=v;
+        }
+        function total(uint256 i, bytes32 d, address a) external view returns(uint256) {
+            unchecked { return numbers[i]+digests[d]+accounts[a][i]+pairs[d][a]; }
+        }
+    """, bytecode=True)
+    assert artifact["manifest"]["validationScope"]=="word-key-mapping-v1"
+    maximum = 2**256-1
+    def location(key, base):
+        return int.from_bytes(keccak(key.to_bytes(32,"big") + base.to_bytes(32,"big")), "big")
+    def observe(image):
+        state, account, sender, tx, vm, runtime=deploy_cancun(image,reject_trailing=False)
+        def call(signature,args,static=False):
+            data=keccak(signature)[:4]+b"".join(w.to_bytes(32,"big") for w in args)
+            return vm.apply_message(state,Message(800_000,account,sender,0,data,runtime,is_static=static),tx)
+        owner=2**159+3
+        x,y=2**255+19,2**254+37
+        expected={}
+        samples=[(x,y,owner,17),(19,37,owner,31),(x,37,owner+1,73),(maximum,maximum,owner,maximum),(x,y,owner,0)]
+        snapshots=[]
+        for i,d,a,v in samples:
+            assert call(b"mark(uint256,bytes32,address,uint256)",(i,d,a,v),True).is_error
+            assert not call(b"mark(uint256,bytes32,address,uint256)",(i,d,a,v)).is_error
+            for slot in [location((i+1)&maximum,0),location(d,1),location(i,location(a,2)),location(a,location(d,3))]:
+                expected[slot]=v
+            for slot,word in expected.items():
+                assert state.get_storage(account,slot)==word
+            returned=[]
+            for index,digest,addr,_ in samples:
+                slots=[location(index,0),location(digest,1),location(index,location(addr,2)),location(addr,location(digest,3))]
+                result=call(b"total(uint256,bytes32,address)",(index,digest,addr),True)
+                want=sum(expected.get(s,0) for s in slots)&maximum
+                assert not result.is_error and result.output==want.to_bytes(32,"big")
+                returned.append(want)
+            snapshots.append(returned)
+        assert call(b"mark(uint256,bytes32,address,uint256)",(x,y,2**160,1)).is_error
+        return snapshots
+    actual=observe(artifact)
+    if reference: assert observe(reference)==actual
+
+
 def check_allowances(artifact):
     check_solc_layout(artifact, "uint256 revision; mapping(address => mapping(address => uint256)) allowances;")
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
@@ -1415,6 +1463,20 @@ def main():
         source.write_text(original.replace("Tx.fit(self.credits[who] +? value)", "U256.add_wrap(self.credits[who], value)"))
         run("build",success=False)
         assert artifact.read_bytes()==image
+        project = work / "word-keys"
+        shutil.copytree(ROOT / "examples/word-keys", project)
+        run("build","--release")
+        artifact=project / "tenet-artifact.json"
+        prior=artifact.read_bytes()
+        check_word_keys(json.loads(prior))
+        source=project / "keys.tenet"
+        original=source.read_text()
+        for before,after in [("self.digests[digest] :=", "self.digests[index] :="),
+                             ("self.accounts[owner][index] :=", "self.accounts[index][owner] :="),
+                             ("self.numbers[index]", "self.numbers[digest]")]:
+            source.write_text(original.replace(before,after))
+            run("build",success=False)
+            assert artifact.read_bytes()==prior
         project = work / "allowances"
         shutil.copytree(ROOT / "examples/allowances", project)
         run("build", "--release")

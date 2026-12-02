@@ -1,0 +1,97 @@
+//! Declared mapping keys determine source types, trie width, and Solidity layout.
+import word { Word }
+import silk.collections.bytes { Bytes }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub enum Key { None, Address, U256, Bytes32 }
+
+impl Key {
+  pub fn width(self:Self) -> usize {return if self==Key.Address {160} else {256}}
+  pub fn bits(self:Self) -> &'static [u8] {return if self==Key.Address {b"160n"} else {b"256n"}}
+  pub fn label(self:Self) -> &'static [u8] {return if self==Key.Address {b"address"} else if self==Key.Bytes32 {b"bytes32"} else {b"uint256"}}
+  pub fn id(self:Self) -> &'static [u8] {return if self==Key.Address {b"t_address"} else if self==Key.Bytes32 {b"t_bytes32"} else {b"t_uint256"}}
+  pub fn model(self:Self) -> &'static [u8] {return if self==Key.Address {b"Word(160n)"} else if self==Key.Bytes32 {b"B32.Bytes32"} else {b"Word(256n)"}}
+  pub fn accepts(self:Self,w:Word) -> bool {return self!=Key.Address || w.byteLength()<=20}
+}
+
+pub struct Shape {pub outer:Key,pub inner:Key}
+impl Copy for Shape {}
+pub enum Name { Type, Empty, Get, Put }
+impl Shape {
+  pub fn scalar() -> Self {return Shape{outer:Key.None,inner:Key.None}}
+  pub fn depth(self:Self) -> u8 {return if self.outer==Key.None {0} else if self.inner==Key.None {1} else {2}}
+  pub fn same(self:Self,other:Self) -> bool {return self.outer==other.outer && self.inner==other.inner}
+  pub fn addressOnly(self:Self) -> bool {return self.outer==Key.Address && (self.inner==Key.Address || self.inner==Key.None)}
+  pub fn uses(self:Self,k:Key) -> bool {return self.outer==k || self.inner==k}
+  pub effect fn name(self:Self,kind:Name) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+    let nested=self.inner!=Key.None
+    if self.addressOnly() {
+      return run Bytes.copy(if kind==Name.Type {if nested {b"NestedMap"} else {b"AddressMap"}}
+        else if kind==Name.Get {if nested {b"nested_get"} else {b"map_get"}}
+        else if kind==Name.Put {if nested {b"nested_put"} else {b"map_put"}}
+        else {if nested {b"nested_empty"} else {b"map_empty"}})
+    }
+    let mut out=run Bytes.copy(if kind==Name.Type {b"Map_"} else if kind==Name.Get {b"map_get_"} else if kind==Name.Put {b"map_put_"} else {b"map_empty_"})
+    run out.append(self.outer.label())
+    if nested {run out.append(b"_")
+      run out.append(self.inner.label())}
+    return move out
+  }
+  pub effect fn write(self:Self,kind:Name,prefix:&[u8],suffix:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    let name=run self.name(kind)
+    run out.append(prefix)
+    run out.append(name.asSlice())
+    run out.append(suffix)
+  }
+  pub effect fn solidity(self:Self,id:bool,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    run out.append(if id {b"t_mapping("} else {b"mapping("})
+    run out.append(if id {self.outer.id()} else {self.outer.label()})
+    run out.append(if id {b","} else {b" => "})
+    if self.inner==Key.None {run out.append(if id {b"t_uint256"} else {b"uint256"})}
+    else {let child=Shape{outer:self.inner,inner:Key.None}
+      run child.solidity(id,&mut out.*)}
+    run out.append(b")")
+  }
+  pub effect fn definition(self:Self,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    let ty=run self.name(Name.Type)
+    let empty=run self.name(Name.Empty)
+    let get=run self.name(Name.Get)
+    let put=run self.name(Name.Put)
+    let nested=self.inner!=Key.None
+    let mut widths=run Bytes.copy(self.outer.bits())
+    if nested {run widths.append(b",")
+      run widths.append(self.inner.bits())}
+    run out.append(b"def ")
+    run out.append(ty.asSlice())
+    run out.append(if nested {b"() -> Data: Maps.PairTable("} else {b"() -> Data: Maps.WordTable("})
+    run out.append(widths.asSlice())
+    run out.append(b")\ndef ")
+    run out.append(empty.asSlice())
+    run out.append(b"() -> ")
+    run out.append(ty.asSlice())
+    run out.append(b": None{}\n")
+    let mut n:usize=0
+    while n<2 {
+      let writing=n==1
+      run out.append(b"def ")
+      run out.append(if writing {put.asSlice()} else {get.asSlice()})
+      run out.append(b"(m: ")
+      run out.append(ty.asSlice())
+      run out.append(b",a: ")
+      run out.append(self.outer.model())
+      if nested {run out.append(b",b: ")
+        run out.append(self.inner.model())}
+      if writing {run out.append(b",v: Word(256n)")}
+      run out.append(b") -> ")
+      run out.append(if writing {ty.asSlice()} else {b"Word(256n)"})
+      run out.append(if nested {if writing {b": Maps.put_pair("} else {b": Maps.get_pair("}} else {if writing {b": Maps.put_word("} else {b": Maps.get_word("}})
+      run out.append(widths.asSlice())
+      run out.append(if self.outer==Key.Bytes32 {b",m,B32.to_word(a)"} else {b",m,a"})
+      if nested {run out.append(if self.inner==Key.Bytes32 {b",B32.to_word(b)"} else {b",b"})}
+      if writing {run out.append(b",v")}
+      run out.append(b")\n")
+      n=n+1
+    }
+  }
+}

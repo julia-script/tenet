@@ -1,4 +1,5 @@
 //! Evaluate closed contract data into sparse Solidity storage and transient slots.
+import map_keys { Shape, Key }
 import kernel { Book, NameId }
 import kernel_core as K { Core, Node, CheckError }
 import kernel_eval as Eval
@@ -21,7 +22,7 @@ pub struct Layout<'a> {
   pub groups: &'a [Records.Group],
   pub packing: &'a [Member],
   pub slots: &'a [usize],
-  pub maps: &'a [u8],
+  pub maps: &'a [Shape],
   pub transients: &'a [bool],
 }
 
@@ -30,8 +31,8 @@ pub struct State {
   pub transient: List<Slot>,
 }
 
-// Solidity encodes both the address key and the mapping's declaration slot
-// as full big-endian ABI words in the Keccak preimage.
+// Solidity hashes the ABI key word followed by the declaration slot. Address
+// keys are left padded and fixed bytes32 and uint256 keys use all 32 bytes.
 pub fn mappingSlot(field: usize, key: Word) -> Word {
   return keyedSlot(Word.fromU64(usize.toU64(field)), key)
 }
@@ -103,7 +104,7 @@ pub effect fn storeMember(cells:&mut List<Slot>,slot:Word,member:Member,value:Wo
 
 struct Branch { node: usize, depth: usize, key: Word }
 
-effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: Word, levels:u8, unit: usize,
+effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: Word, shape:Shape, unit: usize,
                   cells: &mut List<Slot>, fuel: &mut usize) -> ()
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   let root = run unpack(&mut c.*, term, &mut fuel.*)
@@ -118,10 +119,10 @@ effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: Word, levels:u8,
   let mut pending = List<Branch>.make()
   run pending.append(Branch { node: node, depth: 0, key: Word.zero() })
   while let Option<Branch>.Some { value: branch } = pending.pop() {
-    if branch.depth == 160 {
+    if branch.depth == shape.outer.width() {
       let addressed = keyedSlot(slot, branch.key)
-      if levels==2 {
-        run mapping(book, &mut c.*, branch.node, addressed, 1, unit, &mut cells.*, &mut fuel.*)
+      if shape.inner!=Key.None {
+        run mapping(book, &mut c.*, branch.node, addressed, Shape{outer:shape.inner,inner:Key.None}, unit, &mut cells.*, &mut fuel.*)
       } else {
         let value = run Words.readWord(&mut c.*, book, branch.node, &mut fuel.*)
         run store(&mut cells.*, addressed, value)
@@ -194,8 +195,9 @@ pub effect fn project(book: &Book, c: &mut Core, term: usize, constructor: NameI
       else {run field(&mut c.*,&mut tail,&mut fuel)}
     if i+1==endRecord {run end(&mut c.*,recordTail,unit,&mut fuel)}
     let slot = layout.slots[i]
-    if layout.maps[i]!=0 {
-      if layout.maps[i]>2 || layout.transients[i] || layout.packing[i].width!=32 || layout.packing[i].offset!=0 { fail CheckError.Mismatch }
+    if layout.maps[i].outer==Key.None && layout.maps[i].inner!=Key.None {fail CheckError.Mismatch}
+    if layout.maps[i].outer!=Key.None {
+      if layout.transients[i] || layout.packing[i].width!=32 || layout.packing[i].offset!=0 { fail CheckError.Mismatch }
       run mapping(book, &mut c.*, member, Word.fromU64(usize.toU64(slot)), layout.maps[i], unit, &mut state.storage, &mut fuel)
     } else {
       let part=layout.packing[i]

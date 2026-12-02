@@ -2,6 +2,7 @@
 //! the final creation and runtime image. Only the ABI and field layout come
 //! from the contract. Each decoded method generates a universally quantified
 //! Bend equality against the definition used by the project's original laws.
+import map_keys { Shape, Key, Name }
 import records as Records
 import frame_inputs as FrameInputs
 import word { Word }
@@ -218,7 +219,8 @@ effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, contrac
       let selfSlot=envStart+FrameInputs.position(&method.environment,FrameInputs.SELF)
       let address=(arg && method.argAddresses.get(i-fields)) || (method.readsCaller && i==callerSlot) || (method.environment[FrameInputs.SELF] && i==selfSlot)
       run out.append(b": ")
-      run out.append(if i<fields && contract.maps.get(i)==2 {b"V.NestedMap"} else if i<fields && contract.maps.get(i)==1 {b"V.AddressMap"} else if i<fields {contract.fieldType(i)} else if fixed {b"Word(256n)"} else if arg {method.paramType(i-fields)} else {wordType(address)})
+      if i<fields {run contract.emitFieldType(i,b"V.",&mut out.*)}
+      else {run out.append(if fixed {b"Word(256n)"} else if arg {method.paramType(i-fields)} else {wordType(address)})}
     }
     if source && fixed {run out.append(b")")}
     i = i + 1
@@ -234,7 +236,7 @@ effect fn returnedParams(out:&mut Bytes,contract:&Contract,m:&Method,typed:bool)
     run number(&mut out.*,i)
     if typed {
       run out.append(b": ")
-      run out.append(if i==contract.fields.length() {b"Word(256n)"} else if contract.maps.get(i)==2 {b"V.NestedMap"} else if contract.maps.get(i)==1 {b"V.AddressMap"} else {contract.fieldType(i)})
+      if i==contract.fields.length() {run out.append(b"Word(256n)")} else {run contract.emitFieldType(i,b"V.",&mut out.*)}
     }
     i=i+1
   }
@@ -276,18 +278,24 @@ fn returnsWord(code:&[u8],pc:usize) -> bool {
   return immediate(&mut r)==32 && immediate(&mut r)==0 && byte(&mut r,0xf3)
 }
 
-effect fn mapOperation(out:&mut Bytes,temp:usize,field:Value,key:MapKey,value:Value,writes:bool) -> bool ! OutOfMemoryError ? &mut Allocator {
+effect fn printMapKey(out:&mut Bytes,key:Key,value:Value) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if key==Key.Bytes32 {run out.append(b"B32.from_word(")}
+  if !(run printValue(&mut out.*,value)) {return false}
+  if key==Key.Bytes32 {run out.append(b")")}
+  return true
+}
+
+effect fn mapOperation(out:&mut Bytes,temp:usize,field:Value,key:MapKey,value:Value,writes:bool,shape:Shape) -> bool ! OutOfMemoryError ? &mut Allocator {
   run out.append(b"+v")
   run number(&mut out.*,temp)
-  if key.nested {run out.append(if writes {b" = V.nested_put("} else {b" = V.nested_get("})}
-  else {run out.append(if writes {b" = V.map_put("} else {b" = V.map_get("})}
+  run shape.write(if writes {Name.Put} else {Name.Get},b" = V.",b"(",&mut out.*)
   if !(run printValue(&mut out.*,field)) {return false}
   run out.append(b", ")
   if key.nested {
-    if !(run printValue(&mut out.*,key.outer)) {return false}
+    if !(run printMapKey(&mut out.*,shape.outer,key.outer)) {return false}
     run out.append(b", ")
   }
-  if !(run printValue(&mut out.*,key.index)) {return false}
+  if !(run printMapKey(&mut out.*,if key.nested {shape.inner} else {shape.outer},key.index)) {return false}
   if writes {run out.append(b", ")
     if !(run printValue(&mut out.*,value)) {return false}}
   run out.append(b")\n  ")
@@ -515,7 +523,7 @@ effect fn joinWrites(c:&Contract,out:&mut Bytes,positive:&List<Value>,fields:&mu
       run out.append(b"+v")
       run number(&mut out.*,temp.*)
       run out.append(b" = Bool.pick(")
-      run out.append(if c.maps.get(i)==2 {b"V.NestedMap"} else if c.maps.get(i)==1 {b"V.AddressMap"} else {c.fieldType(i)})
+      run c.emitFieldType(i,b"V.",&mut out.*)
       run out.append(b",condition")
       run number(&mut out.*,id)
       run out.append(b",")
@@ -1107,8 +1115,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       let offset = stack.get(size - 1)
       if op==0x54 && offset.kind==Kind.MappingSlot {
         let k=keys.get(offset.n)
-        if k.nested!=(contract.maps.get(k.field)==2) {return false}
-        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,k.index,false)) {return false}
+        if k.nested!=(contract.maps.get(k.field).depth()==2) {return false}
+        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,k.index,false,contract.maps.get(k.field))) {return false}
         stack.set(size-1,Value {kind:Kind.Temp,n:temp})
         temp=temp+1
         continue
@@ -1138,7 +1146,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         } else {stack.set(size - 1, Value { kind: if method.flagArgument(arg) {Kind.BoolInput} else {Kind.Input}, n: fieldCount + arg })}
       } else {
         let field=contract.lookupSlot(offset.n,op==0x5c)
-        if field>=fieldCount || contract.maps.get(field)!=0 {return false}
+        if field>=fieldCount || contract.maps.get(field).depth()!=0 {return false}
         if contract.packing.get(field).width==32 {stack.set(size-1,fields.get(field))} else {
           if size==1024 {return false}
           let store=packedField(&mut r.*,contract,offset.n,op==0x5c,true)
@@ -1167,8 +1175,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       if slot.kind==Kind.MappingSlot {
         if op!=0x55 {return false}
         let k=keys.get(slot.n)
-        if k.nested!=(contract.maps.get(k.field)==2) {return false}
-        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,value,true)) {return false}
+        if k.nested!=(contract.maps.get(k.field).depth()==2) {return false}
+        if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k,value,true,contract.maps.get(k.field))) {return false}
         paths.wrote(k.field)
         fields.set(k.field,Value {kind:Kind.Temp,n:temp})
         temp=temp+1
@@ -1177,7 +1185,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         fields.set(slot.n,value)
       } else {
         let field=contract.lookupSlot(slot.n,op==0x5d)
-        if slot.kind!=Kind.Constant || field>=fieldCount || contract.maps.get(field)!=0 || contract.packing.get(field).width!=32 {return false}
+        if slot.kind!=Kind.Constant || field>=fieldCount || contract.maps.get(field).depth()!=0 || contract.packing.get(field).width!=32 {return false}
         paths.wrote(field)
         fields.set(field,value)
       }
@@ -1218,7 +1226,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       // keccak(inner || keccak(outer || declaration)). Both memory stores and
       // the exact slice being hashed must agree with the decoded first hash.
       let parent=keys.get(stack.get(size-2).n)
-      if parent.nested || contract.maps.get(parent.field)!=2 || immediate(&mut r.*)!=0 ||
+      if parent.nested || contract.maps.get(parent.field).depth()!=2 || immediate(&mut r.*)!=0 ||
           !byte(&mut r.*,0x52) || immediate(&mut r.*)!=64 || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x20) {return false}
       let index=keys.length()
       run keys.append(MapKey {field:parent.field,outer:parent.index,index:stack.get(size-3),nested:true})
@@ -1230,7 +1238,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       // keccak256(abi.encode(key, field)) uses both halves of scratch memory.
       // All temporaries live above this area. Check the entire preimage and hash.
       let field=contract.lookupSlot(immediate(&mut r.*),false)
-      if field>=fieldCount || contract.maps.get(field)==0 || immediate(&mut r.*)!=32 || !byte(&mut r.*,0x52) ||
+      if field>=fieldCount || contract.maps.get(field).depth()==0 || immediate(&mut r.*)!=32 || !byte(&mut r.*,0x52) ||
          immediate(&mut r.*)!=64 || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x20) {return false}
       let index=keys.length()
       run keys.append(MapKey {field:field,outer:stack.get(size-2),index:stack.get(size-2),nested:false})
@@ -1366,7 +1374,7 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
     }
     let slot=immediate(&mut r)
     let mut field=c.lookupSlot(slot,false)
-    if field>=c.fields.length() || c.maps.get(field)!=0 {return false}
+    if field>=c.fields.length() || c.maps.get(field).depth()!=0 {return false}
     if c.packing.get(field).width!=32 {
       if !byte(&mut r,0x54) {return false}
       field=packedField(&mut r,c,slot,false,true)
@@ -1390,7 +1398,7 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
   while i<fields.length() {
     if i!=0 {run goals.append(b",")}
     run Records.openMember(c.groups.asSlice(),i,b"V.",&mut goals.*)
-    if c.maps.get(i)==2 {run goals.append(b"V.nested_empty()")} else if c.maps.get(i)==1 {run goals.append(b"V.map_empty()")} else {run Init.value(&mut goals.*,&c.init,fields.get(i),c.packing.get(i).width)}
+    if c.maps.get(i).outer!=Key.None {run c.emitEmptyField(i,b"V.",&mut goals.*)} else {run Init.value(&mut goals.*,&c.init,fields.get(i),c.packing.get(i).width)}
     run Records.closeMember(c.groups.asSlice(),i,&mut goals.*)
     i=i+1
   }

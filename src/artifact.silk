@@ -1,5 +1,6 @@
 //! Differential checks for bootstrap view contracts. Each result obtained by
 //! running bytecode becomes a concrete equality against a checked Bend def.
+import map_keys { Shape, Key, Name }
 import records as Records
 import initializer as Init
 import projection as Projection
@@ -153,34 +154,48 @@ effect fn includeKey(keys:&mut List<Word>,value:Word) -> () ! OutOfMemoryError ?
 }
 // Enumerate candidate keys from the frame because Solidity slot hashes cannot
 // be inverted. Two-level tables check every ordered pair of candidate addresses.
-fn sampleSlot(field:usize,keys:&[Word],index:usize,levels:u8) -> Word {
-  if levels==1 {return Projection.mappingSlot(field,keys[index])}
+fn sampleSlot(field:usize,keys:&[Word],index:usize,shape:Shape) -> Word {
+  if shape.inner==Key.None {return Projection.mappingSlot(field,keys[index])}
   let row=Projection.mappingSlot(field,keys[index/keys.length])
   return Projection.keyedSlot(row,keys[index%keys.length])
 }
 
-effect fn mapLiteral(out:&mut Bytes,field:usize,levels:u8,keys:&[Word],slots:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
-  let count=if levels==2 {keys.length*keys.length} else {keys.length}
+fn fitsKeyPair(keys:&[Word],index:usize,shape:Shape) -> bool {
+  if shape.inner==Key.None {return shape.outer.accepts(keys[index])}
+  return shape.outer.accepts(keys[index/keys.length]) && shape.inner.accepts(keys[index%keys.length])
+}
+
+effect fn keyLiteral(out:&mut Bytes,key:Key,w:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  if key==Key.Bytes32 {run out.append(b"B32.from_word(")}
+  run wordLiteral(&mut out.*,w,key.width())
+  if key==Key.Bytes32 {run out.append(b")")}
+}
+
+effect fn mapLiteral(out:&mut Bytes,field:usize,shape:Shape,keys:&[Word],slots:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let nested=shape.inner!=Key.None
+  let count=if nested {keys.length*keys.length} else {keys.length}
   let mut i=count
   while i>0 {
     i=i-1
-    if VM.load(slots,sampleSlot(field,keys,i,levels)).byteLength()!=0 {
-      run out.append(if levels==2 {b"V.nested_put("} else {b"V.map_put("})
+    if fitsKeyPair(keys,i,shape) && VM.load(slots,sampleSlot(field,keys,i,shape)).byteLength()!=0 {
+      run shape.write(Name.Put,b"V.",b"(",&mut out.*)
     }
   }
-  run out.append(if levels==2 {b"V.nested_empty()"} else {b"V.map_empty()"})
+  run shape.write(Name.Empty,b"V.",b"()",&mut out.*)
   while i<count {
-    let value=VM.load(slots,sampleSlot(field,keys,i,levels))
-    if value.byteLength()!=0 {
-      if levels==2 {
+    if fitsKeyPair(keys,i,shape) {
+      let value=VM.load(slots,sampleSlot(field,keys,i,shape))
+      if value.byteLength()!=0 {
         run out.append(b", ")
-        run wordLiteral(&mut out.*,keys[i/keys.length],160)
+        if nested {
+          run keyLiteral(&mut out.*,shape.outer,keys[i/keys.length])
+          run out.append(b", ")
+        }
+        run keyLiteral(&mut out.*,if nested {shape.inner} else {shape.outer},keys[i%keys.length])
+        run out.append(b", ")
+        run literal(&mut out.*,value)
+        run out.append(b")")
       }
-      run out.append(b", ")
-      run wordLiteral(&mut out.*,keys[i%keys.length],160)
-      run out.append(b", ")
-      run literal(&mut out.*,value)
-      run out.append(b")")
     }
     i=i+1
   }
@@ -191,12 +206,12 @@ fn declaredSlot(contract:&Contract,keys:&[Word],slot:Word,transient:bool) -> boo
     if contract.transients.get(i)!=transient {i=i+1
       continue}
     let physical=contract.slots.get(i)
-    if contract.maps.get(i)!=0 {
-      let levels=contract.maps.get(i)
-      let count=if levels==2 {keys.length*keys.length} else {keys.length}
+    if contract.maps.get(i).depth()!=0 {
+      let shape=contract.maps.get(i)
+      let count=if shape.inner!=Key.None {keys.length*keys.length} else {keys.length}
       let mut j:usize=0
       while j<count {
-        if sampleSlot(physical,keys,j,levels).compare(slot)==0 {return true}
+        if fitsKeyPair(keys,j,shape) && sampleSlot(physical,keys,j,shape).compare(slot)==0 {return true}
         j=j+1
       }
     } else if Word.fromU64(usize.toU64(physical)).compare(slot)==0 {return true}
@@ -214,7 +229,7 @@ effect fn stateLiteral(out: &mut Bytes, contract: &Contract, keys:&[Word],slots:
     if i != 0 { run out.append(b", ") }
     run Records.openMember(contract.groups.asSlice(),i,b"V.",&mut out.*)
     let physical=contract.slots.get(i)
-    if contract.maps.get(i)!=0 {run mapLiteral(&mut out.*,physical,contract.maps.get(i),keys,slots)}
+    if contract.maps.get(i).depth()!=0 {run mapLiteral(&mut out.*,physical,contract.maps.get(i),keys,slots)}
     else {
       let member=contract.packing.get(i)
       let slot=VM.load(if contract.transients.get(i) {transient} else {slots},Word.fromU64(usize.toU64(physical)))
@@ -481,7 +496,7 @@ effect fn byteList(out:&mut Bytes,data:&[u8]) -> () ! OutOfMemoryError ? &mut Al
     i=i-1}
 }
 
-effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,keys:&[Word],code:&[u8],data:&[u8],slots:&[Slot],transient:&[Slot],ctx:&Context,which:usize)
+effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,seeds:&[Word],code:&[u8],data:&[u8],slots:&[Slot],transient:&[Slot],ctx:&Context,which:usize)
   -> () ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
   let mut blob:[u8;96]=[0;96]
   blob[31]=32
@@ -501,6 +516,11 @@ effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,keys:&[Word],co
     i=i+1
   }
   let frame=run VM.executeWithReplies(code,data,slots,transient,ctx,100000,replies.asSlice())
+  let mut keys=List<Word>.make()
+  run keys.appendSlice(seeds)
+  i=0
+  while i<frame.hashKeys.length() {run includeKey(&mut keys,frame.hashKeys.get(i))
+    i=i+1}
   run out.append(b",False{},")
   run literal(&mut out.*,ctx.balance)
   run out.append(b"),")
@@ -508,7 +528,7 @@ effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,keys:&[Word],co
   while i<frame.calls.length() {
     let call=&frame.calls.asSlice()[i]
     run out.append(b"Con{RT.Returned{")
-    run stateLiteral(&mut out.*,contract,keys,call.storage.asSlice(),call.transient.asSlice())
+    run stateLiteral(&mut out.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
     run out.append(b",")
     run literal(&mut out.*,call.returnedBalance)
     run out.append(if call.accepted {b",F.Good{"} else {b",F.Bad{"})
@@ -523,7 +543,7 @@ effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,keys:&[Word],co
   while i<frame.calls.length() {
     let call=&frame.calls.asSlice()[i]
     run out.append(if call.readOnly {b"RT.ObservedQuery{"} else {b"RT.ObservedCall{"})
-    run stateLiteral(&mut out.*,contract,keys,call.storage.asSlice(),call.transient.asSlice())
+    run stateLiteral(&mut out.*,contract,keys.asSlice(),call.storage.asSlice(),call.transient.asSlice())
     run out.append(if call.readOnly {b",F.Query{"} else {b",F.Request{"})
     run wordLiteral(&mut out.*,call.target,160)
     run out.append(b",")
@@ -539,7 +559,7 @@ effect fn sampleFlow(out:&mut Bytes,contract:&Contract,m:&Method,keys:&[Word],co
     run byteList(&mut out.*,frame.data.asSlice())
   } else {
     run out.append(b"RT.Completed{")
-    run stateLiteral(&mut out.*,contract,keys,frame.storage.asSlice(),frame.transient.asSlice())
+    run stateLiteral(&mut out.*,contract,keys.asSlice(),frame.storage.asSlice(),frame.transient.asSlice())
     run out.append(b",")
     run byteList(&mut out.*,frame.data.asSlice())
   }
@@ -586,22 +606,27 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     if contract.hasMaps() {
       if view.environment[FrameInputs.SELF] {run includeKey(&mut keys,ctx.address)}
       run includeKey(&mut keys,Word.fromU64(83))
+      if contract.hasKey(Key.Bytes32) || contract.hasKey(Key.U256) {
+        // Distinguish an address-sized key from the same low bits in a 256-bit key.
+        run includeKey(&mut keys,Word.fromU64(83).bitOr(Word.fromU64(1).shiftLeft(Word.fromU64(255))))
+      }
       run includeKey(&mut keys,ctx.caller)
       while j<view.args.length() {
         if view.argAddresses.get(j) {run includeKey(&mut keys,sampleAddress(which,j))}
+        else if !view.argBytes.get(j) && !view.flagArgument(j) && (contract.hasKey(Key.U256) || contract.hasKey(Key.Bytes32)) {run includeKey(&mut keys,sample(which,j))}
         j=j+1
       }
       j=0
     }
     while j < contract.fields.length() {
       let value = sample(which, view.args.length() + j)
-      if contract.maps.get(j)!=0 {
+      if contract.maps.get(j).depth()!=0 {
         let mut k:usize=0
         while k<keys.length() {
           let cell=if which==0 {Word.zero()} else {Word.fromU64(usize.toU64(2+k+j))}
           if cell.byteLength()!=0 {
-            let id=if contract.maps.get(j)==2 {k*keys.length()+(k+1)%keys.length()} else {k}
-            run slots.append(Slot {key:sampleSlot(contract.slots.get(j),keys.asSlice(),id,contract.maps.get(j)),value:cell})
+            let id=if contract.maps.get(j).depth()==2 {k*keys.length()+(k+1)%keys.length()} else {k}
+            if fitsKeyPair(keys.asSlice(),id,contract.maps.get(j)) {run slots.append(Slot {key:sampleSlot(contract.slots.get(j),keys.asSlice(),id,contract.maps.get(j)),value:cell})}
           }
           k=k+1
         }
@@ -703,6 +728,11 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       Pipeline.observe(run batchExecution(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,view.transferCount()),before)
     } else {
       Pipeline.observe(run VM.executeWithReplies(code,calldata.asSlice(),slots.asSlice(),transient.asSlice(),&ctx,100000,&[move accepted]),before)
+    }
+    j=0
+    while j<actual.hashKeys.length() {
+      run includeKey(&mut keys,actual.hashKeys.get(j))
+      j=j+1
     }
     if view.resumes {
       run goals.append(b",")
@@ -995,6 +1025,13 @@ effect fn sourceMap(out: &mut Bytes, code: &[u8], contract: &Contract, module: u
   }
 }
 
+effect fn includeShape(shapes:&mut List<Shape>,shape:Shape) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<shapes.length() {if shapes.get(i).same(shape) {return}
+    i=i+1}
+  run shapes.append(shape)
+}
+
 effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOfMemoryError ? &mut Allocator {
   run out.append(b"{\"storage\":[")
   let mut i:usize=0
@@ -1002,7 +1039,8 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
   let mut hasWord=false
   let mut hasAddress=false
   let mut hasBool=false
-  let hasMap=!transient && contract.hasMaps()
+  let mut shapes=List<Shape>.make()
+  let mut hasFixed=false
   let mut recordGroups=List<usize>.make()
   run recordGroups.appendRepeated(contract.groups.length(),contract.records.length())
   while i < contract.fields.length() {
@@ -1036,17 +1074,21 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
     run number(&mut out.*,contract.slots.get(i))
     run out.append(b"\",\"offset\":")
     run number(&mut out.*,member.offset)
-    let tag=if contract.maps.get(i)!=0 {hasWord=true
-      hasAddress=true
-      if contract.maps.get(i)==2 {b"t_mapping(t_address,t_mapping(t_address,t_uint256))"} else {b"t_mapping(t_address,t_uint256)"}}
-      else if member.width==20 {hasAddress=true
-        b"t_address"}
-      else if member.width==1 {hasBool=true
-        b"t_bool"}
-      else {hasWord=true
-        b"t_uint256"}
     run out.append(b",\"type\":\"")
-    run out.append(tag)
+    let shape=contract.maps.get(i)
+    if shape.outer!=Key.None {
+      hasWord=true
+      if shape.uses(Key.Address) {hasAddress=true}
+      if shape.uses(Key.Bytes32) {hasFixed=true}
+      run shape.solidity(true,&mut out.*)
+      if shape.inner!=Key.None {run includeShape(&mut shapes,Shape{outer:shape.inner,inner:Key.None})}
+      run includeShape(&mut shapes,shape)
+    } else if member.width==20 {hasAddress=true
+      run out.append(b"t_address")}
+    else if member.width==1 {hasBool=true
+      run out.append(b"t_bool")}
+    else {hasWord=true
+      run out.append(b"t_uint256")}
     run out.append(b"\"}")
     i=i+1
   }
@@ -1060,9 +1102,23 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
     if hasWord || hasAddress {run out.append(b",")}
     run out.append(b"\"t_bool\":{\"encoding\":\"inplace\",\"label\":\"bool\",\"numberOfBytes\":\"1\"}")
   }
-  if hasMap {run out.append(b",\"t_mapping(t_address,t_uint256)\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_uint256\",\"label\":\"mapping(address => uint256)\",\"numberOfBytes\":\"32\"}")}
-  if !transient && contract.mapDepth()==2 {
-    run out.append(b",\"t_mapping(t_address,t_mapping(t_address,t_uint256))\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_mapping(t_address,t_uint256)\",\"label\":\"mapping(address => mapping(address => uint256))\",\"numberOfBytes\":\"32\"}")
+  if hasFixed {run out.append(b",\"t_bytes32\":{\"encoding\":\"inplace\",\"label\":\"bytes32\",\"numberOfBytes\":\"32\"}")}
+  i=0
+  while i<shapes.length() {
+    let shape=shapes.get(i)
+    run out.append(b",\"")
+    run shape.solidity(true,&mut out.*)
+    run out.append(b"\":{\"encoding\":\"mapping\",\"key\":\"")
+    run out.append(shape.outer.id())
+    run out.append(b"\",\"value\":\"")
+    if shape.inner==Key.None {run out.append(b"t_uint256")} else {
+      let inner=Shape{outer:shape.inner,inner:Key.None}
+      run inner.solidity(true,&mut out.*)
+    }
+    run out.append(b"\",\"label\":\"")
+    run shape.solidity(false,&mut out.*)
+    run out.append(b"\",\"numberOfBytes\":\"32\"}")
+    i=i+1
   }
   i=0
   while i<recordGroups.length() {
@@ -1235,7 +1291,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"kernels\":[")
   run out.append(if verdict {b"\"silk\",\"lean-bendtt\""} else {b"\"silk\""})
   run out.append(b"],\"validationScope\":\"")
-  run out.append(if contract.groups.length()!=0 {b"record-storage-v1"} else if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.mapDepth()==2 {b"nested-address-mapping-storage-v1"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
+  run out.append(if contract.hasKey(Key.U256) || contract.hasKey(Key.Bytes32) {b"word-key-mapping-v1"} else if contract.groups.length()!=0 {b"record-storage-v1"} else if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.mapDepth()==2 {b"nested-address-mapping-storage-v1"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
   run out.append(if verdict {b"\",\"verifier\":\"BendTT\""} else {b"\",\"verifier\":\"Silk\""})
   run out.append(b",\"unsafe\":[],\"lawsFileSha256\":\"")
   run hex(&mut out, lawsHash)

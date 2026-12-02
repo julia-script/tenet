@@ -105,12 +105,14 @@ pub struct ExternalCall {
 }
 
 pub struct FrameResult {
+  pub hashKeys:List<Word>,
   pub meter:Meter, pub exceptional:bool,
   pub balance: Word, pub logs: List<Event>, pub calls: List<ExternalCall>,
   pub callbacks: List<Receipt>, pub reverted: bool, pub data: List<u8>, pub storage: List<Slot>, pub transient: List<Slot>,
 }
 
 struct Machine {
+  hashKeys:List<Word>,
   meter:Meter,
   pc: usize, stack: List<Word>, memory: List<u8>, jumps: List<u8>,
   storage: List<Slot>, transient: List<Slot>, balance: Word, returnData: List<u8>,
@@ -408,6 +410,7 @@ effect fn create(m:&mut Machine,deterministic:bool,ctx:&Context,fuel:&mut usize,
     number:ctx.number,chain:ctx.chain,readOnly:false}
   let mut receipt=run frame(init,b"",&[],&[],&child,&mut fuel.*,&[],&[],false,depth+1,move snapshot,&[],accounts,false)
   if !receipt.reverted {drop run install(&mut receipt,index)}
+  run m.hashKeys.appendList(move receipt.hashKeys)
   run m.calls.appendList(move receipt.calls)
   if receipt.reverted {
     m.meter.left=m.meter.left+receipt.meter.left
@@ -510,6 +513,7 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
         m.transient=run currentSlots(accounts,&m.meter,ctx.address,true)
         run m.logs.appendList(move receipt.logs)
       }
+      run m.hashKeys.appendList(move receipt.hashKeys)
       run m.calls.appendList(move receipt.calls)
       m.returnData=move receipt.data
     }
@@ -548,6 +552,7 @@ effect fn external(m: &mut Machine, opcode:u8, ctx: &Context, code: &[u8], fuel:
           m.balance = receipt.balance
           run m.logs.appendList(move receipt.logs)
         }
+        run m.hashKeys.appendList(move receipt.hashKeys)
         run m.calls.appendList(move receipt.calls)
         run m.callbacks.appendList(move receipt.callbacks)
         m.returnData = move receipt.data
@@ -671,6 +676,7 @@ effect fn callbacks(m: &mut Machine, code: &[u8], parent: &Context, staticContex
     let child=Context{address:parent.address,caller:spec.caller,value:spec.value,balance:credited,
       timestamp:parent.timestamp,number:parent.number,chain:parent.chain,readOnly:staticContext || spec.readOnly}
     let result=run frame(code,spec.data,storage.asSlice(),transient.asSlice(),&child,&mut fuel.*,flat.asSlice(),spec.calls,true,depth+2,Meter.make(false,0),storage.asSlice(),&[],true)
+    run m.hashKeys.appendList(move result.hashKeys)
     let mut receipt=Receipt{depth:depth+2,reverted:result.reverted,data:move result.data,balance:if result.reverted {balance} else {result.balance},
       storage:List<Slot>.make(),transient:List<Slot>.make(),logs:run copyLogs(result.logs.asSlice()),calls:run copyCalls(result.calls.asSlice())}
     run receipt.storage.appendSlice(result.storage.asSlice())
@@ -804,7 +810,7 @@ effect fn frame(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slo
   if !meter.enabled && ctx.readOnly && ctx.value.byteLength() != 0 { fail VmError.InvalidSchedule }
   let metered=meter.enabled
   let mut exceptional=false
-  let mut m = Machine { meter:move meter, pc: 0, balance: ctx.balance, returnData: List<u8>.make(), replyIndex: 0,
+  let mut m = Machine { hashKeys:List<Word>.make(),meter:move meter, pc: 0, balance: ctx.balance, returnData: List<u8>.make(), replyIndex: 0,
     logs: List<Event>.make(), calls: List<ExternalCall>.make(), callbacks: List<Receipt>.make(), stack: List<Word>.make(), memory: List<u8>.make(),
     jumps: run destinations(code), storage: List<Slot>.make(), transient: List<Slot>.make() }
   run m.storage.appendSlice(initial)
@@ -836,7 +842,7 @@ effect fn frame(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slo
     run m.storage.appendSlice(initial)
     run m.transient.appendSlice(transient)
   }
-  return FrameResult { meter:move m.meter,exceptional:exceptional,callbacks: move m.callbacks, balance: m.balance, logs: move m.logs, calls: move m.calls, reverted: reverted, data: move output, storage: move m.storage, transient: move m.transient }
+  return FrameResult { hashKeys:move m.hashKeys,meter:move m.meter,exceptional:exceptional,callbacks: move m.callbacks, balance: m.balance, logs: move m.logs, calls: move m.calls, reverted: reverted, data: move output, storage: move m.storage, transient: move m.transient }
 }
 
 
@@ -884,6 +890,9 @@ effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], initial:&[
       let view = Slice.view(m.memory.asSlice(), r.start, r.size)
       if op == 0x20 {
         run m.meter.sized(length,6,true)
+        // Retain the original key for the build's gas-abstracted comparisons.
+        // A storage slot hash itself cannot be inverted after a computed-key write.
+        if !m.meter.enabled && r.size==64 {run m.hashKeys.append(readWord(view,Word.zero()))}
         let digest = keccak256(view)
         run push(&mut m.*, Word.fromBytes(&digest))
       } else {
