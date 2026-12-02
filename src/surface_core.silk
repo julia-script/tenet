@@ -22,7 +22,7 @@ struct Module { name:Bytes, source:Bytes, tree:Syntax, aliases:List<Alias> }
 struct Ctor { parent:NameId, tag:NameId, fields:List<Quantity> }
 struct State { ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
 struct Binding { name:Bytes, typeId:TermId, q:Quantity }
-struct Local { q:Quantity, value:TermId }
+union Local { Let { q:Quantity, value:TermId }, Rewrite { proof:TermId, motive:TermId } }
 impl Copy for Local {}
 
 fn white(ch:u8) -> bool {return ch==32 || ch==10 || ch==13 || ch==9}
@@ -193,10 +193,42 @@ fn ctorIndex(st:&State,key:&[u8]) -> usize {
   }
   return usize.MAX
 }
+// A rewrite motive binds its endpoint and the equality evidence in that
+// order. Neither binding is in scope when checking the continuation.
+effect fn rewritePrefix(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> Local
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut evidenceName=Bytes.make()
+  ws(&mut c.*)
+  if c.at<c.text.length && letter(c.text[c.at]) {
+    let saved=c.at
+    let candidate=run symbolName(&mut c.*)
+    if take(&mut c.*,b"@") {evidenceName=move candidate} else {c.at=saved}
+  }
+  let proof=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  run need(&mut c.*,b":")
+  run scope.append(Binding{name:run Bytes.copy(b"_"),typeId:TermId{index:u32.MAX},q:Quantity.Erased})
+  run scope.append(Binding{name:move evidenceName,typeId:TermId{index:u32.MAX},q:Quantity.Erased})
+  let motive=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  drop scope.pop()
+  drop scope.pop()
+  drop take(&mut c.*,b";")
+  return Local.Rewrite{proof:proof,motive:motive}
+}
+effect fn continueStep(book:&mut Book,step:Local,body:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  return match step {
+    Local.Let{q,value} => run add(&mut book.*,Term.Let{quantity:q,value:value,body:body})
+    Local.Rewrite{proof,motive} => run add(&mut book.*,Term.Rwt{proof:proof,motive:motive,body:body})
+  }
+}
 effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>512 {fail ElabError.Unsupported}
   ws(&mut c.*)
+  if take(&mut c.*,b"%") {
+    let step=run rewritePrefix(&mut st.*,m,&mut c.*,&mut scope.*,depth)
+    let rest=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    return run continueStep(&mut st.book,step,rest)
+  }
   if take(&mut c.*,b"{") {
     if take(&mut c.*,b"==") {run need(&mut c.*,b"}")
       return run add(&mut st.book,Term.Rfl)}
@@ -496,12 +528,18 @@ effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding
     if i==last {fail ElabError.Unsupported}
     while i+1<last {
       let mut value=Cursor{text:line(m,i),at:0}
+      if take(&mut value,b"%") {
+        run lets.append(run rewritePrefix(&mut st.*,m,&mut value,&mut scope.*,0))
+        run end(&mut value)
+        i=i+1
+        continue
+      }
       let quantity=q(&mut value)
       let name=run symbolName(&mut value)
       run need(&mut value,b"=")
       let rhs=run expression(&mut st.*,m,&mut value,&mut scope.*,0)
       run end(&mut value)
-      run lets.append(Local{q:quantity,value:rhs})
+      run lets.append(Local.Let{q:quantity,value:rhs})
       run scope.append(Binding{name:move name,q:quantity,typeId:rhs})
       i=i+1
     }
@@ -518,8 +556,7 @@ effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding
   }
   i=lets.length()
   while i>0 {i=i-1
-    let v=lets.get(i)
-    result=run add(&mut st.book,Term.Let{quantity:v.q,value:v.value,body:result})}
+    result=run continueStep(&mut st.book,lets.get(i),result)}
   return run lambdas(&mut st.book,&scope.*,params,result)
 }
 

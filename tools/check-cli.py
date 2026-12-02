@@ -1265,6 +1265,21 @@ def main():
         assert "native live check rejected parity" in run("prove", "--check-only", recursive.name,
                                                          env=no_tools, success=False)
         recursive.write_text(traversal)
+        rewrite = project / "rewrite.bend"
+        rewrites = (
+            "import Base\n"
+            "def flip(+a: Bool,+b: Bool,e: {a == b : Bool}) -> {Bool.not(a) == Bool.not(b) : Bool}:\n"
+            "  %e : {Bool.not(a) == Bool.not(_) : Bool}\n  {==}\n"
+            "def trans(+a: Bool,+b: Bool,+c: Bool,p: {a == b : Bool},q: {b == c : Bool}) -> {a == c : Bool}:\n"
+            "  %q : {a == _ : Bool}; p\n"
+            "def depend(+x: Bool,+y: Bool,e: {x == y : Bool}) -> {e == e : {x == y : Bool}}:\n"
+            "  %p@e : {p == p : {x == _ : Bool}}\n  {==}\n"
+        )
+        rewrite.write_text(rewrites)
+        run("prove", "--check-only", rewrite.name, env=no_tools)
+        rewrite.write_text(rewrites.replace("%q : {a == _ : Bool}", "%q : {c == _ : Bool}"))
+        run("prove", "--check-only", rewrite.name, env=no_tools, success=False)
+        rewrite.write_text(rewrites)
         proof_path = project / "PROOF.tenet"
         original_proof = proof_path.read_text()
         for proof in (original_proof.replace("{==}", "False{}"),
@@ -1302,6 +1317,7 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        run("prove", "--verdict", rewrite.name, env=verified_env)
         run("prove", "--verdict", recursive.name, env=verified_env)
         run("prove", "--verdict", functions.name, env=verified_env)
         run("prove", "--verdict", match_path.name, env=verified_env)
