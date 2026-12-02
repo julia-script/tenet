@@ -21,7 +21,7 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
+enum Op { Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, Div, ProvenDiv, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
 struct Expr { witness:usize, address:bool, op: Op, a: usize, b: usize }
 impl Copy for Expr {}
 
@@ -115,7 +115,7 @@ fn fitsExpression(m:&Method,index:usize,depth:usize,remaining:&mut usize) -> boo
   }
   if e.op==Op.MapGet {return fitsExpression(m,e.b,depth+1,&mut remaining.*)}
   if e.op==Op.ReplyWord || e.op==Op.Not {return fitsExpression(m,e.a,depth+1,&mut remaining.*)}
-  if e.op==Op.Add || e.op==Op.Sub || e.op==Op.Mul || e.op==Op.And || e.op==Op.Or || e.op==Op.Xor || e.op==Op.ShiftLeft || e.op==Op.ShiftRight || e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ReplyChoice || e.op==Op.Alternatives {
+  if e.op==Op.Add || e.op==Op.Sub || e.op==Op.Mul || e.op==Op.And || e.op==Op.Or || e.op==Op.Xor || e.op==Op.ShiftLeft || e.op==Op.ShiftRight || e.op==Op.Div || e.op==Op.ProvenDiv || e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ReplyChoice || e.op==Op.Alternatives {
     return fitsExpression(m,e.a,depth+1,&mut remaining.*) && fitsExpression(m,e.b,depth+1,&mut remaining.*)
   }
   return true
@@ -256,20 +256,22 @@ impl Contract {
       i=i+1}
     return false
   }
-  pub fn hasShifts(self:&Self) -> bool {
+  fn usesOperation(self:&Self,first:Op,second:Op) -> bool {
     let mut i:usize=0
     while i<self.methods.length() {
       let m=&self.methods.asSlice()[i]
       let mut j:usize=0
       while j<m.expr.length() {
         let op=m.expr.get(j).op
-        if op==Op.ShiftLeft || op==Op.ShiftRight {return true}
+        if op==first || op==second {return true}
         j=j+1
       }
       i=i+1
     }
     return false
   }
+  pub fn hasShifts(self:&Self) -> bool {return self.usesOperation(Op.ShiftLeft,Op.ShiftRight)}
+  pub fn hasDivision(self:&Self) -> bool {return self.usesOperation(Op.Div,Op.ProvenDiv)}
   pub fn hasBytes(self:&Self) -> bool {
     let mut i:usize=0
     while i<self.methods.length() {
@@ -470,6 +472,7 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
       else if Syntax.equal(name, b"add_wrap") { Op.Add } else if Syntax.equal(name, b"sub_wrap") { Op.Sub }
       else if Syntax.equal(name,b"shl") {Op.ShiftLeft} else if Syntax.equal(name,b"shr") {Op.ShiftRight}
       else if Syntax.equal(name,b"and") {Op.And} else if Syntax.equal(name,b"or") {Op.Or} else if Syntax.equal(name,b"xor") {Op.Xor} else if Syntax.equal(name,b"not") {Op.Not}
+      else if Syntax.equal(name,b"div") {Op.ProvenDiv}
       else if Syntax.equal(name,b"add") {Op.ProvenAdd} else if Syntax.equal(name,b"sub") {Op.ProvenSub} else if Syntax.equal(name, b"mul_wrap") { Op.Mul } else { fail SourceError.UnsupportedExpression }
     run need(&mut c.*, b"(")
     if node.op != Op.One && node.op != Op.Zero {
@@ -480,7 +483,7 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
         node.b = run expression(&mut c.*, &mut m.*, fields, maps, depth + 1)
         if m.expr.get(node.b).address {fail SourceError.UnsupportedExpression}
       }
-      if node.op==Op.ProvenSub || node.op==Op.ProvenAdd {
+      if node.op==Op.ProvenSub || node.op==Op.ProvenAdd || node.op==Op.ProvenDiv {
         run need(&mut c.*,b",")
         let cap=run ident(&mut c.*)
         let mut i:usize=0
@@ -490,7 +493,9 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
         if w.sum!=(node.op==Op.ProvenAdd) {fail SourceError.UnsupportedExpression}
         let left=if w.sum {w.lo} else {w.hi}
         let right=if w.sum {m.expr.get(w.hi).b} else {w.lo}
-        if !sameAtom(m.expr.get(node.a),m.expr.get(left)) || !sameAtom(m.expr.get(node.b),m.expr.get(right)) {fail SourceError.UnsupportedExpression}
+        if node.op==Op.ProvenDiv {
+          if m.expr.get(w.lo).op!=Op.One || !sameAtom(m.expr.get(node.b),m.expr.get(w.hi)) {fail SourceError.UnsupportedExpression}
+        } else if !sameAtom(m.expr.get(node.a),m.expr.get(left)) || !sameAtom(m.expr.get(node.b),m.expr.get(right)) {fail SourceError.UnsupportedExpression}
         node.witness=i
       }
     }
@@ -614,7 +619,7 @@ effect fn conditional(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mut Meth
 
 // Only immutable bindings can index a live inequality across a storage write.
 fn sameAtom(a:Expr,b:Expr) -> bool {
-  return (a.op==Op.Argument || a.op==Op.Local) && a.op==b.op && a.a==b.a
+  return (a.op==Op.Argument || a.op==Op.Local || a.op==Op.One || a.op==Op.Zero) && a.op==b.op && a.a==b.a
 }
 effect fn inequality(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<bool>) -> [usize;2] ! SourceError | OutOfMemoryError ? &mut Allocator {
   run need(&mut c.*,b"(")
@@ -671,7 +676,7 @@ effect fn needStatement(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&Li
 effect fn guardedWord(c:&mut Cursor<'_>,method:&mut Method,fields:&[Bytes],maps:&List<bool>) -> usize ! SourceError | OutOfMemoryError ? &mut Allocator {
   run need(&mut c.*,b"(")
   let left=run expression(&mut c.*,&mut method.*,fields,maps,0)
-  let op=if take(&mut c.*,b"+?") {Op.Add} else if take(&mut c.*,b"-?") {Op.Sub} else {fail SourceError.UnsupportedExpression}
+  let op=if take(&mut c.*,b"+?") {Op.Add} else if take(&mut c.*,b"-?") {Op.Sub} else if take(&mut c.*,b"/?") {Op.Div} else {fail SourceError.UnsupportedExpression}
   let right=run expression(&mut c.*,&mut method.*,fields,maps,0)
   run need(&mut c.*,b")")
   if method.expr.get(left).address || method.expr.get(right).address {fail SourceError.UnsupportedExpression}
@@ -1408,8 +1413,8 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
     }
     return run out.append(b")")
   }
-  if e.op==Op.ProvenSub || e.op==Op.ProvenAdd {
-    run out.append(if e.op==Op.ProvenAdd {b"CheckedWords.sum("} else {b"CheckedWords.subtract("})
+  if e.op==Op.ProvenSub || e.op==Op.ProvenAdd || e.op==Op.ProvenDiv {
+    run out.append(if e.op==Op.ProvenDiv {b"CheckedWords.quotient("} else if e.op==Op.ProvenAdd {b"CheckedWords.sum("} else {b"CheckedWords.subtract("})
     run term(view,e.a,bindings,&mut out.*)
     run out.append(b", ")
     run term(view,e.b,bindings,&mut out.*)
@@ -1464,7 +1469,7 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
   if e.op == Op.Field { return run indexed(&mut out.*, b"field", bindings.get(e.a)) }
   if e.op == Op.Zero { return run out.append(b"Word.zero(256n)") }
   if e.op == Op.One { return run out.append(b"Word.inc(256n, Word.zero(256n))") }
-  run out.append(if e.op == Op.Add { b"Word.add(256n, " } else if e.op == Op.Sub { b"Word.sub(256n, " } else if e.op==Op.ShiftLeft {b"TenetShifts.left("} else if e.op==Op.ShiftRight {b"TenetShifts.right("} else if e.op==Op.And {b"Word.and(256n, "} else if e.op==Op.Or {b"Word.or(256n, "} else if e.op==Op.Xor {b"Word.xor(256n, "} else if e.op==Op.Not {b"Word.not(256n, "} else { b"Word.mul(256n, " })
+  run out.append(if e.op == Op.Add { b"Word.add(256n, " } else if e.op == Op.Sub { b"Word.sub(256n, " } else if e.op==Op.Div {b"TenetDivision.quotient("} else if e.op==Op.ShiftLeft {b"TenetShifts.left("} else if e.op==Op.ShiftRight {b"TenetShifts.right("} else if e.op==Op.And {b"Word.and(256n, "} else if e.op==Op.Or {b"Word.or(256n, "} else if e.op==Op.Xor {b"Word.xor(256n, "} else if e.op==Op.Not {b"Word.not(256n, "} else { b"Word.mul(256n, " })
   run term(view, e.a, bindings, &mut out.*)
   if e.op==Op.Not {return run out.append(b")")}
   run out.append(b", ")
@@ -1569,6 +1574,7 @@ effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize
 pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   let mut out = run Bytes.copy(b"import Base\n")
   run out.append(contract.imports.asSlice())
+  if contract.hasDivision() {run out.append(b"import ./division.bend as TenetDivision\n")}
   if contract.hasShifts() {run out.append(b"import ./shifts.bend as TenetShifts\n")}
   if contract.hasBytes() {run out.append(b"import ./dynamic_abi.bend as DABI\n")}
   if contract.fields.length()!=0 || contract.hasBytes() {run out.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\nimport ./chain.bend as C\nimport ./abi.bend as A\n")}
@@ -1948,7 +1954,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         if store.guarded {
           let binary=view.expr.get(store.expr)
           run indexed(&mut out,b"+guard",j)
-          run out.append(if binary.op==Op.Add {b" = CheckedWords.add("} else {b" = CheckedWords.sub("})
+          run out.append(if binary.op==Op.Div {b" = CheckedWords.div("} else if binary.op==Op.Add {b" = CheckedWords.add("} else {b" = CheckedWords.sub("})
           run term(view,binary.a,&bindings,&mut out)
           run out.append(b", ")
           run term(view,binary.b,&bindings,&mut out)
@@ -2115,6 +2121,7 @@ effect fn wordNode(contract:&Contract,m:&Method,index:usize,depth:usize,memo:&mu
   } else {
     let choice=e.op==Op.PickLess || e.op==Op.PickEqual
     let operator=if e.op==Op.Add || e.op==Op.ProvenAdd {Operator.Add}
+      else if e.op==Op.Div || e.op==Op.ProvenDiv {Operator.Div}
       else if e.op==Op.Sub || e.op==Op.ProvenSub {Operator.Sub} else if e.op==Op.Mul {Operator.Mul}
       else if e.op==Op.And {Operator.And} else if e.op==Op.Or {Operator.Or} else if e.op==Op.Xor {Operator.Xor}
       else if e.op==Op.Not {Operator.Not} else if e.op==Op.ShiftLeft {Operator.ShiftLeft}
@@ -2253,7 +2260,7 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
   }
   run emit(contract,view, e.b, &mut code.*)
   run emit(contract,view, e.a, &mut code.*)
-  run op(&mut code.*, if e.op == Op.Add || e.op==Op.ProvenAdd { Opcode.Add } else if e.op == Op.Sub || e.op==Op.ProvenSub { Opcode.Sub } else if e.op==Op.And {Opcode.And} else if e.op==Op.Or {Opcode.Or} else if e.op==Op.Xor {Opcode.Xor} else { Opcode.Mul })
+  run op(&mut code.*, if e.op == Op.Add || e.op==Op.ProvenAdd { Opcode.Add } else if e.op == Op.Sub || e.op==Op.ProvenSub { Opcode.Sub } else if e.op==Op.Div || e.op==Op.ProvenDiv {Opcode.Div} else if e.op==Op.And {Opcode.And} else if e.op==Op.Or {Opcode.Or} else if e.op==Op.Xor {Opcode.Xor} else { Opcode.Mul })
 }
 
 effect fn emitLog(contract:&Contract,m:&Method,emission:Emission,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -2282,15 +2289,21 @@ effect fn emitLog(contract:&Contract,m:&Method,emission:Emission,code:&mut List<
 
 effect fn guardWord(contract:&Contract,m:&Method,expr:usize,target:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
   let binary=m.expr.get(expr)
-  if binary.op==Op.Add {
-    run emit(contract,m,binary.a,&mut code.*)
-    run emit(contract,m,expr,&mut code.*)
-  } else {
+  if binary.op==Op.Div {
     run emit(contract,m,binary.b,&mut code.*)
-    run emit(contract,m,binary.a,&mut code.*)
+    run push(&mut code.*,0)
+    run op(&mut code.*,Opcode.Lt)
+  } else {
+    if binary.op==Op.Add {
+      run emit(contract,m,binary.a,&mut code.*)
+      run emit(contract,m,expr,&mut code.*)
+    } else {
+      run emit(contract,m,binary.b,&mut code.*)
+      run emit(contract,m,binary.a,&mut code.*)
+    }
+    run op(&mut code.*,Opcode.Lt)
+    run op(&mut code.*,Opcode.Iszero)
   }
-  run op(&mut code.*,Opcode.Lt)
-  run op(&mut code.*,Opcode.Iszero)
   run jumpIf(&mut code.*,target)
   run push(&mut code.*,0x4e487b71)
   run push(&mut code.*,224)

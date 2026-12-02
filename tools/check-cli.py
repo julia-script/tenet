@@ -484,6 +484,19 @@ def check_addition(artifact):
         assert failed.is_error and state.get_storage(account, 0) == maximum
         assert failed.output == keccak(b"TooLarge(uint256,uint256)")[:4] + maximum.to_bytes(32, "big") + delta.to_bytes(32, "big")
 
+    for signature in (b"divide(uint256)", b"divide_proved(uint256)"):
+        for value, divisor in [(0, 1), (17, 7), (3, maximum), (maximum, 1 << 255),
+                               (maximum - 1, 3), (1 << 255, 1 << 255), (maximum, 0)]:
+            state.set_storage(account, 0, value)
+            data = keccak(signature)[:4] + divisor.to_bytes(32, "big")
+            result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime), tx)
+            if divisor:
+                assert not result.is_error and state.get_storage(account, 0) == value // divisor
+            else:
+                expected = (bytes.fromhex("4e487b71") + (17).to_bytes(32, "big") if signature == b"divide(uint256)"
+                            else keccak(b"TooLarge(uint256,uint256)")[:4] + bytes(64))
+                assert result.is_error and result.output == expected and state.get_storage(account, 0) == value
+
 
 def check_transient(artifact):
     check_solc_layout(artifact, "uint256 transient scratch; uint256 saved;")
@@ -833,7 +846,8 @@ def main():
         original = source.read_text()
         for change in (("U256.add(old, delta, fits)", "U256.add(delta, delta, fits)"),
                        ("U256.check_fits(old, delta)", "U256.check_le(old, delta)"),
-                       ("U256.add(old, delta, fits)", "U256.sub(delta, old, fits)")):
+                       ("U256.add(old, delta, fits)", "U256.sub(delta, old, fits)"),
+                       ("U256.div(self.count,d,nonzero)", "U256.div(d,self.count,nonzero)")):
             source.write_text(original.replace(*change))
             run("build", success=False)
             assert checked.read_bytes() == image
