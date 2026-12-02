@@ -500,6 +500,42 @@ effect fn constructor(book: &Book, core: &mut Core.Core, name: &[u8], unit: usiz
   return run core.put(Core.TUP, 1, label, tail, 0)
 }
 
+// Each stuck projection spends one tick on its application, one on the
+// projector and one on its pattern. The innermost label spends one more.
+effect fn deepScrutinees() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut offset:usize=0
+  let book=run KernelText.parse(b"data : <x> = .x",&mut offset)
+  let mut core=run Core.read(&book)
+  core.memoizeClosedHeads=true
+  let mode=Eval.Mode{rigid:false,transparent:true,closed:false}
+  let label=run core.put(Core.LAB,1,Words.nameId(&book,b"x"),0,0)
+  let pattern=run core.put(Core.PRJ,1,label,0,0)
+  let mut term=label
+  let mut i:usize=0
+  while i<4096 {term=run core.put(Core.APP,1,pattern,term,0)
+    i=i+1}
+  let mut fuel:usize=3*i
+  match move run Effect.result(Eval.head(&mut core,mode,&mut fuel,term)) {
+    Result<usize,CheckError | OutOfMemoryError>.Success{value:_} => {run Testing.expect(false,"reject missing scrutinee fuel")}
+    Result<usize,CheckError | OutOfMemoryError>.Failure{error} => match move error {
+      CheckError e => {run Testing.expect(e==CheckError.OutOfFuel,"nested scrutinees exhaust the original budget")}
+      OutOfMemoryError e => {fail move e}
+    }
+  }
+  run Testing.expect(core.closedHeads[1].length()==0,"incomplete reductions must not enter the cache")
+  fuel=3*i+1
+  let stuck=run Eval.head(&mut core,mode,&mut fuel,term)
+  run Testing.expect(stuck==term && fuel==0,"stuck patterns preserve every argument and the exact cold budget")
+  fuel=1
+  let warm=run Eval.head(&mut core,mode,&mut fuel,term)
+  run Testing.expect(warm==term && fuel==0,"a completed reduction costs one cached tick")
+}
+
+test effect fn nestedScrutineeBudget() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run deepScrutinees() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
 effect fn checkOpacityCache() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
   let mut offset:usize=0
   let book=run KernelText.parse(b"opaque secret : <x,y> = .x",&mut offset)
