@@ -204,3 +204,74 @@ def batch(-S: Data,steps: List<&2,PaymentStep>,+static: Bool,st: S,+balance: Wor
     case Con{Pay{to,+v,before},rest}:
       batch_logs(S,static,before,gate(S,Bool.not(Bool.or(Bool.and(static,Bool.not(zero(v))),Cmp.is_lt(Word.cmp(256n,balance,v)))),
         F.Yield{st,F.Request{to,v,Nil{}},back => liquid => reply => transfer_reply(S,reply,batch(S,rest,static,back,liquid,after))}))
+
+# Resumption of a general call sequence. The mode fixes both the EVM call
+# instruction and how a successful return is decoded.
+type OutputKind is Data:
+  SendOutput{}
+  RawOutput{}
+  UnitOutput{}
+  WordOutput{}
+  AddressOutput{}
+
+def present(-T: Data,x: Maybe<&2,T>) -> Bool:
+  match x:
+    case None{}: False{}
+    case Some{v}: True{}
+def valid_output(kind: OutputKind,data: F.Bytes) -> Bool:
+  match kind:
+    case UnitOutput{}: present(Unit,unit_result(data))
+    case WordOutput{}: present(Word(256n),A.Abi.word(data))
+    case AddressOutput{}: present(F.Address,address_result(data))
+    case other: True{}
+def strict_output(-S: Data,kind: OutputKind,reply: F.Reply,k: F.Reply -> F.Run<S>) -> F.Run<S>:
+  match reply:
+    case F.Bad{reason}: F.Stop{reason}
+    case F.Good{+data}: gate(S,valid_output(kind,data),k(F.Good{data}))
+def resume_output(-S: Data,kind: OutputKind,reply: F.Reply,k: F.Reply -> F.Run<S>) -> F.Run<S>:
+  match kind:
+    case RawOutput{}: k(reply)
+    case other: strict_output(S,other,reply,k)
+def address_or_zero(x: Maybe<&2,F.Address>) -> F.Address:
+  match x:
+    case None{}: Word.zero(160n)
+    case Some{v}: v
+def reply_address(reply: F.Reply) -> F.Address:
+  match reply:
+    case F.Bad{d}: Word.zero(160n)
+    case F.Good{d}: address_or_zero(address_result(d))
+
+def perform(-S: Data,kind: OutputKind,query: Bool,static: Bool,+st: S,+balance: Word(256n),to: F.Address,+v: Word(256n),data: F.Bytes,
+            k: S -> Word(256n) -> F.Reply -> F.Run<S>) -> F.Run<S>:
+  match query:
+    case True{}: F.Ask{st,F.Query{to,data},back => liquid => reply => resume_output(S,kind,reply,k(back,liquid))}
+    case False{}: gate(S,Bool.not(Bool.and(static,Bool.not(zero(v)))),raw_call(S,st,to,v,data,balance,back => liquid => reply => resume_output(S,kind,reply,k(back,liquid))))
+
+def log_one(-S: Data,static: Bool,event: F.Log,k: Unit -> F.Run<S>) -> F.Run<S>: gate(S,Bool.not(static),F.Logged{event,k(Unit{})})
+
+def write_access(-S: Data,static: Bool,k: Unit -> F.Run<S>) -> F.Run<S>: gate(S,Bool.not(static),k(Unit{}))
+
+def check_fit(-S: Data,ok: Bool,k: Unit -> F.Run<S>) -> F.Run<S>:
+  match ok:
+    case False{}: F.Stop{panic()}
+    case True{}: k(Unit{})
+
+type Returned<-S: Data> is Data:
+  Returned{state: S,balance: Word(256n),reply: F.Reply}
+
+type Seen<-S: Data> is Data:
+  Incomplete{}
+  Completed{state: S,output: F.Bytes}
+  Refused{error: F.Bytes}
+  ObservedCall{state: S,request: F.Request,rest: Seen<S>}
+  ObservedQuery{state: S,query: F.Query,rest: Seen<S>}
+
+# Project a finite run for comparison with a concrete bytecode execution.
+def observe(-S: Data,fuel: Nat,tree: F.Run<S>,answers: List<&2,Returned<S>>) -> Seen<S>:
+  match fuel tree answers:
+    case 1n+p F.Over{st,out} Nil{}: Completed{st,out}
+    case 1n+p F.Stop{err} Nil{}: Refused{err}
+    case 1n+p F.Logged{log,tail} xs: observe(S,p,tail,xs)
+    case 1n+p F.Yield{st,req,k} Con{Returned{back,b,reply},xs}: ObservedCall{st,req,observe(S,p,k(back,b,reply),xs)}
+    case 1n+p F.Ask{st,q,k} Con{Returned{back,b,reply},xs}: ObservedQuery{st,q,observe(S,p,k(back,b,reply),xs)}
+    case n t xs: Incomplete{}

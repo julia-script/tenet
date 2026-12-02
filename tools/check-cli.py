@@ -148,6 +148,54 @@ def check_batch(artifact):
     assert call(static=True).is_error and balances() == (10, 4, 4) and state.get_storage(account, 0) == 91
 
 
+def check_composed(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    oracle, recipient = [(0xcc00 + n).to_bytes(20, "big") for n in range(2)]
+    calls = []
+
+    class Observer(vm):
+        @classmethod
+        def apply_computation(cls, state, message, transaction_context, parent_computation=None):
+            if message.to in (oracle, recipient):
+                calls.append((message.to, message.is_static, message.value, message.data_as_bytes))
+            return super().apply_computation(state, message, transaction_context, parent_computation)
+
+    state.computation_class = Observer
+    record = keccak(b"record(uint256)")[:4]
+    query = keccak(b"quote()")[:4]
+    # The static quote returns seven. The later record() call reenters the router
+    # with setLast(50) so its continuation must use callback-returned storage.
+    quote = bytes.fromhex("60075f5260205ff3")
+    callback = (b"\x63" + keccak(b"setLast(uint256)")[:4] + bytes.fromhex("60e01b5f5260326004525f5f60245f5f")
+                + b"\x73" + account + bytes.fromhex("5af15000"))
+    def oracle_code(on_record):
+        return bytes.fromhex("36600414") + bytes([0x60, 7 + len(on_record), 0x57]) + on_record + b"\x5b" + quote
+
+    state.set_code(oracle, oracle_code(callback))
+    data = keccak(b"route(address,address)")[:4] + oracle.rjust(32,b"\0") + recipient.rjust(32,b"\0")
+    def route():
+        calls.clear()
+        return Observer.apply_message(state, Message(1_000_000, account, sender, 0, data, runtime), tx)
+
+    state.set_balance(account, 20)
+    assert not route().is_error
+    assert calls == [(oracle, True, 0, query), (recipient, False, 7, b""), (oracle, False, 0, record + (7).to_bytes(32,"big"))]
+    assert state.get_storage(account, 0) == 57 and state.get_balance(account) == 13
+    state.set_code(recipient, bytes.fromhex("60ab5f5360015ffd"))
+    assert not route().is_error and state.get_balance(account) == 13 and state.get_storage(account, 0) == 50
+    assert calls[-1][-1] == record + bytes(32)
+    state.set_balance(account, 3)
+    assert not route().is_error and [c[0] for c in calls] == [oracle, oracle] and state.get_storage(account, 0) == 50
+    state.set_balance(account, 20)
+    state.set_code(recipient, b"\x00")
+    state.set_code(oracle, oracle_code(bytes.fromhex("60cd5f5360015ffd")))
+    rejected = route()
+    assert rejected.is_error and rejected.output == b"\xcd"
+    assert len(calls) == 3 and state.get_storage(account, 0) == 50 and state.get_balance(account) == 20
+    state.set_code(oracle, b"\x00")
+    assert route().is_error and calls == [(oracle, True, 0, query)]
+
+
 def check_interfaces(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     oracle = (0xcafe).to_bytes(20, "big")
@@ -669,6 +717,17 @@ def main():
         source = project / "lender.tenet"
         source.write_text(source.read_text().replace("U256.LE(before, after)", "U256.LE(before, before)")
                           .replace("U256.check_le(before, after)", "U256.check_le(before, before)"))
+        run("build", success=False)
+        assert checked.read_bytes() == image
+        project = work / "composed-calls"
+        shutil.copytree(ROOT / "examples/composed-calls", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        image = checked.read_bytes()
+        check_composed(json.loads(image))
+        source = project / "router.tenet"
+        src = source.read_text()
+        source.write_text(src.replace("Tx.ask(Oracle.quote(), oracle)", "Tx.ask(Oracle.quote(), recipient)"))
         run("build", success=False)
         assert checked.read_bytes() == image
         project = work / "interfaces"
