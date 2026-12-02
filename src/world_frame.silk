@@ -251,14 +251,80 @@ effect fn configure(value:&Value,meter:&mut Meter) -> u64 ! VmError | OutOfMemor
   return cost
 }
 
+effect fn rejection(reason:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out=run Bytes.copy(b"{\"rejected\":\"")
+  run out.append(reason)
+  run out.append(b"\"}\n")
+  return move out
+}
+
+// EELS recovers the signer before it submits this normalized transaction.
+// Charge intrinsic gas once. The frame snapshot is taken after prepayment so
+// execution rollback preserves both the sender nonce and the gas purchase.
+effect fn transaction(tx:&Value,accounts:&mut List<Account>,data:&[u8],ctx:&Context,initial:Meter,accessCost:u64)
+  -> Bytes ! VmError | OutOfMemoryError ? &mut Allocator {
+  run fields(tx,&[b"nonce",b"blockGasRemaining",b"maxFeePerGas",b"maxPriorityFeePerGas"])
+  let mut meter=move initial
+  let limit=meter.left
+  let remaining=run scalar(Json.field(tx,"blockGasRemaining"),8)
+  let nonce=run scalar(Json.field(tx,"nonce"),32)
+  let sender=ctx.caller
+  let mut intrinsic:u64=21000+accessCost
+  let mut i:usize=0
+  while i<data.length {let byteCost:u64=if data[i]==0 {4} else {16}
+    intrinsic=intrinsic+byteCost
+    i=i+1}
+  if intrinsic>limit {return run rejection(b"intrinsicGas")}
+  if nonce.compare(Word.fromU64(18446744073709551615))>=0 {return run rejection(b"nonceOverflow")}
+  if limit>remaining.limbs[0] {return run rejection(b"blockGas")}
+  let index=Machine.accountIndex(accounts.asSlice(),sender)
+  if index==accounts.length() {run accounts.append(Account.empty(sender))}
+  let envelopePrice=meter.header.gasPrice
+  let mut cap=envelopePrice
+  let mut price=envelopePrice
+  if Json.field(tx,"maxFeePerGas").isSome() {
+    cap=run scalar(Json.field(tx,"maxFeePerGas"),32)
+    let priority=run scalar(Json.field(tx,"maxPriorityFeePerGas"),32)
+    if priority.compare(cap)>0 {return run rejection(b"priorityFee")}
+    if cap.compare(meter.header.baseFee)<0 {return run rejection(b"baseFee")}
+    let allowance=cap.wrappingSub(meter.header.baseFee)
+    price=meter.header.baseFee.wrappingAdd(if priority.compare(allowance)<0 {priority} else {allowance})
+  } else if price.compare(meter.header.baseFee)<0 {return run rejection(b"baseFee")}
+  let account=&mut accounts.asMutSlice()[index]
+  if account.nonce!=nonce.limbs[0] {return run rejection(b"nonce")}
+  if ctx.value.compare(account.balance)>0 || cap.compare(account.balance.wrappingSub(ctx.value).divMod(Word.fromU64(limit)).quotient)>0 {
+    return run rejection(b"funds")
+  }
+  if account.code.length()!=0 {return run rejection(b"senderCode")}
+  account.nonce=account.nonce+1
+  account.balance=account.balance.wrappingSub(price.wrappingMul(Word.fromU64(limit)))
+  meter.header.gasPrice=price
+  meter.left=limit-intrinsic
+  let tip=price.wrappingSub(meter.header.baseFee)
+  let beneficiary=meter.header.coinbase
+  let mut result=run Machine.allocated(accounts.asSlice(),data,ctx,move meter,true)
+  let used=limit-result.meter.left
+  let credited=if result.meter.refund<used/5 {result.meter.refund} else {used/5}
+  let billed=used-credited
+  run result.meter.deposit(sender,price.wrappingMul(Word.fromU64(limit-billed)))
+  run result.meter.deposit(beneficiary,tip.wrappingMul(Word.fromU64(billed)))
+  let mut answer=run Bytes.copy(b"{\"gasUsed\":")
+  run number(&mut answer,u64.toUsize(billed))
+  run answer.append(b",\"receipt\":")
+  let frame=run receipt(&result,accounts.asSlice())
+  run answer.append(frame.asSlice())
+  run answer.append(b"}\n")
+  return move answer
+}
+
 pub effect fn execute(input:&[u8]) -> Bytes ! JsonError | VmError | OutOfMemoryError ? &mut Allocator {
   let value=run Json.parse(input)
-  run fields(&value,&[b"alloc",b"to",b"gas",b"caller",b"value",b"data",b"timestamp",b"number",b"chainId",b"static",b"coinbase",b"gasPrice",b"gasLimit",b"prevRandao",b"baseFee",b"blobBaseFee",b"blockHashes",b"blobHashes",b"accessList"])
+  run fields(&value,&[b"alloc",b"to",b"gas",b"caller",b"value",b"data",b"timestamp",b"number",b"chainId",b"static",b"coinbase",b"gasPrice",b"gasLimit",b"prevRandao",b"baseFee",b"blobBaseFee",b"blockHashes",b"blobHashes",b"accessList",b"transaction"])
   let accountField=Json.field(&value,"alloc")
   let to=Json.field(&value,"to")
   let limit=Json.field(&value,"gas")
   if !to.isSome() || !limit.isSome() {fail VmError.InvalidSchedule}
-  let accounts=match accountField {
+  let mut accounts=match accountField {
     Option<&Value>.Some{value:a} => run allocation(a)
     Option<&Value>.None => {fail VmError.InvalidSchedule}
   }
@@ -276,7 +342,10 @@ pub effect fn execute(input:&[u8]) -> Bytes ! JsonError | VmError | OutOfMemoryE
   let data=run binary(Json.field(&value,"data"))
   let gas=run scalar(limit,8)
   let mut meter=Meter.make(true,gas.limbs[0])
-  drop run configure(&value,&mut meter)
+  let accessCost=run configure(&value,&mut meter)
+  if let Option<&Value>.Some{value:tx}=Json.field(&value,"transaction") {
+    return run transaction(tx,&mut accounts,data.asSlice(),&context,move meter,accessCost)
+  }
   let result=run Machine.allocated(accounts.asSlice(),data.asSlice(),&context,move meter,true)
   return run receipt(&result,accounts.asSlice())
 }

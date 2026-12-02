@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Compare complete t8n results for signed transactions against unmodified Cancun EELS."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from eth.vm.forks.cancun import CancunVM
+from eth_keys import keys
+import rlp
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNNER = ROOT / "build/x86_64-unknown-linux-gnu/dev/tenet"
+BUILDER = CancunVM.get_transaction_builder()
+KEY = keys.PrivateKey(bytes.fromhex("42" * 32))
+SENDER = KEY.public_key.to_canonical_address()
+TARGET = bytes.fromhex("11" * 20)
+MINER = bytes.fromhex("22" * 20)
+EMPTY = bytes.fromhex("33" * 20)
+
+
+def hx(value):
+    return "0x" + value.hex()
+
+
+def tx(kind, nonce, *, gas=140_000, to=TARGET, value=9, data=b"", price=17, priority=6, access=(), key=KEY, chain=1):
+    fields = dict(gas=gas, nonce=nonce, to=to, value=value, data=data)
+    if kind == 0:
+        unsigned = BUILDER.create_unsigned_transaction(**fields, gas_price=price)
+        return rlp.decode(unsigned.as_signed_transaction(key, chain).encode())
+    if kind == 1:
+        unsigned = BUILDER.new_unsigned_access_list_transaction(**fields, gas_price=price, chain_id=chain, access_list=access)
+    elif kind == 2:
+        unsigned = BUILDER.new_unsigned_dynamic_fee_transaction(**fields, max_priority_fee_per_gas=priority,
+                         max_fee_per_gas=price, chain_id=chain, access_list=access)
+    else:
+        unsigned = BUILDER.new_unsigned_blob_transaction(**fields, max_priority_fee_per_gas=priority,
+                         max_fee_per_gas=price, chain_id=chain, access_list=access, max_fee_per_blob_gas=2,
+                         blob_versioned_hashes=[bytes([1]) + bytes(31)])
+    return unsigned.as_signed_transaction(key).encode()
+
+
+def main():
+    python = os.environ.get("TENET_PYTHON", "python3")
+    env = dict(currentCoinbase=hx(MINER), currentGasLimit=hex(4_000_000), currentBaseFee="0xa",
+               currentNumber="0x3", currentTimestamp="0x44", currentRandom=hx(bytes(range(32))),
+               currentExcessBlobGas="0x0", parentBeaconBlockRoot=hx(bytes(32)), withdrawals=[],
+               blockHashes={"0x2": hx(bytes(range(32)))})
+    count = 0
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        def compare(txs, *, code="", storage=None, alloc=None, native=True):
+            nonlocal count
+            balances = {hx(SENDER): {"balance": hex(10**18)}, hx(TARGET): {"code": "0x" + code, "nonce": "0x1",
+                        "storage": storage or {}}, hx(MINER): {"balance": "0x1"}}
+            balances.update(alloc or {})
+            block = dict(alloc=balances, env=env, txs=hx(rlp.encode(txs)))
+            path = tmp / "block.json"
+            path.write_text(json.dumps(block))
+            cmd = [RUNNER, "execute", *(["--native"] if native else []), path]
+            actual = json.loads(subprocess.check_output(cmd, cwd=tmp))
+            reference_cmd = [python, "-m", "ethereum_spec_tools.evm_tools", "t8n", "--state.fork", "Cancun",
+                             "--state.chainid", "1", "--input.alloc", "stdin", "--input.env", "stdin",
+                             "--input.txs", "stdin", "--output.alloc", "stdout", "--output.result", "stdout",
+                             "--output.body", "stdout", "--output.basedir", str(tmp)]
+            reference = json.loads(subprocess.check_output(reference_cmd, input=path.read_bytes(), cwd=tmp))
+            assert actual == reference, (code, actual, reference)
+            count += len(txs)
+            return actual
+
+        # Three envelopes, real signer recovery, access-list duplicate charging,
+        # storage clearing/refunds, beneficiary tips and sequential nonce changes.
+        access = [(TARGET, (0, 0)), (TARGET, ())]
+        compare([tx(0, 0, data=b"\0x"), tx(1, 1, access=access), tx(2, 2, access=access),
+                 tx(0, 2), tx(0, 7), tx(2, 3, price=12), tx(0, 4, to=EMPTY)],
+                code="5f5f555f5fa000", storage={hx(bytes(32)): "0x77"})
+        # Reverted storage/logs, exceptional out of gas and failed transfers.
+        compare([tx(0, 0), tx(2, 1, gas=22_000), tx(0, 2, value=10**30), tx(0, 2, gas=21_001, data=b"\xff")],
+                code="60015f555f5fa05f5ffd")
+        compare([tx(0, 0, price=5), tx(2, 0, priority=18), tx(2, 0, price=9, priority=0),
+                 tx(2, 0, price=10**22), tx(0, 0, gas=4_000_001), tx(0, 2**64-1),
+                 tx(0, 0, chain=2), tx(0, 0, gas=21_000)])
+        compare([tx(2, 0)], alloc={hx(SENDER): dict(balance=hex(10**18), code="0x00")})
+        compare([tx(0, 0, to=SENDER), tx(2, 1, to=MINER), tx(1, 2, to=bytes(19)+b"\x04", data=b"hello")])
+        # Environment observations affect storage roots, net gas and accounts.
+        compare([tx(2, 0, access=[(TARGET, [1])])], code="3a5f554160015544600255486003556002406004554a600555")
+        # Existing block path fallback remains compatible for top-level creation and blob transactions.
+        compare([tx(0, 0, to=b"", data=bytes.fromhex("60015ff3")), tx(3, 1)], native=False)
+    print(f"Compared {count} signed Cancun transactions with EELS, including mixed blocks and rejected indexes.")
+
+
+if __name__ == "__main__":
+    main()
