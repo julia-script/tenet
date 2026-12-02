@@ -5,6 +5,7 @@ import kernel { Book }
 import kernel_core as K { Core, Node, CheckError }
 import kernel_eval as E { Mode, Relation }
 import silk.collections.list { List }
+import silk.core.option { Option }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
 const FUEL: usize = 400000000
@@ -182,6 +183,42 @@ effect fn infer(c: &mut Core, s: &mut Scope, t: usize) -> usize
   fail CheckError.ExpectedType
 }
 
+// The second field's type may depend on the first. Save that substitution
+// until the first field has checked, even when both fields contain nested pairs.
+struct TupleTail {
+  first: usize,
+  second: usize,
+  codomain: usize
+}
+
+effect fn checkTuple(c: &mut Core, s: &mut Scope, root: usize, ty: usize) -> ()
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut tails = List<TupleTail>.make()
+  let mut term = root
+  let mut expected = ty
+  while true {
+    let pair = c.nodes.get(term)
+    if pair.op == K.TUP {
+      let sigma = run form(&mut c.*, &s.*, expected, K.SIG)
+      if sigma.q != pair.q {
+        fail CheckError.InvalidQuantity
+      }
+      run tails.append(TupleTail { first: pair.a, second: pair.b, codomain: sigma.b })
+      term = pair.a
+      expected = sigma.a
+    } else {
+      run check(&mut c.*, &mut s.*, term, expected)
+      if let Option<TupleTail>.Some { value: tail } = tails.pop() {
+        expected = run E.inst(&mut c.*, tail.codomain, tail.first)
+        term = tail.second
+      } else {
+        return
+      }
+    }
+  }
+}
+
 effect fn check(c: &mut Core, s: &mut Scope, t: usize, ty: usize) -> ()
   ! CheckError | OutOfMemoryError
   ? &mut Allocator {
@@ -223,13 +260,7 @@ effect fn check(c: &mut Core, s: &mut Scope, t: usize, ty: usize) -> ()
     run check(&mut c.*, &mut s.*, n.b, target)
     run s.pop(&mut c.*)
   } else if n.op == K.TUP {
-    let f = run form(&mut c.*, &s.*, ty, K.SIG)
-    if f.q != n.q {
-      fail CheckError.InvalidQuantity
-    }
-    run check(&mut c.*, &mut s.*, n.a, f.a)
-    let rest = run E.inst(&mut c.*, f.b, n.a)
-    run check(&mut c.*, &mut s.*, n.b, rest)
+    run checkTuple(&mut c.*, &mut s.*, t, ty)
   } else if n.op == K.LAB {
     let f = run form(&mut c.*, &s.*, ty, K.ENU)
     if !c.has(f.a, n.a) {
