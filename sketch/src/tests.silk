@@ -1,0 +1,107 @@
+import evm { assemble, creation, Instruction, Label, Opcode, AssemblyError }
+import keccak { keccak256 }
+import word { Word }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.testing.testing { Testing, AssertionError }
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i: usize = 0
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + 1
+  }
+  return true
+}
+
+effect fn layout() -> () ! AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let start = Label { index: 99 }
+  let end = Label { index: 7 }
+  let mut code = List<Instruction>.make()
+  run code.append(Instruction.Mark { label: start })
+  run code.append(Instruction.PushLabel { label: end })
+  run code.append(Instruction.PushLabel { label: start })
+  run code.appendRepeated(Instruction.Plain { opcode: Opcode.Stop }, 252)
+  run code.append(Instruction.Mark { label: end })
+  run code.append(Instruction.Dup { depth: 16 })
+  run code.append(Instruction.Swap { depth: 1 })
+  let bytes = run assemble(&code)
+  let view = bytes.asSlice()
+  run Testing.expect(same(Slice.view(view, 0, 5), b"\x5b\x61\x01\x01\x5f"), "forward target moves from 255 to 257; target at zero is PUSH0")
+  run Testing.expect(same(Slice.view(view, 257, 3), b"\x5b\x8f\x90"), "mark, DUP16, SWAP1")
+  let init = run creation(view)
+  run Testing.expect(same(Slice.view(init.asSlice(), 0, 10), b"\x61\x01\x04\x80\x60\x0a\x5f\x39\x5f\xf3"), "creation prefix for 260 bytes")
+  run Testing.expect(same(Slice.view(init.asSlice(), 10, 260), view), "creation includes exact runtime")
+}
+
+test effect fn labelRelaxation() -> () ! AssertionError<'static> | AssemblyError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run layout() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn rejected(code: &List<Instruction>, expected: AssemblyError) -> bool ! OutOfMemoryError ? &mut Allocator {
+  return match move run Effect.result(assemble(code)) {
+    Result<List<u8>, AssemblyError | OutOfMemoryError>.Success { value: bytes } => { drop bytes
+      return false }
+    Result<List<u8>, AssemblyError | OutOfMemoryError>.Failure { error } => match move error {
+      AssemblyError reason => reason == expected
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+effect fn malformed() -> () ! AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut code = List<Instruction>.make()
+  let label = Label { index: 123456789 }
+  run code.append(Instruction.PushLabel { label: label })
+  run Testing.expect(run rejected(&code, AssemblyError.UndefinedLabel), "missing label")
+  code.clear()
+  run code.appendRepeated(Instruction.Mark { label: label }, 2)
+  run Testing.expect(run rejected(&code, AssemblyError.DuplicateLabel), "duplicate label")
+  code.clear()
+  run code.append(Instruction.Dup { depth: 0 })
+  run Testing.expect(run rejected(&code, AssemblyError.InvalidDepth), "DUP0")
+  code.set(0, Instruction.Swap { depth: 17 })
+  run Testing.expect(run rejected(&code, AssemblyError.InvalidDepth), "SWAP17")
+}
+
+test effect fn invalidAssembly() -> () ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run malformed() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+test effect fn ethereumKeccak() -> () ! AssertionError<'static> {
+  let zeroes: [u8; 272] = [0; 272]
+  let d0 = keccak256(Slice.view(&zeroes, 0, 0))
+  run Testing.expect(same(&d0, b"\xc5\xd2\x46\x01\x86\xf7\x23\x3c\x92\x7e\x7d\xb2\xdc\xc7\x03\xc0\xe5\x00\xb6\x53\xca\x82\x27\x3b\x7b\xfa\xd8\x04\x5d\x85\xa4\x70"), "0 zero bytes")
+  let d135 = keccak256(Slice.view(&zeroes, 0, 135))
+  run Testing.expect(same(&d135, b"\x29\xe3\x70\x4f\xee\xca\x7f\xb9\xba\x22\x9f\x0f\xa0\x4d\x9b\x36\x44\x9c\xf3\xad\x6e\x1d\x85\xd9\xcf\xff\x3a\x10\xdf\x9a\xbc\x3e"), "135 zero bytes")
+  let d136 = keccak256(Slice.view(&zeroes, 0, 136))
+  run Testing.expect(same(&d136, b"\x3a\x59\x12\xa7\xc5\xfa\xa0\x6e\xe4\xfe\x90\x62\x53\xe3\x39\x46\x7a\x9c\xe8\x7d\x53\x3c\x65\xbe\x3c\x15\xcb\x23\x1c\xdb\x25\xf9"), "136 zero bytes")
+  let d137 = keccak256(Slice.view(&zeroes, 0, 137))
+  run Testing.expect(same(&d137, b"\xbe\xe7\xfb\xb4\x05\xcb\x0d\x91\xa8\x77\x5e\x33\x8c\x4a\x5e\x4b\x5d\x6b\x2d\x05\x1f\x68\x7f\xa9\x42\x04\x3c\xff\xdc\x73\xbd\x28"), "137 zero bytes")
+  let d272 = keccak256(Slice.view(&zeroes, 0, 272))
+  run Testing.expect(same(&d272, b"\xa8\x00\x5c\x7a\x31\x25\xb6\xc3\x62\x9b\x41\x81\xec\xa5\x4d\x18\x72\x1e\x41\xfe\xf6\x39\x71\x8d\x20\x5b\xeb\x00\xb3\x66\xed\x7d"), "272 zero bytes")
+}
+
+test effect fn wordArithmetic() -> () ! AssertionError<'static> {
+  let a = Word { limbs: [11598085095685534055, 13509840202737356723, 5423558734332454777, 18246052415314853889] }
+  let b = Word { limbs: [6418579243504093817, 10547483789794851712, 17839498136155505898, 18206056872103123373] }
+  let m = Word { limbs: [18446744073709551427, 18446744073709551615, 18446744073709551615, 18446744073709551615] }
+  run Testing.expect((a.wrappingAdd(b)).compare(Word { limbs: [18016664339189627872, 5610579918822656819, 4816312796778409060, 18005365213708425647] }) == 0, "a.wrappingAdd(b)")
+  run Testing.expect((a.wrappingSub(b)).compare(Word { limbs: [5179505852181440238, 2962356412942505011, 6030804671886500495, 39995543211730515] }) == 0, "a.wrappingSub(b)")
+  run Testing.expect((a.wrappingMul(b)).compare(Word { limbs: [8177433789700251567, 9975559231170670010, 17619530119033480946, 11661842002462482447] }) == 0, "a.wrappingMul(b)")
+  run Testing.expect((a.mulMod(b, m)).compare(Word { limbs: [835529393879670087, 16080209249493027247, 9800391195057010315, 2523121673757763791] }) == 0, "a.mulMod(b, m)")
+  run Testing.expect((a.addMod(b, m)).compare(Word { limbs: [18016664339189628061, 5610579918822656819, 4816312796778409060, 18005365213708425647] }) == 0, "a.addMod(b, m)")
+  run Testing.expect((a.divMod(b).quotient).compare(Word { limbs: [1, 0, 0, 0] }) == 0, "a.divMod(b).quotient")
+  run Testing.expect((a.divMod(b).remainder).compare(Word { limbs: [5179505852181440238, 2962356412942505011, 6030804671886500495, 39995543211730515] }) == 0, "a.divMod(b).remainder")
+  run Testing.expect((a.shiftLeft(Word.fromU64(65))).compare(Word { limbs: [0, 4749426117661516494, 8572936331765161831, 10847117468664909555] }) == 0, "a.shiftLeft(Word.fromU64(65))")
+  run Testing.expect((b.shiftRight(Word.fromU64(127))).compare(Word { limbs: [17232252198601460181, 17965369670496695131, 1, 0] }) == 0, "b.shiftRight(Word.fromU64(127))")
+  run Testing.expect((b.arithmeticRight(Word.fromU64(260))).compare(Word { limbs: [18446744073709551615, 18446744073709551615, 18446744073709551615, 18446744073709551615] }) == 0, "b.arithmeticRight(Word.fromU64(260))")
+  run Testing.expect((a.power(Word.fromU64(17))).compare(Word { limbs: [17751191711891039719, 10243726081857524354, 5377372631644751515, 10796261221403233107] }) == 0, "a.power(Word.fromU64(17))")
+  run Testing.expect((b.divMod(Word.zero()).remainder).compare(Word { limbs: [0, 0, 0, 0] }) == 0, "b.divMod(Word.zero()).remainder")
+}

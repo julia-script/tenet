@@ -1,0 +1,199 @@
+//! The target: EVM assembly before layout, and the bytes after.
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.collections.hash { HashSeed }
+import silk.collections.hash_map { HashMap }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+import word { Word }
+
+/// The opcodes the backend emits. `DELEGATECALL`, `CALLCODE`, `SELFDESTRUCT`, `ORIGIN`, `CREATE`
+/// and `CREATE2` are absent on purpose: no pass can emit what the type does not have.
+pub enum(u8) Opcode {
+  Stop = 0,
+  Add = 1,
+  Mul = 2,
+  Sub = 3,
+  Div = 4,
+  Sdiv = 5,
+  Mod = 6,
+  Smod = 7,
+  Addmod = 8,
+  Mulmod = 9,
+  Exp = 10,
+  Signextend = 11,
+  Lt = 16,
+  Gt = 17,
+  Slt = 18,
+  Sgt = 19,
+  Eq = 20,
+  Iszero = 21,
+  And = 22,
+  Or = 23,
+  Xor = 24,
+  Not = 25,
+  Byte = 26,
+  Shl = 27,
+  Shr = 28,
+  Sar = 29,
+  Keccak256 = 32,
+  Address = 48,
+  Caller = 51,
+  Callvalue = 52,
+  Calldataload = 53,
+  Calldatasize = 54,
+  Calldatacopy = 55,
+  Codesize = 56,
+  Codecopy = 57,
+  Extcodesize = 59,
+  Returndatasize = 61,
+  Returndatacopy = 62,
+  Timestamp = 66,
+  Number = 67,
+  Chainid = 70,
+  Selfbalance = 71,
+  Pop = 80,
+  Mload = 81,
+  Mstore = 82,
+  Mstore8 = 83,
+  Sload = 84,
+  Sstore = 85,
+  Jump = 86,
+  Jumpi = 87,
+  Gas = 90,
+  Jumpdest = 91,
+  Tload = 92,
+  Tstore = 93,
+  Mcopy = 94,
+  Log0 = 160,
+  Log1 = 161,
+  Log2 = 162,
+  Log3 = 163,
+  Log4 = 164,
+  Call = 241,
+  Return = 243,
+  Staticcall = 250,
+  Revert = 253,
+  Invalid = 254,
+}
+
+/// One jump target, resolved to a byte offset by [`assemble`].
+pub struct Label {
+  pub index: u32,
+}
+
+impl Copy for Label {}
+
+pub union Instruction {
+  Plain { pub opcode: Opcode },
+  /// `PUSH0`..`PUSH32`, sized from the value.
+  Push { pub value: Word },
+  /// A push of a label's offset; its width is found by a fixed point over the layout.
+  PushLabel { pub label: Label },
+  /// `DUP1`..`DUP16`: `depth` is 1 for the top of the stack.
+  Dup { pub depth: u8 },
+  Swap { pub depth: u8 },
+  /// A `JUMPDEST` that defines `label`.
+  Mark { pub label: Label },
+}
+
+impl Copy for Instruction {}
+
+pub enum AssemblyError { DuplicateLabel, UndefinedLabel, InvalidDepth }
+
+/// Emit the smallest PUSH, including PUSH0, in EVM byte order.
+effect fn push(out: &mut List<u8>, value: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  let width = value.byteLength()
+  run out.append(0x5f + width)
+  let mut left = u8.toUsize(width)
+  while left > 0 {
+    left = left - 1
+    run out.append(value.lowByte(left))
+  }
+}
+
+effect fn address(labels: &HashMap<u32, usize>, label: Label) -> Word ! AssemblyError {
+  return match labels.get(label.index) {
+    Option<usize>.Some { value } => Word.fromU64(usize.toU64(value))
+    Option<usize>.None => { fail AssemblyError.UndefinedLabel }
+  }
+}
+
+effect fn stackOp(out: &mut List<u8>, base: u8, depth: u8) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  if depth == 0 || depth > 16 { fail AssemblyError.InvalidDepth }
+  return run out.append(base + depth)
+}
+
+/// Each pass measures the program with the previous PUSH widths. Widening a
+/// reference can move another label across a byte boundary, so repeat until
+/// every reference fits. Starting with PUSH0 yields the least fixed point.
+pub effect fn assemble(code: &List<Instruction>) -> List<u8>
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let mut widths = List<u8>.make()
+  run widths.appendRepeated(0, code.length())
+  let mut labels = HashMap<u32, usize>.make(HashSeed { value: 0 })
+  let mut changed = true
+  while changed {
+    changed = false
+    labels.clear()
+    let mut pc: usize = 0
+    let mut i: usize = 0
+    while i < code.length() {
+      match code.get(i) {
+        Instruction.Mark { label } => {
+          let old = run labels.insert(label.index, pc)
+          if old.isSome() { fail AssemblyError.DuplicateLabel }
+        }
+        Instruction.Push { value } => { pc = pc + u8.toUsize(value.byteLength()) }
+        Instruction.PushLabel { label: _label } => { pc = pc + u8.toUsize(widths.get(i)) }
+        _ => {}
+      }
+      pc = pc + 1
+      i = i + 1
+    }
+    i = 0
+    while i < code.length() {
+      if let Instruction.PushLabel { label } = code.get(i) {
+        let target = run address(&labels, label)
+        let width = target.byteLength()
+        if width > widths.get(i) {
+          widths.set(i, width)
+          changed = true
+        }
+      }
+      i = i + 1
+    }
+  }
+  let mut out = List<u8>.make()
+  let mut i: usize = 0
+  while i < code.length() {
+    match code.get(i) {
+      Instruction.Plain { opcode } => { run out.append(Opcode.value(opcode)) }
+      Instruction.Push { value } => { run push(&mut out, value) }
+      Instruction.PushLabel { label } => { run push(&mut out, run address(&labels, label)) }
+      Instruction.Dup { depth } => { run stackOp(&mut out, 0x7f, depth) }
+      Instruction.Swap { depth } => { run stackOp(&mut out, 0x8f, depth) }
+      Instruction.Mark { label: _label } => { run out.append(0x5b) }
+    }
+    i = i + 1
+  }
+  return move out
+}
+
+/// Creation code copies the appended runtime into memory and returns it.
+/// Cancun contract-size limits are enforced by the deployment environment.
+pub effect fn creation(runtime: &[u8]) -> List<u8> ! OutOfMemoryError ? &mut Allocator {
+  let length = Word.fromU64(usize.toU64(runtime.length))
+  // PUSH length, DUP1, PUSH1 offset, PUSH0, CODECOPY, PUSH0, RETURN.
+  let offset = 8 + length.byteLength()
+  let mut out = List<u8>.make()
+  run push(&mut out, length)
+  run out.append(0x80)
+  run out.append(0x60)
+  run out.append(offset)
+  run out.appendBytes(b"\x5f\x39\x5f\xf3")
+  run out.appendBytes(runtime)
+  return move out
+}
