@@ -139,7 +139,7 @@ Each entry in `manifest.unsafe` gives the declaration's kind, source module and 
 
 The [original vault law file](examples/vault/LAWS.tenet) elaborates to five obligations. Its [proof](examples/vault/PROOF.tenet) discharges the constructor, forced-ETH, entry and two transition obligations. The arithmetic lemmas establish the unbounded meaning of the EVM overflow and underflow guards at any bit width. The word-map lemmas cover totals, deletion and preservation of other users’ balances. The [whole-trace theorem](base/affine_segments.bend) applies to affine invariants of kind `Type`. It derives independent proofs from copyable facts about finite executions. The [vault trace proof](examples/vault/TRACE.tenet) applies it to the generated vault entry with the caller and calldata of each nested frame.
 
-CI also replays the 20 published MCOPY state tests from ethereum/tests v14.1. It replaces the recipient storage from an independent transaction replay with the complete output from the Silk frame and compares the resulting Cancun state root to the fixture.
+CI replays 20 MCOPY cases and 52 signed transient-storage cases from the published Ethereum Cancun state tests. The native block runner must reproduce the published state root and logs hash, and charge the same gas as the independent execution specification. The transient-storage fixtures cover nested calls, static restrictions, reverts, transaction boundaries and high-volume writes. MCOPY also checks the state root with Silk’s recipient storage inserted into an independent transaction replay.
 
 The [revision 7 design](DESIGN.md) describes a broader contract language. An entry can make several ordered `Tx.send` payments with events between them. Batch recipients, amounts, and event arguments may use entry arguments and captured locals. The runtime continues with the balance and storage returned by each recipient. A later refusal rolls back the whole entry. The [distributor example](examples/batch-payments) proves the payment and event order. An entry can also sequence typed calls, static queries, sends and raw replies. Each call captures its own arguments, reply type, and continuation. The [router example](examples/composed-calls) obtains a quote, tries a payment, records the result through another contract, and resumes with the returned storage. Interface arguments support U256, I256, Bool, Bytes32, Address, and dynamic Bytes. Results support the same types and Unit. A typed call validates the return length and rejects a Bool whose ABI word is greater than one. Raw replies require an immediate word-valued match. The reference guard theorem and source-built flash-loan example cover the single-call lending pattern.
 
@@ -180,6 +180,7 @@ python3 tools/check-frame-world.py
 python3 tools/check-creation-state-tests.py
 python3 tools/check-signed-transactions.py
 python3 tools/check-state-tests.py
+python3 tools/check-state-tests.py --transient
 python3 tools/check-vault.py --compare-model --release
 python3 tools/check-cli.py
 ```
