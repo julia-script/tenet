@@ -114,3 +114,63 @@ def Trie.sum(n: Nat, m: Trie(n, N.Positive)) -> N.Num:
       N.NZero{}
     case Some{x}:
       Trie.node_sum(n, x)
+
+def choose(-V: Data, same: Bool, fresh: Maybe<&2, V>, old: Maybe<&2, V>) -> Maybe<&2, V>:
+  match same:
+    case True{}: fresh
+    case False{}: old
+
+def same_key(n: Nat, x: Word(n), y: Word(n)) -> Bool:
+  match n:
+    case 0n: True{}
+    case 1n+p:
+      match x y:
+        case WCon{False{}, a} WCon{True{}, b}: False{}
+        case WCon{True{}, a} WCon{False{}, b}: False{}
+        case WCon{False{}, a} WCon{False{}, b}: same_key(p, a, b)
+        case WCon{True{}, a} WCon{True{}, b}: same_key(p, a, b)
+
+# Lookup at an arbitrary key, including a different account with a long
+# shared prefix. Both replacement and deletion are covered.
+def lookup_left(p: Nat, -V: Data, l: Trie(p, V), r: Trie(p, V), k: Word(p)) ->
+    {Trie.at(p, V, child(Node(p, V), False{}, branch(Node(p, V), l, r)), k) == Trie.at(p, V, l, k) : Maybe<&2, V>}:
+  Equal.cong(Trie(p, V), Maybe<&2, V>, x => Trie.at(p, V, x, k),
+    child(Node(p, V), False{}, branch(Node(p, V), l, r)), l, branch.left(Node(p, V), l, r))
+
+def lookup_right(p: Nat, -V: Data, l: Trie(p, V), r: Trie(p, V), k: Word(p)) ->
+    {Trie.at(p, V, child(Node(p, V), True{}, branch(Node(p, V), l, r)), k) == Trie.at(p, V, r, k) : Maybe<&2, V>}:
+  Equal.cong(Trie(p, V), Maybe<&2, V>, x => Trie.at(p, V, x, k),
+    child(Node(p, V), True{}, branch(Node(p, V), l, r)), r, branch.right(Node(p, V), l, r))
+
+def Trie.lookup_update(n: Nat, -V: Data, +m: Trie(n, V), +key: Word(n), +query: Word(n), +v: Maybe<&2, V>) ->
+    {Trie.at(n, V, Trie.put(n, V, m, key, v), query) == choose(V, same_key(n, key, query), v, Trie.at(n, V, m, query)) : Maybe<&2, V>}:
+  match n:
+    case 0n: {==}
+    case 1n++p:
+      match key query:
+        case WCon{False{}, +u} WCon{False{}, +q}:
+          +l = child(Node(p, V), False{}, m)
+          +r = child(Node(p, V), True{}, m)
+          +fresh = Trie.put(p, V, l, u, v)
+          Equal.trans(Maybe<&2, V>,
+            Trie.at(p, V, child(Node(p, V), False{}, branch(Node(p, V), fresh, r)), q),
+            Trie.at(p, V, fresh, q), choose(V, same_key(p, u, q), v, Trie.at(p, V, l, q)),
+            lookup_left(p, V, fresh, r, q), Trie.lookup_update(p, V, l, u, q, v))
+        case WCon{False{}, +u} WCon{True{}, +q}:
+          +l = child(Node(p, V), False{}, m)
+          +r = child(Node(p, V), True{}, m)
+          +fresh = Trie.put(p, V, l, u, v)
+          lookup_right(p, V, fresh, r, q)
+        case WCon{True{}, +u} WCon{False{}, +q}:
+          +l = child(Node(p, V), False{}, m)
+          +r = child(Node(p, V), True{}, m)
+          +fresh = Trie.put(p, V, r, u, v)
+          lookup_left(p, V, l, fresh, q)
+        case WCon{True{}, +u} WCon{True{}, +q}:
+          +l = child(Node(p, V), False{}, m)
+          +r = child(Node(p, V), True{}, m)
+          +fresh = Trie.put(p, V, r, u, v)
+          Equal.trans(Maybe<&2, V>,
+            Trie.at(p, V, child(Node(p, V), True{}, branch(Node(p, V), l, fresh)), q),
+            Trie.at(p, V, fresh, q), choose(V, same_key(p, u, q), v, Trie.at(p, V, r, q)),
+            lookup_right(p, V, l, fresh, q), Trie.lookup_update(p, V, r, u, q, v))
