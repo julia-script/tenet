@@ -1,3 +1,4 @@
+import model_cases as ModelCases
 import case_tests as CaseTests
 import pipeline as Pipeline
 import projection as Projection
@@ -442,4 +443,35 @@ test effect fn kernelStorageProjection() -> () ! FormatError | CheckError | Asse
 
 test effect fn multiFrameCases() -> () ! VmError | OutOfMemoryError | AssertionError<'static> {
   run CaseTests.runCases()
+}
+
+effect fn checkClosedEntry() -> () ! FormatError | CheckError | VmError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  // The source entry returns the input bytes verbatim and retains its state.
+  let mut offset:usize=0
+  let book=run KernelText.parse(b"tags : <(),State,Nil,Con,WNil,WCon,False,True,chain_3a_Env,trace_3a_Over> = .State\nentry : *(.Q2) = λs => λb => λe => λd => (.trace_3a_Over,(s,(d,())))",&mut offset)
+  let mut core=run Core.read(&book)
+  core.memoizeClosedHeads=true
+  let entry=NameId{index:usize.toU32(Words.nameId(&book,b"entry"))}
+  let ctor=NameId{index:usize.toU32(Words.nameId(&book,b"State"))}
+  let unit=run core.put(Core.LAB,1,Words.nameId(&book,b"()"),0,0)
+  let state=run constructor(&book,&mut core,b"State",unit,&[])
+  let layout=Projection.Layout{slots:&[],maps:&[],transients:&[]}
+  let ctx=Context.empty()
+  let input=b"\x80\x00\x12"
+  // CALLDATACOPY(0,0,size), RETURN(0,size).
+  run ModelCases.compareFrame(&book,&mut core,entry,state,ctor,&layout,b"\x36\x5f\x5f\x37\x36\x5f\xf3",&ctx,input,&[])
+  // Change only the deployed runtime. The return still succeeds but drops the data.
+  match move run Effect.result(ModelCases.compareFrame(&book,&mut core,entry,state,ctor,&layout,b"\x5f\x5f\xf3",&ctx,input,&[])) {
+    Result<(),CheckError | VmError | OutOfMemoryError>.Success{..} => run Testing.expect(false,"return bytes must match the independently reduced entry")
+    Result<(),CheckError | VmError | OutOfMemoryError>.Failure{error} => match move error {
+      CheckError why => run Testing.expect(why==CheckError.Mismatch,"mismatched runtime observation")
+      VmError why => {fail why}
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+}
+
+test effect fn independentAbiFrameEvaluation() -> () ! FormatError | CheckError | VmError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run checkClosedEntry() |> Effect.provideMut<Allocator>(&mut allocator)
 }

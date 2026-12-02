@@ -1,0 +1,172 @@
+//! Differential samples start from a closed source state. The input bytes and
+//! frame context are the only shared inputs to the kernel and Cancun runs.
+import kernel { Book, NameId }
+import kernel_core as K { Core, CheckError }
+import kernel_words as Words
+import kernel_text as Text { FormatError }
+import pipeline as Pipeline
+import projection { Layout }
+import views { Contract, Method }
+import machine as VM { Context, Event, Reply, Slot, VmError }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import syntax { equal }
+import word { Word }
+import silk.collections.bytes { Bytes }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+effect fn symbol(book:&Book,module:&[u8],local:&[u8]) -> NameId
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut name=run Bytes.copy(module)
+  run name.append(b"_3a_")
+  let mut i:usize=0
+  while i<local.length {
+    if local[i]==95 {run name.append(b"__")} else {run name.append(&[local[i]])}
+    i=i+1
+  }
+  let id=Words.nameId(book,name.asSlice())
+  if id==K.NONE {fail CheckError.UnknownName}
+  return NameId{index:usize.toU32(id)}
+}
+
+effect fn word(bytes:&mut Bytes,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=32
+  while i>0 {i=i-1
+    run bytes.append(&[value.lowByte(i)])}
+}
+
+effect fn calldata(method:&Method) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut bytes=Bytes.make()
+  if method.receive {return move bytes}
+  let selector=Word.fromU64(method.selector)
+  run bytes.append(&[selector.lowByte(3),selector.lowByte(2),selector.lowByte(1),selector.lowByte(0)])
+  let mut tails=Bytes.make()
+  let mut i:usize=0
+  while i<method.args.length() {
+    if method.argBytes.get(i) {
+      run word(&mut bytes,Word.fromU64(usize.toU64(32*method.args.length()+tails.length())))
+      run word(&mut tails,Word.fromU64(1))
+      run word(&mut tails,Word.fromU64(0x53).shiftLeft(Word.fromU64(248)))
+    } else {
+      run word(&mut bytes,Word.fromU64(usize.toU64(if method.argAddresses.get(i) {0x301+i} else {i+1})))
+    }
+    i=i+1
+  }
+  run bytes.append(tails.asSlice())
+  return move bytes
+}
+
+fn slotsEqual(a:&[Slot],b:&[Slot]) -> bool {
+  let mut i:usize=0
+  while i<a.length {
+    if VM.load(b,a[i].key).compare(a[i].value)!=0 {return false}
+    i=i+1
+  }
+  i=0
+  while i<b.length {
+    if VM.load(a,b[i].key).compare(b[i].value)!=0 {return false}
+    i=i+1
+  }
+  return true
+}
+
+fn logsEqual(left:&[Event],right:&[Event]) -> bool {
+  if left.length!=right.length {return false}
+  let mut i:usize=0
+  while i<left.length {
+    let a=&left[i]
+    let b=&right[i]
+    if a.address.compare(b.address)!=0 || !equal(a.data.asSlice(),b.data.asSlice()) || a.topics.length()!=b.topics.length() {return false}
+    let mut j:usize=0
+    while j<a.topics.length() {
+      if a.topics.get(j).compare(b.topics.get(j))!=0 {return false}
+      j=j+1
+    }
+    i=i+1
+  }
+  return true
+}
+
+pub effect fn compareFrame(book:&Book,c:&mut Core,entry:NameId,state:usize,ctor:NameId,layout:&Layout<'_>,
+                           code:&[u8],ctx:&Context,input:&[u8],replies:&[Reply<'_>]) -> ()
+  ! CheckError | VmError | OutOfMemoryError ? &mut Allocator {
+  let original=run Pipeline.project(book,&mut c.*,state,ctor,layout)
+  let model=run Pipeline.evaluate(book,&mut c.*,entry,state,ctx,input,replies)
+  let finalState=run Pipeline.project(book,&mut c.*,model.state,ctor,layout)
+  let before=if ctx.caller.compare(ctx.address)==0 {ctx.balance} else {ctx.balance.wrappingSub(ctx.value)}
+  let mut frame=Pipeline.Frame{caller:ctx.caller,value:ctx.value,readOnly:ctx.readOnly,timestamp:ctx.timestamp,
+    number:ctx.number,newTransaction:false,calldata:List<u8>.make(),answers:List<Pipeline.Answer>.make()}
+  run frame.calldata.appendBytes(input)
+  // A guard or an earlier rejection may end a schedule before later answers.
+  let mut n:usize=0
+  while n<model.calls.length() {
+    let mut bytes=List<u8>.make()
+    run bytes.appendBytes(replies[n].data)
+    run frame.answers.append(Pipeline.Answer{ok:replies[n].ok,data:move bytes,gift:replies[n].gift,inner:0})
+    n=n+1
+  }
+  let vm=run Pipeline.executeFrame(code,original.storage.asSlice(),original.transient.asSlice(),ctx.address,ctx.chain,before,&frame)
+  let finalBalance=if model.reverted {before} else {model.balance}
+  if model.reverted!=vm.reverted || !equal(model.output.asSlice(),vm.output.asSlice()) ||
+    finalBalance.compare(vm.balance)!=0 || !slotsEqual(finalState.storage.asSlice(),vm.storage.asSlice()) ||
+    !slotsEqual(finalState.transient.asSlice(),vm.transient.asSlice()) || !logsEqual(model.logs.asSlice(),vm.trace.logs.asSlice()) ||
+    model.calls.length()!=vm.trace.calls.length() {fail CheckError.Mismatch}
+  let mut i:usize=0
+  while i<model.calls.length() {
+    let a=&model.calls.asSlice()[i]
+    let b=&vm.trace.calls.asSlice()[i]
+    let back=run Pipeline.project(book,&mut c.*,a.state,ctor,layout)
+    if b.depth!=0 || a.readOnly!=b.readOnly || a.target.compare(b.target)!=0 || a.value.compare(b.value)!=0 ||
+      !equal(a.data.asSlice(),b.data.asSlice()) || a.balance.compare(b.balance)!=0 || a.accepted!=b.accepted ||
+      a.returnedBalance.compare(b.returnedBalance)!=0 || !equal(a.output.asSlice(),b.output.asSlice()) ||
+      b.logCount!=a.priorLogs.length() || !logsEqual(a.priorLogs.asSlice(),b.priorLogs.asSlice()) ||
+      !slotsEqual(back.storage.asSlice(),b.storage.asSlice()) || !slotsEqual(back.transient.asSlice(),b.transient.asSlice()) {fail CheckError.Mismatch}
+    i=i+1
+  }
+}
+
+pub effect fn check(text:&[u8],module:&[u8],contract:&Contract,code:&[u8]) -> ()
+  ! FormatError | CheckError | VmError | OutOfMemoryError ? &mut Allocator {
+  // Stateless modules expose their definitions directly, with no chain entry.
+  if contract.fields.length()==0 {return}
+  let mut offset:usize=0
+  let book=run Text.parse(text,&mut offset)
+  let mut c=run K.read(&book)
+  c.memoizeClosedHeads=true
+  let entry=run symbol(&book,module,b"entry")
+  let empty=run symbol(&book,module,b"empty_state")
+  let ctor=run symbol(&book,module,contract.name.asSlice())
+  let state=run c.put(K.REF,1,u32.toUsize(empty.index),0,0)
+  let layout=Layout{slots:contract.slots.asSlice(),maps:contract.maps.asSlice(),transients:contract.transients.asSlice()}
+  let mut ctx=Context.empty()
+  ctx.address=Word.fromU64(0x100)
+  ctx.caller=Word.fromU64(0x200)
+  ctx.chain=Word.fromU64(1)
+  ctx.number=Word.fromU64(7)
+  ctx.timestamp=Word.fromU64(11)
+  ctx.balance=Word.fromU64(19)
+  // A partial selector cannot identify a method, including the receive entry.
+  run compareFrame(&book,&mut c,entry,state,ctor,&layout,code,&ctx,b"\x55",&[])
+  let mut i:usize=0
+  while i<contract.methods.length() {
+    let method=&contract.methods.asSlice()[i]
+    ctx.value=if method.payable {Word.fromU64(1)} else {Word.zero()}
+    let bytes=run calldata(method)
+    let mut scalar:[u8;32]=[0;32]
+    scalar[31]=1
+    let mut blob:[u8;64]=[0;64]
+    blob[31]=32
+    let mut replies=List<Reply>.make()
+    let mut n:usize=0
+    while n<method.transferCount() {
+      let site=method.site(n)
+      let payload:&[u8]=if site.bytesResult {Slice.view(&blob,0,64)} else if site.typed && !site.unit {Slice.view(&scalar,0,32)} else {b""}
+      run replies.append(Reply{ok:true,gift:Word.zero(),data:payload})
+      n=n+1
+    }
+    run compareFrame(&book,&mut c,entry,state,ctor,&layout,code,&ctx,bytes.asSlice(),replies.asSlice())
+    i=i+1
+  }
+}
