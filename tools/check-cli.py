@@ -3169,8 +3169,7 @@ def main():
         check_entry_results(checked)
         source = project / "book.tenet"
         original = source.read_text()
-        for before, after in [("return self.owner", "return self.open"), ("self.owner := who\n      return self.owner",
-                                                                  "prior: Address <- self.owner\n      self.owner := who\n      return prior"),
+        for before, after in [("return self.owner", "return self.open"), ("self.digest := hash\n      return self.digest","return hash"),
                               ("return self.digest", "return Bytes32.to_word(self.digest)"),
                               ("do Tx<Book, I256>:", "do Tx<Book, U256>:"),
                               ("return self.delta", "self.delta := value"),
