@@ -580,7 +580,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     let mut tails=Bytes.make()
     while j < view.args.length() {
       let width:usize=if view.argAddresses.get(j) {160} else {256}
-      let value=if width==160 {sampleAddress(which,j)} else {sample(which,j)}
+      let value=if view.flagArgument(j) {Word.fromU64(usize.toU64((which+j)%2))} else if width==160 {sampleAddress(which,j)} else {sample(which,j)}
       if j != 0 || contract.fields.length() != 0 { run goals.append(b", ") }
       if view.argBytes.get(j) {
         let size:usize=if which==0 {0} else if which==1 {1+j} else if which==2 {32} else {33+j}
@@ -599,7 +599,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
         continue
       }
       run goals.append(view.argScalars.get(j).fromWord())
-      run wordLiteral(&mut goals.*,value,width)
+      if view.flagArgument(j) {run goals.append(if value.byteLength()==0 {b"False{}"} else {b"True{}"})} else {run wordLiteral(&mut goals.*,value,width)}
       if view.argScalars.get(j).nominal() {run goals.append(b")")}
       i = 32
       while i > 0 { i = i - 1
@@ -780,7 +780,10 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
         let width:usize=if view.returnsAddress {160} else {256}
         if value.byteLength()>20 && view.returnsAddress {fail BackendError.OutcomeMismatch}
         run goals.append(view.resultScalar.fromWord())
-        run wordLiteral(&mut goals.*,value,width)
+        if view.flagResult() {
+          if value.byteLength()>1 || value.lowByte(0)>1 {fail BackendError.OutcomeMismatch}
+          run goals.append(if value.byteLength()==0 {b"False{}"} else {b"True{}"})
+        } else {run wordLiteral(&mut goals.*,value,width)}
         if view.resultScalar.nominal() {run goals.append(b")")}
         run goals.append(b" : ")
         run goals.append(view.resultType())
@@ -803,6 +806,18 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       }
     }
     if which == 1 {
+      let mut arg:usize=0
+      while arg<view.args.length() {
+        if view.flagArgument(arg) {
+          let low=4+32*arg+31
+          let mut malformed=Bytes.make()
+          run malformed.append(Slice.view(calldata.asSlice(),0,low))
+          run malformed.append(b"\x02")
+          run malformed.append(Slice.view(calldata.asSlice(),low+1,calldata.length()-low-1))
+          run mustRevert(code,malformed.asSlice(),&ctx,slots.asSlice(),transient.asSlice())
+        }
+        arg=arg+1
+      }
       if !view.receive {run mustRevert(code, Slice.view(calldata.asSlice(), 0, calldata.length()-1), &ctx, slots.asSlice(),transient.asSlice())}
       ctx.value = Word.fromU64(1)
       ctx.balance = ctx.value
@@ -993,6 +1008,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run goals.append(moduleName)
   run goals.append(b" as V\n")
   if contract.hasSigned() {run goals.append(b"import ./signed.bend as Signed\n")}
+  if contract.hasBool() {run goals.append(b"import ./boolean_abi.bend as BABI\n")}
   if contract.hasBytes32() {run goals.append(b"import ./bytes32.bend as B32\n")}
   if contract.hasDivision() {run goals.append(b"import ./division.bend as TenetDivision\n")}
   if contract.hasShifts() {run goals.append(b"import ./shifts.bend as TenetShifts\n")}
@@ -1068,7 +1084,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"kernels\":[")
   run out.append(if verdict {b"\"silk\",\"lean-bendtt\""} else {b"\"silk\""})
   run out.append(b"],\"validationScope\":\"")
-  run out.append(if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
+  run out.append(if contract.hasSigned() {b"signed-i256-abi-v14"} else if contract.hasBool() {b"bool-abi-v14"} else if contract.hasBytes32() {b"fixed-bytes32-abi-v13"} else if contract.hasBytes() {b"canonical-bytes-abi-v12"} else if contract.hasComposed() {b"composed-call-continuations-v11"} else if contract.hasBatch() {b"ordered-payment-batch-v10"} else if contract.hasInterfaces() {b"typed-external-call-v9"} else if contract.hasContinuations() {b"payment-continuation-storage-v8"} else if contract.transientCount!=0 {b"transient-word-storage-v7"} else if contract.hasPayments() {b"terminal-payment-storage-v6"} else if contract.hasChecks() {b"checked-word-storage-events-v5"} else if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
   run out.append(if verdict {b"\",\"verifier\":\"BendTT\""} else {b"\",\"verifier\":\"Silk\""})
   run out.append(b",\"unsafe\":[],\"lawsFileSha256\":\"")
   run hex(&mut out, lawsHash)

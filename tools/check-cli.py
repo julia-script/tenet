@@ -241,6 +241,11 @@ def check_signed(artifact):
         expected = (x + 33 + (1 << 255)) % modulus - (1 << 255)
         assert invoke("with_length", [x, bytes(33), bytes(20)]) == (expected,)
         for y in edge_values:
+            assert invoke("above", [x, y]) == (x > y,)
+            assert invoke("below", [x, y]) == (x < y,)
+            assert invoke("inside", [x, y, 1]) == (y <= x < 1,)
+            assert invoke("select_signed", [False, x, y]) == (y,)
+            assert invoke("select_signed", [True, x, y]) == (x,)
             assert invoke("least", [x, y]) == (min(x, y),)
             assert invoke("greater", [x, y]) == (int(x > y),)
 
@@ -248,6 +253,53 @@ def check_signed(artifact):
                  keccak(b"least(int256,int256)")[:4] + bytes(63)]:
         result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
         assert result.is_error
+
+
+def check_bool(artifact):
+    from eth_abi import encode
+
+    assert artifact["manifest"]["validationScope"] == "bool-abi-v14"
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    methods = {m["name"]: m for m in artifact["abi"] if m["type"] == "function"}
+    assert [p["type"] for p in methods["mixed"]["inputs"]] == ["bool", "address", "bytes", "bool"]
+    assert methods["mixed"]["outputs"][0]["type"] == methods["echo"]["inputs"][0]["type"] == "bool"
+    assert methods["choose"]["outputs"][0]["type"] == "uint256"
+
+    def invoke(signature, payload, static=True):
+        data = keccak(signature.encode())[:4] + payload
+        return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=static), tx)
+
+    def returned(signature, types, values, result_type, expected):
+        result = invoke(signature, encode(types, values))
+        assert not result.is_error and result.output == encode([result_type], [expected]), signature
+
+    for flag in (False, True):
+        returned("echo(bool)", ["bool"], [flag], "bool", flag)
+        returned("invert(bool)", ["bool"], [flag], "bool", not flag)
+        returned("converted(bool)", ["bool"], [flag], "uint256", int(flag))
+        saved = invoke("save(bool)", encode(["bool"], [flag]), False)
+        assert not saved.is_error and state.get_storage(account, 0) == int(flag)
+        returned("choose(bool,uint256)", ["bool", "uint256"], [flag, 73], "uint256", 73 if flag else int(flag))
+        for other in (False, True):
+            for data in (b"", b"abc", bytes(33)):
+                returned("mixed(bool,address,bytes,bool)", ["bool", "address", "bytes", "bool"],
+                         [flag, bytes(20), data, other], "bool", other if flag else len(data) == 0)
+
+    for left, right in ((0, 0), (2**256-1, 1), (1, 2**255), (2**255, 2**255)):
+        for method, expected in (("equals", left == right), ("below", left < right)):
+            returned(method + "(uint256,uint256)", ["uint256", "uint256"], [left, right], "bool", expected)
+
+    mixed = encode(["bool", "address", "bytes", "bool"], [True, bytes(20), b"x", False])
+    for invalid in (2, 255, 256, 1 << 255, 2**256-1):
+        word = invalid.to_bytes(32, "big")
+        assert invoke("echo(bool)", word).is_error
+        assert invoke("save(bool)", word, False).is_error and state.get_storage(account, 0) == 1
+        for offset in (0, 96):
+            malformed = mixed[:offset] + word + mixed[offset+32:]
+            assert invoke("mixed(bool,address,bytes,bool)", malformed).is_error
+    assert invoke("echo(uint256)", bytes(32)).is_error
+    assert invoke("echo(bool)", bytes(31)).is_error
+    assert invoke("echo(bool)", bytes(33)).is_error
 
 
 def check_bytes32(artifact):
@@ -1090,6 +1142,33 @@ def main():
             ("I256.gt(x,y)", "I256.gt(x,I256.to_word(y))"),
             ("I256.gt(x,y)", "I256.lt(x,y)"),
             ("view bits(value: I256)", "view bits(value: Bytes32)"),
+        ]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
+        project = work / "bool"
+        shutil.copytree(ROOT / "examples/bool", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        native = json.loads(artifact.read_bytes())
+        check_bool(native)
+        run("build", "--release")
+        image = artifact.read_bytes()
+        released = json.loads(image)
+        assert released["deployedBytecode"] == native["deployedBytecode"]
+        assert released["manifest"]["kernels"] == ["silk", "lean-bendtt"]
+        source = project / "flags.tenet"
+        original = source.read_text()
+        for before, after in [
+            ("Bool.to_word(flag)", "flag"),
+            ("Bool.to_word(flag)", "Bool.to_word(U256.one())"),
+            ("    flag\n", "    U256.one()\n"),
+            ("    flag\n", "    True{}\n"),
+            ("    if flag:", "    if self.stored:"),
+            ("      False{}", "      U256.zero()"),
+            ("contract Flags:", "event Enabled{flag: Bool}\n\ncontract Flags:"),
+            ("contract Flags:", "interface Remote:\n  view echo(x: Bool) -> U256\n\ncontract Flags:"),
+            ("contract Flags:", "interface Remote:\n  view echo() -> Bool\n\ncontract Flags:"),
         ]:
             source.write_text(original.replace(before, after))
             run("build", success=False)
