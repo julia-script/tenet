@@ -68,6 +68,8 @@ Configure an LSP client for `*.tenet` with the command `tenet lsp` and stdio tra
 
 The [original vault law file](examples/vault/LAWS.tenet) elaborates to five obligations. Its [proof](examples/vault/PROOF.tenet) discharges the constructor, forced-ETH, entry and two transition obligations. The arithmetic lemmas establish the unbounded meaning of the EVM overflow and underflow guards at any bit width. The word-map lemmas cover totals, deletion and preservation of other users’ balances. The [whole-trace theorem](base/affine_segments.bend) applies to affine invariants of kind `Type`. It derives independent proofs from copyable facts about finite executions. The [vault trace proof](examples/vault/TRACE.tenet) applies it to the generated vault entry with the caller and calldata of each nested frame.
 
+CI also replays the 20 published MCOPY state tests from ethereum/tests v14.1. It replaces the recipient storage from an independent transaction replay with the complete output from the Silk frame and compares the resulting Cancun state root to the fixture.
+
 The [revision 7 design](DESIGN.md) describes a broader contract language. The release compiler supports straight-line word and address-map code and terminal ETH payments. Arbitrary call continuations, guarded loans written in the surface language, and the full Cancun instruction and precompile set remain outside this release.
 
 ### Reproduce the checks
@@ -77,6 +79,7 @@ python3 tools/check-proofs.py --bend "$TENET_BEND"
 silk check
 silk test --root src/tests.silk
 python3 -m pip install py-evm==0.12.1b1 'eth-hash[pycryptodome]'
+python3 tools/check-state-tests.py
 python3 tools/check-vault.py --compare-model --release
 python3 tools/check-cli.py
 ```

@@ -1,0 +1,58 @@
+//! Recipient-frame runner used by the published Ethereum state fixture checks.
+import machine as Machine { Context, Slot, VmError }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import silk.io.writer { Writer, WriterError }
+import silk.io.writer_native { StdoutWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileSystem, FileError, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+
+effect fn frame() -> ()
+  ! FileError | HostInputError | OutOfMemoryError | VmError | WriterError
+  ? &mut Allocator | &mut FileSystem | &mut HostInput | &mut Writer {
+  let args = run HostInput.arguments()
+  if args.length() != 3 { fail VmError.InvalidSchedule }
+  let codePath = run Path.fromBytes(args.asSlice()[1].asSlice())
+  let dataPath = run Path.fromBytes(args.asSlice()[2].asSlice())
+  let code = run FileSystem.readFile(&codePath)
+  let data = run FileSystem.readFile(&dataPath)
+  let empty = List<Slot>.make()
+  let ctx = Context.empty()
+  let result = run Machine.execute(code.asSlice(),data.asSlice(),empty.asSlice(),empty.asSlice(),&ctx,100000)
+  if result.reverted || result.logs.length() != 0 || result.calls.length() != 0 || result.data.length() != 0 { fail VmError.InvalidSchedule }
+  let mut i: usize = 0
+  while i < result.storage.length() {
+    let slot = result.storage.get(i)
+    let mut pair: [u8; 64] = [0; 64]
+    let mut j: usize = 0
+    while j < 32 {
+      pair[j] = slot.key.lowByte(31 - j)
+      pair[32 + j] = slot.value.lowByte(31 - j)
+      j = j + 1
+    }
+    run Writer.writeAll(&pair)
+    i = i + 1
+  }
+}
+
+effect fn runFrame() -> i32 ! OutOfMemoryError ? &mut HostInput | &mut Allocator {
+  let mut stdout = StdoutWriter.make()
+  let mut fs = run MachineFileSystem.make()
+  return match move run Effect.result(frame() |> Effect.provideMut<Writer>(&mut stdout) |> Effect.provideMut<FileSystem>(&mut fs)) {
+    Result<(), FileError | HostInputError | OutOfMemoryError | VmError | WriterError>.Success { .. } => 0
+    Result<(), FileError | HostInputError | OutOfMemoryError | VmError | WriterError>.Failure { error } => { drop error
+      return 1 }
+  }
+}
+
+pub effect fn main() -> i32 ? &mut HostInput {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return match move run Effect.result(runFrame() |> Effect.provideMut<Allocator>(&mut allocator)) {
+    Result<i32, OutOfMemoryError>.Success { value } => value
+    Result<i32, OutOfMemoryError>.Failure { error } => { drop error
+      return 1 }
+  }
+}
