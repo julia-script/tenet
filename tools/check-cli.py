@@ -92,7 +92,7 @@ def check_deposits(artifact):
     state, account, first, tx, vm, runtime = deploy_cancun(artifact)
     second = (0x123456).to_bytes(20, "big")
     manifest = artifact["manifest"]
-    assert manifest["validationScope"] == "address-mapping-word-storage-v3"
+    assert manifest["validationScope"] == "straight-line-storage-events-v4"
     field, = artifact["storageLayout"]["storage"]
     assert field["slot"] == "0"
     mapping = artifact["storageLayout"]["types"][field["type"]]
@@ -104,6 +104,9 @@ def check_deposits(artifact):
         payload = keccak(b"deposit()")[:4]
         result = vm.apply_message(state, Message(500_000, account, caller, value, payload, runtime), tx)
         assert not result.is_error and not result.output
+        logs = result.get_log_entries()
+        assert logs == ((account, (int.from_bytes(keccak(b"Deposited(address,uint256)"), "big"),
+                                   int.from_bytes(caller, "big")), value.to_bytes(32, "big")),)
         expected[caller] += value
         assert state.get_balance(account) == sum(expected.values())
         for who, amount in expected.items():
@@ -312,7 +315,11 @@ def main():
         check_deposits(json.loads(image))
         check_maps(json.loads(image),project)
         source=project / "deposits.tenet"
-        source.write_text(source.read_text().replace("U256.add_wrap(self.credits[who], value)", "value"))
+        original=source.read_text()
+        source.write_text(original.replace("Tx.emit(Deposited{who, value})", "Tx.emit(Deposited{who, U256.one()})"))
+        run("build",success=False)
+        assert artifact.read_bytes()==image
+        source.write_text(original.replace("U256.add_wrap(self.credits[who], value)", "value"))
         run("build",success=False)
         assert artifact.read_bytes()==image
     print("CLI passed proof, export, reproducible build, Cancun execution, and refusal checks")

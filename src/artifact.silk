@@ -2,6 +2,8 @@
 //! running bytecode becomes a concrete equality against a checked Bend def.
 import keccak { keccak256 }
 import decimal { number }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
 import validator
 import syntax as Syntax
 import views { abiType, Contract, runtime }
@@ -182,6 +184,47 @@ effect fn stateLiteral(out: &mut Bytes, contract: &Contract, keys:&[Word],slots:
   run out.append(b"}")
 }
 
+effect fn logLiteral(out:&mut Bytes,contract:&Contract,logs:&List<VM.Event>) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<logs.length() {
+    let log=&logs.asSlice()[i]
+    if log.topics.length()==0 {fail BackendError.OutcomeMismatch}
+    let mut id:usize=0
+    while id<contract.events.length() && log.topics.get(0).compare(contract.events.asSlice()[id].signature)!=0 {id=id+1}
+    if id==contract.events.length() {fail BackendError.OutcomeMismatch}
+    let event=&contract.events.asSlice()[id]
+    if event.topics!=log.topics.length() || (event.fields.length()+1-event.topics)*32!=log.data.length() {fail BackendError.OutcomeMismatch}
+    run out.append(b"Con{V.")
+    run out.append(event.name.asSlice())
+    run out.append(b"{")
+    let mut j:usize=0
+    let mut topic:usize=1
+    let mut pos:usize=0
+    while j<event.fields.length() {
+      let field=&event.fields.asSlice()[j]
+      let value=if field.indexed {
+        let w=log.topics.get(topic)
+        topic=topic+1
+        w
+      } else {
+        let mut bytes:[u8;32]=[0;32]
+        Slice.copyInto(&mut bytes,0,Slice.view(log.data.asSlice(),pos,32))
+        pos=pos+32
+        Word.fromBytes(&bytes)
+      }
+      if field.address && value.byteLength()>20 {fail BackendError.OutcomeMismatch}
+      if j!=0 {run out.append(b", ")}
+      run wordLiteral(&mut out.*,value,if field.address {160} else {256})
+      j=j+1
+    }
+    run out.append(b"}, ")
+    i=i+1
+  }
+  run out.append(b"Nil{}")
+  while i>0 {run out.append(b"}")
+    i=i-1}
+}
+
 effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut Bytes, empty: &[Slot]) -> ()
   ! BackendError | VmError | OutOfMemoryError ? &mut Allocator {
   let view = &contract.methods.asSlice()[index]
@@ -250,7 +293,7 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     run goals.append(b") == ")
     ctx.readOnly = !view.writes && which % 2 == 0
     let actual = run VM.execute(code, calldata.asSlice(), slots.asSlice(), empty, &ctx, 100000)
-    if actual.reverted || actual.transient.length() != 0 || actual.logs.length() != 0 ||
+    if actual.reverted || actual.transient.length() != 0 || (!view.emits && actual.logs.length()!=0) ||
        actual.calls.length() != 0 || actual.balance.compare(ctx.balance) != 0 { fail BackendError.OutcomeMismatch }
     j = 0
     while j < actual.storage.length() {
@@ -260,9 +303,14 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
     }
     if view.writes {
       if actual.data.length() != 0 { fail BackendError.OutcomeMismatch }
-      run stateLiteral(&mut goals.*, contract, keys.asSlice(),actual.storage.asSlice())
-      run goals.append(b" : V.")
-      run goals.append(contract.name.asSlice())
+      if view.emits {run goals.append(b"V.Emitted{")}
+      run stateLiteral(&mut goals.*,contract,keys.asSlice(),actual.storage.asSlice())
+      if view.emits {
+        run goals.append(b", ")
+        run logLiteral(&mut goals.*,contract,&actual.logs)
+        run goals.append(b"} : V.Emitted")
+      } else {run goals.append(b" : V.")
+        run goals.append(contract.name.asSlice())}
     } else {
       if actual.data.length() != 32 || actual.storage.length() != slots.length() { fail BackendError.OutcomeMismatch }
       j = 0
@@ -280,6 +328,21 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
       run goals.append(if view.returnsAddress {b" : Word(160n)"} else {b" : Word(256n)"})
     }
     run goals.append(b"}:\n  {==}\n")
+    if which==0 && view.writes {
+      let mut readOnly=Context.empty()
+      readOnly.caller=ctx.caller
+      readOnly.readOnly=true
+      let probe=run Effect.result(VM.execute(code,calldata.asSlice(),slots.asSlice(),empty,&readOnly,100000))
+      match move probe {
+        Result<VM.FrameResult,VmError | OutOfMemoryError>.Success {value} => {
+          if value.reverted || view.mutates {fail BackendError.OutcomeMismatch}
+        }
+        Result<VM.FrameResult,VmError | OutOfMemoryError>.Failure {error} => match move error {
+          VmError fault => {if fault!=VmError.WriteInStaticFrame || !view.mutates {fail BackendError.OutcomeMismatch}}
+          OutOfMemoryError oom => {fail move oom}
+        }
+      }
+    }
     if which == 1 {
       run mustRevert(code, Slice.view(calldata.asSlice(), 0, calldata.length()-1), &ctx, slots.asSlice())
       ctx.value = Word.fromU64(1)
@@ -295,10 +358,31 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
 
 effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &mut Allocator {
   if contract.explicitInit {run out.append(b"{\"type\":\"constructor\",\"stateMutability\":\"nonpayable\",\"inputs\":[]}") }
+  let mut e:usize=0
+  while e<contract.events.length() {
+    if contract.explicitInit || e!=0 {run out.append(b",")}
+    let event=&contract.events.asSlice()[e]
+    run out.append(b"{\"type\":\"event\",\"anonymous\":false,\"name\":\"")
+    run out.append(event.name.asSlice())
+    run out.append(b"\",\"inputs\":[")
+    let mut f:usize=0
+    while f<event.fields.length() {
+      let field=&event.fields.asSlice()[f]
+      if f!=0 {run out.append(b",")}
+      run out.append(b"{\"name\":\"")
+      run out.append(field.name.asSlice())
+      run out.append(b"\",\"type\":\"")
+      run out.append(abiType(field.address))
+      run out.append(if field.indexed {b"\",\"indexed\":true}"} else {b"\",\"indexed\":false}"})
+      f=f+1
+    }
+    run out.append(b"]}")
+    e=e+1
+  }
   let mut i: usize = 0
   while i < contract.methods.length() {
     let view = &contract.methods.asSlice()[i]
-    if i != 0 || contract.explicitInit { run out.append(b",") }
+    if i != 0 || contract.explicitInit || contract.events.length()!=0 { run out.append(b",") }
     run out.append(b"{\"type\":\"function\",\"stateMutability\":\"")
     run out.append(if view.payable {b"payable"} else if view.writes { b"nonpayable" } else { b"view" })
     run out.append(b"\",\"name\":\"")
@@ -405,7 +489,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run out.append(b"\",\"deployedSourceMap\":\"")
   run sourceMap(&mut out, code.asSlice(), contract, module, starts.asSlice())
   run out.append(b"\",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"validated\",\"validationScope\":\"")
-  run out.append(if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
+  run out.append(if contract.events.length()!=0 {b"straight-line-storage-events-v4"} else if contract.hasMaps() {b"address-mapping-word-storage-v3"} else if contract.acceptsValue() {b"payable-word-storage-v2"} else {b"straight-line-word-storage-v1"})
   run out.append(b"\",\"verifier\":\"BendTT\",\"unsafe\":[],\"lawsFileSha256\":\"")
   run hex(&mut out, lawsHash)
   run out.append(b"\",\"runtimeSha256\":\"")
