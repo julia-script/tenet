@@ -2,6 +2,8 @@
 //! expression tree supplies a transparent Bend definition and EVM instructions.
 import initializer as Init { Plan, Source, Store }
 import word_program { Step }
+import pipeline as Pipeline { Flat, Program, Operator, Fact }
+import silk.num.u32
 import frame_inputs as FrameInputs
 import syntax as Syntax { Diagnostic, Form }
 import evm { Instruction, Label, Opcode, AssemblyError, assemble }
@@ -2057,6 +2059,71 @@ effect fn mappingSlot(contract:&Contract,view:&Method,key:usize,field:usize,code
   run op(&mut code.*,Opcode.Keccak256)
 }
 
+// Project a scalar view onto the word IR after its checked helper calls have
+// been specialized. The original expression indices can refer forward at an
+// inlined helper site. Memoization creates topological indices for the selector.
+effect fn wordNode(contract:&Contract,m:&Method,index:usize,depth:usize,memo:&mut List<usize>,p:&mut Program) -> usize
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  if index>=m.expr.length() || depth>=256 {fail AssemblyError.InvalidProgram}
+  let cached=memo.get(index)
+  if cached!=usize.MAX {return cached}
+  let e=m.expr.get(index)
+  let node=if e.op==Op.Zero || e.op==Op.One || e.op==Op.Literal {
+    let value=if e.op==Op.Literal {m.literals.get(e.a)} else if e.op==Op.One {Word.fromU64(1)} else {Word.zero()}
+    run p.add(Flat.Constant{value:value})
+  } else if e.op==Op.Argument {
+    run p.add(Flat.CalldataWord{offset:usize.toU32(4+32*e.a)})
+  } else if e.op==Op.Local {
+    run p.add(Flat.Local{slot:usize.toU32(e.a)})
+  } else if e.op==Op.Field {
+    let slot=run p.add(Flat.Constant{value:Word.fromU64(usize.toU64(contract.slots.get(e.a)))})
+    run p.add(if contract.transients.get(e.a) {Flat.TransientLoad{slot:slot}} else {Flat.Load{slot:slot}})
+  } else if e.op==Op.Environment || e.op==Op.Caller || e.op==Op.CallValue {
+    let fact=if e.op==Op.Caller {Fact.Caller} else if e.op==Op.CallValue {Fact.Value}
+      else if e.a==0 {Fact.Balance} else if e.a==1 {Fact.Timestamp} else if e.a==2 {Fact.Number}
+      else if e.a==3 {Fact.SelfAddress} else {Fact.ChainId}
+    run p.add(Flat.Environment{fact:fact})
+  } else {
+    let choice=e.op==Op.PickLess || e.op==Op.PickEqual
+    let operator=if e.op==Op.Add || e.op==Op.ProvenAdd {Operator.Add}
+      else if e.op==Op.Sub || e.op==Op.ProvenSub {Operator.Sub} else if e.op==Op.Mul {Operator.Mul}
+      else if e.op==Op.And {Operator.And} else if e.op==Op.Or {Operator.Or} else if e.op==Op.Xor {Operator.Xor}
+      else if e.op==Op.Not {Operator.Not} else if e.op==Op.ShiftLeft {Operator.ShiftLeft}
+      else if e.op==Op.ShiftRight {Operator.ShiftRight} else if e.op==Op.PickEqual {Operator.Equal}
+      else if e.op==Op.PickLess {Operator.Less} else {return usize.MAX}
+    let a=run wordNode(contract,m,e.a,depth+1,&mut memo.*,&mut p.*)
+    if a==usize.MAX {return usize.MAX}
+    if e.op==Op.Not {run p.apply(operator,&[usize.toU32(a)])} else {
+      let b=run wordNode(contract,m,e.b,depth+1,&mut memo.*,&mut p.*)
+      if b==usize.MAX {return usize.MAX}
+      let result=run p.apply(operator,&[usize.toU32(a),usize.toU32(b)])
+      if choice {
+        let pair=m.expr.get(e.witness)
+        let yes=run wordNode(contract,m,pair.a,depth+1,&mut memo.*,&mut p.*)
+        let no=run wordNode(contract,m,pair.b,depth+1,&mut memo.*,&mut p.*)
+        if yes==usize.MAX || no==usize.MAX {return usize.MAX}
+        run p.add(Flat.Pick{condition:result,then:usize.toU32(yes),otherwise:usize.toU32(no)})
+      } else {result}
+    }
+  }
+  let id=u32.toUsize(node)
+  memo.set(index,id)
+  return id
+}
+
+effect fn wordView(contract:&Contract,m:&Method,code:&mut List<Instruction>) -> bool
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  if m.returnsBytes {return false}
+  let mut memo=List<usize>.make()
+  run memo.appendRepeated(usize.MAX,m.expr.length())
+  let mut program=Program.make()
+  let root=run wordNode(contract,m,viewRoot(m),0,&mut memo,&mut program)
+  if root==usize.MAX {return false}
+  drop run program.add(Flat.Return{value:usize.toU32(root)})
+  run Pipeline.select(&program,&mut code.*)
+  return true
+}
+
 effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
   let e = view.expr.get(index)
   if e.op==Op.Literal {return run code.append(Instruction.Push{value:view.literals.get(e.a)})}
@@ -2653,6 +2720,8 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
       }
       run op(&mut code, Opcode.Stop)
     } else {
+      if run wordView(contract,view,&mut code) {i=i+1
+        continue}
       run emit(contract,view, view.expr.length() - 1, &mut code)
       if view.returnsBytes {
         run returnBlob(&mut code)

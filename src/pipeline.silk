@@ -1,7 +1,9 @@
 //! The compiler, as its stages. Each stage is one function between two small representations;
 //! the bootstrap compiler implements its supported fragment in views, artifact and prover.
 import syntax as Frontend { Diagnostic, Syntax }
-import evm { Instruction }
+import evm { Instruction, Opcode, AssemblyError }
+import silk.num.usize
+import silk.num.u32
 import kernel { Book, NameId, TermId }
 import kernel_check as Types
 import kernel_core { CheckError }
@@ -63,6 +65,7 @@ pub enum Fact {
 /// to flush before them.
 pub union Flat {
   Local { pub slot: u32 },
+  CalldataWord { pub offset: u32 },
   Constant { pub value: Word },
   /// One fact of the frame: who called, with what, on what balance, at what time.
   Environment { pub fact: Fact },
@@ -70,6 +73,8 @@ pub union Flat {
   /// no effect, so no storage write or call can hide in a `Primitive`.
   Primitive { pub operator: Operator, pub arguments: u32, pub count: u32 },
   Call { pub function: u32, pub arguments: u32, pub count: u32 },
+  /// Strict selection between two already computed words.
+  Pick { pub condition: u32, pub then: u32, pub otherwise: u32 },
   Branch { pub condition: u32, pub then: u32, pub otherwise: u32 },
   /// A storage read. `slot` is a node: a constant for a field, a hash for `m[k]`.
   Load { pub slot: u32 },
@@ -86,8 +91,27 @@ pub union Flat {
   Revert { pub error: u32 },
 }
 
+impl Copy for Flat {}
+
 pub struct Program {
   pub nodes: List<Flat>,
+  /// A primitive's arguments are indices into nodes, stored in source operand order.
+  pub operands: List<u32>,
+}
+
+impl Program {
+  pub fn make() -> Program {return Program{nodes:List<Flat>.make(),operands:List<u32>.make()}}
+  pub effect fn add(self:&mut Self,node:Flat) -> u32 ! OutOfMemoryError ? &mut Allocator {
+    let index=usize.toU32(self.nodes.length())
+    run self.nodes.append(node)
+    return index
+  }
+  pub effect fn apply(self:&mut Self,operator:Operator,inputs:&[u32]) -> u32 ! OutOfMemoryError ? &mut Allocator {
+    let start=usize.toU32(self.operands.length())
+    run self.nodes.reserve(1)
+    run self.operands.appendSlice(inputs)
+    return run self.add(Flat.Primitive{operator:operator,arguments:start,count:usize.toU32(inputs.length)})
+  }
 }
 
 /// One storage or transient slot and its value.
@@ -155,7 +179,7 @@ pub struct Artifact {
 }
 
 /// An unimplemented stage is an explicit failure, even for an empty input.
-pub enum StageUnavailable { Elaborate, Lower, Select, Project, Evaluate, Execute }
+pub enum StageUnavailable { Elaborate, Lower, Project, Evaluate, Execute }
 
 /// Source text to a concrete block tree, with recoverable syntax diagnostics.
 pub effect fn parse(source: &[u8], diagnostics: &mut List<Diagnostic>) -> Syntax
@@ -194,11 +218,169 @@ pub effect fn lower(book: &Book) -> Program ! StageUnavailable | OutOfMemoryErro
   fail StageUnavailable.Lower
 }
 
-/// Stack scheduling and selection: one function at a time, no global optimizer.
-pub effect fn select(program: &Program, code: &mut List<Instruction>) -> ()
-  ! StageUnavailable | OutOfMemoryError
-  ? &mut Allocator {
-  fail StageUnavailable.Select
+fn opcode(operator:Operator) -> Opcode {
+  return match operator {
+    Operator.Add => Opcode.Add
+    Operator.Sub => Opcode.Sub
+    Operator.Mul => Opcode.Mul
+    Operator.Div => Opcode.Div
+    Operator.Mod => Opcode.Mod
+    Operator.SignedDiv => Opcode.Sdiv
+    Operator.SignedMod => Opcode.Smod
+    Operator.AddMod => Opcode.Addmod
+    Operator.MulMod => Opcode.Mulmod
+    Operator.Exp => Opcode.Exp
+    Operator.SignExtend => Opcode.Signextend
+    Operator.Less => Opcode.Lt
+    Operator.Greater => Opcode.Gt
+    Operator.SignedLess => Opcode.Slt
+    Operator.SignedGreater => Opcode.Sgt
+    Operator.Equal => Opcode.Eq
+    Operator.IsZero => Opcode.Iszero
+    Operator.And => Opcode.And
+    Operator.Or => Opcode.Or
+    Operator.Xor => Opcode.Xor
+    Operator.Not => Opcode.Not
+    Operator.Byte => Opcode.Byte
+    Operator.ShiftLeft => Opcode.Shl
+    Operator.ShiftRight => Opcode.Shr
+    Operator.ShiftRightSigned => Opcode.Sar
+    Operator.Keccak => Opcode.Keccak256
+  }
+}
+
+fn factOpcode(fact:Fact) -> Opcode {
+  return match fact {
+    Fact.Caller => Opcode.Caller
+    Fact.Value => Opcode.Callvalue
+    Fact.Balance => Opcode.Selfbalance
+    Fact.SelfAddress => Opcode.Address
+    Fact.Timestamp => Opcode.Timestamp
+    Fact.Number => Opcode.Number
+    Fact.ChainId => Opcode.Chainid
+    Fact.CalldataSize => Opcode.Calldatasize
+  }
+}
+
+effect fn plain(code:&mut List<Instruction>,op:Opcode) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Plain{opcode:op})
+}
+effect fn push(code:&mut List<Instruction>,value:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Push{value:Word.fromU64(usize.toU64(value))})
+}
+
+fn arity(op:Operator) -> usize {
+  if op==Operator.Not || op==Operator.IsZero {return 1}
+  if op==Operator.AddMod || op==Operator.MulMod {return 3}
+  return 2
+}
+
+// The expression graph is topological. Each visited reference must precede its
+// parent. Sharing is expanded under a budget to bound code size and stack depth.
+effect fn emitNode(p:&Program,index:usize,parent:usize,depth:usize,budget:&mut usize,code:&mut List<Instruction>) -> ()
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  if index>=parent || depth>=256 || budget.*==0 {fail AssemblyError.InvalidProgram}
+  budget.*=budget.*-1
+  match p.nodes.get(index) {
+    Flat.Constant{value} => {run code.append(Instruction.Push{value:value})}
+    Flat.CalldataWord{offset} => {
+      run push(&mut code.*,u32.toUsize(offset))
+      run plain(&mut code.*,Opcode.Calldataload)
+    }
+    Flat.Local{slot} => {
+      run push(&mut code.*,64+32*u32.toUsize(slot))
+      run plain(&mut code.*,Opcode.Mload)
+    }
+    Flat.Environment{fact} => {run plain(&mut code.*,factOpcode(fact))}
+    Flat.Load{slot} => {
+      run emitNode(p,u32.toUsize(slot),index,depth+1,&mut budget.*,&mut code.*)
+      run plain(&mut code.*,Opcode.Sload)
+    }
+    Flat.TransientLoad{slot} => {
+      run emitNode(p,u32.toUsize(slot),index,depth+1,&mut budget.*,&mut code.*)
+      run plain(&mut code.*,Opcode.Tload)
+    }
+    Flat.Primitive{operator,arguments,count} => {
+      let n=u32.toUsize(count)
+      let start=u32.toUsize(arguments)
+      if n!=arity(operator) || start>p.operands.length() || n>p.operands.length()-start {fail AssemblyError.InvalidProgram}
+      let shift=operator==Operator.ShiftLeft || operator==Operator.ShiftRight || operator==Operator.ShiftRightSigned
+      let mut i:usize=0
+      while i<n {
+        let child=p.operands.get(start+if shift {i} else {n-1-i})
+        run emitNode(p,u32.toUsize(child),index,depth+1,&mut budget.*,&mut code.*)
+        i=i+1
+      }
+      run plain(&mut code.*,opcode(operator))
+    }
+    Flat.Pick{condition,then:yes,otherwise:no} => {
+      run emitNode(p,u32.toUsize(no),index,depth+1,&mut budget.*,&mut code.*)
+      run emitNode(p,u32.toUsize(yes),index,depth+1,&mut budget.*,&mut code.*)
+      run emitNode(p,u32.toUsize(condition),index,depth+1,&mut budget.*,&mut code.*)
+      // Comparisons already produce zero or one. Normalize arbitrary words.
+      let boolean=match p.nodes.get(u32.toUsize(condition)) {
+        Flat.Primitive{operator,arguments:_,count:_} => operator==Operator.Equal || operator==Operator.IsZero ||
+          operator==Operator.Less || operator==Operator.Greater || operator==Operator.SignedLess || operator==Operator.SignedGreater
+        _ => false
+      }
+      if !boolean {run plain(&mut code.*,Opcode.Iszero)
+        run plain(&mut code.*,Opcode.Iszero)}
+      run push(&mut code.*,0)
+      run plain(&mut code.*,Opcode.Sub)
+      run code.append(Instruction.Swap{depth:1})
+      run code.append(Instruction.Dup{depth:3})
+      run plain(&mut code.*,Opcode.Xor)
+      run plain(&mut code.*,Opcode.And)
+      run plain(&mut code.*,Opcode.Xor)
+    }
+    _ => {fail AssemblyError.InvalidProgram}
+  }
+}
+
+/// Select a single word expression or a word-returning frame. Only the final
+/// node can be a return. Validate in a temporary buffer before appending code.
+pub effect fn select(program:&Program,code:&mut List<Instruction>) -> ()
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let n=program.nodes.length()
+  if n==0 {fail AssemblyError.InvalidProgram}
+  let mut node:usize=0
+  while node<n {
+    let valid=match program.nodes.get(node) {
+      Flat.Constant{..} | Flat.CalldataWord{..} | Flat.Local{..} | Flat.Environment{..} => true
+      Flat.Load{slot} => u32.toUsize(slot)<node
+      Flat.TransientLoad{slot} => u32.toUsize(slot)<node
+      Flat.Primitive{operator,arguments,count} => {
+        let start=u32.toUsize(arguments)
+        let length=u32.toUsize(count)
+        if length!=arity(operator) || start>program.operands.length() || length>program.operands.length()-start {fail AssemblyError.InvalidProgram}
+        let mut i:usize=0
+        while i<length {
+          if u32.toUsize(program.operands.get(start+i))>=node {fail AssemblyError.InvalidProgram}
+          i=i+1
+        }
+        true
+      }
+      Flat.Pick{condition,then:yes,otherwise:no} => u32.toUsize(condition)<node && u32.toUsize(yes)<node && u32.toUsize(no)<node
+      Flat.Return{value} => node==n-1 && u32.toUsize(value)<node
+      _ => false
+    }
+    if !valid {fail AssemblyError.InvalidProgram}
+    node=node+1
+  }
+  let mut remaining:usize=24576
+  let mut selected=List<Instruction>.make()
+  match program.nodes.get(n-1) {
+    Flat.Return{value} => {
+      run emitNode(program,u32.toUsize(value),n-1,0,&mut remaining,&mut selected)
+      run push(&mut selected,0)
+      run plain(&mut selected,Opcode.Mstore)
+      run push(&mut selected,32)
+      run push(&mut selected,0)
+      run plain(&mut selected,Opcode.Return)
+    }
+    _ => {run emitNode(program,n-1,n,0,&mut remaining,&mut selected)}
+  }
+  run code.appendSlice(selected.asSlice())
 }
 
 /// The slots of a state, by the contract's layout: its storage in `storage`, its transient

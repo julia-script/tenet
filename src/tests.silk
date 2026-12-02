@@ -1,3 +1,4 @@
+import pipeline as Pipeline { Program, Flat, Operator }
 import views as Views { SourceError }
 import validator as Validator
 import silk.collections.bytes { Bytes }
@@ -46,6 +47,54 @@ effect fn layout() -> () ! AssertionError<'static> | AssemblyError | OutOfMemory
 test effect fn labelRelaxation() -> () ! AssertionError<'static> | AssemblyError | OutOfMemoryError {
   let mut allocator = Allocator.systemAllocatorProvider()
   run layout() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn invalidProgram(program:&Program,code:&mut List<Instruction>) -> bool ! OutOfMemoryError ? &mut Allocator {
+  return match move run Effect.result(Pipeline.select(program,&mut code.*)) {
+    Result<(),AssemblyError | OutOfMemoryError>.Success{value:_} => false
+    Result<(),AssemblyError | OutOfMemoryError>.Failure{error} => match move error {
+      AssemblyError reason => reason==AssemblyError.InvalidProgram
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+}
+
+effect fn selectedWords() -> () ! AssemblyError | VmError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut p=Program.make()
+  let ten=run p.add(Flat.Constant{value:Word.fromU64(10)})
+  let three=run p.add(Flat.Constant{value:Word.fromU64(3)})
+  let diff=run p.apply(Operator.Sub,&[ten,three])
+  let count=run p.add(Flat.Constant{value:Word.fromU64(1)})
+  let shifted=run p.apply(Operator.ShiftLeft,&[diff,count])
+  let picked=run p.add(Flat.Pick{condition:ten,then:shifted,otherwise:three})
+  drop run p.add(Flat.Return{value:picked})
+  let mut code=List<Instruction>.make()
+  run Pipeline.select(&p,&mut code)
+  let bytes=run assemble(&code)
+  let slots=List<Slot>.make()
+  let ctx=Context.empty()
+  let result=run Machine.execute(bytes.asSlice(),b"",slots.asSlice(),slots.asSlice(),&ctx,100)
+  let mut expected:[u8;32]=[0;32]
+  expected[31]=14
+  run Testing.expect(!result.reverted && same(result.data.asSlice(),&expected),"word graph preserves operand order and normalizes a nonzero condition")
+  let before=code.length()
+  let mut bad=Program.make()
+  drop run bad.apply(Operator.Not,&[0])
+  run Testing.expect(run invalidProgram(&bad,&mut code),"a word cannot refer to itself")
+  bad=Program.make()
+  let arg=run bad.add(Flat.Constant{value:Word.fromU64(1)})
+  drop run bad.apply(Operator.Sub,&[arg])
+  run Testing.expect(run invalidProgram(&bad,&mut code),"invalid primitive arity")
+  bad=Program.make()
+  drop run bad.add(Flat.Store{slot:0,value:0})
+  drop run bad.add(Flat.Constant{value:Word.zero()})
+  run Testing.expect(run invalidProgram(&bad,&mut code),"a word-only program cannot discard a store")
+  run Testing.expect(code.length()==before,"invalid program leaves the output untouched")
+}
+
+test effect fn wordGraphSelection() -> () ! AssemblyError | VmError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run selectedWords() |> Effect.provideMut<Allocator>(&mut allocator)
 }
 
 effect fn rejected(code: &List<Instruction>, expected: AssemblyError) -> bool ! OutOfMemoryError ? &mut Allocator {
