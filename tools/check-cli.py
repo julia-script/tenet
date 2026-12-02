@@ -897,8 +897,22 @@ def check_reply_helpers(artifact):
         assert not result.is_error and state.get_storage(account, 0) == 42
 
 
+    for call_arm in (0,1):
+        for code,expected in [(bytes.fromhex("602a5f5260205ff3"),42 if call_arm else 1),
+                              (bytes.fromhex("60045ff3"),1),
+                              (bytes.fromhex("60045ffd"),0 if call_arm else 4)]:
+            state.set_code(target,code)
+            request = keccak(b"choose(bool,address)")[:4] + call_arm.to_bytes(32,"big") + target.rjust(32,b"\0")
+            frame = vm.apply_message(state,Message(500_000,account,sender,0,request,runtime),tx)
+            assert not frame.is_error and len(frame.children) == 1
+            assert frame.children[0].msg.data_as_bytes == (keccak(b"read()")[:4] if call_arm else b"")
+            assert state.get_storage(account,0) == expected
+
+
 def invalid_reply_helpers(source):
     for before, after in (
+        ("        value: U256 <- classify(reply)", "        value: U256 <- decode(reply)"),
+        ("        value: U256 <- classify(reply)", "        value: U256 <- classify(target)"),
         ("  match response:\n    case Good{data}: Bytes.word_or(data, U256.one())\n"
          "    case Bad{reason}: U256.zero()", "  U256.zero()"),
         ("    case Bad{reason}: U256.zero()\n", ""),

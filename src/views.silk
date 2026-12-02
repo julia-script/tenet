@@ -1132,9 +1132,16 @@ effect fn rawMatch(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,c:&mut Cursor<
   m.matched=true
 }
 
+struct ArmScope<'a> {
+  fields:&'a [Bytes],maps:&'a List<Shape>,events:&'a List<Event>,
+  interfaces:&'a List<Interface>,consumers:&'a [ReplyConsumer],
+}
+
 // Preserve source order so expressions, events and requests see earlier writes in their arm.
 effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m:&mut Method,
-                   fields:&[Bytes],maps:&List<Shape>,events:&List<Event>,interfaces:&List<Interface>,depth:usize) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+                   scope:&ArmScope<'_>,depth:usize) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+  let fields=scope.fields
+  let maps=scope.maps
   let start=m.statements.length()
   let firstLocal=m.locals.length()
   while at.*+1<tree.nodes.length() && tree.nodes.get(at.*+1).parent==parent {
@@ -1142,12 +1149,15 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
     let line=tree.nodes.get(at.*)
     if line.form!=Form.Statement {fail SourceError.UnsupportedContract}
     let pending=m.raw && !m.matched
-    if pending && !line.block {fail SourceError.UnsupportedContract}
-    if line.block && !pending {
-      run conditionalWrites(source,tree,&mut at.*,&mut m.*,fields,maps,events,interfaces,depth+1)
+    let mut c=Cursor{text:Slice.view(source,line.start,line.end-line.start),at:0}
+    if pending && !line.block {
+      run bindReplyHelper(&mut c,&mut m.*,scope.consumers)
       continue
     }
-    let mut c=Cursor{text:Slice.view(source,line.start,line.end-line.start),at:0}
+    if line.block && !pending {
+      run conditionalWrites(source,tree,&mut at.*,&mut m.*,scope,depth+1)
+      continue
+    }
     if take(&mut c,b"Tx") {
       let action=c.at
       if take(&mut c,b".") && take(&mut c,b"send") {
@@ -1159,32 +1169,23 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
       if take(&mut c,b".") {
         let query=callName(&mut c,b"ask")
         if query || callName(&mut c,b"call") {
-          run foreign(&mut c,&mut m.*,interfaces,fields,maps,query,true,false,false,false,false,ScalarKind.Word)
+          run foreign(&mut c,&mut m.*,scope.interfaces,fields,maps,query,true,false,false,false,false,ScalarKind.Word)
           m.branchPayment=true
           continue
         }
       }
       c.at=action
-      run emitStatement(&mut c,&mut m.*,fields,maps,events)
+      run emitStatement(&mut c,&mut m.*,fields,maps,scope.events)
       continue
     }
     if !take(&mut c,b"self") {
       let copyable=take(&mut c,b"+")
       let binding=run ident(&mut c)
-      let mut k:usize=0
-      while k<m.args.length() {
-        if Syntax.equal(m.args.asSlice()[k].asSlice(),binding.asSlice()) {fail SourceError.DuplicateName}
-        k=k+1
-      }
-      k=0
-      while k<m.locals.length() {
-        if Syntax.equal(m.locals.asSlice()[k].asSlice(),binding.asSlice()) {fail SourceError.DuplicateName}
-        k=k+1
-      }
+      run freshLocal(&m.*,binding.asSlice())
       run need(&mut c,b":")
       if take(&mut c,b"Reply") {
         if copyable || pending {fail SourceError.UnsupportedContract}
-        run rawBinding(&mut c,&mut m.*,interfaces,fields,maps,move binding)
+        run rawBinding(&mut c,&mut m.*,scope.interfaces,fields,maps,move binding)
         m.branchPayment=true
         continue
       }
@@ -1201,7 +1202,7 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
       let member=take(&mut c,b"Tx") && take(&mut c,b".")
       let query=member && callName(&mut c,b"ask")
       if query || (member && callName(&mut c,b"call")) {
-        run foreign(&mut c,&mut m.*,interfaces,fields,maps,query,false,address,copyable,false,bytes,scalar)
+        run foreign(&mut c,&mut m.*,scope.interfaces,fields,maps,query,false,address,copyable,false,bytes,scalar)
         m.branchPayment=true
       } else {
         if bytes {fail SourceError.UnsupportedExpression}
@@ -1243,27 +1244,27 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
   if effectIndex==m.statements.length() {fail SourceError.UnsupportedContract}
 }
 
-effect fn conditionalWrites(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mut Method,fields:&[Bytes],maps:&List<Shape>,events:&List<Event>,interfaces:&List<Interface>,depth:usize) -> ()
+effect fn conditionalWrites(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mut Method,scope:&ArmScope<'_>,depth:usize) -> ()
   ! SourceError | OutOfMemoryError ? &mut Allocator {
   if depth>128 {fail SourceError.UnsupportedContract}
   let index=at.*
   let branch=tree.nodes.get(index)
   let mut condition=Cursor{text:Slice.view(source,branch.start,branch.end-branch.start),at:0}
   run need(&mut condition,b"if")
-  let predicate=run expression(&mut condition,&mut m.*,fields,maps,0)
+  let predicate=run expression(&mut condition,&mut m.*,scope.fields,scope.maps,0)
   if !m.boolExpr(predicate) {fail SourceError.UnsupportedExpression}
   run need(&mut condition,b":")
   run end(&mut condition)
   let id=m.branchCount
   m.branchCount=id+1
   run m.branches.append(WriteBranch{at:m.statements.length(),expression:m.expr.length(),kind:Boundary.If,id:id,predicate:predicate})
-  run writeArm(source,tree,index,&mut at.*,&mut m.*,fields,maps,events,interfaces,depth)
+  run writeArm(source,tree,index,&mut at.*,&mut m.*,scope,depth)
   if at.*+1>=tree.nodes.length() {fail SourceError.UnsupportedContract}
   at.*=at.*+1
   let other=tree.nodes.get(at.*)
   if !other.block || other.parent!=branch.parent || !Syntax.equal(Slice.view(source,other.start,other.end-other.start),b"else:") {fail SourceError.UnsupportedContract}
   run m.branches.append(WriteBranch{at:m.statements.length(),expression:m.expr.length(),kind:Boundary.Else,id:id,predicate:predicate})
-  run writeArm(source,tree,at.*,&mut at.*,&mut m.*,fields,maps,events,interfaces,depth)
+  run writeArm(source,tree,at.*,&mut at.*,&mut m.*,scope,depth)
   run m.branches.append(WriteBranch{at:m.statements.length(),expression:m.expr.length(),kind:Boundary.End,id:id,predicate:predicate})
   m.mutates=true
 }
@@ -2414,7 +2415,8 @@ pub effect fn parseWithDomains(source:&[u8],domains:&[Domain]) -> Contract ! Sou
         i = i + 1
         let body = tree.nodes.get(i)
         if writes && body.block && (!method.raw || method.matched) {
-          run conditionalWrites(source,&tree,&mut i,&mut method,fields.asSlice(),&maps,&events,&interfaces,0)
+          let scope=ArmScope{fields:fields.asSlice(),maps:&maps,events:&events,interfaces:&interfaces,consumers:consumers.asSlice()}
+          run conditionalWrites(source,&tree,&mut i,&mut method,&scope,0)
           continue
         }
         if !writes && body.block && method.expr.length()==0 {
