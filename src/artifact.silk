@@ -537,7 +537,9 @@ effect fn batchResult(out:&mut Bytes,contract:&Contract,keys:&[MapHash],frame:&O
   run out.append(b"} : V.Checked")
 }
 
-pub fn initSample(arg:Scalar,i:usize) -> Word {
+pub fn initSample(plan:&Init.Plan,i:usize) -> Word {
+  let arg=plan.types.get(i)
+  if plan.guards.length()!=0 && (plan.guards.get(0).lo==i || plan.guards.get(0).hi==i) {return Word.fromU64(17)}
   if arg.kind==ScalarKind.Flag {return Word.fromU64(1)}
   let value=Word.fromU64(usize.toU64(17+i))
   if arg.kind.nominal() {return value.bitNot()}
@@ -1292,7 +1294,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run image.append(init.asSlice())
   let mut arg:usize=0
   while arg<contract.init.args.length() {
-    run appendWord(&mut image,initSample(contract.init.types.get(arg),arg))
+    run appendWord(&mut image,initSample(&contract.init,arg))
     arg=arg+1
   }
   let slots = List<Slot>.make()
@@ -1305,6 +1307,25 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   while i < code.length() {
     if code.get(i) != created.data.get(i) { fail BackendError.OutcomeMismatch }
     i = i + 1
+  }
+  if contract.init.guards.length()!=0 {
+    let guard=contract.init.guards.get(0)
+    let mut failed=Bytes.make()
+    run failed.append(init.asSlice())
+    arg=0
+    while arg<contract.init.args.length() {
+      let word=if arg==guard.lo {Word.fromU64(1)} else if arg==guard.hi {Word.zero()} else {initSample(&contract.init,arg)}
+      run appendWord(&mut failed,word)
+      arg=arg+1
+    }
+    let stopped=run VM.execute(failed.asSlice(),b"",slots.asSlice(),slots.asSlice(),&ctx,100000)
+    let mut expected=Bytes.make()
+    let selector=Word.fromU64(usize.toU64(guard.selector))
+    run expected.append(&[selector.lowByte(3),selector.lowByte(2),selector.lowByte(1),selector.lowByte(0)])
+    run appendWord(&mut expected,Word.fromU64(1))
+    run appendWord(&mut expected,Word.zero())
+    if !stopped.reverted || !Syntax.equal(stopped.data.asSlice(),expected.asSlice()) || stopped.calls.length()!=0 ||
+       stopped.logs.length()!=0 || stopped.storage.length()!=0 || stopped.transient.length()!=0 {fail BackendError.OutcomeMismatch}
   }
   arg=0
   while arg<contract.init.types.length() {
@@ -1341,7 +1362,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   if contract.hasBytes32() {run goals.append(b"import ./bytes32.bend as B32\n")}
   if contract.hasDivision() {run goals.append(b"import ./division.bend as TenetDivision\n")}
   if contract.hasShifts() {run goals.append(b"import ./shifts.bend as TenetShifts\n")}
-  if contract.hasInterfaces() || contract.hasBatch() || contract.hasComposed() || contract.hasBytes() {run goals.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\n")}
+  if contract.hasInterfaces() || contract.hasBatch() || contract.hasComposed() || contract.hasBytes() || contract.init.guards.length()!=0 {run goals.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\n")}
   else if contract.hasReplyBoundary() {run goals.append(b"import ./trace.bend as F\n")}
   if contract.hasBytes() {run goals.append(b"import ./dynamic_abi.bend as DABI\n")}
   if contract.hasComposed() {run goals.append(b"import ./checked_words.bend as CheckedWords\n")}
@@ -1360,7 +1381,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
       while i<contract.init.args.length() {
         run goals.append(b",")
         let arg=contract.init.types.get(i)
-        let value=initSample(arg,i)
+        let value=initSample(&contract.init,i)
         if arg.kind==ScalarKind.Flag {run goals.append(b"True{}")} else {
           if arg.kind.nominal() {run goals.append(arg.kind.fromWord())}
           run wordLiteral(&mut goals,value,arg.bits())

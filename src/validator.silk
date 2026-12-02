@@ -1748,6 +1748,8 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
   }
   let mut fields=List<Store>.make()
   run fields.appendRepeated(Store{field:0,source:Source.Literal,arg:0,literal:Word.zero()},c.fields.length())
+  let mut stores:usize=0
+  let mut guards:usize=0
   while r.pc<image.length {
     let at=r.pc
     let mut v=Store{field:0,source:Source.Payment,arg:0,literal:Word.zero()}
@@ -1770,6 +1772,50 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
         v.literal=value
       }
     }
+    // A second argument load followed by GT/ISZERO starts a constructor guard.
+    let mut look=Reader{code:image,pc:r.pc}
+    let lower=immediate(&mut look)
+    if v.source==Source.Arg && sequence(&mut look,b"\x51\x11\x15") {
+      if guards>=c.init.guards.length() || lower>=32*n || lower%32!=0 {return false}
+      let g=c.init.guards.get(guards)
+      if stores!=g.after {return false}
+      guards=guards+1
+      r.pc=look.pc
+      let success=immediate(&mut r)
+      if !byte(&mut r,0x57) {return false}
+      let selector=immediate(&mut r)
+      if selector==INVALID || immediate(&mut r)!=32*n || !byte(&mut r,0x52) {return false}
+      let first=immediate(&mut r)
+      if first>=32*n || first%32!=0 || !byte(&mut r,0x51) || immediate(&mut r)!=32*(n+1) || !byte(&mut r,0x52) {return false}
+      let second=immediate(&mut r)
+      if second>=32*n || second%32!=0 || !byte(&mut r,0x51) || immediate(&mut r)!=32*(n+2) ||
+         !byte(&mut r,0x52) || immediate(&mut r)!=68 || immediate(&mut r)!=32*n+28 || !byte(&mut r,0xfd) ||
+         r.pc!=success || !byte(&mut r,0x5b) {return false}
+      run goals.append(b"\ndef constructor_guard_image(")
+      run Init.params(&mut goals.*,&c.init,true)
+      run goals.append(b",ok: F.Run<V.")
+      run goals.append(c.name.asSlice())
+      run goals.append(b">) -> {Bool.pick(F.Run<V.")
+      run goals.append(c.name.asSlice())
+      run goals.append(b">,Cmp.is_le(Word.cmp(256n,a")
+      run number(&mut goals.*,lower/32)
+      run goals.append(b",a")
+      run number(&mut goals.*,v.arg)
+      run goals.append(b")),ok,F.Stop{RT.prefix(")
+      run number(&mut goals.*,selector)
+      run goals.append(b",RT.bytes(a")
+      run number(&mut goals.*,first/32)
+      run goals.append(b",RT.bytes(a")
+      run number(&mut goals.*,second/32)
+      run goals.append(b",Nil{})))}) == V.initial_guard(a")
+      run number(&mut goals.*,g.lo)
+      run goals.append(b",a")
+      run number(&mut goals.*,g.hi)
+      run goals.append(b",ok) : F.Run<V.")
+      run goals.append(c.name.asSlice())
+      run goals.append(b">}: {==}\n")
+      continue
+    }
     let slot=immediate(&mut r)
     let mut field=c.lookupSlot(slot,false)
     if field>=c.fields.length() || c.maps.asSlice()[field].depth()!=0 {return false}
@@ -1785,8 +1831,9 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
       if (width==1 && arg.kind!=ScalarKind.Flag) || (width==20 && !arg.address) || (width==32 && arg.address) {return false}
     } else if width!=32 && (width!=1 || v.source!=Source.Literal || v.literal.compare(Word.fromU64(1))>0) {return false}
     fields.set(field,v)
+    stores=stores+1
   }
-  if r.pc>=image.length {return false}
+  if guards!=c.init.guards.length() || r.pc>=image.length {return false}
   run goals.append(b"\ndef constructor_image(")
   run Init.params(&mut goals.*,&c.init,true)
   run goals.append(b") -> {V.")

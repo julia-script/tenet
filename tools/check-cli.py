@@ -270,6 +270,62 @@ def check_typed_constructor(artifact):
                 assert failed.is_error and not state.get_code(target) and state.get_storage(target, 0) == 0
 
 
+def check_guarded_init(artifact):
+    from eth._utils.address import generate_contract_address
+    from eth_abi import encode
+
+    solidity = check_solc_layout(artifact, """
+        uint256 amount; uint256 limit; uint256 paid;
+        error AboveLimit(uint256 requested,uint256 limit);
+        constructor(uint256 requested,uint256 maximum) payable {
+            amount=requested;
+            if (requested>maximum) revert AboveLimit(requested,maximum);
+            limit=maximum; paid=msg.value;
+        }
+        function current() external view returns(uint256) { return amount; }
+    """, bytecode=True)
+    ctor, = [x for x in artifact["abi"] if x["type"]=="constructor"]
+    assert ctor["stateMutability"]=="payable" and [x["type"] for x in ctor["inputs"]]==["uint256","uint256"]
+    error, = [x for x in artifact["abi"] if x["type"]=="error"]
+    assert error["name"]=="AboveLimit" and [x["type"] for x in error["inputs"]]==["uint256","uint256"]
+    # The factory accepts raw initcode, forwards CALLVALUE to CREATE and bubbles the child's revert data.
+    factory_code=bytes.fromhex("365f5f37365f34f080156013575f5260205ff35b503d5f5f3e3d5ffd")
+    for image in [artifact]+([solidity] if solidity else []):
+        state= CancunVM.get_state_class()(AtomicDB(),ExecutionContext(bytes(20),0,1,0,bytes(32),30_000_000,[],1,0,0),BLANK_ROOT_HASH)
+        factory=(0xfac7).to_bytes(20,"big")
+        sender=(0xabba).to_bytes(20,"big")
+        state.set_code(factory,factory_code)
+        state.set_balance(sender,1_000_000)
+        creation=bytes.fromhex(image["bytecode"][2:])
+        runtime=bytes.fromhex(image["deployedBytecode"][2:])
+        tx=BaseTransactionContext(0,sender)
+        def create(arguments, payment):
+            target=generate_contract_address(factory,state.get_nonce(factory))
+            state.set_balance(target,29)
+            prior=state.get_balance(sender)
+            result=state.computation_class.apply_message(state,Message(1_000_000,factory,sender,payment,creation+arguments,factory_code),tx)
+            assert len(result.children)==1 and result.children[0].msg.storage_address==target
+            if result.is_error:
+                assert state.get_code(target)==b"" and state.get_balance(target)==29 and state.get_nonce(target)==0
+                assert all(state.get_storage(target,i)==0 for i in range(3)) and state.get_balance(sender)==prior
+            else:
+                assert result.output==bytes(12)+target and state.get_balance(target)==29+payment
+                assert state.get_code(target)==runtime and state.get_balance(sender)==prior-payment
+            return target,result
+        for requested,maximum,payment in [(0,0,0),(1,0,19),(2**256-1,0,3),(5,9,13),(2**256-1,2**256-1,17)]:
+            data=encode(["uint256","uint256"],[requested,maximum])
+            target,result=create(data,payment)
+            if requested>maximum:
+                assert result.is_error and result.output==keccak(b"AboveLimit(uint256,uint256)")[:4]+data
+            else:
+                assert not result.is_error and [state.get_storage(target,i) for i in range(3)]==[requested,maximum,payment]
+                got=state.computation_class.apply_message(state,Message(100_000,target,sender,0,keccak(b"current()")[:4],runtime,is_static=True),tx)
+                assert not got.is_error and int.from_bytes(got.output,"big")==requested
+        for bad in [bytes(63)] + ([bytes(65)] if image is artifact else []):
+            _,failure=create(bad,3)
+            assert failure.is_error and failure.output==b""
+
+
 def check_constructor(artifact, payable):
     from eth_abi import encode
 
@@ -3510,6 +3566,21 @@ def preserve?(~A: Data,x: A) -> A: x
                 assert "rejected witness" in native
                 assert "SOME PROOFS FAIL" in official.stdout and "In witness:" in official.stdout
         assert (project / "module0.bend.source").read_text() == marked
+
+        project = work / "guarded-init"
+        shutil.copytree(ROOT / "examples/guarded-init",project)
+        run("build","--release")
+        artifact = project / "tenet-artifact.json"
+        previous = artifact.read_bytes()
+        check_guarded_init(json.loads(previous))
+        path = project / "cap.tenet"
+        original = path.read_text()
+        for before,after in [("requested,max","max,requested"),("check_le(requested,max)","check_le(max,requested)"),("AboveLimit{requested,max}","AboveLimit{max,requested}"),
+                             ("+requested: U256","+requested: I256"),("+max: U256","max: U256"),
+                             ("self.limit := max","Tx.send(Tx.caller(),max)"),("self.limit := max","Tx.emit(Unknown{max})")]:
+            path.write_text(original.replace(before,after))
+            run("build",success=False)
+            assert artifact.read_bytes()==previous
 
         project = work / "typed-constructor"
         shutil.copytree(ROOT / "examples/typed-constructor", project)

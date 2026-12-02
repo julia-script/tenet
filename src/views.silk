@@ -1723,6 +1723,59 @@ effect fn storageScalar(c:&mut Cursor<'_>) -> Scalar ! SourceError | OutOfMemory
   return Scalar{kind:kind,address:address}
 }
 
+effect fn initGuard(c:&mut Cursor<'_>,plan:&mut Init.Plan,errors:&List<Event>,start:usize,limit:usize) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
+  if plan.guards.length()!=0 {fail SourceError.UnsupportedContract}
+  let binding=run ident(&mut c.*)
+  if hasName(plan.args.asSlice(),binding.asSlice()) {fail SourceError.DuplicateName}
+  run need(&mut c.*,b":")
+  run need(&mut c.*,b"U256")
+  run need(&mut c.*,b".")
+  run need(&mut c.*,b"LE")
+  run need(&mut c.*,b"(")
+  let lo=run ident(&mut c.*)
+  run need(&mut c.*,b",")
+  let hi=run ident(&mut c.*)
+  run need(&mut c.*,b")")
+  let left=run fieldIndex(plan.args.asSlice(),lo.asSlice())
+  let right=run fieldIndex(plan.args.asSlice(),hi.asSlice())
+  if left==right || !plan.copies.get(left) || !plan.copies.get(right) || plan.types.get(left).kind!=ScalarKind.Word ||
+      plan.types.get(right).kind!=ScalarKind.Word || plan.types.get(left).address || plan.types.get(right).address {fail SourceError.UnsupportedExpression}
+  run need(&mut c.*,b"<-")
+  run need(&mut c.*,b"Tx")
+  run need(&mut c.*,b".")
+  run need(&mut c.*,b"need")
+  run need(&mut c.*,b"(")
+  run need(&mut c.*,b"U256")
+  run need(&mut c.*,b".")
+  run need(&mut c.*,b"check_le")
+  run need(&mut c.*,b"(")
+  run need(&mut c.*,lo.asSlice())
+  run need(&mut c.*,b",")
+  run need(&mut c.*,hi.asSlice())
+  run need(&mut c.*,b")")
+  run need(&mut c.*,b",")
+  let error=run ident(&mut c.*)
+  let mut id:usize=0
+  while id<errors.length() && !Syntax.equal(error.asSlice(),errors.asSlice()[id].name.asSlice()) {id=id+1}
+  if id==errors.length() {fail SourceError.UnsupportedContract}
+  let decl=&errors.asSlice()[id]
+  if decl.fields.length()!=2 {fail SourceError.UnsupportedExpression}
+  let mut i:usize=0
+  while i<2 {
+    let field=&decl.fields.asSlice()[i]
+    if field.kind!=ScalarKind.Word || field.address {fail SourceError.UnsupportedExpression}
+    i=i+1
+  }
+  run need(&mut c.*,b"{")
+  run need(&mut c.*,lo.asSlice())
+  run need(&mut c.*,b",")
+  run need(&mut c.*,hi.asSlice())
+  run need(&mut c.*,b"}")
+  run need(&mut c.*,b")")
+  let selector=decl.signature.shiftRight(Word.fromU64(224))
+  run plan.guards.append(Init.Guard{lo:left,hi:right,error:id,selector:u64.toUsize(selector.limbs[0]),after:plan.stores.length(),start:start,end:limit})
+}
+
 // Constructors accept scalar atoms and explicit bit-preserving conversions.
 // The executable initializer stores only a word. Validate the source type before
 // recording that physical write so equal-width nominal values cannot mix.
@@ -2522,8 +2575,7 @@ pub effect fn parseWithDomains(source:&[u8],domains:&[Domain]) -> Contract ! Sou
           run need(&mut stmt,b"{")
           run need(&mut stmt,b"}")
           done=true
-        } else {
-          run need(&mut stmt,b"self")
+        } else if take(&mut stmt,b"self") {
           run need(&mut stmt,b".")
           let field=run storageName(&mut stmt)
           let slot=run fieldIndex(fields.asSlice(),field.asSlice())
@@ -2531,7 +2583,7 @@ pub effect fn parseWithDomains(source:&[u8],domains:&[Domain]) -> Contract ! Sou
           run need(&mut stmt,b":=")
           let store=run constructorStore(&mut stmt,&init,&mut used,slot,packing.get(slot).scalar())
           run init.stores.append(Init.Assignment{value:store,start:body.start,end:body.end})
-        }
+        } else {run initGuard(&mut stmt,&mut init,&errors,body.start,body.end)}
         run end(&mut stmt)
       }
       if owner==i {fail SourceError.UnsupportedContract}

@@ -495,7 +495,7 @@ effect fn decodedCall(out: &mut Bytes, m: &Method, first: usize, unwrapped: usiz
 pub effect fn book(c:&Contract) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   // Batch definitions contain encoded events. Declare their encoders before use.
   let mut encoders=Bytes.make()
-  if c.hasBatch() || c.hasComposed() {run payloads(&mut encoders,c)}
+  if c.hasBatch() || c.hasComposed() || (c.fields.length()==0 && c.init.guards.length()!=0) {run payloads(&mut encoders,c)}
   let mut model=run Views.book(c,encoders.asSlice())
   if c.fields.length()!=0 {run append(&mut model,c)} else if c.init.custom() {run constructor(&mut model,c)}
   return move model
@@ -532,13 +532,20 @@ effect fn constructor(out:&mut Bytes,c:&Contract) -> () ! OutOfMemoryError ? &mu
     run template(&mut out.*,b"}\ndef initial_args(args: Maybe<&2,List<&2,Word(256n)>>,+payment: Word(256n),ok: Bool) -> C.Tx($0,F.Bytes):\n  RT.empty_args($0,args,ok,initial_state(payment))\ndef initialize(d: F.Bytes) -> C.Tx($0,F.Bytes):\n  RT.empty_constructor($0,d,$1,initial_state)\n",&[name,if c.init.payable {b"True{}"} else {b"False{}"}])
     return
   }
+  run out.append(b"}")
+  let guarded=c.init.guards.length()!=0
+  if guarded {
+    let guard=c.init.guards.get(0)
+    run template(&mut out.*,b"\ndef initial_guard(+lo: Word(256n),+hi: Word(256n),ok: F.Run<$0>) -> F.Run<$0>:\n  Bool.pick(F.Run<$0>,Cmp.is_le(Word.cmp(256n,lo,hi)),ok,F.Stop{error_bytes($1{lo,hi})})\n",&[name,c.errors.asSlice()[guard.error].name.asSlice()])
+  }
   let typed=c.init.typed()
-  run template(&mut out.*,b"}\ndef initial_args(args: Maybe<&2,List<&2,$0>>,+payment: Word(256n),ok: Bool) -> C.Tx($1,F.Bytes):\n  match args ok:\n    case Some{", &[if typed {b"DABI.Value"} else {b"Word(256n)"},name])
+  run template(&mut out.*,b"\ndef initial_args(args: Maybe<&2,List<&2,$0>>,+payment: Word(256n),ok: Bool) -> C.Tx($1,F.Bytes):\n  match args ok:\n    case Some{", &[if typed {b"DABI.Value"} else {b"Word(256n)"},name])
   let mut i:usize=0
   while i<c.init.args.length() {
     let arg=c.init.types.get(i)
     run out.append(b"Con{")
     if typed {run out.append(if arg.address {b"DABI.AccountValue{"} else if arg.kind==ScalarKind.Flag {b"DABI.TruthValue{"} else {b"DABI.ScalarValue{"})}
+    if guarded && (c.init.guards.get(0).lo==i || c.init.guards.get(0).hi==i) {run out.append(b"+")}
     run indexed(&mut out.*,b"a",i)
     if typed {run out.append(b"}")}
     run out.append(b",")
@@ -546,7 +553,14 @@ effect fn constructor(out:&mut Bytes,c:&Contract) -> () ! OutOfMemoryError ? &mu
   }
   run out.append(b"Nil{}")
   run endBraces(&mut out.*,i)
-  run out.append(b"} True{}: e => s => b => k => k(Nil{},initial_state(payment")
+  run out.append(b"} True{}: e => s => b => k => ")
+  if guarded {
+    let g=c.init.guards.get(0)
+    run indexed(&mut out.*,b"initial_guard(a",g.lo)
+    run indexed(&mut out.*,b",a",g.hi)
+    run out.append(b",")
+  }
+  run out.append(b"k(Nil{},initial_state(payment")
   i=0
   while i<c.init.args.length() {
     let arg=c.init.types.get(i)
@@ -556,7 +570,9 @@ effect fn constructor(out:&mut Bytes,c:&Contract) -> () ! OutOfMemoryError ? &mu
     if arg.kind.nominal() {run out.append(b")")}
     i=i+1
   }
-  run template(&mut out.*,b"),b)\n    case other flag: e => s => b => k => F.Stop{Nil{}}\ndef initialize(d: F.Bytes) -> C.Tx($0,F.Bytes):\n  +e => s => b => k => initial_args(",&[name])
+  run out.append(b"),b)")
+  if guarded {run out.append(b")")}
+  run template(&mut out.*,b"\n    case other flag: e => s => b => k => F.Stop{Nil{}}\ndef initialize(d: F.Bytes) -> C.Tx($0,F.Bytes):\n  +e => s => b => k => initial_args(",&[name])
   if typed {
     run out.append(b"DABI.decode(")
     i=0
