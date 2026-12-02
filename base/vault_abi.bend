@@ -59,9 +59,20 @@ def deposit(static: Bool,who: F.Address,v: V.W,tail: F.Bytes) -> V.Method:
     case True{} t: none()
     case False{} Con{h,t}: none()
 
-def withdraw(s: V.Vault,+who: F.Address,allowed: Bool,arg: Maybe<&2,V.W>) -> V.Method:
+# Under STATICCALL a guard can revert with data before the first write.
+def frozen(t: F.Run<V.Vault>) -> V.Method:
+  match t:
+    case F.Stop{why}: V.Invalid{why}
+    case other: none()
+
+def restrict(s: V.Vault,who: F.Address,static: Bool,m: V.Method) -> V.Method:
+  match static:
+    case True{}: frozen(V.step(s,who,Word.zero(256n),m))
+    case False{}: m
+
+def withdraw(+s: V.Vault,+who: F.Address,static: Bool,allowed: Bool,arg: Maybe<&2,V.W>) -> V.Method:
   match allowed arg:
-    case True{} Some{+w}: V.Withdraw{w,event(withdrawn(),who,w),insufficient(s,who,w),panic()}
+    case True{} Some{+w}: restrict(s,who,static,V.Withdraw{w,event(withdrawn(),who,w),insufficient(s,who,w),panic()})
     case False{} a: none()
     case True{} None{}: none()
 
@@ -79,7 +90,7 @@ def view(s: V.Vault,allowed: Bool,arg: Maybe<&2,V.W>) -> V.Method:
 def choose(s: V.Vault,who: F.Address,v: V.W,static: Bool,empty_value: Bool,tail: F.Bytes,d: Bool,w: Bool,r: Bool) -> V.Method:
   match d w r:
     case True{} b c: deposit(static,who,v,tail)
-    case False{} True{} c: withdraw(s,who,Bool.and(empty_value,Bool.not(static)),A.Abi.word(tail))
+    case False{} True{} c: withdraw(s,who,static,empty_value,A.Abi.word(tail))
     case False{} False{} True{}: view(s,empty_value,A.Abi.word(tail))
     case False{} False{} False{}: none()
 

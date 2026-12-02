@@ -1,0 +1,141 @@
+import Base
+import ./numbers.bend as N
+import ./storage.bend as M
+import ./map_words.tenet as W
+import ./surface.tenet as T
+import ./algebra.bend as A
+import ./sums.bend as S
+import ./cancel.bend as K
+import ./accounts.bend as Ac
+
+def add(a: N.Num,b: N.Num) -> N.Num: N.Num.add(a,b)
+def amount(v: Maybe<&2,N.U256>) -> N.Num: N.U256.num(W.decode(v))
+def total(p: Nat,m: M.Trie(p,N.U256)) -> N.Num: T.total(p,m)
+
+def side(p: Nat, right: Bool, m: M.Trie(1n+p, N.U256)) -> M.Trie(p, N.U256):
+  M.child(M.Node(p, N.U256), right, m)
+def glue(p: Nat, l: M.Trie(p, N.U256), r: M.Trie(p, N.U256)) -> M.Trie(1n+p, N.U256):
+  M.branch(M.Node(p, N.U256), l, r)
+
+def glue_sum(p: Nat, l: M.Trie(p, N.U256), r: M.Trie(p, N.U256)) ->
+    {total(1n+p, glue(p, l, r)) == add(total(p, l), total(p, r)) : N.Num}:
+  match l r:
+    case None{} None{}: {==}
+    case None{} Some{y}: {==}
+    case Some{x} None{}:
+      Equal.sym(N.Num, add(T.subtotal(p, x), N.NZero{}), T.subtotal(p, x), N.Num.add_zero(T.subtotal(p, x)))
+    case Some{x} Some{y}: {==}
+
+def split_sum(p: Nat, m: M.Trie(1n+p, N.U256)) ->
+    {total(1n+p, m) == add(total(p, side(p, False{}, m)), total(p, side(p, True{}, m))) : N.Num}:
+  match m:
+    case None{}: {==}
+    case Some{M.OnlyLeft{x}}:
+      Equal.sym(N.Num, add(T.subtotal(p, x), N.NZero{}), T.subtotal(p, x), N.Num.add_zero(T.subtotal(p, x)))
+    case Some{M.OnlyRight{y}}: {==}
+    case Some{M.TwoSides{x, y}}: {==}
+
+# For any key and any old map, the new sum plus the old value equals the
+# old sum plus the new value. None is deletion; missing balances are zero.
+def sum_update(n: Nat, +m: M.Trie(n, N.U256), +k: Word(n), +v: Maybe<&2, N.U256>) ->
+    {add(total(n, M.Trie.put(n, N.U256, m, k, v)), amount(M.Trie.at(n, N.U256, m, k))) == add(total(n, m), amount(v)) : N.Num}:
+  match n:
+    case 0n:
+      match m v:
+        case None{} None{}: {==}
+        case Some{x} None{}: Equal.sym(N.Num,add(N.U256.num(x),N.NZero{}),N.U256.num(x),N.Num.add_zero(N.U256.num(x)))
+        case None{} Some{y}: N.Num.add_zero(N.U256.num(y))
+        case Some{x} Some{y}: A.Num.comm(N.U256.num(y), N.U256.num(x))
+    case 1n++p:
+      match k:
+        case WCon{False{}, +tail}:
+          +l = side(p, False{}, m)
+          +r = side(p, True{}, m)
+          +updated = M.Trie.put(p, N.U256, l, tail, v)
+          +have = amount(M.Trie.at(p, N.U256, l, tail))
+          S.transport(total(1n+p, glue(p, updated, r)), total(1n+p, m),
+            add(total(p, updated), total(p, r)), add(total(p, l), total(p, r)), have, amount(v),
+            glue_sum(p, updated, r), split_sum(p, m),
+            S.left_delta(total(p, updated), total(p, l), total(p, r), have, amount(v), sum_update(p, l, tail, v)))
+        case WCon{True{}, +tail}:
+          +l = side(p, False{}, m)
+          +r = side(p, True{}, m)
+          +updated = M.Trie.put(p, N.U256, r, tail, v)
+          +have = amount(M.Trie.at(p, N.U256, r, tail))
+          S.transport(total(1n+p, glue(p, l, updated)), total(1n+p, m),
+            add(total(p, l), total(p, updated)), add(total(p, l), total(p, r)), have, amount(v),
+            glue_sum(p, l, updated), split_sum(p, m),
+            S.right_delta(total(p, updated), total(p, r), total(p, l), have, amount(v), sum_update(p, r, tail, v)))
+
+def IsZero(-n: Nat,a: Word(n),ok: Bool) -> Data:
+  match ok:
+    case False{}: Unit
+    case True{}: {a == Word.zero(n) : Word(n)}
+
+def zero_step(+n: Nat,h: Bool,+a: Word(n),cmp: Cmp,tail: IsZero(n,a,Cmp.is_eq(cmp))) ->
+    IsZero(1n+n,WCon{h,a},Cmp.is_eq(Word.cmp.fin(h,False{},cmp))):
+  match h cmp:
+    case False{} EQ{}: Equal.cong(Word(n),Word(1n+n),x => WCon{False{},x},a,Word.zero(n),tail)
+    case True{} EQ{}: Unit{}
+    case False{} GT{}: Unit{}
+    case True{} GT{}: Unit{}
+    case False{} LT{}: Unit{}
+    case True{} LT{}: Unit{}
+
+def zero_sound(n: Nat,+w: Word(n)) -> IsZero(n,w,Cmp.is_eq(Word.cmp(n,w,Word.zero(n)))):
+  match n:
+    case 0n:
+      match w:
+        case WNil{}: {==}
+    case 1n++p:
+      match w:
+        case WCon{h,+t}: zero_step(p,h,t,Word.cmp(p,t,Word.zero(p)),zero_sound(p,t))
+
+def cell_ok(v: N.U256,ok: Bool,eq: IsZero(256n,v,ok)) -> {W.decode(W.cell(v,ok)) == v : N.U256}:
+  match ok:
+    case True{}: Equal.sym(N.U256,v,Word.zero(256n),eq)
+    case False{}: {==}
+
+def encoded(+v: N.U256) -> {W.decode(W.encode(v)) == v : N.U256}:
+  cell_ok(v,Cmp.is_eq(Word.cmp(256n,v,Word.zero(256n))),zero_sound(256n,v))
+
+def balance_update(+m: W.Table,+k: Word(160n),+v: N.U256) ->
+    {add(T.sum(W.put(m,k,v)),N.U256.num(W.get(m,k))) == add(T.sum(m),N.U256.num(v)) : N.Num}:
+  Equal.trans(N.Num,add(T.sum(W.put(m,k,v)),N.U256.num(W.get(m,k))),add(T.sum(m),amount(W.encode(v))),add(T.sum(m),N.U256.num(v)),
+    sum_update(160n,m,k,W.encode(v)),Equal.cong(N.U256,N.Num,x => add(T.sum(m),N.U256.num(x)),W.decode(W.encode(v)),v,encoded(v)))
+
+def updated(+m: W.Table,+k: Word(160n),+v: N.U256) -> {W.get(W.put(m,k,v),k) == v : N.U256}:
+  Equal.trans(N.U256,W.get(W.put(m,k,v),k),W.decode(W.encode(v)),v,
+    Equal.cong(Maybe<&2,N.U256>,N.U256,W.decode,M.Trie.at(160n,N.U256,W.put(m,k,v),k),W.encode(v),M.Trie.at_put(160n,N.U256,m,k,W.encode(v))),
+    encoded(v))
+
+def unchanged(+m: W.Table,+k: Word(160n),+other: Word(160n),+v: N.U256,diff: {M.same_key(160n,k,other) == False{} : Bool}) ->
+    {W.get(W.put(m,k,v),other) == W.get(m,other) : N.U256}:
+  +old = M.Trie.at(160n,N.U256,m,other)
+  Equal.cong(Maybe<&2,N.U256>,N.U256,W.decode,M.Trie.at(160n,N.U256,W.put(m,k,v),other),old,
+    Equal.trans(Maybe<&2,N.U256>,M.Trie.at(160n,N.U256,W.put(m,k,v),other),M.choose(N.U256,M.same_key(160n,k,other),W.encode(v),old),old,
+      M.Trie.lookup_update(160n,N.U256,m,k,other,W.encode(v)),
+      Equal.cong(Bool,Maybe<&2,N.U256>,x => M.choose(N.U256,x,W.encode(v),old),M.same_key(160n,k,other),False{},diff)))
+
+def credited(+m: W.Table,+k: Word(160n),+v: N.U256,+d: N.Num,
+            eq: {N.U256.num(v) == add(N.U256.num(W.get(m,k)),d) : N.Num}) ->
+    {T.sum(W.put(m,k,v)) == add(T.sum(m),d) : N.Num}:
+  +old = N.U256.num(W.get(m,k))
+  +total = T.sum(m)
+  +after = T.sum(W.put(m,k,v))
+  K.cancel_right(old,after,add(total,d),Equal.trans(N.Num,add(after,old),add(total,N.U256.num(v)),add(add(total,d),old),
+    balance_update(m,k,v),Equal.trans(N.Num,add(total,N.U256.num(v)),add(total,add(old,d)),add(add(total,d),old),
+      Equal.cong(N.Num,N.Num,x => add(total,x),N.U256.num(v),add(old,d),eq),Ac.reverse_pair(total,old,d))))
+
+def debited(+m: W.Table,+k: Word(160n),+v: N.U256,+d: N.Num,
+            eq: {add(N.U256.num(v),d) == N.U256.num(W.get(m,k)) : N.Num}) ->
+    {add(T.sum(W.put(m,k,v)),d) == T.sum(m) : N.Num}:
+  +old = N.U256.num(W.get(m,k))
+  +rest = N.U256.num(v)
+  +after = T.sum(W.put(m,k,v))
+  +before = T.sum(m)
+  K.cancel_right(rest,add(after,d),before,
+    Equal.trans(N.Num,add(add(after,d),rest),add(after,add(rest,d)),add(before,rest),
+      Equal.sym(N.Num,add(after,add(rest,d)),add(add(after,d),rest),Ac.reverse_pair(after,rest,d)),
+      Equal.trans(N.Num,add(after,add(rest,d)),add(after,old),add(before,rest),
+        Equal.cong(N.Num,N.Num,z => add(after,z),add(rest,d),old,eq),balance_update(m,k,v))))

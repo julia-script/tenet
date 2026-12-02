@@ -4,6 +4,15 @@ import ./vault.tenet as V
 import Tenet.Runtime as RT
 import Tenet.Numbers as N
 import Tenet.Debits as D
+import Tenet.WordExact as X
+import Tenet.WordMap as M
+import Tenet.Surface as T
+import Tenet.Algebra as A
+import Tenet.Cancel as K
+import Tenet.Frame as F
+import Tenet.Chain as C
+import Tenet.CheckedWords as W
+import Tenet.ABI as ABI
 
 def I(s: V.Vault,b: N.U256) -> Type: Laws.Vault.Inv(s,b)
 def start(b: N.U256) -> I(V.empty_state(),b): (D.Gap{N.U256.num(b),{==}},{==})
@@ -19,3 +28,180 @@ def gift(+s: V.Vault,+b: N.U256,+g: N.U256,+fit: N.U256.Fits(b,g),h: I(s,b)) -> 
      Equal.sym(N.Num,N.U256.num(N.U256.add_wrap(b,g)),N.Num.add(N.U256.num(b),N.U256.num(g)),N.U256.add_num(b,g,fit)),
      D.survives_credit(N.U256.num(V.field_owed(s)),N.U256.num(b),N.U256.num(g),solvent)),sum)
 def Laws.Vault.gift(): s => b => g => fit => h => gift(s,b,g,fit,h)
+
+def num(w: N.U256) -> N.Num: N.U256.num(w)
+def plus(a: N.Num,b: N.Num) -> N.Num: N.Num.add(a,b)
+def up(a: N.U256,b: N.U256) -> N.U256: Word.add(256n,a,b)
+def down(a: N.U256,b: N.U256) -> N.U256: Word.sub(256n,a,b)
+def credit(a: N.U256,b: N.U256) -> N.U256: N.U256.add_wrap(a,b)
+def at(m: V.AddressMap,k: F.Address) -> N.U256: V.map_get(m,k)
+def updated(o: N.U256,m: V.AddressMap,who: F.Address,v: N.U256) -> V.Vault: V.Vault{o,V.map_put(m,who,v)}
+
+def cast_pair(-a: N.Num,-b: N.Num,-x: N.Num,-y: N.Num,e: {a == x : N.Num},f: {b == y : N.Num},h: D.LE<a,b>) -> D.LE<x,y>:
+  %e : D.LE<_,y>
+  %f : D.LE<a,_>
+  h
+
+def deposit_inv(+o: N.U256,+m: V.AddressMap,+who: F.Address,+pay: N.U256,+b: N.U256,
+                +incoming: N.U256.Fits(b,pay),+ow: {num(up(o,pay)) == plus(num(o),num(pay)) : N.Num},
+                old: {num(up(at(m,who),pay)) == plus(num(at(m,who)),num(pay)) : N.Num},h: I(V.Vault{o,m},b)) ->
+    I(updated(up(o,pay),m,who,up(at(m,who),pay)),credit(b,pay)):
+  (solvent,sum) = h
+  +next = up(o,pay)
+  +ledger = V.map_put(m,who,up(at(m,who),pay))
+  (cast_pair(plus(num(o),num(pay)),plus(num(b),num(pay)),num(next),num(credit(b,pay)),
+      Equal.sym(N.Num,num(next),plus(num(o),num(pay)),ow),
+      Equal.sym(N.Num,num(credit(b,pay)),plus(num(b),num(pay)),N.U256.add_num(b,pay,incoming)),D.both_credit(num(o),num(b),num(pay),solvent)),
+   Equal.trans(N.Num,T.sum(ledger),plus(T.sum(m),num(pay)),num(next),M.credited(m,who,up(at(m,who),pay),num(pay),old),
+     Equal.trans(N.Num,plus(T.sum(m),num(pay)),plus(num(o),num(pay)),num(next),
+       Equal.cong(N.Num,N.Num,z => plus(z,num(pay)),T.sum(m),num(o),sum),Equal.sym(N.Num,num(next),plus(num(o),num(pay)),ow))))
+
+def withdraw_inv(+o: N.U256,+m: V.AddressMap,+who: F.Address,+pay: N.U256,+b: N.U256,+paid: D.WordLE(pay,o),can: D.WordLE(pay,b),
+                 mine: D.WordLE(pay,at(m,who)),h: I(V.Vault{o,m},b)) ->
+    I(updated(down(o,pay),m,who,down(at(m,who),pay)),down(b,pay)):
+  (solvent,sum) = h
+  +rest = down(at(m,who),pay)
+  +next = down(o,pay)
+  +ledger = V.map_put(m,who,rest)
+  (D.both_debit(num(o),num(b),num(next),num(down(b,pay)),num(pay),solvent,paid,can),
+   K.cancel_right(num(pay),T.sum(ledger),num(next),
+     Equal.trans(N.Num,plus(T.sum(ledger),num(pay)),T.sum(m),plus(num(next),num(pay)),M.debited(m,who,rest,num(pay),mine),
+       Equal.trans(N.Num,T.sum(m),num(o),plus(num(next),num(pay)),sum,Equal.sym(N.Num,plus(num(next),num(pay)),num(o),paid)))))
+
+def other_ok(+who: F.Address,+o: N.U256,+m: V.AddressMap,+total: N.U256,+v: N.U256,out: F.Out) ->
+    Laws.only_you_withdraw(who,V.Vault{o,m},updated(total,m,who,v),out):
+  +other => diff =>
+    +prev = at(m,other)
+    +next = at(V.map_put(m,who,v),other)
+    D.of_equal(num(prev),num(next),Equal.cong(N.U256,N.Num,num,prev,next,Equal.sym(N.U256,next,prev,M.unchanged(m,who,other,v,diff))),D.refl(num(prev)))
+
+def coverage(+who: F.Address,+o: N.U256,+m: V.AddressMap,+pay: N.U256,exact: D.WordLE(pay,at(m,who))) ->
+    Laws.pays_its_caller(who,V.Vault{o,m},updated(down(o,pay),m,who,down(at(m,who),pay)),F.Called{F.Request{who,pay,Nil{}}}):
+  +rest = down(at(m,who),pay)
+  +new = at(V.map_put(m,who,rest),who)
+  +left = plus(num(pay),num(new))
+  ({==},D.of_equal(left,num(at(m,who)),Equal.trans(N.Num,left,plus(num(pay),num(rest)),num(at(m,who)),
+    Equal.cong(N.U256,N.Num,z => plus(num(pay),num(z)),new,rest,M.updated(m,who,rest)),
+    Equal.trans(N.Num,plus(num(pay),num(rest)),plus(num(rest),num(pay)),num(at(m,who)),A.Num.comm(num(pay),num(rest)),exact)),D.refl(left)))
+
+type Goal is Data:
+  KeepsBoth{}
+  ProtectOther{}
+  CoverCaller{}
+
+def Property(g: Goal,who: F.Address,s: V.Vault,b: N.U256,t: F.Run<V.Vault>) -> Type:
+  match g:
+    case KeepsBoth{}: F.Keeps(V.Vault,Unit,I,x => Unit{},Unit{},b,t)
+    case ProtectOther{}: F.Moves(V.Vault,Unit,I,x => Unit{},a => z => out => Laws.only_you_withdraw(who,a,z,out),s,b,t)
+    case CoverCaller{}: F.Moves(V.Vault,Unit,I,x => Unit{},a => z => out => Laws.pays_its_caller(who,a,z,out),s,b,t)
+
+def stopped(g: Goal,who: F.Address,s: V.Vault,b: N.U256,d: F.Bytes) -> Property(g,who,s,b,F.Stop{d}):
+  match g:
+    case KeepsBoth{}: Unit{}
+    case ProtectOther{}: Unit{}
+    case CoverCaller{}: Unit{}
+
+def gated(+g: Goal,+who: F.Address,+s: V.Vault,+b: N.U256,ok: Bool,-t: F.Run<V.Vault>,h: Property(g,who,s,b,t)) ->
+    Property(g,who,s,b,RT.gate(V.Vault,ok,t)):
+  match ok:
+    case True{}: h
+    case False{}: stopped(g,who,s,b,Nil{})
+
+def same(+g: Goal,+who: F.Address,+s: V.Vault,b: N.U256,d: F.Bytes,h: I(s,b)) ->
+    Property(g,who,s,b,F.Over{s,d}):
+  match g:
+    case KeepsBoth{}: (h,{==})
+    case ProtectOther{}: other => diff => D.refl(num(at(V.field_deposits(s),other)))
+    case CoverCaller{}: Unit{}
+
+def after_deposit(o: N.U256,+m: V.AddressMap,+who: F.Address,+p: N.U256) -> V.Checked:
+  V.Succeeded{updated(up(o,p),m,who,up(at(m,who),p)),Con{V.Deposited{who,p},Nil{}}}
+
+def deposited(g: Goal,+who: F.Address,+o: N.U256,+m: V.AddressMap,+p: N.U256,+b: N.U256,static: Bool,
+              fit: N.U256.Fits(b,p),
+              own: {W.fits(W.add(at(m,who),p)) == True{} : Bool},all: {W.fits(W.add(o,p)) == True{} : Bool},h: I(V.Vault{o,m},b)) ->
+    Property(g,who,V.Vault{o,m},credit(b,p),V.interpret(static,True{},after_deposit(o,m,who,p))):
+  match g static:
+    case goal True{}: stopped(goal,who,V.Vault{o,m},credit(b,p),Nil{})
+    case KeepsBoth{} False{}:
+      (deposit_inv(o,m,who,p,b,fit,X.add_exact(256n,o,p,all),X.add_exact(256n,at(m,who),p,own),h),{==})
+    case ProtectOther{} False{}: other_ok(who,o,m,up(o,p),up(at(m,who),p),F.Ended{})
+    case CoverCaller{} False{}: Unit{}
+
+def after_withdraw(o: N.U256,+m: V.AddressMap,+who: F.Address,+p: N.U256) -> V.Checked:
+  V.Payment{updated(down(o,p),m,who,down(at(m,who),p)),who,p,Nil{},Con{V.Withdrawn{who,p},Nil{}}}
+
+def withdrawn(g: Goal,+who: F.Address,+o: N.U256,+m: V.AddressMap,+p: N.U256,+b: N.U256,static: Bool,
+              mine: W.Bound(p,at(m,who)),all: {W.fits(W.sub(o,p)) == True{} : Bool},h: I(V.Vault{o,m},b)) ->
+    Property(g,who,V.Vault{o,m},b,V.interpret(static,True{},after_withdraw(o,m,who,p))):
+  match g static:
+    case goal True{}: stopped(goal,who,V.Vault{o,m},b,Nil{})
+    case KeepsBoth{} False{}:
+      (can => withdraw_inv(o,m,who,p,b,X.sub_exact(256n,o,p,all),can,X.sub_exact(256n,at(m,who),p,mine),h),
+       can => back => bal => inv => same => d => (inv,{==}),d => Unit{})
+    case ProtectOther{} False{}:
+      (can => other_ok(who,o,m,down(o,p),down(at(m,who),p),F.Called{F.Request{who,p,Nil{}}}),
+       can => +back => bal => inv => same => d => other => diff => D.refl(num(at(V.field_deposits(back),other))),d => Unit{})
+    case CoverCaller{} False{}:
+      (can => coverage(who,o,m,p,X.sub_exact(256n,at(m,who),p,mine)),
+       can => back => bal => inv => same => d => Unit{},d => Unit{})
+
+# Analyze the actual compiler guards. Each success arm receives live
+# evidence for the exact Boolean that selected it.
+def checked(-P: V.Checked -> Type,flag: Bool,-v: V.Checked,bad: P(V.ArithmeticPanic{}),k: {flag == True{} : Bool} -> P(v)) ->
+    P(V.accept(flag,v)):
+  match flag:
+    case False{}: bad
+    case True{}: k({==})
+
+def required(-P: V.Checked -> Type,+lo: N.U256,+hi: N.U256,flag: Bool,eq: {W.le(lo,hi) == flag : Bool},
+             -bad: V.Checked,-k: W.Bound(lo,hi) -> V.Checked,no: P(bad),yes: @h: W.Bound(lo,hi) -> P(k(h))) ->
+    P(W.checked_branch(V.Checked,lo,hi,flag,eq,bad,k)):
+  match flag:
+    case False{}: no
+    case True{}: yes(eq)
+
+def deposit(+g: Goal,+who: F.Address,+o: N.U256,+m: V.AddressMap,+p: N.U256,+b: N.U256,+static: Bool,
+            fit: N.U256.Fits(b,p),h: I(V.Vault{o,m},b)) ->
+    Property(g,who,V.Vault{o,m},credit(b,p),V.interpret(static,True{},V.deposit(V.Vault{o,m},p,who))):
+  +first = W.fits(W.add(at(m,who),p))
+  +second = W.fits(W.add(o,p))
+  +result = after_deposit(o,m,who,p)
+  checked(v => Property(g,who,V.Vault{o,m},credit(b,p),V.interpret(static,True{},v)),first,V.accept(second,result),
+    stopped(g,who,V.Vault{o,m},credit(b,p),RT.panic()),own =>
+      checked(v => Property(g,who,V.Vault{o,m},credit(b,p),V.interpret(static,True{},v)),second,result,
+        stopped(g,who,V.Vault{o,m},credit(b,p),RT.panic()),all => deposited(g,who,o,m,p,b,static,fit,own,all,h)))
+
+def withdraw(+g: Goal,+who: F.Address,+o: N.U256,+m: V.AddressMap,+p: N.U256,+b: N.U256,+static: Bool,h: I(V.Vault{o,m},b)) ->
+    Property(g,who,V.Vault{o,m},b,V.interpret(static,True{},V.withdraw(V.Vault{o,m},p,who))):
+  +account = at(m,who)
+  +success = after_withdraw(o,m,who,p)
+  +total_ok = W.fits(W.sub(o,p))
+  +err : V.TenetFailure = V.Insufficient{account,p}
+  required(v => Property(g,who,V.Vault{o,m},b,V.interpret(static,True{},v)),p,account,W.le(p,account),{==},
+    V.Rejected{err},cap => V.accept(total_ok,success),stopped(g,who,V.Vault{o,m},b,V.error_bytes(err)),mine =>
+      checked(v => Property(g,who,V.Vault{o,m},b,V.interpret(static,True{},v)),total_ok,success,
+        stopped(g,who,V.Vault{o,m},b,RT.panic()),all => withdrawn(g,who,o,m,p,b,static,mine,all,h)))
+
+def step(+g: Goal,+s: V.Vault,+old: N.U256,+e: C.Env,call: V.TenetCall,+fit: N.U256.Fits(old,C.pay(e)),h: I(s,old)) ->
+    Property(g,RT.caller(e),s,credit(old,C.pay(e)),V.step(s,e,call)):
+  match s call:
+    case V.Vault{+o,+m} V.UnknownCall{}: stopped(g,RT.caller(e),V.Vault{o,m},credit(old,C.pay(e)),Nil{})
+    case V.Vault{+o,+m} V.Invoke_deposit{}: deposit(g,RT.caller(e),o,m,C.pay(e),old,RT.frozen(e),fit,h)
+    case V.Vault{+o,+m} V.Invoke_withdraw{+p}:
+      +bal = credit(old,C.pay(e))
+      +who = RT.caller(e)
+      gated(g,who,V.Vault{o,m},bal,RT.zero(C.pay(e)),V.interpret(RT.frozen(e),True{},V.withdraw(V.Vault{o,m},p,who)),
+        withdraw(g,who,o,m,p,bal,RT.frozen(e),gift(V.Vault{o,m},old,C.pay(e),fit,h)))
+    case V.Vault{+o,+m} V.Invoke_owedTo{+w}:
+      +bal = credit(old,C.pay(e))
+      +who = RT.caller(e)
+      gated(g,who,V.Vault{o,m},bal,RT.zero(C.pay(e)),RT.result(V.Vault,V.Vault{o,m},at(m,w)),
+        same(g,who,V.Vault{o,m},bal,RT.bytes(at(m,w),Nil{}),gift(V.Vault{o,m},old,C.pay(e),fit,h)))
+
+def Laws.Vault.step():
+  s => old => e => d => fit => inv => step(KeepsBoth{},s,old,e,V.dispatch(ABI.Abi.take(4n,d)),fit,inv)
+def Laws.Vault.moves.only_you_withdraw():
+  s => old => e => d => fit => inv => step(ProtectOther{},s,old,e,V.dispatch(ABI.Abi.take(4n,d)),fit,inv)
+def Laws.Vault.moves.pays_its_caller():
+  s => old => e => d => fit => inv => step(CoverCaller{},s,old,e,V.dispatch(ABI.Abi.take(4n,d)),fit,inv)

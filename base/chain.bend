@@ -29,31 +29,35 @@ type Script<-S: Data> is Data:
   Refused{bytes: F.Bytes, rest: Script<S>}
   ReadBack{reply: F.Reply, rest: Script<S>}
 
-def Ends(-S: Data, s: S, b: N.U256, t: S, v: N.U256) -> Type:
-  ({s == t : S} & {b == v : N.U256})
+# All operational evidence is copyable data. Contract invariants can have
+# arbitrary kind Type and are consumed separately by the soundness proofs.
+def Facts(-A: Data,-B: Data) -> Data: Sigma<&2,&2,A,x => B>
+
+def Ends(-S: Data, s: S, b: N.U256, t: S, v: N.U256) -> Data:
+  Facts({s == t : S},{b == v : N.U256})
 
 # The operational relation contains no invariant, transition, or proof that
 # a callback is safe. A successful payment justifies its returned account
 # by another batch of real transactions and an optional bounded gift.
-def Valid(~S: Data, ~entry: Entry(S), sc: Script<S>, s: S, +b: N.U256, job: Job<S>, t: S, v: N.U256) -> Type:
+def Valid(~S: Data, ~entry: Entry(S), sc: Script<S>, s: S, +b: N.U256, job: Job<S>, t: S, v: N.U256) -> Data:
   match sc job:
     case EndBatch{} Batch{}: Ends(S, s, b, t, v)
     case Forced{+amount, rest} Batch{}:
-      (N.U256.Fits(b, amount) & Valid(S, entry, rest, s, N.U256.add_wrap(b, amount), Batch{}, t, v))
+      Facts(N.U256.Fits(b, amount),Valid(S, entry, rest, s, N.U256.add_wrap(b, amount), Batch{}, t, v))
     case RolledBack{rest} Batch{}:
       Valid(S, entry, rest, s, b, Batch{}, t, v)
     case Invoke{+env, data, +mid, +bal, frame, rest} Batch{}:
-      (N.U256.Fits(b, pay(env))
-      & (Valid(S, entry, frame, s, N.U256.add_wrap(b, pay(env)), Frame{entry(s, N.U256.add_wrap(b, pay(env)), env, data)}, mid, bal)
-      & Valid(S, entry, rest, mid, bal, Batch{}, t, v)))
+      Facts(N.U256.Fits(b, pay(env)),
+        Facts(Valid(S, entry, frame, s, N.U256.add_wrap(b, pay(env)), Frame{entry(s, N.U256.add_wrap(b, pay(env)), env, data)}, mid, bal),
+        Valid(S, entry, rest, mid, bal, Batch{}, t, v)))
     case ReturnFrame{} Frame{F.Over{state, data}}: Ends(S, state, b, t, v)
     case SkipLog{rest} Frame{F.Logged{log, next}}:
       Valid(S, entry, rest, s, b, Frame{next}, t, v)
     case PaidBack{+mid, +bal, +gift, bytes, inner, rest} Frame{F.Yield{st, +req, next}}:
-      (F.CanPay(req, b)
-      & (Valid(S, entry, inner, st, Word.sub(256n, b, F.Request.pay(req)), Batch{}, mid, bal)
-      & (N.U256.Fits(bal, gift)
-      & Valid(S, entry, rest, mid, N.U256.add_wrap(bal, gift), Frame{next(mid, N.U256.add_wrap(bal, gift), F.Good{bytes})}, t, v))))
+      Facts(F.CanPay(req, b),
+        Facts(Valid(S, entry, inner, st, Word.sub(256n, b, F.Request.pay(req)), Batch{}, mid, bal),
+        Facts(N.U256.Fits(bal, gift),
+        Valid(S, entry, rest, mid, N.U256.add_wrap(bal, gift), Frame{next(mid, N.U256.add_wrap(bal, gift), F.Good{bytes})}, t, v))))
     case Refused{bytes, rest} Frame{F.Yield{+st, req, next}}:
       Valid(S, entry, rest, st, b, Frame{next(st, b, F.Bad{bytes})}, t, v)
     case ReadBack{r, rest} Frame{F.Ask{+st, query, next}}:

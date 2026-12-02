@@ -1,6 +1,6 @@
 # Tenet
 
-Tenet is a proof language for EVM contracts. This bootstrap compiler, written in Silk, builds **contracts with U256 fields, address-keyed storage maps, views, straight-line updates, invariants, and transitions**. It checks the project’s proofs with BendTT and validates the emitted Cancun bytecode for this fragment before publishing an artifact. The compiler lowers the original vault source to Cancun bytecode. Independent tests compare 14 executions of this image to its generated Bend entry. They also compare a hand-assembled vault to the separately proven reference model.
+Tenet is a proof language for EVM contracts. This bootstrap compiler, written in Silk, builds **contracts with U256 fields, address-keyed storage maps, views, straight-line updates, invariants, and transitions**. It checks the project’s proofs with BendTT and validates the emitted Cancun bytecode for this fragment before publishing an artifact. The original vault builds with its four human-written laws. Both checkers verify those laws against the generated ABI entry and its payment continuations. Independent tests compare 16 executions of the 509-byte runtime to that entry, including the account visible during a payment.
 
 ## Try the compiler
 
@@ -13,6 +13,7 @@ export TENET_BEND="$(cd ../tenet-bend && pwd)"
 silk build
 export PATH="$PWD/build/x86_64-unknown-linux-gnu/dev:$PATH"
 
+tenet build --release examples/vault/PROOF.tenet -o /tmp/vault.json
 tenet laws examples/word-views/math.tenet
 tenet prove --verdict examples/word-views/PROOF.tenet -o /tmp/math.bendtt
 tenet build examples/word-views/PROOF.tenet -o /tmp/math.json
@@ -25,6 +26,8 @@ The [word-views example](examples/word-views) has two methods. Its law relates `
 The [register example](examples/register) stores two words in consecutive Solidity slots. Its entry binds the original value, writes the new value, and then copies the saved value into the previous slot. A payable entry adds the call value to the register. Three universally quantified laws check these updates. Run `tenet build examples/register/PROOF.tenet -o /tmp/register.json` to build it.
 
 The [deposits example](examples/deposits) accumulates ETH per caller in a Solidity-compatible `Map<Address, U256>`. Its source law quantifies over the entire prior map, caller and payment. The release validator checks the actual 64-byte Keccak preimage and every storage access against the transparent trie operations. As in the Solidity layout, the projection assumes distinct mapping locations and declaration slots do not collide. The law covers `Panic(0x11)` on arithmetic overflow and fixes the order and payload of the emitted events on success. The independent Cancun test funds two callers, interleaves deposits, checks the log topics and data, and reads both balances through the ABI and by storage key.
+
+The [vault release](examples/vault) records the hashes of all four original declarations in its manifest. The CI artifact `tenet-vault-cancun` contains its ABI, layout, creation and runtime bytecode, and source maps.
 
 The [indicator example](examples/indicator) builds from a structured invariant and transition. Its proof covers the constructor, forced ETH, all ABI calls, and the state before and after each successful stretch. Changing the stored word from zero to one makes the release build fail.
 
@@ -59,7 +62,9 @@ Configure an LSP client for `*.tenet` with the command `tenet lsp` and stdio tra
 | [Silk backend](src/evm.silk) and [interpreter](src/machine.silk) | Four-limb words, Ethereum Keccak-256, fixed-point label layout, creation code, stack and memory, persistent and transient storage, logs, nested callbacks and self-calls, and revert restoration. Nested frames share an instruction budget, inherit static restrictions, and preserve call-time observations even when a payment rolls back. The interpreter distinguishes unsupported instructions and host limits from EVM outcomes |
 | [Hand-assembled vault](src/vault.silk) | The native interpreter checks the state visible at a payment. An independent Cancun VM checks deployment, deposits, withdrawals, indexed logs, strict calldata, mapping slots, custom errors, overflow, and rollback |
 
-The [revision 7 design](DESIGN.md) is the original handoff. The original vault law file now elaborates into five obligations on the generated contract. Its proof supplies the constructor and gift cases. The entry and two transition proofs, a nested transition theorem for invariants without a sharing operation, general call continuations, and the full Cancun interpreter remain open. The vault integration test takes account, log, return-data and call-time observations directly from py-evm and checks each implementation against its Bend ABI entry with the Lean-built kernel.
+The [original vault law file](examples/vault/LAWS.tenet) elaborates to five obligations. Its [proof](examples/vault/PROOF.tenet) discharges the constructor, forced-ETH, entry and two transition obligations. The arithmetic lemmas establish the unbounded meaning of the EVM overflow and underflow guards at any bit width. The word-map lemmas cover totals, deletion and preservation of other users’ balances. The [whole-trace theorem](base/affine_segments.bend) applies to affine invariants of kind `Type`. It derives independent proofs from copyable facts about finite executions. The [vault trace proof](examples/vault/TRACE.tenet) applies it to the generated vault entry with the caller and calldata of each nested frame.
+
+The [revision 7 design](DESIGN.md) describes a broader contract language. The release compiler supports straight-line word and address-map code and terminal ETH payments. Arbitrary call continuations, source-level transient locks, and the full Cancun instruction and precompile set remain outside this release.
 
 ### Reproduce the checks
 
@@ -68,7 +73,7 @@ python3 tools/check-proofs.py --bend "$TENET_BEND"
 silk check
 silk test --root src/tests.silk
 python3 -m pip install py-evm==0.12.1b1 'eth-hash[pycryptodome]'
-python3 tools/check-vault.py --compare-model
+python3 tools/check-vault.py --compare-model --release
 python3 tools/check-cli.py
 ```
 
