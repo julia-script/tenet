@@ -296,7 +296,9 @@ impl Method {
   pub fn observationBudget(self:&Self) -> usize {return 1+self.transferCount()+self.emissions.length()}
   pub fn transferCount(self:&Self) -> usize {return self.transfers.length()}
   pub fn flowBranches(self:&Self) -> bool {
-    if !self.branching() || self.transferCount()==0 {return false}
+    if !self.branching() {return false}
+    if self.orderedGuards || (self.fallible && self.transferCount()==0) {return true}
+    if self.transferCount()==0 {return false}
     return self.transferCount()>1 || !self.branchPayment || self.site(0).raw
   }
   pub fn batch(self:&Self) -> bool {return !self.flowBranches() && self.transfers.length()>1 && !self.resumes && !self.orderedGuards}
@@ -1133,7 +1135,7 @@ effect fn rawMatch(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,c:&mut Cursor<
 }
 
 struct ArmScope<'a> {
-  fields:&'a [Bytes],maps:&'a List<Shape>,events:&'a List<Event>,
+  fields:&'a [Bytes],maps:&'a List<Shape>,events:&'a List<Event>,errors:&'a List<Event>,
   interfaces:&'a List<Interface>,consumers:&'a [ReplyConsumer],
 }
 
@@ -1144,6 +1146,7 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
   let maps=scope.maps
   let start=m.statements.length()
   let firstLocal=m.locals.length()
+  let firstWitness=m.witnesses.length()
   while at.*+1<tree.nodes.length() && tree.nodes.get(at.*+1).parent==parent {
     at.*=at.*+1
     let line=tree.nodes.get(at.*)
@@ -1189,6 +1192,15 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
         m.branchPayment=true
         continue
       }
+      let annotation=c.at
+      if take(&mut c,b"U256") && take(&mut c,b".") {
+        if pending {fail SourceError.UnsupportedContract}
+        let kind=run boundKind(&mut c)
+        run needStatement(&mut c,&mut m.*,fields,maps,scope.errors,move binding,copyable,kind)
+        m.orderedGuards=true
+        continue
+      }
+      c.at=annotation
       let scalar=scalarType(&mut c)
       let bytes=scalar==ScalarKind.Word && take(&mut c,b"Bytes")
       let address=if scalar==ScalarKind.Word && !bytes {run addressType(&mut c)} else {false}
@@ -1206,11 +1218,17 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
         m.branchPayment=true
       } else {
         if bytes {fail SourceError.UnsupportedExpression}
-        c.at=expressionStart
-        let value=run expression(&mut c,&mut m.*,fields,maps,0)
+        let guarded=member && callName(&mut c,b"fit")
+        let value=if guarded {
+          m.orderedGuards=true
+          run guardedWord(&mut c,&mut m.*,fields,maps)
+        } else {
+          c.at=expressionStart
+          run expression(&mut c,&mut m.*,fields,maps,0)
+        }
         run end(&mut c)
         if m.scalarExpr(value)!=scalar || m.expr.get(value).address!=address {fail SourceError.UnsupportedExpression}
-        run m.statements.append(Statement{send:false,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,
+        run m.statements.append(Statement{send:false,witness:Syntax.ROOT,guarded:guarded,emission:Syntax.ROOT,
           key:Syntax.ROOT,local:true,copyable:copyable,slot:m.locals.length(),expr:value})
       }
       run m.locals.append(move binding)
@@ -1239,8 +1257,14 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
     name.clear()
     k=k+1
   }
+  k=firstWitness
+  while k<m.witnesses.length() {
+    let witness=&mut m.witnesses.asMutSlice()[k]
+    witness.name.clear()
+    k=k+1
+  }
   let mut effectIndex=start
-  while effectIndex<m.statements.length() && m.statements.get(effectIndex).local {effectIndex=effectIndex+1}
+  while effectIndex<m.statements.length() && m.statements.get(effectIndex).local && !m.statements.get(effectIndex).guarded {effectIndex=effectIndex+1}
   if effectIndex==m.statements.length() {fail SourceError.UnsupportedContract}
 }
 
@@ -1530,6 +1554,12 @@ effect fn inequality(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<
   run need(&mut c.*,b")")
   if !m.unsignedExpr(lo) || !m.unsignedExpr(hi) {fail SourceError.UnsupportedExpression}
   return [lo,hi]
+}
+effect fn boundKind(c:&mut Cursor<'_>) -> BoundKind ! SourceError {
+  if take(&mut c.*,b"MulFits") {return BoundKind.Product}
+  if take(&mut c.*,b"Fits") {return BoundKind.Sum}
+  run need(&mut c.*,b"LE")
+  return BoundKind.Ordering
 }
 effect fn needStatement(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&List<Shape>,errors:&List<Event>,name:Bytes,copyable:bool,kind:BoundKind) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
   if (!m.sends && m.mutates) || (m.sends && (m.writesAfter || m.hasTrailingLogs())) {m.orderedGuards=true}
@@ -2488,7 +2518,7 @@ pub effect fn parseWithDomains(source:&[u8],domains:&[Domain]) -> Contract ! Sou
         i = i + 1
         let body = tree.nodes.get(i)
         if writes && body.block && (!method.raw || method.matched) {
-          let scope=ArmScope{fields:fields.asSlice(),maps:&maps,events:&events,interfaces:&interfaces,consumers:consumers.asSlice()}
+          let scope=ArmScope{fields:fields.asSlice(),maps:&maps,events:&events,errors:&errors,interfaces:&interfaces,consumers:consumers.asSlice()}
           run conditionalWrites(source,&tree,&mut i,&mut method,&scope,0)
           continue
         }
@@ -2567,8 +2597,7 @@ pub effect fn parseWithDomains(source:&[u8],domains:&[Domain]) -> Contract ! Sou
             }
             term.at=ty
             if take(&mut term,b"U256") && take(&mut term,b".") {
-              let bound=if take(&mut term,b"MulFits") {BoundKind.Product} else if take(&mut term,b"Fits") {BoundKind.Sum} else {run need(&mut term,b"LE")
-                BoundKind.Ordering}
+              let bound=run boundKind(&mut term)
               run needStatement(&mut term,&mut method,fields.asSlice(),&maps,&errors,move binding,copyable,bound)
               continue
             }

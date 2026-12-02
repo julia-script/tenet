@@ -1199,6 +1199,57 @@ def check_conditional_calls(artifact):
         assert state.get_storage(account,2) == 28 - enabled
 
 
+    reset()
+    bounded = "bounded(bool,uint256)"
+    checked = send(bounded,1,5)
+    assert not checked.is_error and tuple(state.get_storage(account,k) for k in range(2)) == (4,4)
+    rejected = send(bounded,1,6)
+    short = keccak(b"Short(uint256,uint256)")[:4]
+    assert rejected.is_error and rejected.output == short + (4).to_bytes(32,"big") + (6).to_bytes(32,"big")
+    assert tuple(state.get_storage(account,k) for k in range(2)) == (4,4)
+    normal = send(bounded,0,3)
+    assert not normal.is_error and state.get_storage(account,1) == 7
+    maximum = 2**256 - 1
+    overflow = send(bounded,0,maximum)
+    assert overflow.is_error and overflow.output == bytes.fromhex("4e487b71")+(17).to_bytes(32,"big")
+    assert tuple(state.get_storage(account,k) for k in range(2)) == (7,7)
+
+    combine = "combine(bool,uint256,uint256)"
+    for on,value in [(1,12),(0,7)]:
+        assert not send(combine,on,3,4).is_error and state.get_storage(account,1) == value
+        overflow = send(combine,on,maximum,2)
+        assert overflow.is_error and overflow.output == short + maximum.to_bytes(32,"big")+(2).to_bytes(32,"big")
+        assert state.get_storage(account,1) == value
+
+    # The bound is constructed after the external recipient changes storage.
+    protected = "protected(bool,address,uint256)"
+    reset()
+    state.set_code(peer,callback(31,5,False))
+    successful = send(protected,1,peer_word,12)
+    assert not successful.is_error and not successful.children[0].children[0].is_error
+    assert tuple(state.get_storage(account,k) for k in range(2)) == (31,19)
+    assert state.get_balance(account) == 29 and state.get_balance(peer) == 1
+    reset()
+    state.set_code(peer,callback(31,5,False))
+    rejected = send(protected,1,peer_word,32)
+    assert rejected.is_error and not rejected.children[0].children[0].is_error
+    assert rejected.output == short+(31).to_bytes(32,"big")+(32).to_bytes(32,"big")
+    assert tuple(state.get_storage(account,k) for k in range(2)) == (9,70)
+    assert state.get_balance(account) == 30 and state.get_balance(peer) == 0
+    dry = send(protected,0,peer_word,32)
+    assert not dry.is_error and not dry.children and state.get_storage(account,1) == 32
+
+
+    check_only = "check_only(bool,uint256,uint256)"
+    previous = tuple(state.get_storage(account,i) for i in range(3))
+    assert not send(check_only,1,3,8,static=True).is_error
+    assert not send(check_only,0,3,8,static=True).is_error
+    order_error = send(check_only,1,8,3,static=True)
+    assert order_error.is_error and order_error.output == short+(3).to_bytes(32,"big")+(8).to_bytes(32,"big")
+    sum_error = send(check_only,0,maximum,1,static=True)
+    assert sum_error.is_error and sum_error.output == bytes.fromhex("4e487b71")+(17).to_bytes(32,"big")
+    assert tuple(state.get_storage(account,i) for i in range(3)) == previous
+
 def check_conditional_writes(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     maximum=2**256-1
@@ -2641,9 +2692,15 @@ def main():
         check_conditional_calls(json.loads(image))
         contract = project / "router.tenet"
         original = contract.read_text()
-        contract.write_text(original.replace("self.current := U256.add_wrap(self.current,U256.one())","self.current := U256.zero()"))
-        run("build", success=False)
-        assert artifact.read_bytes() == image
+        for before, after in [
+            ("self.current := U256.add_wrap(self.current,U256.one())", "self.current := U256.zero()"),
+            ("self.settled := U256.add(a,b,bound)", "self.settled := U256.mul(a,b,bound)"),
+            ("self.settled := U256.add(a,b,bound)", "self.settled := U256.add(a,b,bound)\n      self.current := U256.add(a,b,bound)"),
+            ("Tx.need(U256.check_le(v,old), Short{old,v})", "Tx.need(U256.check_le(old,v), Short{old,v})"),
+        ]:
+            contract.write_text(original.replace(before,after,1))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
 
         project = work / "conditional-writes"
         shutil.copytree(ROOT / "examples/conditional-writes", project)
