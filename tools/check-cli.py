@@ -1043,6 +1043,44 @@ def check_conditional_writes(artifact):
     assert state.get_storage(account, 2) == 9
 
 
+    quote = "quote_if(bool,address,uint256)"
+    notify = "notify_if(bool,address,uint256)"
+    owner = "owner_if(bool,address,uint256)"
+    def encoded(signature, x):
+        return keccak(signature.encode())[:4] + x.to_bytes(32,"big")
+
+    state.set_code(recipient, bytes.fromhex("60295f5260205ff3"))
+    observed.clear()
+    quoted = transfer(quote, 1, address, 7)
+    assert not quoted.is_error and quoted.children[0].msg.is_static
+    assert observed[0][1] == encoded("quote(uint256)", 7)
+    assert state.get_storage(account, 1) == 41 and state.get_storage(account, 2) == 122
+    observed.clear()
+    assert not transfer(quote, 0, address, 3).is_error and not observed
+    assert state.get_storage(account, 2) == 84
+    state.set_code(recipient, b"\x00")
+    malformed = transfer(quote, 1, address, 6)
+    assert malformed.is_error and state.get_storage(account, 2) == 84
+    state.set_code(recipient, copy_calldata + relay + callback_data)
+    assert not transfer(notify, 1, address, 19).is_error and state.get_storage(account, 0) == 19
+    observed.clear()
+    notified = transfer(notify, 0, address, 14)
+    assert not notified.is_error and not notified.children[0].children[0].is_error
+    assert not notified.children[0].msg.is_static and observed[0][1] == encoded("notify(uint256)", 14)
+    assert state.get_storage(account, 2) == 81
+    assert not transfer(notify, 1, address, 9).is_error and state.get_storage(account, 2) == 9
+    state.set_code(recipient, bytes.fromhex("6137895f5260205ff3"))
+    observed.clear()
+    owned = transfer(owner, 1, address, 2)
+    assert not owned.is_error and observed[0][:2] == (2, encoded("settle(uint256)", 2))
+    assert list(owned.get_log_entries()) == [(account,(topic,0x3789,1),(2).to_bytes(32,"big"))]
+    # A 256-bit result with nonzero address padding is rejected after its call.
+    state.set_code(recipient, bytes.fromhex("600160a01b5f5260205ff3"))
+    rejected = transfer(owner, 1, address, 1)
+    assert rejected.is_error and not rejected.get_log_entries()
+    assert state.get_balance(account) == 7
+
+
 def check_nominal_storage(artifact, transient=False):
     declarations = """
         bytes32 observed; int256 signed; bytes32 transient digest; int256 transient delta;
@@ -1993,6 +2031,10 @@ def main():
         original = router.read_text()
         for source in (
             original.replace("if on:", "if amount:"),
+            original.replace("self.right := price\n      else:\n        self.right := value",
+                             "self.right := price\n      else:\n        self.right := price"),
+            original.replace("Feed.quote(value),target", "Feed.quote(U256.zero()),target"),
+            original.replace("Tx.ask(Feed.quote(value),target)", "Tx.ask(Feed.settle(value),target)"),
             original.replace("self.total := U256.add_wrap(self.left,self.right)", "self.total := self.right", 1),
             original.replace("U256.sub(budget,value,bound)", "U256.sub(value,budget,bound)"),
             original.replace("Tx.send(to, value)\n", "Tx.send(to, value)\n        self.total := value\n", 1),

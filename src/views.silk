@@ -979,7 +979,7 @@ impl Copy for Progress {}
 struct Effects {before:Progress,positive:Progress}
 impl Copy for Effects {}
 effect fn conditionalPayment(m:&mut Method) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
-  if m.transferCount()!=1 || m.orderedGuards || m.postCheck {fail SourceError.UnsupportedContract}
+  if m.transferCount()!=1 || m.composed() || m.postCheck {fail SourceError.UnsupportedContract}
   m.writesAfter=false
   let mut path=Progress{dirty:false,sent:false}
   let mut stack=List<Effects>.make()
@@ -1025,14 +1025,15 @@ effect fn conditionalPayment(m:&mut Method) -> () ! SourceError | OutOfMemoryErr
 
 // Preserve source order so expressions, events and requests see earlier writes in their arm.
 effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m:&mut Method,
-                   fields:&[Bytes],maps:&List<Shape>,events:&List<Event>,depth:usize) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
+                   fields:&[Bytes],maps:&List<Shape>,events:&List<Event>,interfaces:&List<Interface>,depth:usize) -> () ! SourceError | OutOfMemoryError ? &mut Allocator {
   let start=m.statements.length()
+  let firstLocal=m.locals.length()
   while at.*+1<tree.nodes.length() && tree.nodes.get(at.*+1).parent==parent {
     at.*=at.*+1
     let line=tree.nodes.get(at.*)
     if line.form!=Form.Statement {fail SourceError.UnsupportedContract}
     if line.block {
-      run conditionalWrites(source,tree,&mut at.*,&mut m.*,fields,maps,events,depth+1)
+      run conditionalWrites(source,tree,&mut at.*,&mut m.*,fields,maps,events,interfaces,depth+1)
       continue
     }
     let mut c=Cursor{text:Slice.view(source,line.start,line.end-line.start),at:0}
@@ -1044,10 +1045,45 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
         continue
       }
       c.at=action
+      if take(&mut c,b".") {
+        let query=callName(&mut c,b"ask")
+        if query || callName(&mut c,b"call") {
+          run foreign(&mut c,&mut m.*,interfaces,fields,maps,query,true,false,false,false,false,ScalarKind.Word)
+          m.branchPayment=true
+          continue
+        }
+      }
+      c.at=action
       run emitStatement(&mut c,&mut m.*,fields,maps,events)
       continue
     }
-    run need(&mut c,b"self")
+    if !take(&mut c,b"self") {
+      let copyable=take(&mut c,b"+")
+      let binding=run ident(&mut c)
+      let mut k:usize=0
+      while k<m.args.length() {
+        if Syntax.equal(m.args.asSlice()[k].asSlice(),binding.asSlice()) {fail SourceError.DuplicateName}
+        k=k+1
+      }
+      k=0
+      while k<m.locals.length() {
+        if Syntax.equal(m.locals.asSlice()[k].asSlice(),binding.asSlice()) {fail SourceError.DuplicateName}
+        k=k+1
+      }
+      run need(&mut c,b":")
+      let address=run addressType(&mut c)
+      run need(&mut c,b"<-")
+      run need(&mut c,b"Tx")
+      run need(&mut c,b".")
+      let query=callName(&mut c,b"ask")
+      if !query && !callName(&mut c,b"call") {fail SourceError.UnsupportedExpression}
+      run foreign(&mut c,&mut m.*,interfaces,fields,maps,query,false,address,copyable,false,false,ScalarKind.Word)
+      m.branchPayment=true
+      run m.locals.append(move binding)
+      run m.localScalars.append(ScalarKind.Word)
+      run m.localAddresses.append(address)
+      continue
+    }
     run need(&mut c,b".")
     let name=run storageName(&mut c)
     let field=run fieldIndex(fields,name.asSlice())
@@ -1061,10 +1097,17 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
     run m.statements.append(Statement{send:false,witness:Syntax.ROOT,guarded:false,emission:Syntax.ROOT,
       key:key,local:false,copyable:false,slot:field,expr:rhs})
   }
+  // Keep the storage allocated for the reply, and end its lexical scope.
+  let mut k=firstLocal
+  while k<m.locals.length() {
+    let name=&mut m.locals.asMutSlice()[k]
+    name.clear()
+    k=k+1
+  }
   if start==m.statements.length() {fail SourceError.UnsupportedContract}
 }
 
-effect fn conditionalWrites(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mut Method,fields:&[Bytes],maps:&List<Shape>,events:&List<Event>,depth:usize) -> ()
+effect fn conditionalWrites(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mut Method,fields:&[Bytes],maps:&List<Shape>,events:&List<Event>,interfaces:&List<Interface>,depth:usize) -> ()
   ! SourceError | OutOfMemoryError ? &mut Allocator {
   if depth>128 {fail SourceError.UnsupportedContract}
   let index=at.*
@@ -1078,13 +1121,13 @@ effect fn conditionalWrites(source:&[u8],tree:&Syntax.Syntax,at:&mut usize,m:&mu
   let id=m.branchCount
   m.branchCount=id+1
   run m.branches.append(WriteBranch{at:m.statements.length(),expression:m.expr.length(),kind:Boundary.If,id:id,predicate:predicate})
-  run writeArm(source,tree,index,&mut at.*,&mut m.*,fields,maps,events,depth)
+  run writeArm(source,tree,index,&mut at.*,&mut m.*,fields,maps,events,interfaces,depth)
   if at.*+1>=tree.nodes.length() {fail SourceError.UnsupportedContract}
   at.*=at.*+1
   let other=tree.nodes.get(at.*)
   if !other.block || other.parent!=branch.parent || !Syntax.equal(Slice.view(source,other.start,other.end-other.start),b"else:") {fail SourceError.UnsupportedContract}
   run m.branches.append(WriteBranch{at:m.statements.length(),expression:m.expr.length(),kind:Boundary.Else,id:id,predicate:predicate})
-  run writeArm(source,tree,at.*,&mut at.*,&mut m.*,fields,maps,events,depth)
+  run writeArm(source,tree,at.*,&mut at.*,&mut m.*,fields,maps,events,interfaces,depth)
   run m.branches.append(WriteBranch{at:m.statements.length(),expression:m.expr.length(),kind:Boundary.End,id:id,predicate:predicate})
   m.mutates=true
 }
@@ -1815,7 +1858,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         i = i + 1
         let body = tree.nodes.get(i)
         if writes && body.block && !method.raw {
-          run conditionalWrites(source,&tree,&mut i,&mut method,fields.asSlice(),&maps,&events,0)
+          run conditionalWrites(source,&tree,&mut i,&mut method,fields.asSlice(),&maps,&events,&interfaces,0)
           continue
         }
         if !writes && body.block && method.expr.length()==0 {
@@ -2869,7 +2912,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
       if view.branchPayment {
         run out.append(b"Bool.pick(Checked,issued,")
         if view.resumes {
-          run out.append(b"Continued{handoff,target,amount,")
+          run out.append(if view.typed {b"Foreign{handoff,target,amount,payload,"} else {b"Continued{handoff,target,amount,"})
           run flowState(&mut out,contract,&bindings)
         } else {
           run out.append(b"Payment{")
