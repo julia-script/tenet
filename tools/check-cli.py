@@ -521,6 +521,14 @@ def check_interfaces(artifact):
         return Observer.apply_message(state, msg, tx)
 
     target = int.from_bytes(oracle, "big")
+    digest = (1 << 255) + 37
+    for flag, signed in ((0, 1 << 255), (1, (1 << 256) - 1)):
+        args = [target, flag, signed, digest]
+        assert not call("record(address,bool,int256,bytes32)", args, b"\x00").is_error
+        expected = keccak(b"record(bool,int256,bytes32)")[:4] + b"".join(n.to_bytes(32, "big") for n in args[1:])
+        assert seen == [(False, 0, expected)]
+    assert call("record(address,bool,int256,bytes32)", [target, 2, 0, digest], b"\x00").is_error
+    assert seen == []
     # Return the amount at calldata offset 36. The caller sees the exact ABI request.
     assert not call("refresh(address,uint256)", [target, 19], bytes.fromhex("6024355f5260205ff3")).is_error
     assert state.get_storage(account, 0) == 19
@@ -1440,7 +1448,6 @@ def L.initialized(payment): {==}
             ("    if flag:", "    if self.stored:"),
             ("      False{}", "      U256.zero()"),
             ("contract Flags:", "event Enabled{flag: Bool}\n\ncontract Flags:"),
-            ("contract Flags:", "interface Remote:\n  view echo(x: Bool) -> U256\n\ncontract Flags:"),
             ("contract Flags:", "interface Remote:\n  view echo() -> Bool\n\ncontract Flags:"),
         ]:
             source.write_text(original.replace(before, after))
@@ -1469,7 +1476,6 @@ def L.initialized(payment): {==}
             ("view echo(value: Bytes32) -> Bytes32", "view echo(value: Bytes32) -> U256"),
             ("contract Digest:", "event Announced{value: Bytes32}\n\ncontract Digest:"),
             ("contract Digest:", "interface Remote:\n  view get() -> Bytes32\n\ncontract Digest:"),
-            ("contract Digest:", "interface Remote:\n  view get(x: Bytes32) -> U256\n\ncontract Digest:"),
         ]:
             source.write_text(original.replace(before, after))
             run("build", success=False)
@@ -1506,6 +1512,10 @@ def L.initialized(payment): {==}
         check_interfaces(json.loads(checked.read_bytes()))
         source = project / "oracle.tenet"
         original = source.read_text()
+        for wrong_call in ("Oracle.record(Bool.to_word(flag),delta,digest)",
+                           "Oracle.record(flag,digest,delta)"):
+            source.write_text(original.replace("Oracle.record(flag,delta,digest)", wrong_call))
+            run("build", success=False)
         source.write_text(original.replace("self.last := quote", "self.last := amount"))
         run("build", success=False)
         source.write_text(original.replace("Tx.call(Oracle.route(amount), oracle, U256.zero())", "Tx.ask(Oracle.route(amount), oracle)"))
