@@ -290,8 +290,8 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
   }
   if take(&mut c.*,b"(") {
     let mut elements=List<TermId>.make()
-    run elements.append(run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1))
-    while take(&mut c.*,b",") {run elements.append(run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1))}
+    run elements.append(run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1))
+    while take(&mut c.*,b",") {run elements.append(run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1))}
     run need(&mut c.*,b")")
     let mut n=elements.length()-1
     let mut value=elements.get(n)
@@ -350,9 +350,8 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
   let name=run ident(&mut c.*)
   if take(&mut c.*,b"=>") {
     if reserved(name.asSlice()) {fail ElabError.Unsupported}
-    run fresh(&scope.*,name.asSlice())
     run scope.append(Binding{name:move name,typeId:TermId{index:u32.MAX},q:mult})
-    let inner=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    let inner=run lambdaBody(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
     drop scope.pop()
     return run add(&mut st.book,Term.Lam{quantity:mult,body:inner})
   }
@@ -723,11 +722,7 @@ effect fn fresh(scope:&List<Binding>,name:&[u8]) -> () ! ElabError {
 effect fn productType(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>512 {fail ElabError.Unsupported}
-  let domain=if take(&mut c.*,b"(") {
-    let grouped=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
-    run need(&mut c.*,b")")
-    grouped
-  } else {run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth)}
+  let domain=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth)
   if !take(&mut c.*,b"&") {return domain}
   let right=run productType(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
   return run typePair(&mut st.book,b"Pair",domain,right)
@@ -1054,6 +1049,62 @@ effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding
   return run blockBody(&mut st.*,m,&mut c.*,&mut scope.*,start,last,params)
 }
 
+effect fn localBinding(st:&mut State,m:&Module,value:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> Local
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let quantity=q(&mut value.*)
+  let name=run symbolName(&mut value.*)
+  let typed=take(&mut value.*,b":")
+  let mut annotation=TermId{index:u32.MAX}
+  if typed {annotation=run typeExpr(&mut st.*,m,&mut value.*,&mut scope.*,depth+1)}
+  run need(&mut value.*,b"=")
+  let mut rhs=run expression(&mut st.*,m,&mut value.*,&mut scope.*,depth+1)
+  run end(&mut value.*)
+  if typed {rhs=run add(&mut st.book,Term.Ann{term:rhs,annotation:annotation})}
+  else {
+    // A known signature supplies the quantities at subsequent applications.
+    // The kernel independently checks the full let value and every use.
+    match get(&st.book,rhs) {
+      Term.Ref{name:symbol} => {annotation=st.book.defs.asSlice()[definition(&st.book,symbol)].annotation}
+      Term.Ann{term:_,annotation:ty} => {annotation=ty}
+      Term.Var{index} => {annotation=scope.asSlice()[scope.length()-1-u32.toUsize(index)].typeId}
+      _ => {}
+    }
+  }
+  run scope.append(Binding{name:move name,q:quantity,typeId:annotation})
+  return Local.Let{q:quantity,value:rhs}
+}
+
+// Within a parenthesized call, the source tree keeps a multiline lambda
+// and its local declarations in the same logical line.
+effect fn lambdaBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut lets=List<Local>.make()
+  while true {
+    ws(&mut c.*)
+    let start=c.at
+    let mut last=start
+    while last<c.text.length && c.text[last]!=10 && c.text[last]!=13 {last=last+1}
+    if last==c.text.length {break}
+    let mut row=Cursor{text:Slice.view(c.text,start,last-start),at:0}
+    drop q(&mut row)
+    if row.at>=row.text.length || !letter(row.text[row.at]) {break}
+    drop run ident(&mut row)
+    ws(&mut row)
+    if row.at>=row.text.length {break}
+    if row.text[row.at]!=58 && (row.text[row.at]!=61 || (row.at+1<row.text.length && (row.text[row.at+1]==61 || row.text[row.at+1]==62))) {break}
+    row.at=0
+    run lets.append(run localBinding(&mut st.*,m,&mut row,&mut scope.*,depth))
+    c.at=last
+  }
+  let mut body=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  let mut i=lets.length()
+  while i>0 {i=i-1
+    drop scope.pop()
+    body=run continueStep(&mut st.book,lets.get(i),body)
+  }
+  return body
+}
+
 effect fn blockBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,start:usize,last:usize,params:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut lets=List<Local>.make()
@@ -1096,37 +1147,17 @@ effect fn blockBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
         i=i+1
         continue
       }
-      let quantity=q(&mut value)
-      let name=run symbolName(&mut value)
-      let typed=take(&mut value,b":")
-      let mut annotation=TermId{index:u32.MAX}
-      if typed {annotation=run typeExpr(&mut st.*,m,&mut value,&mut scope.*,0)}
-      run need(&mut value,b"=")
-      let mut rhs=run expression(&mut st.*,m,&mut value,&mut scope.*,0)
-      run end(&mut value)
-      if typed {rhs=run add(&mut st.book,Term.Ann{term:rhs,annotation:annotation})}
-      else {
-        // A known signature supplies the quantities at subsequent applications.
-        // The kernel independently checks the full let value and every use.
-        match get(&st.book,rhs) {
-          Term.Ref{name:symbol} => {annotation=st.book.defs.asSlice()[definition(&st.book,symbol)].annotation}
-          Term.Ann{term:_,annotation:ty} => {annotation=ty}
-          Term.Var{index} => {annotation=scope.asSlice()[scope.length()-1-u32.toUsize(index)].typeId}
-          _ => {}
-        }
-      }
-      run lets.append(Local.Let{q:quantity,value:rhs})
-      run scope.append(Binding{name:move name,q:quantity,typeId:annotation})
+      run lets.append(run localBinding(&mut st.*,m,&mut value,&mut scope.*,0))
       i=i+1
     }
   } else if i!=last {fail ElabError.Unsupported}
   let mut result=if i==last {
-    let t=run expression(&mut st.*,m,&mut c.*,&mut scope.*,0)
+    let t=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,0)
     run end(&mut c.*)
     t
   } else {
     let mut expr=Cursor{text:line(m,i),at:0}
-    let t=run expression(&mut st.*,m,&mut expr,&mut scope.*,0)
+    let t=run typeExpr(&mut st.*,m,&mut expr,&mut scope.*,0)
     run end(&mut expr)
     t
   }
@@ -1308,9 +1339,10 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
   if m.tree.nodes.get(i).form==Form.Law {
     run keyword(&mut c,b"law")
     let symbol=run symbolName(&mut c)
-    if reservedBase(symbol.asSlice(),false) {fail ElabError.Invalid}
     if baseName(symbol.asSlice()) || owner(m,symbol.asSlice()).length!=0 {fail ElabError.Unsupported}
-    let key=run qualified(&st.*,m.name.asSlice(),symbol.asSlice())
+    let path=run dotted(&mut c,symbol.asSlice())
+    if reservedBase(path.asSlice(),false) {fail ElabError.Invalid}
+    let key=run qualified(&st.*,m.name.asSlice(),path.asSlice())
     run need(&mut c,b":")
     run end(&mut c)
     if i+1>=last {fail ElabError.Invalid}
@@ -1375,7 +1407,8 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
     let name=run symbolName(&mut c)
     let module=owner(m,symbol.asSlice())
     if module.length==0 {fail ElabError.Unsupported}
-    let key=run qualified(&st.*,module,name.asSlice())
+    let path=run dotted(&mut c,name.asSlice())
+    let key=run qualified(&st.*,module,path.asSlice())
     let ix=lookupName(&st.book,key.asSlice())
     if ix==usize.MAX {fail ElabError.Unsupported}
     let d=definition(&st.book,NameId{index:usize.toU32(ix)})

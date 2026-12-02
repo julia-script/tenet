@@ -2796,6 +2796,12 @@ def main():
         allowance_proof = ROOT / "examples/allowances/PROOF.tenet"
         run("build", allowance_proof, "-o", "offline-allowances.json", env=no_tools)
         check_allowances(json.loads((project / "offline-allowances.json").read_bytes()))
+        deposits_proof = ROOT / "examples/deposits/PROOF.tenet"
+        run("build", deposits_proof, "-o", "offline-deposits.json", env=no_tools)
+        check_deposits(json.loads((project / "offline-deposits.json").read_bytes()))
+        typed_events = ROOT / "examples/typed-events/PROOF.tenet"
+        run("build", typed_events, "-o", "offline-events.json", env=no_tools)
+        check_typed_events(json.loads((project / "offline-events.json").read_bytes()))
         map_proof = project / "word-map-proof.bend"
         map_law = (
             "import Base\nimport Tenet.WordMap as M\nimport Tenet.Maps as W\nimport Tenet.Numbers as N\n"
