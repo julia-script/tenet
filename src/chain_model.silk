@@ -1,0 +1,304 @@
+//! Turn a checked source result into a chain-model frame. The ABI reader,
+//! log encoding and reply-dependent continuations stay inside BendTT.
+import views { Contract, Event, Method, wordType }
+import word { Word }
+import decimal { number }
+import word_text { wordLiteral }
+import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+import silk.num.u64
+import silk.num.u8
+
+pub effect fn template(out:&mut Bytes,source:&[u8],values:&[&[u8]]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  let mut start:usize=0
+  while i+1<source.length {
+    if source[i]==36 && source[i+1]>=48 && source[i+1]<=57 {
+      run out.append(Slice.view(source,start,i-start))
+      run out.append(values[u8.toUsize(source[i+1]-48)])
+      i=i+2
+      start=i
+    } else {i=i+1}
+  }
+  run out.append(Slice.view(source,start,source.length-start))
+}
+effect fn indexed(out:&mut Bytes,prefix:&[u8],i:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(prefix)
+  run number(&mut out.*,i)
+}
+effect fn endCalls(out:&mut Bytes,n:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i=n
+  while i>0 {run out.append(b")")
+    i=i-1}
+}
+effect fn arm(out:&mut Bytes,e:&Event) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"    case ")
+  run out.append(e.name.asSlice())
+  run out.append(b"{")
+  let mut i:usize=0
+  while i<e.fields.length() {
+    if i!=0 {run out.append(b",")}
+    run indexed(&mut out.*,b"x",i)
+    i=i+1
+  }
+  run out.append(b"}: ")
+}
+effect fn wordArg(out:&mut Bytes,address:bool,i:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  if address {run out.append(b"RT.wide(")}
+  run indexed(&mut out.*,b"x",i)
+  if address {run out.append(b")")}
+}
+effect fn packed(out:&mut Bytes,e:&Event) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut words:usize=0
+  let mut i:usize=0
+  while i<e.fields.length() {
+    let field=&e.fields.asSlice()[i]
+    if !field.indexed {
+      run out.append(b"RT.bytes(")
+      run wordArg(&mut out.*,field.address,i)
+      run out.append(b",")
+      words=words+1
+    }
+    i=i+1
+  }
+  run out.append(b"Nil{}")
+  run endCalls(&mut out.*,words)
+}
+effect fn payloads(out:&mut Bytes,c:&Contract) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  if c.errors.length()>0 {
+    run out.append(b"\ndef error_bytes(err: TenetFailure) -> F.Bytes:\n  match err:\n")
+    while i<c.errors.length() {
+      let e=&c.errors.asSlice()[i]
+      run arm(&mut out.*,e)
+      run out.append(b"RT.prefix(")
+      let selector=e.signature.shiftRight(Word.fromU64(224))
+      run number(&mut out.*,u64.toUsize(selector.limbs[0]))
+      run out.append(b",")
+      run packed(&mut out.*,e)
+      run out.append(b")\n")
+      i=i+1
+    }
+  }
+  if c.events.length()==0 {return}
+  run out.append(b"\ndef raw_log(event: TenetEvent) -> F.Log:\n  match event:\n")
+  i=0
+  while i<c.events.length() {
+    let e=&c.events.asSlice()[i]
+    run arm(&mut out.*,e)
+    run out.append(b"F.Log{Con{")
+    run wordLiteral(&mut out.*,e.signature,256)
+    run out.append(b",")
+    let mut j:usize=0
+    while j<e.fields.length() {
+      let f=&e.fields.asSlice()[j]
+      if f.indexed {run out.append(b"Con{")
+        run wordArg(&mut out.*,f.address,j)
+        run out.append(b",")}
+      j=j+1
+    }
+    run out.append(b"Nil{}")
+    j=e.topics
+    while j>0 {run out.append(b"}")
+      j=j-1}
+    run out.append(b",")
+    run packed(&mut out.*,e)
+    run out.append(b"}\n")
+    i=i+1
+  }
+  run out.append(b"def raw_logs(xs: List<&2,TenetEvent>) -> List<&2,F.Log>:\n  match xs:\n    case Nil{}: Nil{}\n    case Con{x,rest}: Con{raw_log(x),raw_logs(rest)}\n")
+}
+effect fn interpreter(out:&mut Bytes,c:&Contract) -> () ! OutOfMemoryError ? &mut Allocator {
+  let state=c.name.asSlice()
+  if !c.hasChecks() {return}
+  run template(&mut out.*,b"\ndef interpret(static: Bool,changed: Bool,result: Checked) -> F.Run<$0>:\n  match result:\n    case ArithmeticPanic{}: F.Stop{RT.panic()}\n",&[state])
+  if c.errors.length()!=0 {run out.append(b"    case Rejected{err}: F.Stop{error_bytes(err)}\n")}
+  if c.hasPayments() {
+    if c.events.length()!=0 {run template(&mut out.*,b"    case Payment{st,to,v,before,after}: RT.payment($0,st,to,v,raw_logs(before),raw_logs(after),static,changed)\n",&[state])}
+    else {run template(&mut out.*,b"    case Payment{st,to,v}: RT.payment($0,st,to,v,Nil{},Nil{},static,changed)\n",&[state])}
+  }
+  if c.events.length()!=0 {run template(&mut out.*,b"    case Succeeded{st,events}: RT.gate($0,Bool.not(Bool.and(static,changed)),RT.logs($0,raw_logs(events),F.Over{st,Nil{}}))\n",&[state])}
+  else {run template(&mut out.*,b"    case Succeeded{st}: RT.gate($0,Bool.not(Bool.and(static,changed)),F.Over{st,Nil{}})\n",&[state])}
+}
+effect fn invoke(out:&mut Bytes,m:&Method) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(m.name.asSlice())
+  run out.append(b"(s")
+  let mut j:usize=0
+  while j<m.args.length() {run indexed(&mut out.*,b",x",j)
+    j=j+1}
+  if m.payable {run out.append(b",C.pay(e)")}
+  if m.readsCaller {run out.append(b",RT.caller(e)")}
+  run out.append(b")")
+}
+effect fn method(out:&mut Bytes,c:&Contract,m:&Method) -> () ! OutOfMemoryError ? &mut Allocator {
+  let state=c.name.asSlice()
+  let name=m.name.asSlice()
+  run template(&mut out.*,b"\ndef run_$0(+s: $1,+e: C.Env",&[name,state])
+  let mut j:usize=0
+  while j<m.args.length() {
+    run indexed(&mut out.*,b",x",j)
+    run out.append(b": ")
+    run out.append(wordType(m.argAddresses.get(j)))
+    j=j+1
+  }
+  run template(&mut out.*,b") -> F.Run<$0>:\n  ",&[state])
+  if !m.payable {run template(&mut out.*,b"RT.gate($0,RT.zero(C.pay(e)),",&[state])}
+  if m.fallible {
+    run out.append(b"interpret(RT.frozen(e),")
+    run out.append(if (m.sends && m.changedBeforeSend) || (!m.sends && m.mutates) {b"True{},"} else {b"False{},"})
+    run invoke(&mut out.*,m)
+    run out.append(b")")
+  } else if m.emits {
+    run out.append(b"run_emitted(True{},RT.frozen(e),")
+    run invoke(&mut out.*,m)
+    run out.append(b")")
+  } else if m.writes {
+    if m.mutates {run template(&mut out.*,b"RT.gate($0,Bool.not(RT.frozen(e)),",&[state])}
+    run out.append(b"F.Over{")
+    run invoke(&mut out.*,m)
+    run out.append(b",Nil{}}")
+    if m.mutates {run out.append(b")")}
+  } else {
+    run template(&mut out.*,b"RT.result($0,s,",&[state])
+    if m.returnsAddress {run out.append(b"RT.wide(")}
+    run invoke(&mut out.*,m)
+    if m.returnsAddress {run out.append(b")")}
+    run out.append(b")")
+  }
+  if !m.payable {run out.append(b")")}
+  run out.append(b"\n")
+  // One eliminator per address avoids an exponential product of failure arms.
+  let mut stop=m.args.length()
+  while stop>0 {
+    stop=stop-1
+    if !m.argAddresses.get(stop) {continue}
+    run template(&mut out.*,b"def address_$0_",&[name])
+    run number(&mut out.*,stop)
+    run out.append(b"(")
+    j=0
+    while j<m.args.length() {
+      if j!=0 {run out.append(b",")}
+      run indexed(&mut out.*,b"x",j)
+      run out.append(b": ")
+      if j==stop {run out.append(b"Maybe<&2,Word(160n)>")}
+      else {run out.append(wordType(j<stop && m.argAddresses.get(j)))}
+      j=j+1
+    }
+    run out.append(b") -> TenetCall:\n  match x")
+    run number(&mut out.*,stop)
+    run out.append(b":\n    case None{}: UnknownCall{}\n    case Some{a}: ")
+    run decodedCall(&mut out.*,m,stop+1,stop)
+    run out.append(b"\n")
+  }
+  run template(&mut out.*,b"def decode_$0(words: Maybe<&2,List<&2,Word(256n)>>) -> TenetCall:\n  match words:\n    case Some{",&[name,state])
+  j=0
+  while j<m.args.length() {run indexed(&mut out.*,b"Con{x",j)
+    run out.append(b",")
+    j=j+1}
+  run out.append(b"Nil{}")
+  while j>0 {run out.append(b"}")
+    j=j-1}
+  run out.append(b"}: ")
+  run decodedCall(&mut out.*,m,0,m.args.length())
+  run out.append(b"\n    case other: UnknownCall{}\n")
+}
+effect fn decodedCall(out:&mut Bytes,m:&Method,first:usize,unwrapped:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut next=first
+  while next<m.args.length() && !m.argAddresses.get(next) {next=next+1}
+  if next==m.args.length() {run out.append(b"Invoke_")
+    run out.append(m.name.asSlice())}
+  else {run out.append(b"address_")
+    run out.append(m.name.asSlice())
+    run indexed(&mut out.*,b"_",next)}
+  run out.append(if next==m.args.length() {b"{"} else {b"("})
+  let mut i:usize=0
+  while i<m.args.length() {
+    if i!=0 {run out.append(b",")}
+    if i==next {run out.append(b"RT.address(")}
+    if i==unwrapped {run out.append(b"a")} else {run indexed(&mut out.*,b"x",i)}
+    if i==next {run out.append(b")")}
+    i=i+1
+  }
+  run out.append(if next==m.args.length() {b"}"} else {b")"})
+}
+pub effect fn append(out:&mut Bytes,c:&Contract) -> () ! OutOfMemoryError ? &mut Allocator {
+  run payloads(&mut out.*,c)
+  run interpreter(&mut out.*,c)
+  let state=c.name.asSlice()
+  run template(&mut out.*,b"\ndef empty_state() -> $0: $0{",&[state])
+  let mut field:usize=0
+  while field<c.fields.length() {
+    if field!=0 {run out.append(b",")}
+    run out.append(if c.maps.get(field) {b"map_empty()"} else {b"Word.zero(256n)"})
+    field=field+1
+  }
+  run out.append(b"}\n")
+  field=0
+  while field<c.fields.length() {
+    run template(&mut out.*,b"def field_$0(s: $1) -> $2:\n  match s:\n    case $1{",&[c.fields.asSlice()[field].asSlice(),state,if c.maps.get(field) {b"AddressMap"} else {b"Word(256n)"}])
+    let mut j:usize=0
+    while j<c.fields.length() {
+      if j!=0 {run out.append(b",")}
+      run indexed(&mut out.*,b"x",j)
+      j=j+1
+    }
+    run indexed(&mut out.*,b"}: x",field)
+    run out.append(b"\n")
+    field=field+1
+  }
+  if c.events.length()!=0 {run template(&mut out.*,b"def run_emitted(changed: Bool,static: Bool,val: Emitted) -> F.Run<$0>:\n  match val:\n    case Emitted{st,logs}: RT.gate($0,Bool.not(Bool.and(static,changed)),RT.logs($0,raw_logs(logs),F.Over{st,Nil{}}))\n",&[state])}
+  run out.append(b"\ntype TenetCall is Data:\n  UnknownCall{}\n")
+  let mut i:usize=0
+  while i<c.methods.length() {
+    let m=&c.methods.asSlice()[i]
+    run template(&mut out.*,b"  Invoke_$0{",&[m.name.asSlice()])
+    let mut j:usize=0
+    while j<m.args.length() {
+      if j!=0 {run out.append(b",")}
+      run indexed(&mut out.*,b"x",j)
+      run out.append(b": ")
+      run out.append(wordType(m.argAddresses.get(j)))
+      j=j+1
+    }
+    run out.append(b"}\n")
+    i=i+1
+  }
+  i=0
+  while i<c.methods.length() {run method(&mut out.*,c,&c.methods.asSlice()[i])
+    i=i+1}
+  run template(&mut out.*,b"def step(s: $0,e: C.Env,call: TenetCall) -> F.Run<$0>:\n  match call:\n    case UnknownCall{}: F.Stop{Nil{}}\n",&[state])
+  i=0
+  while i<c.methods.length() {
+    let m=&c.methods.asSlice()[i]
+    run template(&mut out.*,b"    case Invoke_$0{",&[m.name.asSlice()])
+    let mut j:usize=0
+    while j<m.args.length() {
+      if j!=0 {run out.append(b",")}
+      run indexed(&mut out.*,b"x",j)
+      j=j+1
+    }
+    run template(&mut out.*,b"}: run_$0(s,e",&[m.name.asSlice()])
+    j=0
+    while j<m.args.length() {run indexed(&mut out.*,b",x",j)
+      j=j+1}
+    run out.append(b")\n")
+    i=i+1
+  }
+  run out.append(b"def dispatch(head: Maybe<&2,A.Decoded<4n>>) -> TenetCall:\n  match head:\n    case None{}: UnknownCall{}\n    case Some{A.ReadBytes{+id,+data}}:\n      ")
+  i=0
+  while i<c.methods.length() {
+    let m=&c.methods.asSlice()[i]
+    run out.append(b"Bool.pick(TenetCall,U32.is_eq(U32{id},")
+    run number(&mut out.*,u64.toUsize(m.selector))
+    run out.append(b"),decode_")
+    run out.append(m.name.asSlice())
+    run indexed(&mut out.*,b"(RT.words(",m.args.length())
+    run out.append(b"n,data)),")
+    i=i+1
+  }
+  run out.append(b"UnknownCall{}")
+  run endCalls(&mut out.*,i)
+  run template(&mut out.*,b"\ndef entry(s: $0,b: Word(256n),e: C.Env,data: F.Bytes) -> F.Run<$0>: step(s,e,dispatch(A.Abi.take(4n,data)))\n",&[state])
+}

@@ -42,11 +42,12 @@ def main():
         subprocess.run(["silk", "build", "src/vault_image.silk", "-o", generator], cwd=ROOT, check=True)
         for label, inputs in [("assembler", []), ("source", [ROOT / "examples/vault/vault.tenet"])]:
             creation = subprocess.check_output([generator, *inputs])
-            exercise(label, creation, compare)
+            model = subprocess.check_output([generator, *inputs, "--model"]) if compare and inputs else None
+            exercise(label, creation, compare, model)
 
 
-def exercise(label, creation, compare):
-    comparison = Comparison()
+def exercise(label, creation, compare, model):
+    comparison = Comparison(model)
     context = ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0)
     state = CancunVM.get_state_class()(AtomicDB(), context, BLANK_ROOT_HASH)
     calls = []

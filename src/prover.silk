@@ -1,6 +1,8 @@
 //! Bootstrap adapter for the shared Bend surface. Snapshot the import graph
 //! before checking it so the verifier and optional export see the same book.
-import silk.build.source { Source }
+import laws as Laws
+import prelude
+import chain_model
 import kernel_check as KernelCheck
 import kernel_core { CheckError }
 import kernel_text as KernelText { FormatError }
@@ -74,6 +76,7 @@ struct Snapshots { contracts: List<Contract>, indices: List<usize>, hashes: List
 
 effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Path) -> bool
   ! FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let mut structured=List<usize>.make()
   let mut index: usize = 0
   while index < files.length() {
     let file = run Path.fromBytes(files.asSlice()[index].rawBytes())
@@ -96,9 +99,11 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
     let mut line: usize = 0
     let mut copied: usize = 0
     let mut isContract = false
+    let mut safety=false
     while line < src.length {
       let mut end = line
       while end < src.length && !newline(src[end]) { end = end + 1 }
+      if Laws.structured(Slice.view(src,line,end-line)) {safety=true}
       if end - line > 8 && equal(Slice.view(src, line, 8), b"contract") && space(src[line + 8]) { isContract = true }
       if end - line >= 7 && equal(Slice.view(src, line, 6), b"import") && space(src[line + 6]) {
         let mut a = line + 6
@@ -107,6 +112,14 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
         while b < end && !space(src[b]) && src[b] != 35 { b = b + 1 }
         let path = Slice.view(src, a, b - a)
         if !equal(path, b"Base") {
+          let embedded=prelude.builtin(path)
+          if embedded.length!=0 {
+            run prelude.stage(scratch,true,true,true)
+            run copy.append(Slice.view(src,copied,a-copied))
+            run copy.append(b"./")
+            run copy.append(embedded)
+            copied=b
+          } else {
           if !(ends(path, b".tenet") || ends(path, b".bend")) {
             run write(b"expected a local Tenet or Bend source import in ", true)
             run write(file.rawBytes(), true)
@@ -119,6 +132,7 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
           run copy.append(b"./")
           run copy.append(staged.asSlice())
           copied = b
+          }
         }
       }
       line = end
@@ -136,24 +150,36 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
           run write(b" (bootstrap supports word storage, straight-line assignments and U256 views)\n", true)
           return false }
       }
-      if contract.hasChecks() {
-        let module=run Path.join(scratch,"checked_words.bend")
-        run FileSystem.writeFile(&module,Source.read("base/checked_words.tenet"))
-      }
-      if contract.hasMaps() {
-        let mapModule=run Path.join(scratch,"map_words.bend")
-        let trieModule=run Path.join(scratch,"storage.bend")
-        let numberModule=run Path.join(scratch,"numbers.bend")
-        run FileSystem.writeFile(&mapModule,Source.read("base/map_words.tenet"))
-        run FileSystem.writeFile(&trieModule,Source.read("base/storage.bend"))
-        run FileSystem.writeFile(&numberModule,Source.read("base/numbers.bend"))
-      }
-      copy = run Views.book(&contract)
+      run prelude.stage(scratch,contract.hasMaps(),contract.hasChecks(),contract.fields.length()!=0)
+      copy=run Views.book(&contract)
+      if contract.fields.length()!=0 {run chain_model.append(&mut copy,&contract)}
       run inputs.contracts.append(move contract)
       run inputs.indices.append(index)
     }
+    if safety {run structured.append(index)}
     run FileSystem.writeFile(&destination, copy.asSlice())
     index = index + 1
+  }
+  let mut j:usize=0
+  while j<structured.length() {
+    if inputs.contracts.length()!=1 {
+      run write(b"structured laws require one storage contract in the proof import graph\n",true)
+      return false
+    }
+    let dest=run name(structured.get(j))
+    let path=run Path.joinBytes(scratch,dest.asSlice())
+    let text=run FileSystem.readFile(&path)
+    let contractFile=run name(inputs.indices.get(0))
+    let transformed=match move run Effect.result(Laws.lower(text.asSlice(),&inputs.contracts.asSlice()[0],contractFile.asSlice())) {
+      Result<Bytes,SourceError | OutOfMemoryError>.Success{value} => move value
+      Result<Bytes,SourceError | OutOfMemoryError>.Failure{error} => {drop error
+        run write(b"unsupported invariant or transition declaration in ",true)
+        run write(files.asSlice()[structured.get(j)].rawBytes(),true)
+        run write(b"\n",true)
+        return false}
+    }
+    run FileSystem.writeFile(&path,transformed.asSlice())
+    j=j+1
   }
   return true
 }

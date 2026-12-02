@@ -352,6 +352,20 @@ def main():
         source.write_text(original.replace("Tx.fit(self.credits[who] +? value)", "U256.add_wrap(self.credits[who], value)"))
         run("build",success=False)
         assert artifact.read_bytes()==image
+        project = work / "indicator"
+        shutil.copytree(ROOT / "examples/indicator", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        recorded = json.loads(image)["manifest"]["laws"]
+        text = (project / "LAWS.tenet").read_bytes()
+        assert len(recorded) == 2
+        for law in recorded:
+            assert hashlib.sha256(text[law["start"]:law["end"]]).hexdigest() == law["sha256"]
+        source = project / "indicator.tenet"
+        source.write_text(source.read_text().replace("U256.zero()", "U256.one()"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image
     print("CLI passed proof, export, reproducible build, Cancun execution, and refusal checks")
 
 
