@@ -759,6 +759,46 @@ def check_solc_layout(artifact, declarations, *, bytecode=False):
                 "deployedBytecode": "0x" + image["deployedBytecode"]["object"]}
 
 
+def check_multiplication(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    maximum = (1 << 256) - 1
+
+    def call(name, a, b, static=False):
+        selector = keccak(f"{name}(uint256,uint256)".encode())[:4]
+        data = selector + a.to_bytes(32, "big") + b.to_bytes(32, "big")
+        return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=static), tx)
+
+    opcodes = []
+    pc = 0
+    while pc < len(runtime):
+        op = runtime[pc]
+        opcodes.append(op)
+        pc += 1 + (op - 0x5f if 0x60 <= op <= 0x7f else 0)
+    assert opcodes.count(0x02) == 3  # One result MUL per method.
+    assert opcodes.count(0x04) == 2  # One overflow bound DIV per checked method.
+
+    cases = [(0, 0), (0, maximum), (maximum, 0), (maximum, 1), (1, maximum),
+             (0, 13), (7, 13), (2, 1 << 255), (3, maximum), (1 << 128, 1 << 128)]
+    for divisor in (2, 3, 17, (1 << 64) + 7, (1 << 128) - 1):
+        limit = maximum // divisor
+        cases.extend([(limit, divisor), (limit + 1, divisor), (divisor, limit + 1)])
+    panic = bytes.fromhex("4e487b71") + (17).to_bytes(32, "big")
+    error = keccak(b"ProductTooLarge(uint256,uint256)")[:4]
+    for a, b in cases:
+        product = a * b
+        wrapped = call("wrapping", a, b, True)
+        assert not wrapped.is_error and int.from_bytes(wrapped.output, "big") == product & maximum
+        for name in ("checked", "proved"):
+            old = state.get_storage(account, 0)
+            result = call(name, a, b)
+            if product <= maximum:
+                assert not result.is_error and state.get_storage(account, 0) == product
+            else:
+                expected = panic if name == "checked" else error + a.to_bytes(32, "big") + b.to_bytes(32, "big")
+                assert result.is_error and result.output == expected
+                assert state.get_storage(account, 0) == old
+
+
 def check_addition(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     maximum = 2**256 - 1
@@ -1794,6 +1834,27 @@ def L.initialized(payment): {==}
             run("build", success=False)
             assert artifact.read_bytes() == image
 
+        project = work / "multiplication"
+        shutil.copytree(ROOT / "examples/multiplication", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_multiplication(json.loads(image))
+        source = project / "product.tenet"
+        original = source.read_text()
+        for before, after in [
+            ("U256.mul(a,b,fits)", "U256.mul(a,b)"),
+            ("U256.mul(a,b,fits)", "U256.mul(a,a,fits)"),
+            ("U256.MulFits(a,b)", "U256.Fits(a,b)"),
+            ("U256.check_mul_fits(a,b)", "U256.check_fits(a,b)"),
+            ("U256.check_mul_fits(a,b)", "U256.check_mul_fits(b,a)"),
+            ("U256.mul(a,b,fits)", "U256.add(a,b,fits)"),
+            ("a *? b", "a +? b"),
+            ("self.total := U256.mul(a,b,fits)", "self.total := a * b"),
+        ]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
         project = work / "checked-add"
         shutil.copytree(ROOT / "examples/checked-add", project)
         run("build", "--release")

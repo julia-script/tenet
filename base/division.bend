@@ -43,3 +43,62 @@ def checked(ok: Bool,a: Word(256n),+b: Word(256n)) -> Word(256n):
     case True{}: small(Cmp.is_eq(Word.cmp(256n,b,Word.inc(256n,Word.zero(256n)))),a,b)
 
 def quotient(a: Word(256n),+b: Word(256n)) -> Word(256n): checked(nonzero(b),a,b)
+
+# Restoring division of the all-ones numerator needs only as many remainder
+# bits as the divisor. Trim leading zeroes before checking product bounds.
+type Divisor is Data:
+  ZeroDivisor{}
+  PositiveDivisor{width: Nat, bits: Word(width)}
+
+def extend_divisor(bit: Bool, d: Divisor) -> Divisor:
+  match bit d:
+    case False{} ZeroDivisor{}: ZeroDivisor{}
+    case True{} ZeroDivisor{}: PositiveDivisor{1n,WCon{True{},WNil{}}}
+    case flag PositiveDivisor{p,v}: PositiveDivisor{1n+p,WCon{flag,v}}
+
+def trim(n: Nat, w: Word(n)) -> Divisor:
+  match n w:
+    case 0n WNil{}: ZeroDivisor{}
+    case 1n+p WCon{lo,hi}: extend_divisor(lo,trim(p,hi))
+
+def ones_finish(-p: Nat,+k: Nat,q: Word(p),s: Word(k),b: Word(k),take: Bool) -> Word(1n+p) & Word(k):
+  match take:
+    case True{}: (WCon{True{},q},Word.sub(k,s,b))
+    case False{}: (WCon{False{},q},s)
+
+def ones_shifted(-p: Nat,+k: Nat,q: Word(p),+b: Word(k),pair: Bool & Word(k)) -> Word(1n+p) & Word(k):
+  (carry,+s) = pair
+  ones_finish(p,k,q,s,b,Bool.or(carry,Cmp.is_ge(Word.cmp(k,s,b))))
+
+def ones_step(-p: Nat,+k: Nat,+b: Word(k),pair: Word(p) & Word(k)) -> Word(1n+p) & Word(k):
+  (q,r) = pair
+  ones_shifted(p,k,q,b,Word.shl.out(k,True{},r))
+
+def ones_divide(n: Nat,+k: Nat,+b: Word(k),seed: Word(k)) -> Word(n) & Word(k):
+  match n:
+    case 0n: (WNil{},seed)
+    case 1n++p: ones_step(p,k,b,ones_divide(p,k,b,seed))
+
+def pad_quotient(n: Nat,k: Nat,w: Word(k)) -> Word(n):
+  match n k:
+    case 0n _: WNil{}
+    case 1n+p 0n: Word.zero(1n+p)
+    case 1n+p 1n+h:
+      match w:
+        case WCon{bit,rest}: WCon{bit,pad_quotient(p,h,rest)}
+
+def ones_first(+n: Nat,-p: Nat,pair: Word(n) & Word(p)) -> Word(256n):
+  (q,r) = pair
+  pad_quotient(256n,n,q)
+
+# A k-bit divisor exceeds the initial k-1 one bits. Start after this
+# known-zero quotient prefix with those bits already in the remainder.
+def max_with(d: Divisor) -> Word(256n):
+  match d:
+    case ZeroDivisor{}: Word.zero(256n)
+    case PositiveDivisor{+k,v}:
+      +steps = Nat.sub(257n,k)
+      seed = Word.shr(k,Word.not(k,Word.zero(k)))
+      ones_first(steps,k,ones_divide(steps,k,v,seed))
+
+def max_quotient(b: Word(256n)) -> Word(256n): max_with(trim(256n,b))
