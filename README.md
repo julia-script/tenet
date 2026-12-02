@@ -66,7 +66,9 @@ The [guarded flash loan](examples/flash-loan) uses transient storage to lock bef
 
 A stateful entry can declare a fixed scalar result. In `entry increase(n: U256) -> U256:`, use `do Tx<Counter, U256>:` and finish with `return self.count`. A successful call commits its writes and returns the canonical 32-byte ABI result. Entries also support `Address`, `Bool`, `I256`, and `Bytes32` results. Checked guards return the declared custom error, and a static call that attempts a write fails. [Entry return example](examples/entry-results)
 
-A scalar view on a stateful contract can use `do Result:` with typed local bindings, `Tx.need` or `Tx.fit`, and a terminal `return`. It can read storage and return a custom error. The compiler rejects writes, events and external requests in these views. [Checked view example](examples/result-view)
+A typed view on a stateful contract can use `do Result:` with typed local bindings, `Tx.need` or `Tx.fit`, and a terminal `return`. It can read storage and return a custom error. The compiler rejects writes, events and external requests in these views. [Checked view example](examples/result-view)
+
+Entries and checked views can return a `Bytes` input. Entries can also return the `Bytes` result of a typed external call. Tenet checks the ABI offset, length and zero padding before forwarding a reply. [Dynamic return example](examples/entry-bytes)
 
 Constructor arguments accept `U256`, `Address`, `Bool`, `I256`, and `Bytes32` in any order. Deployment validates each encoded address and boolean before initializing storage, including unused arguments. Assign scalar constructor arguments directly to fields and record members of the same type. Use `Bytes32.to_word`, `I256.to_word`, or `Bool.to_word` when initializing a `U256` field from one of those types. [Constructor example and laws](examples/typed-constructor)
 

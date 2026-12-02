@@ -1603,6 +1603,76 @@ def check_entry_results(artifact):
             assert state.get_storage(account,0)==23
 
 
+def check_entry_bytes(artifact):
+    from eth_abi import decode, encode
+
+    reference = check_solc_layout(artifact, """
+        uint256 size;
+        error TooLong(uint256 size,uint256 limit);
+        function remember(bytes calldata data) external returns (bytes memory) {
+            size = data.length;
+            return data;
+        }
+        function forward(address peer,bytes calldata data) external returns (bytes memory) {
+            (bool ok,bytes memory raw) = peer.call(abi.encodeWithSignature("remember(bytes)",data));
+            if (!ok) assembly { revert(add(raw,32),mload(raw)) }
+            bytes memory received = abi.decode(raw,(bytes));
+            size = received.length;
+            return received;
+        }
+        function bounded(bytes calldata data,uint256 limit) external pure returns (bytes memory) {
+            if (data.length>limit) revert TooLong(data.length,limit);
+            return data;
+        }
+    """, bytecode=True)
+    abi = {item["name"]:item for item in artifact["abi"] if item["type"]=="function"}
+    for name, mutability in [("remember","nonpayable"),("forward","nonpayable"),("bounded","view")]:
+        assert abi[name]["outputs"] == [{"type":"bytes","name":""}] and abi[name]["stateMutability"]==mutability
+    state, account, sender, tx, vm, code = deploy_cancun(artifact)
+    peer = (0xbeef).to_bytes(20,"big")
+    solc = (0xcafe).to_bytes(20,"big")
+    if reference:
+        state.set_code(solc,bytes.fromhex(reference["deployedBytecode"][2:]))
+    def invoke(to, sig, payload, static=False):
+        return vm.apply_message(state,Message(3_000_000,to,sender,0,keccak(sig.encode())[:4]+payload,
+                                              state.get_code(to),is_static=static),tx)
+    def blob(data):
+        return encode(["bytes"],[data])
+    def runtime_return(payload):
+        size=len(payload).to_bytes(2,"big")
+        return b"\x61"+size+b"\x80\x60\x0a\x5f\x39\x5f\xf3"+payload
+    for n in (0,1,31,32,33,63,64,65,256,513):
+        data=bytes((i*11)%256 for i in range(n))
+        remembered=invoke(account,"remember(bytes)",blob(data))
+        assert not remembered.is_error and remembered.output==blob(data) and state.get_storage(account,0)==n
+        before=state.get_storage(account,0)
+        assert invoke(account,"remember(bytes)",blob(data),True).is_error and state.get_storage(account,0)==before
+        for static in (True,False):
+            got=invoke(account,"bounded(bytes,uint256)",encode(["bytes","uint256"],[data,n]),static)
+            assert not got.is_error and got.output==blob(data)
+            if n:
+                fail=invoke(account,"bounded(bytes,uint256)",encode(["bytes","uint256"],[data,n-1]),static)
+                error=keccak(b"TooLong(uint256,uint256)")[:4]+encode(["uint256","uint256"],[n,n-1])
+                assert fail.is_error and fail.output==error and state.get_storage(account,0)==before
+        other=data[::-1]+b"reply"
+        state.set_code(peer,runtime_return(blob(other)))
+        result=invoke(account,"forward(address,bytes)",encode(["address","bytes"],[peer,data]))
+        assert not result.is_error and result.output==blob(other) and state.get_storage(account,0)==len(other)
+        assert result.children[0].msg.data_as_bytes==keccak(b"remember(bytes)")[:4]+blob(data)
+        if reference:
+            for origin,target in [(solc,account),(account,solc)]:
+                forwarded=invoke(origin,"forward(address,bytes)",encode(["address","bytes"],[target,data]))
+                assert not forwarded.is_error and decode(["bytes"],forwarded.output)==(data,)
+                assert forwarded.output==blob(data) and state.get_storage(origin,0)==n and state.get_storage(target,0)==n
+    clean=blob(b"x")
+    for bad in [b"", clean[:-1], bytes(32)+clean[32:],clean[:-1]+b"\x01", clean[:32]+bytes([255])*32+clean[64:]]:
+        before=state.get_storage(account,0)
+        assert invoke(account,"remember(bytes)",bad).is_error and state.get_storage(account,0)==before
+        state.set_code(peer,runtime_return(bad))
+        failed=invoke(account,"forward(address,bytes)",encode(["address","bytes"],[peer,b"input"]))
+        assert failed.is_error and not failed.output and state.get_storage(account,0)==before
+
+
 def check_result_view(artifact):
     reference = check_solc_layout(artifact, """
         uint256 budget;
@@ -2962,6 +3032,20 @@ def main():
             assert before in original
             source.write_text(original.replace(before,after))
             run("build", success=False)
+            assert artifact.read_bytes()==previous
+
+        project = work / "entry-bytes"
+        shutil.copytree(ROOT / "examples/entry-bytes",project)
+        run("build","--release")
+        artifact = project / "tenet-artifact.json"
+        previous = artifact.read_bytes()
+        check_entry_bytes(json.loads(previous))
+        source = project / "relay.tenet"
+        original = source.read_text()
+        for before, after in [("return data","return self.size"),("return received","return Bytes.length(received)"),
+                              ("do Tx<Relay, Bytes>:","do Tx<Relay, Bytes32>:"),("self.size := Bytes.length(data)","self.size := data")]:
+            source.write_text(original.replace(before,after))
+            run("build",success=False)
             assert artifact.read_bytes()==previous
 
         project = work / "result-view"
