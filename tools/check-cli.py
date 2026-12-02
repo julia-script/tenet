@@ -166,6 +166,17 @@ def main():
         assert "U256.add_wrap(x, x)" not in header
         run("prove", "PROOF.tenet", "--verdict", "-o", "checked.bendtt")
         assert (project / "checked.bendtt").stat().st_size > 0
+        assert "ALL PROOFS CHECK" in run("kernel", "checked.bendtt")
+        raw = project / "bad.bendtt"
+        for book, reason in [
+            ("dup : ∀x:<a> -> Σa:<a> -> <a> = λx => (x, x)", "native live check rejected dup"),
+            ("again : ∀x:<a> -> <a> = λx => (again x)", "native live check rejected again"),
+            ("f : <a> = g\ng : <a> = .a", "native live check rejected f"),
+            ("f : <a,a> = .a", "invalid native BendTT syntax"),
+            ("f : <a> = .b", "SOME PROOFS FAIL"),
+        ]:
+            raw.write_text(book)
+            assert reason in run("kernel", raw.name, success=False)
         run("build")
         artifact = project / "tenet-artifact.json"
         image = artifact.read_bytes()

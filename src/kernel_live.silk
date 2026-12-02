@@ -1,0 +1,313 @@
+//! The BendTT live check. Type annotations, dead arguments and rewrite
+//! motives are excluded. A live recursive call must decrease a column
+//! of the definition's own pattern tree in lexicographic order.
+import kernel { Book, Quantity, Term, TermId }
+import silk.collections.hash { HashSeed }
+import silk.collections.hash_map { HashMap }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+pub enum LiveError { Affinity, ForwardReference, Recursion, Limit }
+const NONE: usize = usize.MAX
+struct Path { parent: usize, left: usize, right: usize }
+impl Copy for Path {}
+struct Column { path: usize, live: bool }
+impl Copy for Column {}
+struct Next { tag: usize, created: bool }
+impl Copy for Next {}
+struct Hit { path: usize, label: u32 }
+impl Copy for Hit {}
+struct Guard<'a> {
+  book: &'a Book, indices: &'a HashMap<u32,usize>, own: usize,
+  paths: List<Path>, cols: List<Column>, tags: List<usize>, hits: List<Hit>, pending: List<usize>,
+}
+
+fn get(book: &Book, t: TermId) -> Term { return book.terms.get(u32.toUsize(t.index)) }
+
+effect fn uses(book: &Book, t: TermId, index: u32, depth: usize) -> usize ! LiveError {
+  if depth > 4096 { fail LiveError.Limit }
+  let d = depth + 1
+  return match get(book,t) {
+    Term.Var {index:i} => if i == index {1} else {0}
+    Term.Ann {term,annotation:_} => { return run uses(book,term,index,d) }
+    Term.Let {quantity,value,body} => {
+      let a = if quantity == Quantity.Erased {0} else {run uses(book,value,index,d)}
+      return a + (run uses(book,body,index+1,d))
+    }
+    Term.Lam {quantity:_,body} => { return run uses(book,body,index+1,d) }
+    Term.App {quantity,function,argument} => {
+      let a = run uses(book,function,index,d)
+      return if quantity == Quantity.Erased {a} else {a + (run uses(book,argument,index,d))}
+    }
+    Term.Tup {quantity,first,second} => {
+      let b = run uses(book,second,index,d)
+      return if quantity == Quantity.Erased {b} else {b + (run uses(book,first,index,d))}
+    }
+    Term.Prj {handler} => { return run uses(book,handler,index,d) }
+    Term.Mat {label:_,handler,otherwise} => { return (run uses(book,handler,index,d)) + (run uses(book,otherwise,index,d)) }
+    Term.Rwt {proof,motive:_,body} => { return (run uses(book,proof,index,d)) + (run uses(book,body,index,d)) }
+    Term.Meet {left,right} => { return (run uses(book,left,index,d)) + (run uses(book,right,index,d)) }
+    _ => 0
+  }
+}
+effect fn affine(book: &Book,q: Quantity,body: TermId) -> () ! LiveError {
+  if q != Quantity.Copyable {
+    let n = run uses(book,body,0,0)
+    if n > 1 || (n != 0 && q == Quantity.Erased) { fail LiveError.Affinity }
+  }
+}
+
+fn tag(g: &Guard<'_>, i: u32) -> usize {
+  let n = u32.toUsize(i)
+  return if n < g.tags.length() {g.tags.get(g.tags.length()-n-1)} else {NONE}
+}
+effect fn next(g: &mut Guard<'_>, live: bool) -> Next ! OutOfMemoryError ? &mut Allocator {
+  if let Option<usize>.Some {value} = g.pending.pop() { return Next {tag:value,created:false} }
+  let n = g.paths.length()
+  run g.paths.append(Path {parent:NONE,left:NONE,right:NONE})
+  run g.cols.append(Column {path:n,live:live})
+  return Next {tag:n,created:true}
+}
+effect fn restore(g: &mut Guard<'_>, step: Next) -> () ! OutOfMemoryError ? &mut Allocator {
+  if step.created { drop g.cols.pop() } else { run g.pending.append(step.tag) }
+}
+effect fn split(g: &mut Guard<'_>, parent: usize) -> Path ! OutOfMemoryError ? &mut Allocator {
+  if parent == NONE { return Path {parent:NONE,left:NONE,right:NONE} }
+  let mut p = g.paths.get(parent)
+  if p.left == NONE {
+    p.left = g.paths.length()
+    p.right = p.left + 1
+    run g.paths.append(Path {parent:parent,left:NONE,right:NONE})
+    run g.paths.append(Path {parent:parent,left:NONE,right:NONE})
+    g.paths.set(parent,p)
+  }
+  return p
+}
+
+fn below(g: &Guard<'_>, p: usize, ancestor: usize) -> bool {
+  let mut at = p
+  while at != NONE {
+    at = g.paths.get(at).parent
+    if at == ancestor { return true }
+  }
+  return false
+}
+
+// Only splits on paths currently bound or hit belong to the pattern;
+// pieces from a sibling match arm must never justify recursion here.
+fn isPair(g: &Guard<'_>, p: usize) -> bool {
+  if p == NONE || g.paths.get(p).left == NONE { return false }
+  let mut i: usize = 0
+  while i < g.tags.length() {
+    if below(g,g.tags.get(i),p) { return true }
+    i = i + 1
+  }
+  i = 0
+  while i < g.hits.length() {
+    if below(g,g.hits.get(i).path,p) { return true }
+    i = i + 1
+  }
+  return false
+}
+fn atPiece(g: &Guard<'_>, p: usize, x: TermId) -> bool {
+  return match get(g.book,x) {
+    Term.Var {index} => tag(g,index) == p
+    Term.Lab {name} => {
+      let mut i = g.hits.length()
+      while i != 0 {
+        i = i - 1
+        let hit = g.hits.get(i)
+        if hit.path == p && hit.label == name.index { return true }
+      }
+      return false
+    }
+    _ => false
+  }
+}
+enum Order { Less, Equal, Greater }
+struct Fields { order: Order, failed: usize }
+effect fn fields(g: &Guard<'_>, p: usize, x: TermId, d: usize) -> Fields ! LiveError {
+  if d > 4096 { fail LiveError.Limit }
+  if atPiece(g,p,x) { return Fields {order:Order.Equal,failed:NONE} }
+  if isPair(g,p) {
+    if let Term.Tup {quantity,first,second} = get(g.book,x) {
+      let parts = g.paths.get(p)
+      let head = if quantity != Quantity.Erased {run compare(g,parts.left,first,d+1)}
+        else if atPiece(g,parts.left,first) {Order.Equal} else {Order.Greater}
+      if head == Order.Greater { return Fields {order:head,failed:parts.left} }
+      let mut tail = run fields(g,parts.right,second,d+1)
+      if tail.failed == NONE && head != Order.Equal { tail.order = head }
+      return move tail
+    }
+  }
+  return Fields {order:Order.Greater,failed:p}
+}
+effect fn compare(g: &Guard<'_>, p: usize, x: TermId, d: usize) -> Order ! LiveError {
+  let f = run fields(g,p,x,d+1)
+  if f.failed == NONE { return f.order }
+  if !isPair(g,p) { return Order.Greater }
+  let mut tail = g.paths.get(p).right
+  while isPair(g,tail) {
+    let child = g.paths.get(tail)
+    if child.left != f.failed && (run compare(g,child.left,x,d+1)) != Order.Greater { return Order.Less }
+    tail = child.right
+  }
+  return Order.Greater
+}
+
+struct Arg { q: Quantity, x: TermId }
+impl Copy for Arg {}
+effect fn called(g: &Guard<'_>, t: TermId) -> () ! LiveError | OutOfMemoryError ? &mut Allocator {
+  let mut head = t
+  let mut args = List<Arg>.make()
+  while true {
+    match get(g.book,head) {
+      Term.App {quantity,function,argument} => {
+        run args.append(Arg {q:quantity,x:argument})
+        head = function
+      }
+      Term.Ref {name} => {
+        let index = g.indices.get(name.index).unwrapOr(NONE)
+        if index < g.own { return () }
+        if index != g.own { fail LiveError.ForwardReference }
+        let mut j: usize = 0
+        while j < args.length() && j < g.cols.length() {
+          let a = args.get(args.length()-j-1)
+          let c = g.cols.get(j)
+          if c.live != (a.q != Quantity.Erased) { break }
+          if c.live {
+            let cmp = run compare(g,c.path,a.x,0)
+            if cmp == Order.Less { return () }
+            if cmp == Order.Greater { break }
+          }
+          j = j + 1
+        }
+        fail LiveError.Recursion
+      }
+      _ => { return () }
+    }
+  }
+}
+fn takes(book: &Book, t: TermId) -> bool {
+  let mut f = t
+  while true {
+    match get(book,f) {
+      Term.App {quantity:_,function,argument:_} => { f = function }
+      Term.Lam {quantity:_,body:_} => { return true }
+      Term.Prj {handler:_} => { return true }
+      Term.Mat {label:_,handler:_,otherwise:_} => { return true }
+      Term.Efq => { return true }
+      _ => { return false }
+    }
+  }
+  return false
+}
+
+effect fn live(g: &mut Guard<'_>, top: bool, t: TermId, depth: usize) -> () ! LiveError | OutOfMemoryError ? &mut Allocator {
+  if depth > 4096 { fail LiveError.Limit }
+  let d = depth + 1
+  match get(g.book,t) {
+    Term.App {quantity,function,argument} => {
+      if top { run called(&g.*,t) }
+      run live(&mut g.*,false,function,d)
+      if quantity != Quantity.Erased { run live(&mut g.*,true,argument,d) }
+    }
+    Term.Ref {name:_} => { if top { run called(&g.*,t) } }
+    Term.Ann {term,annotation:_} => { run live(&mut g.*,true,term,d) }
+    Term.Let {quantity,value,body} => {
+      run affine(g.book,quantity,body)
+      if quantity != Quantity.Erased { run live(&mut g.*,true,value,d) }
+      run g.tags.append(NONE)
+      run live(&mut g.*,true,body,d)
+      drop g.tags.pop()
+    }
+    Term.Lam {quantity,body} => {
+      run affine(g.book,quantity,body)
+      run g.tags.append(NONE)
+      run live(&mut g.*,true,body,d)
+      drop g.tags.pop()
+    }
+    Term.Tup {quantity,first,second} => {
+      if quantity != Quantity.Erased { run live(&mut g.*,true,first,d) }
+      run live(&mut g.*,true,second,d)
+    }
+    Term.Prj {handler} => { run live(&mut g.*,true,handler,d) }
+    Term.Mat {label:_,handler,otherwise} => { run live(&mut g.*,true,handler,d)
+      run live(&mut g.*,true,otherwise,d) }
+    Term.Rwt {proof,motive:_,body} => { run live(&mut g.*,true,proof,d)
+      run live(&mut g.*,true,body,d) }
+    Term.Meet {left,right} => { run live(&mut g.*,true,left,d)
+      run live(&mut g.*,true,right,d) }
+    _ => {}
+  }
+}
+
+effect fn tree(g: &mut Guard<'_>, t: TermId, depth: usize) -> () ! LiveError | OutOfMemoryError ? &mut Allocator {
+  if depth > 4096 { fail LiveError.Limit }
+  let d = depth + 1
+  match get(g.book,t) {
+    Term.Lam {quantity,body} => {
+      let taken = run next(&mut g.*,quantity != Quantity.Erased)
+      run affine(g.book,quantity,body)
+      run g.tags.append(taken.tag)
+      run tree(&mut g.*,body,d)
+      drop g.tags.pop()
+      run restore(&mut g.*,taken)
+    }
+    Term.Prj {handler} => {
+      let taken = run next(&mut g.*,true)
+      let parts = run split(&mut g.*,taken.tag)
+      run g.pending.append(parts.right)
+      run g.pending.append(parts.left)
+      run tree(&mut g.*,handler,d)
+      drop g.pending.pop()
+      drop g.pending.pop()
+      run restore(&mut g.*,taken)
+    }
+    Term.Mat {label,handler,otherwise} => {
+      let taken = run next(&mut g.*,true)
+      if taken.tag != NONE { run g.hits.append(Hit {path:taken.tag,label:label.index}) }
+      run tree(&mut g.*,handler,d)
+      if taken.tag != NONE { drop g.hits.pop() }
+      run g.pending.append(taken.tag)
+      run tree(&mut g.*,otherwise,d)
+      drop g.pending.pop()
+      run restore(&mut g.*,taken)
+    }
+    Term.Efq => {}
+    Term.App {quantity:_,function,argument} => {
+      if let Term.Var {index} = get(g.book,argument) {
+        if takes(g.book,function) {
+          let value = tag(&g.*,index)
+          run g.pending.append(value)
+          run tree(&mut g.*,function,d)
+          drop g.pending.pop()
+          return ()
+        }
+      }
+      run live(&mut g.*,true,t,d)
+    }
+    _ => { run live(&mut g.*,true,t,d) }
+  }
+}
+
+pub effect fn check(book: &Book, definition: &mut usize) -> () ! LiveError | OutOfMemoryError ? &mut Allocator {
+  let mut indices = HashMap<u32,usize>.make(HashSeed {value:0})
+  let mut i: usize = 0
+  while i < book.defs.length() {
+    drop run indices.insert(book.defs.asSlice()[i].name.index,i)
+    i = i + 1
+  }
+  i = 0
+  while i < book.defs.length() {
+    let mut g = Guard {book:book,indices:&indices,own:i,paths:List<Path>.make(),cols:List<Column>.make(),
+      tags:List<usize>.make(),hits:List<Hit>.make(),pending:List<usize>.make()}
+    definition.* = i
+    run tree(&mut g,book.defs.asSlice()[i].body,0)
+    i = i + 1
+  }
+}
