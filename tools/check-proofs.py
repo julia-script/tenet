@@ -15,6 +15,8 @@ OPEN_GOALS = {"dao.bend": "?at_the_call", "twice.bend": "?second_payment"}
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bend", required=True, type=Path, help="checkout of bendlang/bend")
+    parser.add_argument("--require-agreement", action="store_true",
+                        help="run the design's strict checker-agreement gate on the original spikes")
     args = parser.parse_args()
     bend = args.bend.resolve()
     revision = subprocess.check_output(["git", "-C", bend, "rev-parse", "HEAD"], text=True).strip()
@@ -28,18 +30,23 @@ def main():
     env.pop("BENDTT", None)
     env.pop("BEND_DIR", None)
     failed = False
-    for book in [*sorted((ROOT / "spike").glob("*.bend")), *sorted((ROOT / "base").glob("*.bend"))]:
+    books = sorted((ROOT / "spike").glob("*.bend"))
+    if not args.require_agreement:
+        books.extend(sorted((ROOT / "base").glob("*.bend")))
+    for book in books:
         for flag in ("--check-only", "--verdict"):
             result = subprocess.run(
                 ["bun", bend / "bend2/main.ts", book, flag], env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
             reason = OPEN_GOALS.get(book.name) if book.parent.name == "spike" else None
-            if flag == "--verdict" and book.name == "erased.bend":
+            if not args.require_agreement and flag == "--verdict" and book == ROOT / "spike/erased.bend":
                 reason = "BendTT: out of scope:\n- cheat:"
             if reason:
                 ok = (result.returncode == 1 and "SOME PROOFS FAIL" in result.stdout.splitlines()
                       and reason in result.stdout)
+                if book.name == "erased.bend":
+                    ok = ok and "- main: a λ that uses a variable twice" in result.stdout
             else:
                 ok = result.returncode == 0 and "ALL PROOFS CHECK" in result.stdout.splitlines()
             status = ("rejected as expected" if reason else "accepted") if ok else "UNEXPECTED"

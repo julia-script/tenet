@@ -36,10 +36,11 @@ The [word-views example](examples/word-views) has two methods. Its law relates `
 | [Storage trie](base/storage.bend) and [sum theorem](base/sums.bend) | Sparse depth-indexed lookup, replacement and deletion. For any update, the new sum plus the old value equals the old sum plus the new value |
 | [ABI word reader](base/abi.bend) | Big-endian decoding of an exact 32-byte value, with truncation and trailing-byte rejection |
 | [Frame proofs](base/trace.bend) | Generic `Keeps` and `Moves` over bounded balances, typed replies, logs, and affine invariant evidence. `Frame.sound` proves the successful return postcondition and `moves_trace` proves the transition at every observed stretch, given admissible callback replies |
+| [Nested-call proofs](base/chain.bend) and [deployment example](base/deployment.bend) | Given local contract proofs, `sound` and `deployed` establish the invariant and transient-state restoration at every reachable committed account. The execution model allows bounded gifts, reverted transactions and nested calls. The example proves a constructor sets a persistent bit that stays set across every valid finite batch |
 | [Silk backend](src/evm.silk) and [interpreter](src/machine.silk) | Four-limb words, Ethereum Keccak-256, fixed-point label layout, creation code, stack and memory, persistent and transient storage, logs, scripted calls, and revert restoration. The interpreter distinguishes unsupported instructions and host limits from EVM outcomes |
 | [Hand-assembled vault](src/vault.silk) | The native interpreter checks the state visible at a payment. An independent Cancun VM checks deployment, deposits, withdrawals, indexed logs, strict calldata, mapping slots, custom errors, overflow, and rollback |
 
-The [revision 7 design](DESIGN.md) is the original handoff. Its full vault, generic whole-chain and guard theorems, native kernel checker, general effectful lowering, translation validation, source maps, and language server remain under development. The hand-assembled vault exercises the backend independently of the source compiler.
+The [revision 7 design](DESIGN.md) is the original handoff. The four laws for the stateful vault, transition proofs over every nested trace, guards and the flash-loan example, a full Cancun interpreter, the native kernel checker, general effectful lowering, translation validation, source maps, and the language server remain open. The hand-assembled vault exercises the backend independently of the source compiler.
 
 ### Reproduce the checks
 
@@ -52,4 +53,4 @@ python3 tools/check-vault.py
 python3 tools/check-cli.py
 ```
 
-The unmodified chain, transition, and monad spikes pass both proof checkers. The DAO and double-payment negative controls fail at `?at_the_call` and `?second_payment`. The erased-evidence spike passes the frontend check. At the pinned revision, `--verdict` reports `cheat` and `main` outside the exporter’s supported subset. The regression suite verifies that exact difference. The original handoff’s assumption of agreement on all four frontend-positive spikes remains open.
+The unmodified chain, transition, and monad spikes pass both proof checkers. The DAO and double-payment negative controls fail at `?at_the_call` and `?second_payment`. The erased-evidence spike passes the frontend check. At the pinned revision, `--verdict` reports `cheat` and `main` outside the exporter’s supported subset. The regression suite verifies that exact difference. Run the original design gate separately with `python3 tools/check-proofs.py --bend "$TENET_BEND" --require-agreement`. It exits with status 1 on the erased-evidence fixture. The pinned kernel remains unchanged.
