@@ -1099,6 +1099,27 @@ def check_conditional_writes(artifact):
         dry = transfer(signature, 0, address)
         assert not dry.is_error and not dry.children and state.get_storage(account, 2) == 0
 
+    from eth_abi import encode
+    signature = keccak(b"render_if(bool,address,bytes)")[:4]
+    input_bytes = bytes(range(65))
+    def render(on, reply):
+        code = b"\x61" + len(reply).to_bytes(2,"big") + bytes.fromhex("80600a5f395ff3") + reply
+        state.set_code(recipient, code)
+        data = signature + encode(["bool","address","bytes"],[on,recipient,input_bytes])
+        return Observer.apply_message(state, Message(1_000_000, account, sender, 0, data, runtime), tx)
+
+    for size in (0,1,31,32,33,97):
+        reply = encode(["bytes"], [bytes(range(size))])
+        frame = render(True, reply)
+        expected = keccak(b"render(uint256,bytes)")[:4] + encode(["uint256","bytes"],[9,input_bytes])
+        assert not frame.is_error and frame.children[0].msg.data_as_bytes == expected
+        assert state.get_storage(account, 1) == size and state.get_storage(account, 2) == size
+    bad = encode(["bytes"], [b"x"])
+    for invalid in (b"", bad[:-1], bad[:-1] + b"\x01", bytes(32) + bad[32:]):
+        rejected = render(True, invalid)
+        assert rejected.is_error and state.get_storage(account, 2) == 97
+    skipped = render(False, b"")
+    assert not skipped.is_error and not skipped.children and state.get_storage(account, 2) == 0
 
 
 def check_nominal_storage(artifact, transient=False):
@@ -2145,6 +2166,7 @@ def main():
         original = router.read_text()
         for source in (
             original.replace("if on:", "if amount:"),
+            original.replace("Feed.render(self.left,input)", "Feed.render(self.right,input)"),
             original.replace("self.right := price\n      else:\n        self.right := value",
                              "self.right := price\n      else:\n        self.right := price"),
             original.replace("Feed.quote(value),target", "Feed.quote(U256.zero()),target"),

@@ -329,7 +329,7 @@ impl Method {
     return self.calldataBuffer()+32*slots
   }
   pub fn composed(self:&Self) -> bool {
-    if self.dynamicCalls() || self.orderedGuards || (self.transfers.length()>1 && self.resumes) {return true}
+    if (self.dynamicCalls() && !self.branchPayment) || self.orderedGuards || (self.transfers.length()>1 && self.resumes) {return true}
     let mut i:usize=0
     while i<self.transfers.length() {
       if !self.branchPayment && self.site(i).scalar!=ScalarKind.Word {return true}
@@ -337,9 +337,10 @@ impl Method {
     }
     return false
   }
+  pub fn blobReply(self:&Self) -> bool {return self.typed && self.transfers.length()==1 && self.site(0).bytesResult}
   pub fn flagReply(self:&Self) -> bool {return self.typed && self.transfers.length()==1 && self.site(0).flag()}
   pub fn checkedReplyType(self:&Self) -> &'static [u8] {
-    return if self.flagReply() {b"Bool"} else {wordType(self.replyAddress)}
+    return if self.blobReply() {b"F.Bytes"} else if self.flagReply() {b"Bool"} else {wordType(self.replyAddress)}
   }
   pub fn site(self:&Self,i:usize) -> CallSite {return self.transfers.get(i)}
   pub fn siteAddress(self:&Self,site:CallSite,i:usize) -> bool {return self.expr.get(self.foreignArgs.get(site.args+i)).address}
@@ -1083,13 +1084,14 @@ effect fn writeArm(source:&[u8],tree:&Syntax.Syntax,parent:usize,at:&mut usize,m
       }
       run need(&mut c,b":")
       let scalar=scalarType(&mut c)
-      let address=if scalar==ScalarKind.Word {run addressType(&mut c)} else {false}
+      let bytes=scalar==ScalarKind.Word && take(&mut c,b"Bytes")
+      let address=if scalar==ScalarKind.Word && !bytes {run addressType(&mut c)} else {false}
       run need(&mut c,b"<-")
       run need(&mut c,b"Tx")
       run need(&mut c,b".")
       let query=callName(&mut c,b"ask")
       if !query && !callName(&mut c,b"call") {fail SourceError.UnsupportedExpression}
-      run foreign(&mut c,&mut m.*,interfaces,fields,maps,query,false,address,copyable,false,false,scalar)
+      run foreign(&mut c,&mut m.*,interfaces,fields,maps,query,false,address,copyable,false,bytes,scalar)
       m.branchPayment=true
       run m.locals.append(move binding)
       run m.localScalars.append(scalar)
@@ -2269,20 +2271,7 @@ effect fn flowState(out:&mut Bytes,c:&Contract,bindings:&List<usize>) -> () ! Ou
   run out.append(b"}")
 }
 
-effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize>,index:usize,depth:usize,copyable:bool) -> () ! OutOfMemoryError ? &mut Allocator {
-  let site=m.site(index)
-  run out.append(if site.bytesResult {b"DABI.perform_blob("} else {b"RT.perform("})
-  run out.append(c.name.asSlice())
-  if !site.bytesResult {run out.append(b",")
-    run out.append(site.output())}
-  run out.append(if site.query {b",True{},static,"} else {b",False{},static,"})
-  run flowState(&mut out.*,c,&bindings.*)
-  if index==0 {run out.append(b",entryBalance")} else {run indexed(&mut out.*,b",returnedBalance",index-1)}
-  run out.append(b",")
-  run term(m,site.to,&bindings.*,&mut out.*)
-  run out.append(b",")
-  run term(m,site.value,&bindings.*,&mut out.*)
-  run out.append(b",")
+effect fn payload(out:&mut Bytes,m:&Method,site:CallSite,bindings:&List<usize>) -> () ! OutOfMemoryError ? &mut Allocator {
   if site.typed {
     run out.append(b"RT.prefix(")
     run number(&mut out.*,u64.toUsize(site.selector))
@@ -2300,7 +2289,7 @@ effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize
       let arg=m.foreignArgs.get(site.args+k)
       let scalar=m.scalarExpr(arg)
       run out.append(scalar.toWord())
-      run term(m,arg,&bindings.*,&mut out.*)
+      run term(m,arg,bindings,&mut out.*)
       if scalar!=ScalarKind.Word {run out.append(b")")}
       if site.dynamicArgs {run out.append(b"}")} else if address {run out.append(b")")}
       run out.append(b",")
@@ -2312,6 +2301,23 @@ effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize
     if site.dynamicArgs {run out.append(b")")}
     run out.append(b")")
   } else {run out.append(b"Nil{}")}
+}
+
+effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize>,index:usize,depth:usize,copyable:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let site=m.site(index)
+  run out.append(if site.bytesResult {b"DABI.perform_blob("} else {b"RT.perform("})
+  run out.append(c.name.asSlice())
+  if !site.bytesResult {run out.append(b",")
+    run out.append(site.output())}
+  run out.append(if site.query {b",True{},static,"} else {b",False{},static,"})
+  run flowState(&mut out.*,c,&bindings.*)
+  if index==0 {run out.append(b",entryBalance")} else {run indexed(&mut out.*,b",returnedBalance",index-1)}
+  run out.append(b",")
+  run term(m,site.to,&bindings.*,&mut out.*)
+  run out.append(b",")
+  run term(m,site.value,&bindings.*,&mut out.*)
+  run out.append(b",")
+  run payload(&mut out.*,m,site,&bindings.*)
   run out.append(b",+back => ")
   run indexed(&mut out.*,b"+returnedBalance",index)
   run indexed(&mut out.*,b" => +rawReply",index)
@@ -2732,26 +2738,8 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
           run term(view,view.payment,&bindings,&mut out)
           run newLine(&mut out,guards)
           if view.typed {
-            run out.append(b"+payload: F.Bytes = RT.prefix(")
-            run number(&mut out,u64.toUsize(view.foreignSelector))
-            run out.append(b",")
-            let mut n:usize=0
-            while n<view.foreignArgs.length() {
-              let arg=view.foreignArgs.get(n)
-              run out.append(b"RT.bytes(")
-              if view.expr.get(arg).address {run out.append(b"RT.wide(")}
-              let scalar=view.scalarExpr(arg)
-              run out.append(scalar.toWord())
-              run term(view,arg,&bindings,&mut out)
-              if scalar!=ScalarKind.Word {run out.append(b")")}
-              if view.expr.get(arg).address {run out.append(b")")}
-              run out.append(b",")
-              n=n+1
-            }
-            run out.append(b"Nil{}")
-            while n>0 {run out.append(b")")
-              n=n-1}
-            run out.append(b")")
+            run out.append(b"+payload: F.Bytes = ")
+            run payload(&mut out,view,view.site(store.slot),&bindings)
             run newLine(&mut out,guards)
             if !view.unit {
               run indexed(&mut out,if store.copyable {b"+local"} else {b"local"},view.replySlot)
