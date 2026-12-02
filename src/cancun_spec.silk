@@ -1,0 +1,113 @@
+//! Run the pinned Cancun execution spec for whole transactions and for the
+//! cryptographic precompiles used by the native recipient-frame interpreter.
+import silk.build.source { Source }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { WriterError }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.platform.native.host_input { NativeHostInput }
+import silk.system.child_process { ChildProcess, ProcessError, ProcessOutcome }
+import silk.system.child_process_native { OsChildProcess }
+import silk.system.filesystem { FileSystem, FileError, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.system.host_input_native { OsHostInput }
+import console { write }
+import word { Word }
+
+effect fn invoke(mode: string<'static>, path: &Path) -> ProcessOutcome
+  ! ProcessError | HostInputError | FileError | OutOfMemoryError ? &mut HostInput | &mut Allocator {
+  let python = run HostInput.variableNamed("TENET_PYTHON")
+  let executable = match &python {
+    Option<Bytes>.Some {value} => run Path.fromBytes(value.asSlice())
+    Option<Bytes>.None => run Path.fromBytes(b"/usr/bin/env")
+  }
+  let mut request = run ChildProcess.request(&executable)
+  if !python.isSome() {
+    run ChildProcess.addArgument(&mut request,"python3")
+    let pathVar = run HostInput.variableNamed("PATH")
+    if let Option<Bytes>.Some {value} = &pathVar {
+      run ChildProcess.setVariableBytes(&mut request,b"PATH",value.asSlice())
+    }
+  }
+  run ChildProcess.addArgument(&mut request,"-I")
+  run ChildProcess.addArgument(&mut request,"-c")
+  run ChildProcess.addArgumentBytes(&mut request,Source.read("runtime/cancun.py"))
+  run ChildProcess.addArgument(&mut request,mode)
+  run ChildProcess.addArgumentBytes(&mut request,path.rawBytes())
+  let mut child = OsChildProcess.make()
+  return run ChildProcess.submit(&request) |> Effect.provideMut<ChildProcess>(&mut child)
+}
+
+pub effect fn replay(path: &Path) -> i32 ! WriterError | OutOfMemoryError ? &mut HostInput | &mut Allocator {
+  let result = run Effect.result(invoke("replay",path))
+  return match move result {
+    Result<ProcessOutcome,ProcessError | HostInputError | FileError | OutOfMemoryError>.Success {value} => {
+      run write(ChildProcess.outputBytes(&value),false)
+      run write(ChildProcess.errorBytes(&value),true)
+      return ChildProcess.exitCode(&value).unwrapOr(1)
+    }
+    Result<ProcessOutcome,ProcessError | HostInputError | FileError | OutOfMemoryError>.Failure {error} => {
+      drop error
+      run write(b"could not start the Cancun execution spec; set TENET_PYTHON to its Python interpreter\n",true)
+      return 1
+    }
+  }
+}
+
+pub enum ProviderError { Unavailable, ResourceLimit }
+
+effect fn request(target:u8, gas:Word, stipend:bool, input:&[u8], path:&Path) -> ProcessOutcome
+  ! OutOfMemoryError | FileError | ProcessError | HostInputError ? &mut FileSystem | &mut HostInput | &mut Allocator {
+  let mut payload=Bytes.make()
+  run payload.append(&[target])
+  let mut i:usize=32
+  while i>0 {i=i-1
+    run payload.append(&[gas.lowByte(i)])}
+  run payload.append(if stipend {b"\x08\xfc"} else {b"\x00\x00"})
+  run payload.append(input)
+  run FileSystem.writeFile(path,payload.asSlice())
+  return run invoke("precompile",path)
+}
+
+effect fn inDirectory(target:u8,gas:Word,stipend:bool,input:&[u8]) -> ProcessOutcome
+  ! FileError | HostInputError | OutOfMemoryError | ProcessError ? &mut Allocator | &mut FileSystem | &mut HostInput {
+  let tmp=run Path.fromBytes(b"/tmp")
+  let dir=run FileSystem.temporaryDirectory(&tmp,"tenet-precompile-")
+  let path=run Path.join(&dir.path,"input")
+  let result=run Effect.result(request(target,gas,stipend,input,&path))
+  run FileSystem.releaseIgnored(move dir)
+  return match move result {
+    Result<ProcessOutcome,FileError | HostInputError | OutOfMemoryError | ProcessError>.Success {value} => move value
+    Result<ProcessOutcome,FileError | HostInputError | OutOfMemoryError | ProcessError>.Failure {error} => {fail move error}
+  }
+}
+
+effect fn native(target:u8,gas:Word,stipend:bool,input:&[u8]) -> ProcessOutcome
+  ! FileError | HostInputError | OutOfMemoryError | ProcessError ? &mut Allocator {
+  let snapshot=run unsafe NativeHostInput.environmentSnapshot()
+  let mut host=OsHostInput.make(move snapshot)
+  let mut fs=run MachineFileSystem.make()
+  return run inDirectory(target,gas,stipend,input) |> Effect.provideMut<FileSystem>(&mut fs) |> Effect.provideMut<HostInput>(&mut host)
+}
+
+pub effect fn compute(target:u8,gas:Word,stipend:bool,input:&[u8],output:&mut List<u8>) -> bool
+  ! ProviderError | OutOfMemoryError ? &mut Allocator {
+  let result=run Effect.result(native(target,gas,stipend,input))
+  let child=match move result {
+    Result<ProcessOutcome,FileError | HostInputError | OutOfMemoryError | ProcessError>.Success {value} => move value
+    Result<ProcessOutcome,FileError | HostInputError | OutOfMemoryError | ProcessError>.Failure {error} => match move error {
+      OutOfMemoryError oom => {fail move oom}
+      _ => {fail ProviderError.Unavailable}
+    }
+  }
+  let status=ChildProcess.exitCode(&child).unwrapOr(4)
+  if status==3 {return false}
+  if status==4 {fail ProviderError.ResourceLimit}
+  if status!=0 {fail ProviderError.Unavailable}
+  run output.appendBytes(ChildProcess.outputBytes(&child))
+  return true
+}

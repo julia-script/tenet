@@ -14,18 +14,22 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { Environment, Field, MapGet, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
+enum Op { ReturnedBalance, Environment, Field, MapGet, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
 struct Expr { witness:usize, address:bool, op: Op, a: usize, b: usize }
 impl Copy for Expr {}
 struct Statement { send:bool,witness:usize, guarded:bool, emission:usize, key:usize, local: bool, copyable: bool, slot: usize, expr: usize }
 impl Copy for Statement {}
-pub struct Method { pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
+pub struct Method { pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
 struct Witness {name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
 struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
 pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
 pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pub signature:Word}
 pub struct Contract { pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
+
+impl Method {
+  pub fn hasTrailingLogs(self:&Self) -> bool {return self.emissions.length()>self.cut}
+}
 
 impl Contract {
   pub fn lookupSlot(self:&Self,slot:usize,transient:bool) -> usize {
@@ -40,6 +44,14 @@ impl Contract {
     let mut i:usize=0
     while i<self.methods.length() {
       if self.methods.asSlice()[i].environment[FrameInputs.BALANCE] {return true}
+      i=i+1
+    }
+    return false
+  }
+  pub fn hasContinuations(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {
+      if self.methods.asSlice()[i].resumes {return true}
       i=i+1
     }
     return false
@@ -154,16 +166,21 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     } else {
       let mut i:usize=0
       while i<FrameInputs.COUNT && !Syntax.equal(fact.asSlice(),FrameInputs.input(i).name) {i=i+1}
-      if i==FrameInputs.COUNT || (i==FrameInputs.BALANCE && m.sends) {fail SourceError.UnsupportedExpression}
-      m.environment[i]=true
-      node.op=Op.Environment
+      if i==FrameInputs.COUNT {fail SourceError.UnsupportedExpression}
+      if i==FrameInputs.BALANCE && m.sends {
+        m.resumes=true
+        node.op=Op.ReturnedBalance
+      } else {
+        m.environment[i]=true
+        node.op=Op.Environment
+      }
       node.a=i
       node.address=i==FrameInputs.SELF
     }
     run need(&mut c.*,b"(")
     run need(&mut c.*,b")")
   } else if Syntax.equal(id.asSlice(), b"self") && take(&mut c.*, b".") {
-    if m.sends {fail SourceError.UnsupportedContract}
+    if m.sends {m.resumes=true}
     let name = run ident(&mut c.*)
     node.op = Op.Field
     node.a = run fieldIndex(fields, name.asSlice())
@@ -315,7 +332,7 @@ effect fn parseHeader(header: &[u8], writes: bool) -> Method ! OutOfMemoryError 
   let mut i: usize = 0
   while i < 4 { selector = selector * 256 + u8.toU64(hash[i])
     i = i + 1 }
-  return Method { changedBeforeSend:false,sends:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
+  return Method { changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
 }
 
 effect fn txBlock(text: &[u8], contract: &[u8]) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
@@ -557,9 +574,10 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             run emitStatement(&mut term,&mut method,fields.asSlice(),&maps,&events)
             continue
           }
-          if method.sends {fail SourceError.UnsupportedContract}
+          if method.sends {method.resumes=true}
           if Syntax.equal(target.asSlice(),b"self") {
             method.mutates=true
+            if method.sends {method.writesAfter=true}
             if copyable {fail SourceError.ExpectedToken}
             run need(&mut term,b".")
             let dest=run ident(&mut term)
@@ -593,6 +611,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             run need(&mut term,b":")
             let ty=term.at
             if take(&mut term,b"U256") && take(&mut term,b".") && take(&mut term,b"LE") {
+              if method.sends {fail SourceError.UnsupportedContract}
               run needStatement(&mut term,&mut method,fields.asSlice(),&maps,&errors,move binding,copyable)
               continue
             }
@@ -604,7 +623,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         let start=term.at
         let guarded=local && take(&mut term,b"Tx") && take(&mut term,b".") && take(&mut term,b"fit")
         let expr=if guarded {
-          if method.mutates {fail SourceError.UnsupportedContract}
+          if method.mutates || method.sends {fail SourceError.UnsupportedContract}
           run guardedWord(&mut term,&mut method,fields.asSlice(),&maps)
         } else {
           term.at=start
@@ -651,6 +670,7 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
     run indexed(&mut out.*,b"bound",e.witness)
     return run out.append(b")")
   }
+  if e.op == Op.ReturnedBalance {return run out.append(b"returnedBalance")}
   if e.op == Op.Argument { return run indexed(&mut out.*, b"arg", e.a) }
   if e.op==Op.Environment {return run out.append(FrameInputs.input(e.a).parameter)}
   if e.op == Op.Caller {return run out.append(b"frameCaller")}
@@ -776,6 +796,14 @@ pub effect fn book(contract: &Contract) -> Bytes ! OutOfMemoryError ? &mut Alloc
       if contract.events.length()!=0 {run out.append(b", before: List<&2,TenetEvent>, after: List<&2,TenetEvent>")}
       run out.append(b"}\n")
     }
+    if contract.hasContinuations() {
+      run out.append(b"  Continued{handoff: ")
+      run out.append(contract.name.asSlice())
+      run out.append(b", target: Word(160n), amount: Word(256n), final: ")
+      run out.append(contract.name.asSlice())
+      if contract.events.length()!=0 {run out.append(b", before: List<&2,TenetEvent>, after: List<&2,TenetEvent>")}
+      run out.append(b"}\n")
+    }
     run out.append(b"  Succeeded{state: ")
     run out.append(contract.name.asSlice())
     if contract.events.length()!=0 {run out.append(b", logs: List<&2,TenetEvent>")}
@@ -823,12 +851,17 @@ pub effect fn book(contract: &Contract) -> Bytes ! OutOfMemoryError ? &mut Alloc
       }
       env=env+1
     }
+    if view.resumes {
+      run out.append(b", returned: ")
+      run out.append(contract.name.asSlice())
+      run out.append(b", +returnedBalance: Word(256n)")
+    }
     run out.append(b") -> ")
     if view.fallible {run out.append(b"Checked")} else if view.emits {run out.append(b"Emitted")} else if view.writes {run out.append(contract.name.asSlice())} else {run out.append(wordType(view.returnsAddress))}
     run out.append(b":\n  ")
     let mut bindings = List<usize>.make()
     if count != 0 {
-      run out.append(b"match self:\n    case ")
+      run out.append(if view.resumes {b"match self returned:\n    case "} else {b"match self:\n    case "})
       run out.append(contract.name.asSlice())
       run out.append(b"{")
       j = 0
@@ -837,6 +870,17 @@ pub effect fn book(contract: &Contract) -> Bytes ! OutOfMemoryError ? &mut Alloc
         run indexed(&mut out, b"+field", j)
         run bindings.append(j)
         j = j + 1
+      }
+      if view.resumes {
+        run out.append(b"} ")
+        run out.append(contract.name.asSlice())
+        run out.append(b"{")
+        j=0
+        while j<count {
+          if j!=0 {run out.append(b",")}
+          run indexed(&mut out,b"+field",count+view.statements.length()+j)
+          j=j+1
+        }
       }
       run out.append(b"}:\n      ")
     }
@@ -852,6 +896,27 @@ pub effect fn book(contract: &Contract) -> Bytes ! OutOfMemoryError ? &mut Alloc
           run out.append(b"+amount = ")
           run term(view,view.payment,&bindings,&mut out)
           run newLine(&mut out,guards)
+          if view.resumes {
+            run newLine(&mut out,guards)
+            run out.append(b"handoff: ")
+            run out.append(contract.name.asSlice())
+            run out.append(b" = ")
+            run out.append(contract.name.asSlice())
+            run out.append(b"{")
+            let mut k:usize=0
+            while k<count {
+              if k!=0 {run out.append(b",")}
+              run indexed(&mut out,b"field",bindings.get(k))
+              k=k+1
+            }
+            run out.append(b"}")
+            run newLine(&mut out,guards)
+            k=0
+            while k<count {
+              bindings.set(k,count+view.statements.length()+k)
+              k=k+1
+            }
+          }
           j=j+1
           continue
         }
@@ -934,7 +999,7 @@ pub effect fn book(contract: &Contract) -> Bytes ! OutOfMemoryError ? &mut Alloc
         j = j + 1
       }
       if view.fallible {
-        run out.append(if view.sends {b"Payment{"} else {b"Succeeded{"})
+        run out.append(if view.resumes {b"Continued{handoff, target, amount, "} else if view.sends {b"Payment{"} else {b"Succeeded{"})
       } else if view.emits {run out.append(b"Emitted{")}
       run out.append(contract.name.asSlice())
       run out.append(b"{")
@@ -945,7 +1010,7 @@ pub effect fn book(contract: &Contract) -> Bytes ! OutOfMemoryError ? &mut Alloc
         j = j + 1
       }
       run out.append(b"}")
-      if view.sends {run out.append(b", target, amount")}
+      if view.sends && !view.resumes {run out.append(b", target, amount")}
       if view.emits || (view.fallible && contract.events.length()!=0) {
         run out.append(b", ")
         if view.sends {
@@ -993,6 +1058,7 @@ effect fn mappingSlot(contract:&Contract,view:&Method,key:usize,field:usize,code
 
 effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
   let e = view.expr.get(index)
+  if e.op==Op.ReturnedBalance {return run op(&mut code.*,Opcode.Selfbalance)}
   if e.op==Op.Environment {return run op(&mut code.*,FrameInputs.input(e.a).opcode)}
   if e.op == Op.Caller {return run op(&mut code.*,Opcode.Caller)}
   if e.op == Op.CallValue {return run op(&mut code.*,Opcode.Callvalue)}

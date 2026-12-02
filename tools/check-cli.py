@@ -72,6 +72,31 @@ def check_frame_context(artifact):
     assert call("environment()", static=True) == 18 + env.timestamp + env.block_number + env.chain_id
 
 
+def check_continuation(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    recipient = (0xcafe).to_bytes(20, "big")
+    state.set_storage(account, 0, 7)
+    state.set_balance(account, 11)
+    state.set_balance(recipient, 1)
+    # The recipient calls increment() with one wei before returning to notify().
+    child = (b"\x63" + keccak(b"increment()")[:4] + bytes.fromhex("60e01b5f525f5f60045f6001")
+             + b"\x73" + account + bytes.fromhex("5af100"))
+    state.set_code(recipient, child)
+    payload = keccak(b"notify(address)")[:4] + recipient.rjust(32, b"\0")
+
+    def notify(static=False):
+        return vm.apply_message(state, Message(1_000_000, account, sender, 0, payload, runtime, is_static=static), tx)
+
+    assert not notify().is_error
+    assert state.get_storage(account, 0) == 15
+    assert state.get_storage(account, 1) == state.get_balance(account) == 12
+    state.set_code(recipient, bytes.fromhex("60ab5f5360015ffd"))
+    refused = notify()
+    assert refused.is_error and refused.output == b"\xab"
+    state.set_code(recipient, b"\x00")
+    assert notify(static=True).is_error and state.get_storage(account, 0) == 15
+
+
 def check_solc_layout(artifact, declarations):
     compiler = os.environ.get("TENET_SOLC")
     if not compiler:
@@ -290,7 +315,8 @@ def main():
         assert "view double(+x: U256)" in header and header.endswith(laws.decode())
         assert "U256.add_wrap(x, x)" not in header
         shutil.copy2(ROOT / "spike/erased.bend", project / "erased.bend")
-        run("prove", "--check-only", "erased.bend")
+        assert "cheat" in run("prove", "--check-only", "erased.bend", success=False)
+        run("prove", "--check-only", "PROOF.tenet")
         assert "cheat" in run("prove", "erased.bend", success=False)
         run("prove", "--check-only", "PROOF.tenet", "-o", "checked.bendtt", success=False)
         assert not (project / "checked.bendtt").exists()
@@ -432,6 +458,16 @@ def main():
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project = work / "continuation"
+        shutil.copytree(ROOT / "examples/continuation", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        previous = artifact.read_bytes()
+        check_continuation(json.loads(previous))
+        source = project / "counter.tenet"
+        source.write_text(source.read_text().replace("U256.add_wrap(self.count, saved)", "U256.add_wrap(saved, saved)"))
+        run("build", success=False)
+        assert artifact.read_bytes() == previous
         project = work / "frame-context"
         shutil.copytree(ROOT / "examples/frame-context", project)
         run("build", "--release")

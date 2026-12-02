@@ -56,7 +56,7 @@ def run_fixture(test, runner, directory):
         # Keep py-evm's transaction-wide nonce, gas and fee accounting. Replace
         # the entire recipient storage with the result of the Silk frame.
         calldata.write_bytes(data)
-        slots = subprocess.check_output([runner, code, calldata])
+        slots = subprocess.check_output([runner,"frame",code,calldata])
         assert len(slots) % 64 == 0
         state.delete_storage(target)
         for i in range(0, len(slots), 64):
@@ -80,9 +80,19 @@ def main():
         raise SystemExit("fixture digest does not match ethereum/tests v14.1")
     with tempfile.TemporaryDirectory() as name:
         directory = Path(name)
-        runner = directory / "state-frame"
-        subprocess.run(["silk", "build", "src/state_test_frame.silk", "-o", runner], cwd=ROOT, check=True)
+        runner = ROOT / "build/x86_64-unknown-linux-gnu/dev/tenet"
+        subprocess.run(["silk","build"], cwd=ROOT, check=True)
         run_fixture(json.loads(raw)["MCOPY"], runner, directory)
+        fixture = directory / "MCOPY.json"
+        fixture.write_bytes(raw)
+        replayed = json.loads(subprocess.check_output([runner, "replay", fixture]))
+        assert len(replayed) == 20 and all(r["passed"] and r["gasUsed"] > 0 for r in replayed)
+        bad = json.loads(raw)
+        bad["MCOPY"]["post"]["Cancun"] = bad["MCOPY"]["post"]["Cancun"][:1]
+        bad["MCOPY"]["post"]["Cancun"][0]["logs"] = "0x" + "ff" * 32
+        fixture.write_text(json.dumps(bad))
+        rejected = subprocess.run([runner, "replay", fixture], capture_output=True)
+        assert rejected.returncode == 1 and json.loads(rejected.stdout)[0]["passed"] is False
 
 
 if __name__ == "__main__":

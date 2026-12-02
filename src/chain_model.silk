@@ -165,6 +165,11 @@ effect fn interpreter(out: &mut Bytes, c: &Contract) -> ()
   if c.errors.length() != 0 {
     run out.append(b"    case Rejected{err}: F.Stop{error_bytes(err)}\n")
   }
+  if c.hasContinuations() {
+    run out.append(b"    case Continued{st,to,v,final")
+    if c.events.length()!=0 {run out.append(b",before,after")}
+    run out.append(b"}: F.Stop{Nil{}}\n")
+  }
   if c.hasPayments() {
     if c.events.length() != 0 {
       run template(
@@ -193,9 +198,16 @@ effect fn interpreter(out: &mut Bytes, c: &Contract) -> ()
       &[state],
     )
   }
+  if c.hasContinuations() {
+    let tail=if c.events.length()!=0 {b",before,after"} else {b""}
+    let before=if c.events.length()!=0 {b"raw_logs(before)"} else {b"Nil{}"}
+    let after=if c.events.length()!=0 {b"raw_logs(after)"} else {b"Nil{}"}
+    run template(&mut out.*,b"\ndef start_continued(+static: Bool,changed: Bool,result: Checked,next: $0 -> Word(256n) -> F.Run<$0>) -> F.Run<$0>:\n  match result:\n    case Continued{st,to,+v,final$1}: RT.gate($0,Bool.not(Bool.and(static,Bool.or(changed,Bool.not(RT.zero(v))))),RT.logs($0,$2,F.Yield{st,F.Request{to,v,Nil{}},back => liquid => reply => RT.transfer_reply($0,reply,next(back,liquid))}))\n    case other: interpret(static,changed,other)\n",&[state,tail,before])
+    run template(&mut out.*,b"def finish_continued(static: Bool,changed: Bool,result: Checked) -> F.Run<$0>:\n  match result:\n    case Continued{st,to,v,final$1}: RT.gate($0,Bool.not(Bool.and(static,changed)),RT.logs($0,$2,F.Over{final,Nil{}}))\n    case other: F.Stop{Nil{}}\n",&[state,tail,after])
+  }
 }
 
-effect fn invoke(out: &mut Bytes, m: &Method) -> ()
+effect fn invoke(out: &mut Bytes, m: &Method, returned:bool) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
   run out.append(m.name.asSlice())
@@ -217,6 +229,7 @@ effect fn invoke(out: &mut Bytes, m: &Method) -> ()
       run out.append(FrameInputs.input(env).fromFrame)}
     env=env+1
   }
+  if m.resumes {run out.append(if returned {b",back,liquid"} else {b",s,Word.zero(256n)"})}
   run out.append(b")")
 }
 
@@ -228,7 +241,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
   run template(&mut out.*, b"\ndef run_$0(+s: $1,+e: C.Env$2", &[name, state,if m.environment[FrameInputs.BALANCE] {b",+b: Word(256n)"} else {b""}])
   let mut j: usize = 0
   while j < m.args.length() {
-    run indexed(&mut out.*, b",x", j)
+    run indexed(&mut out.*, if m.resumes {b",+x"} else {b",x"}, j)
     run out.append(b": ")
     run out.append(wordType(m.argAddresses.get(j)))
     j = j + 1
@@ -238,7 +251,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     run template(&mut out.*, b"RT.gate($0,RT.zero(C.pay(e)),", &[state])
   }
   if m.fallible {
-    run out.append(b"interpret(RT.frozen(e),")
+    run out.append(if m.resumes {b"start_continued(RT.frozen(e),"} else {b"interpret(RT.frozen(e),"})
     run out.append(
       if (m.sends && m.changedBeforeSend) || (!m.sends && m.mutates) {
         b"True{},"
@@ -246,18 +259,24 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
         b"False{},"
       },
     )
-    run invoke(&mut out.*, m)
+    run invoke(&mut out.*, m,false)
+    if m.resumes {
+      run out.append(b",back => liquid => finish_continued(RT.frozen(e),")
+      run out.append(if m.writesAfter || m.hasTrailingLogs() {b"True{},"} else {b"False{},"})
+      run invoke(&mut out.*,m,true)
+      run out.append(b")")
+    }
     run out.append(b")")
   } else if m.emits {
     run out.append(b"run_emitted(True{},RT.frozen(e),")
-    run invoke(&mut out.*, m)
+    run invoke(&mut out.*, m,false)
     run out.append(b")")
   } else if m.writes {
     if m.mutates {
       run template(&mut out.*, b"RT.gate($0,Bool.not(RT.frozen(e)),", &[state])
     }
     run out.append(b"F.Over{")
-    run invoke(&mut out.*, m)
+    run invoke(&mut out.*, m,false)
     run out.append(b",Nil{}}")
     if m.mutates {
       run out.append(b")")
@@ -267,7 +286,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     if m.returnsAddress {
       run out.append(b"RT.wide(")
     }
-    run invoke(&mut out.*, m)
+    run invoke(&mut out.*, m,false)
     if m.returnsAddress {
       run out.append(b")")
     }

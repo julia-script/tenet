@@ -305,11 +305,9 @@ effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<
     return 1
   }
   let mut nativeBookText = Bytes.make()
-  if build || verdict || output.isSome() {
-    let checkedCore = run exportAndReplay(scratch,checker,b"./module0.bend")
-    if let Option<Bytes>.Some {value} = move checkedCore { nativeBookText = move value }
-    else { return 1 }
-  }
+  let checkedCore = run exportNative(scratch,checker,b"./module0.bend",build || verdict || output.isSome())
+  if let Option<Bytes>.Some {value} = move checkedCore { nativeBookText = move value }
+  else { return 1 }
   if let Option<Path>.Some { value: path } = &output.* {
     if build {
       let module = run name(inputs.indices.get(0))
@@ -342,7 +340,7 @@ effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<
         run write(b"bytecode results did not verify against the source book\n", true)
         return 1
       }
-      let certificate = run exportAndReplay(scratch,checker,b"./comparison.bend")
+      let certificate = run exportNative(scratch,checker,b"./comparison.bend",true)
       if !certificate.isSome() { return 1 }
       run FileSystem.writeFileAtomic(&path, built.bundle.asSlice(), FileSystem.replaceExisting(), FileSystem.buffered())
       run write(ChildProcess.outputBytes(&check), false)
@@ -357,10 +355,19 @@ effect fn verify(scratch: &Path, checker: &Path, source: &Path, output: &Option<
   return 0
 }
 
-effect fn exportAndReplay(scratch: &Path,checker: &Path,source: &[u8]) -> Option<Bytes>
+effect fn exportNative(scratch: &Path,checker: &Path,source: &[u8],official:bool) -> Option<Bytes>
   ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let generated = run bend(scratch, checker, source, b"-o", true)
   run write(ChildProcess.errorBytes(&generated), true)
+  // The pinned exporter can exit successfully after omitting definitions.
+  // A partial book is insufficient for either proof mode.
+  let diagnostics=ChildProcess.errorBytes(&generated)
+  let marker=b"BendTT: out of scope, so not in "
+  let mut pos:usize=0
+  while pos+marker.length<=diagnostics.length {
+    if equal(Slice.view(diagnostics,pos,marker.length),marker) {return Option<Bytes>.none()}
+    pos=pos+1
+  }
   if ChildProcess.exitCode(&generated).unwrapOr(1) != 0 { return Option<Bytes>.none() }
   let artifact = run Path.join(scratch, "checked.bendtt")
   let book = run FileSystem.readFile(&artifact)
@@ -370,6 +377,7 @@ effect fn exportAndReplay(scratch: &Path,checker: &Path,source: &[u8]) -> Option
       run write(b"native BendTT verification or export failed\n",true)
       return Option<Bytes>.none() }
   }
+  if !official {return Option<Bytes>.some(move native)}
   let normalized = run Path.join(scratch,"native.bendtt")
   run FileSystem.writeFile(&normalized,native.asSlice())
   if !(run replay(scratch,&normalized)) { return Option<Bytes>.none() }

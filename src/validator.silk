@@ -75,7 +75,7 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
   return ((u8.toUsize(digest[0]) * 256 + u8.toUsize(digest[1])) * 256 + u8.toUsize(digest[2])) * 256 + u8.toUsize(digest[3])
 }
 
-enum Kind { Constant, Input, Temp, Boolean, MappingSlot, Topic }
+enum Kind { Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
 struct Value { kind: Kind, n: usize }
 impl Copy for Value {}
 struct Comparison {name:usize,lo:Value,hi:Value,complement:bool}
@@ -91,7 +91,7 @@ effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mu
     if v.n > 1 { return false }
     run out.append(if v.n == 0 { b"Word.zero(256n)" } else { b"Word.inc(256n, Word.zero(256n))" })
   } else {
-    run out.append(if v.kind == Kind.Input { b"x" } else { b"v" })
+    run out.append(if v.kind == Kind.Input { b"x" } else if v.kind==Kind.Returned {b"back"} else { b"v" })
     run number(&mut out.*, v.n)
   }
   return true
@@ -115,6 +115,17 @@ effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, contrac
       run out.append(if i<fields && contract.maps.get(i) {b"V.AddressMap"} else {wordType(address)})
     }
     i = i + 1
+  }
+}
+
+effect fn returnedParams(out:&mut Bytes,contract:&Contract,m:&Method,typed:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  if !m.resumes {return}
+  let mut i:usize=0
+  while i<=contract.fields.length() {
+    run out.append(if typed {b",+back"} else {b",back"})
+    run number(&mut out.*,i)
+    if typed {run out.append(if i<contract.fields.length() && contract.maps.get(i) {b": V.AddressMap"} else {b": Word(256n)"})}
+    i=i+1
   }
 }
 
@@ -307,6 +318,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   run number(&mut out.*, index)
   run out.append(b"(")
   run params(&mut out.*, 0, count, true,contract,method)
+  run returnedParams(&mut out.*,contract,method,true)
   run out.append(b") -> ")
   if method.fallible {run out.append(b"V.Checked")} else if method.emits {run out.append(b"V.Emitted")} else if method.writes { run out.append(b"V.")
     run out.append(contract.name.asSlice()) }
@@ -322,6 +334,9 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
   let mut logs:usize=0
   let mut mutates=false
   let mut paid=false
+  let mut handoff=List<Value>.make()
+  let mut resumed=List<Value>.make()
+  let mut writesAfter=false
   let mut cut:usize=0
   let mut recipient=Value {kind:Kind.Constant,n:0}
   let mut payment=recipient
@@ -364,14 +379,19 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
           }
           i=i+1
         }
-        run out.append(if paid {b"V.Payment{"} else {b"V.Succeeded{"})
+        run out.append(if method.resumes {b"V.Continued{"} else if paid {b"V.Payment{"} else {b"V.Succeeded{"})
       } else if method.emits {run out.append(b"V.Emitted{")}
-      if !(run record(&mut out.*,contract,&fields)) {return false}
+      if method.resumes {if !(run record(&mut out.*,contract,&handoff)) {return false}}
+      else if !(run record(&mut out.*,contract,&fields)) {return false}
       if paid {
         run out.append(b", ")
         if !(run printValue(&mut out.*,recipient)) {return false}
         run out.append(b", ")
         if !(run printValue(&mut out.*,payment)) {return false}
+        if method.resumes {
+          run out.append(b",")
+          if !(run record(&mut out.*,contract,&fields)) {return false}
+        }
       }
       if method.emits || (method.fallible && contract.events.length()!=0) {
         run out.append(b", ")
@@ -443,6 +463,17 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
          !byte(&mut r.*,0x3e) || !byte(&mut r.*,0x3d) || immediate(&mut r.*)!=0 || !byte(&mut r.*,0xfd) ||
          r.pc!=success || !byte(&mut r.*,0x5b) {return false}
       cut=logs
+      if mutates!=method.changedBeforeSend {return false}
+      if method.resumes {
+        run handoff.appendSlice(fields.asSlice())
+        let mut k:usize=0
+        while k<fieldCount {
+          let back=Value{kind:Kind.Returned,n:k}
+          fields.set(k,back)
+          run resumed.append(back)
+          k=k+1
+        }
+      }
       paid=true
       stack.clear()
     } else if op>=0xa1 && op<=0xa4 {
@@ -452,7 +483,13 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
     } else if op==0x30 || op==0x42 || op==0x43 || op==0x46 || op==0x47 {
       let mut env:usize=0
       while env<FrameInputs.COUNT && FrameInputs.input(env).byte!=op {env=env+1}
-      if env==FrameInputs.COUNT || !method.environment[env] || size>=1024 || (paid && env==FrameInputs.BALANCE) {return false}
+      if env==FrameInputs.COUNT || size>=1024 {return false}
+      if paid && env==FrameInputs.BALANCE {
+        if !method.resumes {return false}
+        run stack.append(Value{kind:Kind.Returned,n:fieldCount})
+        continue
+      }
+      if !method.environment[env] {return false}
       run stack.append(Value{kind:Kind.Input,n:envStart+FrameInputs.position(&method.environment,env)})
     } else if op==0x33 {
       if size>=1024 || !method.readsCaller {return false}
@@ -462,7 +499,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       let value=if method.payable {Value {kind:Kind.Input,n:fieldCount+method.args.length()}} else {Value {kind:Kind.Constant,n:0}}
       run stack.append(value)
     } else if op == 0x35 || op == 0x54 || op == 0x5c {
-      if op!=0x35 && paid {return false}
+      if op!=0x35 && paid && !method.resumes {return false}
       if size == 0 { return false }
       let offset = stack.get(size - 1)
       if op==0x54 && offset.kind==Kind.MappingSlot {
@@ -483,7 +520,8 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       }
     } else if op == 0x55 || op==0x5d {
       mutates=true
-      if paid || !method.writes || size < 2 { return false }
+      if (paid && !method.resumes) || !method.writes || size < 2 { return false }
+      if paid {writesAfter=true}
       let slot = stack.get(size - 1)
       let value=stack.get(size-2)
       if slot.kind==Kind.MappingSlot {
@@ -547,15 +585,17 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       finished = true
     } else { return false }
   }
-  if !finished || method.sends!=paid || method.mutates!=mutates { return false }
+  if !finished || method.sends!=paid || method.mutates!=mutates || method.writesAfter!=writesAfter || (paid && method.hasTrailingLogs()!=(logs>cut)) { return false }
   run out.append(b"\n\ndef refinement")
   run number(&mut out.*, index)
   run out.append(b"(")
   run params(&mut out.*, 0, count, true,contract,method)
+  run returnedParams(&mut out.*,contract,method,true)
   run out.append(b") -> {decoded")
   run number(&mut out.*, index)
   run out.append(b"(")
   run params(&mut out.*, 0, count, false,contract,method)
+  run returnedParams(&mut out.*,contract,method,false)
   run out.append(b") == V.")
   run out.append(method.name.asSlice())
   run out.append(b"(")
@@ -564,6 +604,12 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
     if count>fieldCount { run out.append(b", ") }
   }
   run params(&mut out.*, fieldCount, count, false,contract,method)
+  if method.resumes {
+    run out.append(b",")
+    if !(run record(&mut out.*,contract,&resumed)) {return false}
+    run out.append(b",back")
+    run number(&mut out.*,fieldCount)
+  }
   run out.append(b") : ")
   if method.fallible {run out.append(b"V.Checked")} else if method.emits {run out.append(b"V.Emitted")} else if method.writes { run out.append(b"V.")
     run out.append(contract.name.asSlice()) }

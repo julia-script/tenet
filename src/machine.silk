@@ -1,5 +1,6 @@
 //! Cancun subset interpreter with nested scripted callbacks. Unsupported instructions
 //! and host resource limits propagate separately from exceptional EVM halts.
+import cancun_spec as Cancun { ProviderError }
 import word { Word }
 import keccak { keccak256 }
 import silk.crypto.sha2 { Sha256 }
@@ -242,7 +243,18 @@ effect fn external(m: &mut Machine, staticCall: bool, ctx: &Context, code: &[u8]
   run call.transient.appendSlice(m.transient.asSlice())
   run m.calls.append(move call)
   let isPrecompile = target.byteLength() != 0 && target.compare(Word.fromU64(10)) <= 0
-  if isPrecompile {
+  if isPrecompile && (target.limbs[0]==1 || target.limbs[0]>=5) {
+    let input = Slice.view(m.memory.asSlice(),args.start,args.size)
+    let result=run Effect.result(Cancun.compute(target.lowByte(0),requestedGas,value.byteLength()!=0,input,&mut m.returnData))
+    succeeded=match move result {
+      Result<bool,ProviderError | OutOfMemoryError>.Success {value:ok} => ok
+      Result<bool,ProviderError | OutOfMemoryError>.Failure {error} => match move error {
+        OutOfMemoryError oom => {fail move oom}
+        ProviderError problem => {if problem==ProviderError.ResourceLimit {fail VmError.ResourceLimit}
+          fail VmError.UnsupportedPrecompile}
+      }
+    }
+  } else if isPrecompile {
     let input = Slice.view(m.memory.asSlice(), args.start, args.size)
     let words = usize.toU64((args.size + 31) / 32)
     let cost: u64 = match target.limbs[0] {
