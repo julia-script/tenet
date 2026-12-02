@@ -486,46 +486,96 @@ fn functionBinder(b:&Book,ty:TermId) -> TermId {
   return TermId{index:u32.MAX}
 }
 
-// Bend compares functions extensionally. At higher-order arguments, write the
-// finite eta expansion of a named function explicitly for both small kernels.
-effect fn functionArgument(b:&mut Book,value:TermId,expected:TermId) -> TermId
-  ! ElabError | OutOfMemoryError ? &mut Allocator {
-  let symbol=match get(&b.*,value) {
-    Term.Ref{name} => name
-    _ => {return value}
+fn valueSignature(b:&Book,scope:&List<Binding>,value:TermId) -> TermId {
+  let mut head=value
+  let mut arguments:usize=0
+  while let Term.App{quantity:_,function,argument:_}=get(b,head) {
+    head=function
+    arguments=arguments+1
   }
-  let index=definition(&b.*,symbol)
-  if index==usize.MAX {return value}
-  let mut actual=b.defs.asSlice()[index].annotation
-  let mut want=expected
-  let mut inner=List<Quantity>.make()
-  let mut outer=List<Quantity>.make()
+  let unknown=TermId{index:u32.MAX}
+  let mut ty=match get(b,head) {
+    Term.Ref{name} => {
+      let index=definition(b,name)
+      if index==usize.MAX {return unknown}
+      b.defs.asSlice()[index].annotation
+    }
+    Term.Var{index} => {
+      let n=u32.toUsize(index)
+      if n>=scope.length() {return unknown}
+      scope.asSlice()[scope.length()-n-1].typeId
+    }
+    Term.Ann{term:_,annotation} => annotation
+    _ => {return unknown}
+  }
+  while arguments>0 {
+    let binder=functionBinder(b,ty)
+    if binder.index==u32.MAX {return unknown}
+    if let Term.All{quantity:_,domain:_,codomain}=get(b,binder) {ty=codomain}
+    arguments=arguments-1
+  }
+  return ty
+}
+
+struct EtaBinder { actual:Quantity, expected:Quantity, domain:TermId, input:TermId }
+impl Copy for EtaBinder {}
+
+// Write a finite eta expansion at a higher-order argument. Each new variable
+// comes from the expected function and is passed at the callee's quantity.
+// Higher-order parameters, including transaction continuations, follow the
+// same rule. A let keeps free variables of an open application in scope.
+effect fn etaArgument(b:&mut Book,value:TermId,sourceType:TermId,expectedType:TermId,fuel:&mut usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut actual=sourceType
+  let mut want=expectedType
+  let mut binders=List<EtaBinder>.make()
   while true {
     let target=functionBinder(&b.*,want)
     if target.index==u32.MAX {break}
     let source=functionBinder(&b.*,actual)
     if source.index==u32.MAX {return value}
-    if inner.length()>=64 {fail ElabError.Unsupported}
-    if let Term.All{quantity,domain:_,codomain}=get(&b.*,target) {
-      run outer.append(quantity)
-      want=codomain
-    }
-    if let Term.All{quantity,domain:_,codomain}=get(&b.*,source) {
-      run inner.append(quantity)
-      actual=codomain
+    if fuel.*==0 {fail ElabError.Unsupported}
+    fuel.*=fuel.*-1
+    if let Term.All{quantity:outer,domain:input,codomain:tail}=get(&b.*,target) {
+      if let Term.All{quantity:inner,domain,codomain}=get(&b.*,source) {
+        run binders.append(EtaBinder{actual:inner,expected:outer,domain:domain,input:input})
+        want=tail
+        actual=codomain
+      }
     }
   }
-  let mut term=value
+  if binders.length()==0 {return value}
+  let mut capture=false
+  let mut term=match get(&b.*,value) {
+    Term.Ref{name:_} => value
+    Term.Var{index} => run add(&mut b.*,Term.Var{index:index+usize.toU32(binders.length())})
+    _ => {
+      capture=true
+      run add(&mut b.*,Term.Var{index:usize.toU32(binders.length())})
+    }
+  }
   let mut i:usize=0
-  while i<inner.length() {
-    let variable=run add(&mut b.*,Term.Var{index:usize.toU32(inner.length()-1-i)})
-    term=run add(&mut b.*,Term.App{quantity:inner.get(i),function:term,argument:variable})
+  while i<binders.length() {
+    let binder=binders.get(i)
+    let variable=run add(&mut b.*,Term.Var{index:usize.toU32(binders.length()-1-i)})
+    let input=run etaArgument(&mut b.*,variable,binder.input,binder.domain,&mut fuel.*)
+    term=run add(&mut b.*,Term.App{quantity:binder.actual,function:term,argument:input})
     i=i+1
   }
   while i>0 {i=i-1
-    term=run add(&mut b.*,Term.Lam{quantity:outer.get(i),body:term})
+    term=run add(&mut b.*,Term.Lam{quantity:binders.get(i).expected,body:term})
   }
+  if capture {return run add(&mut b.*,Term.Let{quantity:Quantity.Affine,value:value,body:term})}
   return term
+}
+
+effect fn functionArgument(b:&mut Book,scope:&List<Binding>,value:TermId,expected:TermId) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if functionBinder(&b.*,expected).index==u32.MAX {return value}
+  let actual=valueSignature(&b.*,scope,value)
+  if actual.index==u32.MAX {return value}
+  let mut fuel:usize=128
+  return run etaArgument(&mut b.*,value,actual,expected,&mut fuel)
 }
 
 effect fn applyArgs(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,value:TermId,domain:TermId) -> TermId
@@ -543,7 +593,7 @@ effect fn applyArgs(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
       if signature.index==u32.MAX {fail ElabError.Unsupported}
       if let Term.All{quantity,domain:argType,codomain}=get(&st.book,signature) {
         let input=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
-        let arg=run functionArgument(&mut st.book,input,argType)
+        let arg=run functionArgument(&mut st.book,&scope.*,input,argType)
         t=run add(&mut st.book,Term.App{quantity:quantity,function:t,argument:arg})
         ty=codomain
       }
