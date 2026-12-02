@@ -2,7 +2,7 @@ import views as Views { SourceError }
 import validator as Validator
 import silk.collections.bytes { Bytes }
 import vault as Vault
-import machine as Machine { Context, Slot, VmError }
+import machine as Machine { Context, Slot, VmError, CallPlan }
 import evm { assemble, creation, creationForViews, Instruction, Label, Opcode, AssemblyError }
 import keccak { keccak256 }
 import word { Word }
@@ -249,4 +249,48 @@ effect fn corruptTranslation() -> () ! SourceError | AssertionError<'static> | O
 test effect fn translationValidation() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError {
   let mut allocator = Allocator.systemAllocatorProvider()
   run corruptTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn nestedFrames() -> () ! VmError | AssemblyError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let code = run Vault.runtime()
+  let empty = List<Slot>.make()
+  let noCalls = List<Machine.CallPlan>.make()
+  let z = Word.zero()
+  let mut ctx = Context.empty()
+  ctx.address = Word.fromU64(0xc0de)
+  ctx.caller = Word.fromU64(0x1234)
+  ctx.value = Word.fromU64(20)
+  ctx.balance = ctx.value
+  let deposit = payload(b"deposit()",z)
+  let funded = run Machine.executeNested(code.asSlice(), Slice.view(&deposit,0,4),empty.asSlice(),empty.asSlice(),&ctx,1000,noCalls.asSlice())
+  let foreign = Word.fromU64(0x5678)
+  let query = payload(b"owedTo(address)",ctx.caller)
+  let withdraw = payload(b"withdraw(uint256)",Word.fromU64(7))
+  let batch = [
+    Machine.Callback {caller:foreign,value:z,data:Slice.view(&deposit,0,4),readOnly:true,calls:noCalls.asSlice()},
+    Machine.Callback {caller:foreign,value:Word.fromU64(3),data:Slice.view(&deposit,0,4),readOnly:false,calls:noCalls.asSlice()},
+    Machine.Callback {caller:foreign,value:z,data:&query,readOnly:true,calls:noCalls.asSlice()}]
+  ctx.value = z
+  let responses = [CallPlan.Foreign {reply:Machine.Reply {ok:true,data:b"",gift:z},callbacks:&batch}]
+  let paid = run Machine.executeNested(code.asSlice(),&withdraw,funded.storage.asSlice(),empty.asSlice(),&ctx,5000,&responses)
+  run Testing.expect(!paid.reverted && paid.callbacks.length() == 3 && paid.callbacks.asSlice()[0].reverted, "static callback faults and rolls back")
+  run Testing.expect(!paid.callbacks.asSlice()[1].reverted && paid.callbacks.asSlice()[2].data.get(31) == 13, "callback observes post-debit caller storage")
+  run Testing.expect(paid.logs.length() == 2 && paid.logs.asSlice()[0].topics.get(1).compare(foreign) == 0, "callback log precedes outer log")
+  run Testing.expect(paid.balance.compare(Word.fromU64(16)) == 0 && Machine.load(paid.storage.asSlice(),z).compare(paid.balance) == 0, "nested deposit commits")
+  let failed = [CallPlan.Foreign {reply:Machine.Reply {ok:false,data:b"refused",gift:z},callbacks:&batch}]
+  let rolled = run Machine.executeNested(code.asSlice(),&withdraw,funded.storage.asSlice(),empty.asSlice(),&ctx,5000,&failed)
+  run Testing.expect(rolled.reverted && rolled.callbacks.length() == 3 && rolled.logs.length() == 0 && rolled.balance.compare(ctx.balance) == 0, "parent revert discards nested deposit and logs")
+  run Testing.expect(Machine.load(rolled.storage.asSlice(),z).compare(ctx.balance) == 0, "original storage restored")
+
+  // A direct CALL to this account runs a second copy of its bytecode. Empty
+  // calldata takes the inner branch, returning CALLVALUE and SELFBALANCE.
+  let self = b"\x36\x15\x60\x16\x57\x60\x40\x5f\x5f\x5f\x60\x05\x30\x61\xff\xff\xf1\x50\x60\x40\x5f\xf3\x5b\x34\x5f\x52\x47\x60\x20\x52\x60\x40\x5f\xf3"
+  let selfPlan = [CallPlan.SelfCall {inner:noCalls.asSlice()}]
+  let direct = run Machine.executeNested(self,b"x",empty.asSlice(),empty.asSlice(),&ctx,1000,&selfPlan)
+  run Testing.expect(!direct.reverted && direct.data.length() == 64 && direct.data.get(31) == 5 && direct.data.get(63) == 20, "self-call runs on the same balance")
+}
+
+test effect fn nestedCancunCalls() -> () ! VmError | AssemblyError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run nestedFrames() |> Effect.provideMut<Allocator>(&mut allocator)
 }

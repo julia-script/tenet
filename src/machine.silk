@@ -1,4 +1,4 @@
-//! Single-frame Cancun interpreter for differential tests. Unsupported instructions
+//! Cancun subset interpreter with nested scripted callbacks. Unsupported instructions
 //! and host resource limits propagate separately from exceptional EVM halts.
 import word { Word }
 import keccak { keccak256 }
@@ -6,6 +6,8 @@ import silk.crypto.sha2 { Sha256 }
 import silk.crypto.ripemd160 { Ripemd160 }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
 import silk.core.option { Option }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -31,21 +33,31 @@ impl Context {
 }
 
 pub struct Reply<'a> { pub ok: bool, pub data: &'a [u8], pub gift: Word }
+// A foreign response may execute a finite ordered batch of calls back into
+// the account before it returns. All share one instruction budget.
+pub union CallPlan<'a> {
+  Foreign { pub reply: Reply<'a>, pub callbacks: &'a [Callback<'a>] },
+  SelfCall { pub inner: &'a [CallPlan<'a>] },
+}
+pub struct Callback<'a> {
+  pub caller: Word, pub value: Word, pub data: &'a [u8], pub readOnly: bool, pub calls: &'a [CallPlan<'a>],
+}
+pub struct Receipt { pub depth: usize, pub reverted: bool, pub data: List<u8> }
 pub struct Event { pub topics: List<Word>, pub data: List<u8> }
 pub struct ExternalCall {
-  pub readOnly: bool, pub target: Word, pub value: Word, pub data: List<u8>,
+  pub depth: usize, pub readOnly: bool, pub target: Word, pub value: Word, pub data: List<u8>,
   pub storage: List<Slot>, pub transient: List<Slot>, pub balance: Word,
 }
 
 pub struct FrameResult {
   pub balance: Word, pub logs: List<Event>, pub calls: List<ExternalCall>,
-  pub reverted: bool, pub data: List<u8>, pub storage: List<Slot>, pub transient: List<Slot>,
+  pub callbacks: List<Receipt>, pub reverted: bool, pub data: List<u8>, pub storage: List<Slot>, pub transient: List<Slot>,
 }
 
 struct Machine {
   pc: usize, stack: List<Word>, memory: List<u8>, jumps: List<u8>,
   storage: List<Slot>, transient: List<Slot>, balance: Word, returnData: List<u8>,
-  logs: List<Event>, calls: List<ExternalCall>, replyIndex: usize,
+  logs: List<Event>, calls: List<ExternalCall>, callbacks: List<Receipt>, replyIndex: usize,
 }
 
 pub fn load(slots: &[Slot], key: Word) -> Word {
@@ -201,15 +213,15 @@ effect fn event(m: &mut Machine, op: u8) -> () ! VmError | OutOfMemoryError ? &m
   run m.logs.append(move log)
 }
 
-// Execute a scripted foreign response. This single-frame interface models
-// replies and gifts; nested frame scripts need the multi-frame interpreter.
-effect fn external(m: &mut Machine, staticCall: bool, staticFrame: bool, replies: &[Reply<'_>]) -> ()
+// Capture the state at handoff before executing any nested callbacks.
+effect fn external(m: &mut Machine, staticCall: bool, ctx: &Context, code: &[u8], fuel: &mut usize,
+                   replies: &[Reply<'_>], foreign: &[CallPlan<'_>], scripted: bool, depth: usize) -> ()
   ! VmError | OutOfMemoryError ? &mut Allocator {
   let requestedGas = run pop(&mut m.*)
   let rawTarget = run pop(&mut m.*)
   let target = rawTarget.bitAnd(Word { limbs: [18446744073709551615, 18446744073709551615, 4294967295, 0] })
   let value = if staticCall { Word.zero() } else { run pop(&mut m.*) }
-  if staticFrame && value.byteLength() != 0 { fail VmError.WriteInStaticFrame }
+  if ctx.readOnly && value.byteLength() != 0 { fail VmError.WriteInStaticFrame }
   let input = run pop(&mut m.*)
   let inputSize = run pop(&mut m.*)
   let out = run pop(&mut m.*)
@@ -217,10 +229,17 @@ effect fn external(m: &mut Machine, staticCall: bool, staticFrame: bool, replies
   let args = run region(&mut m.*, input, inputSize)
   let result = run region(&mut m.*, out, outSize)
   m.returnData.clear()
-  if value.compare(m.balance) > 0 { return run push(&mut m.*, Word.zero()) }
-  let staticContext = staticCall || staticFrame
+  if value.compare(m.balance) > 0 || depth + 1 >= 1024 { return run push(&mut m.*, Word.zero()) }
+  let staticContext = staticCall || ctx.readOnly
   let mut succeeded = true
   let mut gift = Word.zero()
+  let afterPayment = m.balance.wrappingSub(value)
+  let mut call = ExternalCall { depth:depth, readOnly: staticContext, target: target, value: value, balance: if scripted && target.compare(ctx.address) == 0 {m.balance} else {afterPayment},
+    data: List<u8>.make(), storage: List<Slot>.make(), transient: List<Slot>.make() }
+  run call.data.appendBytes(Slice.view(m.memory.asSlice(), args.start, args.size))
+  run call.storage.appendSlice(m.storage.asSlice())
+  run call.transient.appendSlice(m.transient.asSlice())
+  run m.calls.append(move call)
   let isPrecompile = target.byteLength() != 0 && target.compare(Word.fromU64(10)) <= 0
   if isPrecompile {
     let input = Slice.view(m.memory.asSlice(), args.start, args.size)
@@ -242,6 +261,38 @@ effect fn external(m: &mut Machine, staticCall: bool, staticFrame: bool, replies
       run m.returnData.appendRepeated(0, 12)
       run m.returnData.appendBytes(&digest)
     } else { run m.returnData.appendBytes(input) }
+  } else if scripted {
+    if m.replyIndex >= foreign.length { fail VmError.MissingReply }
+    let response = &foreign[m.replyIndex]
+    m.replyIndex = m.replyIndex + 1
+    match &response.* {
+      CallPlan.Foreign {reply,callbacks:batch} => {
+        if target.compare(ctx.address) == 0 { fail VmError.InvalidSchedule }
+        succeeded = reply.ok
+        gift = reply.gift
+        if (!succeeded || staticContext) && gift.byteLength() != 0 { fail VmError.InvalidSchedule }
+        run callbacks(&mut m.*, code, ctx, staticContext, afterPayment, batch, succeeded, &mut fuel.*, depth)
+        run m.returnData.appendBytes(reply.data)
+      }
+      CallPlan.SelfCall {inner} => {
+        if target.compare(ctx.address) != 0 { fail VmError.InvalidSchedule }
+        let child = Context {address:ctx.address,caller:ctx.address,value:value,balance:m.balance,
+          timestamp:ctx.timestamp,number:ctx.number,chain:ctx.chain,readOnly:staticContext}
+        let flat = List<Reply>.make()
+        let receipt = run frame(code,Slice.view(m.memory.asSlice(),args.start,args.size),m.storage.asSlice(),m.transient.asSlice(),
+          &child,&mut fuel.*,flat.asSlice(),inner,true,depth+1)
+        succeeded = !receipt.reverted
+        if succeeded {
+          m.storage = move receipt.storage
+          m.transient = move receipt.transient
+          m.balance = receipt.balance
+          run m.logs.appendList(move receipt.logs)
+        }
+        run m.calls.appendList(move receipt.calls)
+        run m.callbacks.appendList(move receipt.callbacks)
+        m.returnData = move receipt.data
+      }
+    }
   } else {
     if m.replyIndex >= replies.length { fail VmError.MissingReply }
     let answer = &replies[m.replyIndex]
@@ -251,16 +302,10 @@ effect fn external(m: &mut Machine, staticCall: bool, staticFrame: bool, replies
     if (!succeeded || staticContext) && gift.byteLength() != 0 { fail VmError.InvalidSchedule }
     run m.returnData.appendBytes(answer.data)
   }
-  let afterPayment = m.balance.wrappingSub(value)
-  let mut call = ExternalCall { readOnly: staticContext, target: target, value: value, balance: afterPayment,
-    data: List<u8>.make(), storage: List<Slot>.make(), transient: List<Slot>.make() }
-  run call.data.appendBytes(Slice.view(m.memory.asSlice(), args.start, args.size))
-  run call.storage.appendSlice(m.storage.asSlice())
-  run call.transient.appendSlice(m.transient.asSlice())
-  run m.calls.append(move call)
   if succeeded {
-    m.balance = afterPayment.wrappingAdd(gift)
-    if m.balance.compare(afterPayment) < 0 { fail VmError.InvalidSchedule }
+    let base = if scripted && !isPrecompile { m.balance } else { afterPayment }
+    m.balance = base.wrappingAdd(gift)
+    if m.balance.compare(base) < 0 { fail VmError.InvalidSchedule }
   }
   let mut i: usize = 0
   while i < result.size && i < m.returnData.length() {
@@ -268,6 +313,42 @@ effect fn external(m: &mut Machine, staticCall: bool, staticFrame: bool, replies
     i = i + 1
   }
   return run push(&mut m.*, flag(succeeded))
+}
+
+effect fn callbacks(m: &mut Machine, code: &[u8], parent: &Context, staticContext: bool, paid: Word, batch: &[Callback<'_>], succeeded: bool, fuel: &mut usize, depth: usize) -> ()
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut storage = List<Slot>.make()
+  let mut transient = List<Slot>.make()
+  run storage.appendSlice(m.storage.asSlice())
+  run transient.appendSlice(m.transient.asSlice())
+  let mut logs = List<Event>.make()
+  let mut balance = paid
+  let mut i: usize = 0
+  let flat = List<Reply>.make()
+  while i < batch.length {
+    let spec = &batch[i]
+    let credited = balance.wrappingAdd(spec.value)
+    if credited.compare(balance) < 0 { fail VmError.InvalidSchedule }
+    let child = Context { address:parent.address, caller:spec.caller, value:spec.value, balance:credited,
+      timestamp:parent.timestamp, number:parent.number, chain:parent.chain, readOnly:staticContext || spec.readOnly }
+    let result = run frame(code,spec.data,storage.asSlice(),transient.asSlice(),&child,&mut fuel.*,flat.asSlice(),spec.calls,true,depth+2)
+    if !result.reverted {
+      balance = result.balance
+      storage = move result.storage
+      transient = move result.transient
+      run logs.appendList(move result.logs)
+    }
+    run m.calls.appendList(move result.calls)
+    run m.callbacks.append(Receipt {depth:depth+2,reverted:result.reverted,data:move result.data})
+    run m.callbacks.appendList(move result.callbacks)
+    i = i + 1
+  }
+  if succeeded {
+    m.balance = balance
+    m.storage = move storage
+    m.transient = move transient
+    run m.logs.appendList(move logs)
+  }
 }
 
 /// Run against snapshots. Reverts return both original stores, exceptional halts
@@ -280,18 +361,63 @@ pub effect fn execute(code: &[u8], calldata: &[u8], initial: &[Slot], transient:
 
 pub effect fn executeWithReplies(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slot], ctx: &Context, steps: usize, replies: &[Reply<'_>]) -> FrameResult
   ! VmError | OutOfMemoryError ? &mut Allocator {
+  let plan = List<CallPlan>.make()
+  let mut fuel = steps
+  return run frame(code,calldata,initial,transient,ctx,&mut fuel,replies,plan.asSlice(),false,0)
+}
+
+pub effect fn executeNested(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slot], ctx: &Context, steps: usize, plan: &[CallPlan<'_>]) -> FrameResult
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let replies = List<Reply>.make()
+  let mut fuel = steps
+  return run frame(code,calldata,initial,transient,ctx,&mut fuel,replies.asSlice(),plan,true,0)
+}
+
+effect fn frame(code: &[u8], calldata: &[u8], initial: &[Slot], transient: &[Slot], ctx: &Context, fuel: &mut usize,
+                replies: &[Reply<'_>], plan: &[CallPlan<'_>], scripted: bool, depth: usize) -> FrameResult
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  if depth >= 1024 { fail VmError.ResourceLimit }
   if ctx.readOnly && ctx.value.byteLength() != 0 { fail VmError.InvalidSchedule }
   let mut m = Machine { pc: 0, balance: ctx.balance, returnData: List<u8>.make(), replyIndex: 0,
-    logs: List<Event>.make(), calls: List<ExternalCall>.make(), stack: List<Word>.make(), memory: List<u8>.make(),
+    logs: List<Event>.make(), calls: List<ExternalCall>.make(), callbacks: List<Receipt>.make(), stack: List<Word>.make(), memory: List<u8>.make(),
     jumps: run destinations(code), storage: List<Slot>.make(), transient: List<Slot>.make() }
   run m.storage.appendSlice(initial)
   run m.transient.appendSlice(transient)
   let mut output = List<u8>.make()
+  let outcome = run Effect.result(instructions(&mut m,code,calldata,ctx,&mut fuel.*,replies,plan,scripted,depth,&mut output))
+  let reverted = match move outcome {
+    Result<bool, VmError | OutOfMemoryError>.Success {value} => value
+    Result<bool, VmError | OutOfMemoryError>.Failure {error} => match move error {
+      OutOfMemoryError oom => { fail move oom }
+      VmError fault => {
+        if !scripted || depth == 0 || !(fault == VmError.StackUnderflow || fault == VmError.StackOverflow ||
+           fault == VmError.BadJump || fault == VmError.WriteInStaticFrame || fault == VmError.InvalidInstruction ||
+           fault == VmError.ReturnDataBounds) { fail fault }
+        output.clear()
+        true
+      }
+    }
+  }
+  if scripted && m.replyIndex != plan.length { fail VmError.InvalidSchedule }
+  if reverted {
+    m.balance = ctx.balance
+    m.logs.clear()
+    m.storage.clear()
+    m.transient.clear()
+    run m.storage.appendSlice(initial)
+    run m.transient.appendSlice(transient)
+  }
+  return FrameResult { callbacks: move m.callbacks, balance: m.balance, logs: move m.logs, calls: move m.calls, reverted: reverted, data: move output, storage: move m.storage, transient: move m.transient }
+}
+
+
+effect fn instructions(m: &mut Machine, code: &[u8], calldata: &[u8], ctx: &Context, fuel: &mut usize,
+                       replies: &[Reply<'_>], plan: &[CallPlan<'_>], scripted: bool, depth: usize, output: &mut List<u8>) -> bool
+  ! VmError | OutOfMemoryError ? &mut Allocator {
   let mut reverted = false
-  let mut fuel = steps
   while m.pc < code.length {
-    if fuel == 0 { fail VmError.ResourceLimit }
-    fuel = fuel - 1
+    if fuel.* == 0 { fail VmError.ResourceLimit }
+    fuel.* = fuel.* - 1
     let op = code[m.pc]
     m.pc = m.pc + 1
     if op == 0 { break }
@@ -304,30 +430,30 @@ pub effect fn executeWithReplies(code: &[u8], calldata: &[u8], initial: &[Slot],
         i = i + 1
       }
       m.pc = m.pc + n
-      run push(&mut m, Word.fromBytes(&bytes))
+      run push(&mut m.*, Word.fromBytes(&bytes))
     } else if op >= 0x80 && op <= 0x9f {
-      run duplicate(&mut m, op)
+      run duplicate(&mut m.*, op)
     } else if op >= 1 && op <= 0x1d {
-      let a = run pop(&mut m)
+      let a = run pop(&mut m.*)
       let mut result = Word.zero()
       if op == 0x15 { result = flag(a.byteLength() == 0) }
       else if op == 0x19 { result = a.bitNot() }
       else {
-        let b = run pop(&mut m)
+        let b = run pop(&mut m.*)
         if op == 8 || op == 9 {
-          let modulus = run pop(&mut m)
+          let modulus = run pop(&mut m.*)
           result = if op == 8 { a.addMod(b, modulus) } else { a.mulMod(b, modulus) }
         } else { result = run binary(op, a, b) }
       }
-      run push(&mut m, result)
+      run push(&mut m.*, result)
     } else if op == 0x20 || op == 0xf3 || op == 0xfd {
-      let offset = run pop(&mut m)
-      let length = run pop(&mut m)
-      let r = run region(&mut m, offset, length)
+      let offset = run pop(&mut m.*)
+      let length = run pop(&mut m.*)
+      let r = run region(&mut m.*, offset, length)
       let view = Slice.view(m.memory.asSlice(), r.start, r.size)
       if op == 0x20 {
         let digest = keccak256(view)
-        run push(&mut m, Word.fromBytes(&digest))
+        run push(&mut m.*, Word.fromBytes(&digest))
       } else {
         run output.appendBytes(view)
         reverted = op == 0xfd
@@ -335,16 +461,16 @@ pub effect fn executeWithReplies(code: &[u8], calldata: &[u8], initial: &[Slot],
       }
     } else if op >= 0xa0 && op <= 0xa4 {
       if ctx.readOnly { fail VmError.WriteInStaticFrame }
-      run event(&mut m, op)
+      run event(&mut m.*, op)
     } else if op == 0xf1 || op == 0xfa {
-      run external(&mut m, op == 0xfa, ctx.readOnly, replies)
+      run external(&mut m.*,op == 0xfa,ctx,code,&mut fuel.*,replies,plan,scripted,depth)
     } else if op == 0x37 || op == 0x39 || op == 0x3e || op == 0x5e {
-      let dest = run pop(&mut m)
-      let src = run pop(&mut m)
-      let length = run pop(&mut m)
-      let r = run region(&mut m, dest, length)
+      let dest = run pop(&mut m.*)
+      let src = run pop(&mut m.*)
+      let length = run pop(&mut m.*)
+      let r = run region(&mut m.*, dest, length)
       if op == 0x5e {
-        let from = run region(&mut m, src, length)
+        let from = run region(&mut m.*, src, length)
         let mut i: usize = 0
         while i < r.size {
           let j = if r.start > from.start { r.size - i - 1 } else { i }
@@ -363,13 +489,13 @@ pub effect fn executeWithReplies(code: &[u8], calldata: &[u8], initial: &[Slot],
           i = i + 1 }
       }
     } else if op >= 0x51 && op <= 0x53 {
-      let offset = run pop(&mut m)
-      let r = run region(&mut m, offset, Word.fromU64(if op == 0x53 { 1 } else { 32 }))
+      let offset = run pop(&mut m.*)
+      let r = run region(&mut m.*, offset, Word.fromU64(if op == 0x53 { 1 } else { 32 }))
       if op == 0x51 {
         let word = readWord(m.memory.asSlice(), offset)
-        run push(&mut m, word)
+        run push(&mut m.*, word)
       } else {
-        let value = run pop(&mut m)
+        let value = run pop(&mut m.*)
         let mut i: usize = 0
         while i < r.size {
           m.memory.set(r.start + i, value.lowByte(r.size - i - 1))
@@ -377,19 +503,19 @@ pub effect fn executeWithReplies(code: &[u8], calldata: &[u8], initial: &[Slot],
         }
       }
     } else if op == 0x54 || op == 0x55 || op == 0x5c || op == 0x5d {
-      let key = run pop(&mut m)
+      let key = run pop(&mut m.*)
       if op == 0x54 || op == 0x5c {
         let value = if op == 0x54 { load(m.storage.asSlice(), key) } else { load(m.transient.asSlice(), key) }
-        run push(&mut m, value)
+        run push(&mut m.*, value)
       } else {
         if ctx.readOnly { fail VmError.WriteInStaticFrame }
-        let value = run pop(&mut m)
+        let value = run pop(&mut m.*)
         if op == 0x55 { run store(&mut m.storage, key, value) }
         else { run store(&mut m.transient, key, value) }
       }
     } else if op == 0x56 || op == 0x57 {
-      let dest = run pop(&mut m)
-      let take = if op == 0x56 { true } else { (run pop(&mut m)).byteLength() != 0 }
+      let dest = run pop(&mut m.*)
+      let take = if op == 0x56 { true } else { (run pop(&mut m.*)).byteLength() != 0 }
       if take {
         if dest.compare(Word.fromU64(usize.toU64(code.length))) >= 0 { fail VmError.BadJump }
         let target = u64.toUsize(dest.limbs[0])
@@ -398,38 +524,30 @@ pub effect fn executeWithReplies(code: &[u8], calldata: &[u8], initial: &[Slot],
       }
     } else {
       match op {
-        0x30 => { run push(&mut m, ctx.address) }
-        0x33 => { run push(&mut m, ctx.caller) }
-        0x34 => { run push(&mut m, ctx.value) }
-        0x35 => { let offset = run pop(&mut m)
-          run push(&mut m, readWord(calldata, offset)) }
-        0x36 => { run push(&mut m, Word.fromU64(usize.toU64(calldata.length))) }
-        0x38 => { run push(&mut m, Word.fromU64(usize.toU64(code.length))) }
+        0x30 => { run push(&mut m.*, ctx.address) }
+        0x33 => { run push(&mut m.*, ctx.caller) }
+        0x34 => { run push(&mut m.*, ctx.value) }
+        0x35 => { let offset = run pop(&mut m.*)
+          run push(&mut m.*, readWord(calldata, offset)) }
+        0x36 => { run push(&mut m.*, Word.fromU64(usize.toU64(calldata.length))) }
+        0x38 => { run push(&mut m.*, Word.fromU64(usize.toU64(code.length))) }
         0x3d => { let size = m.returnData.length()
-          run push(&mut m, Word.fromU64(usize.toU64(size))) }
-        0x42 => { run push(&mut m, ctx.timestamp) }
-        0x43 => { run push(&mut m, ctx.number) }
-        0x46 => { run push(&mut m, ctx.chain) }
+          run push(&mut m.*, Word.fromU64(usize.toU64(size))) }
+        0x42 => { run push(&mut m.*, ctx.timestamp) }
+        0x43 => { run push(&mut m.*, ctx.number) }
+        0x46 => { run push(&mut m.*, ctx.chain) }
         0x47 => { let balance = m.balance
-          run push(&mut m, balance) }
-        0x50 => { drop run pop(&mut m) }
+          run push(&mut m.*, balance) }
+        0x50 => { drop run pop(&mut m.*) }
         0x58 => { let pc = m.pc - 1
-          run push(&mut m, Word.fromU64(usize.toU64(pc))) }
+          run push(&mut m.*, Word.fromU64(usize.toU64(pc))) }
         0x59 => { let size = m.memory.length()
-          run push(&mut m, Word.fromU64(usize.toU64(size))) }
+          run push(&mut m.*, Word.fromU64(usize.toU64(size))) }
         0x5b => {}
         0xfe => { fail VmError.InvalidInstruction }
         _ => { fail VmError.UnsupportedInstruction }
       }
     }
   }
-  if reverted {
-    m.balance = ctx.balance
-    m.logs.clear()
-    m.storage.clear()
-    m.transient.clear()
-    run m.storage.appendSlice(initial)
-    run m.transient.appendSlice(transient)
-  }
-  return FrameResult { balance: m.balance, logs: move m.logs, calls: move m.calls, reverted: reverted, data: move output, storage: move m.storage, transient: move m.transient }
+  return reverted
 }
