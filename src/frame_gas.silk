@@ -13,12 +13,15 @@ impl Copy for AccountBalance {}
 
 pub struct ChangedSlot {pub address:Word,pub key:Word,pub value:Word,pub transient:bool}
 impl Copy for ChangedSlot {}
+struct AccountNonce {address:Word,value:u64}
+impl Copy for AccountNonce {}
+pub struct NewContract {pub address:Word,pub runtime:List<u8>,pub destroyed:bool}
 struct AccessedSlot {address:Word,key:Word}
 impl Copy for AccessedSlot {}
 
 pub struct Meter {
   pub origin:Word,
-  pub writes:List<ChangedSlot>,
+  pub writes:List<ChangedSlot>, nonces:List<AccountNonce>, pub created:List<NewContract>,
   pub enabled:bool,
   pub left:u64,
   pub refund:u64,
@@ -26,17 +29,59 @@ pub struct Meter {
 }
 impl Meter {
   pub fn make(enabled:bool,gas:u64) -> Meter {
-    return Meter{enabled:enabled,left:gas,refund:0,origin:Word.zero(),writes:List<ChangedSlot>.make(),warm:List<AccessedSlot>.make(),accounts:List<Word>.make(),balances:List<AccountBalance>.make()}
+    return Meter{enabled:enabled,left:gas,refund:0,origin:Word.zero(),writes:List<ChangedSlot>.make(),nonces:List<AccountNonce>.make(),created:List<NewContract>.make(),warm:List<AccessedSlot>.make(),accounts:List<Word>.make(),balances:List<AccountBalance>.make()}
   }
   pub effect fn child(self:&Self,gas:u64) -> Meter ! OutOfMemoryError ? &mut Allocator {
     let mut next=Meter.make(true,gas)
     next.origin=self.origin
     run next.writes.appendSlice(self.writes.asSlice())
+    run next.nonces.appendSlice(self.nonces.asSlice())
+    let mut i:usize=0
+    while i<self.created.length() {
+      let item=&self.created.asSlice()[i]
+      let mut code=List<u8>.make()
+      run code.appendBytes(item.runtime.asSlice())
+      run next.created.append(NewContract{address:item.address,runtime:move code,destroyed:item.destroyed})
+      i=i+1
+    }
     next.refund=self.refund
     run next.warm.appendSlice(self.warm.asSlice())
     run next.accounts.appendSlice(self.accounts.asSlice())
     run next.balances.appendSlice(self.balances.asSlice())
     return move next
+  }
+  pub fn creation(self:&Self,address:Word) -> usize {
+    let mut i:usize=0
+    while i<self.created.length() && self.created.asSlice()[i].address.compare(address)!=0 {i=i+1}
+    return i
+  }
+  pub fn deleted(self:&Self,address:Word) -> bool {
+    let i=self.creation(address)
+    return i<self.created.length() && self.created.asSlice()[i].destroyed
+  }
+  pub fn nonce(self:&Self,address:Word) -> u64 {
+    let mut i:usize=0
+    while i<self.nonces.length() {
+      let item=self.nonces.get(i)
+      if item.address.compare(address)==0 {return item.value}
+      i=i+1
+    }
+    return 0
+  }
+  pub effect fn setNonce(self:&mut Self,address:Word,nonce:u64) -> () ! OutOfMemoryError ? &mut Allocator {
+    let value=AccountNonce{address:address,value:nonce}
+    let mut i:usize=0
+    while i<self.nonces.length() {
+      if self.nonces.get(i).address.compare(address)==0 {self.nonces.set(i,value)
+        return}
+      i=i+1
+    }
+    if nonce!=0 {run self.nonces.append(value)}
+  }
+  pub effect fn touch(self:&mut Self,address:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut i:usize=0
+    while i<self.accounts.length() && self.accounts.get(i).compare(address)!=0 {i=i+1}
+    if i==self.accounts.length() {run self.accounts.append(address)}
   }
   pub fn balance(self:&Self,address:Word) -> Word {
     let mut i:usize=0
