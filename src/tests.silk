@@ -1,4 +1,11 @@
+import case_tests as CaseTests
 import pipeline as Pipeline
+import projection as Projection
+import kernel { Book, NameId }
+import kernel_core as Core { CheckError }
+import kernel_words as Words
+import kernel_text as KernelText { FormatError }
+import silk.num.usize
 import flat { Program, Flat, Operator }
 import views as Views { SourceError }
 import validator as Validator
@@ -363,4 +370,71 @@ test effect fn accountCreationCharges() -> () ! VmError | OutOfMemoryError | Ass
   let mut allocator=Allocator.systemAllocatorProvider()
   run fundedCalls(b"\x5f\x5f\x5f\x5f\x60\x01\x61\x00\x04\x5a\xf1\x50\x5f\x5f\x5f\x5f\x60\x01\x61\x00\x04\x5a\xf1\x50\x61\x00\x04\x31\x5f\x52\x61\x00\x04\x3f\x60\x20\x52\x60\x40\x5f\xf3",61106) |> Effect.provideMut<Allocator>(&mut allocator)
   run fundedCalls(b"\x5f\x5f\x5f\x5f\x60\x01\x61\xba\x11\x5a\xf1\x50\x5f\x5f\x5f\x5f\x60\x01\x61\xba\x11\x5a\xf1\x50\x61\xba\x11\x31\x5f\x52\x61\xba\x11\x3f\x60\x20\x52\x60\x40\x5f\xf3",58636) |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn constructor(book: &Book, core: &mut Core.Core, name: &[u8], unit: usize, args: &[usize]) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let label = run core.put(Core.LAB, 1, Words.nameId(book, name), 0, 0)
+  let mut tail = unit
+  let mut i = args.length
+  while i > 0 {
+    i = i - 1
+    tail = run core.put(Core.TUP, 1, args[i], tail, 0)
+  }
+  return run core.put(Core.TUP, 1, label, tail, 0)
+}
+
+effect fn projectStorage() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut offset: usize = 0
+  let book = run KernelText.parse(b"tags : <(),State,WNil,WCon,False,True,None,Some,storage_3a_OnlyLeft,storage_3a_TwoSides> = .State", &mut offset)
+  let mut core = run Core.read(&book)
+  let unit = run core.put(Core.LAB, 1, Words.nameId(&book, b"()"), 0, 0)
+  let no = run constructor(&book, &mut core, b"False", unit, &[])
+  let yes = run constructor(&book, &mut core, b"True", unit, &[])
+  let mut zero = run constructor(&book, &mut core, b"WNil", unit, &[])
+  let mut i: usize = 0
+  while i < 255 {
+    zero = run constructor(&book, &mut core, b"WCon", unit, &[no, zero])
+    i = i+1
+  }
+  let one = run constructor(&book, &mut core, b"WCon", unit, &[yes, zero])
+  zero = run constructor(&book, &mut core, b"WCon", unit, &[no, zero])
+  // Leave a zero value at key 0 and a nonzero value at key 1 << 159.
+  let mut trie = run constructor(&book, &mut core, b"storage_3a_TwoSides", unit, &[zero, one])
+  i = 0
+  while i < 159 {
+    trie = run constructor(&book, &mut core, b"storage_3a_OnlyLeft", unit, &[trie])
+    i = i+1
+  }
+  let map = run constructor(&book, &mut core, b"Some", unit, &[trie])
+  let state = run constructor(&book, &mut core, b"State", unit, &[map, one, one])
+  let tag = NameId { index: usize.toU32(Words.nameId(&book, b"State")) }
+  let layout = Projection.Layout { slots: &[7, 0, 0], maps: &[true, false, false], transients: &[false, false, true] }
+  let result = run Pipeline.project(&book, &mut core, state, tag, &layout)
+  run Testing.expect(result.storage.length() == 2 && result.transient.length() == 1, "omit zero map leaves and keep storage namespaces separate")
+  // Keccak-256 of the padded address followed by the padded declaration slot 7.
+  let expected = Word { limbs: [0x2be0c735b65e2d73, 0xda2f3ad65631729e, 0xb1e9fa501a7cf33a, 0xd502725371c0033b] }
+  let mapCell = result.storage.get(0)
+  run Testing.expect(mapCell.key.compare(expected) == 0 && mapCell.value.compare(Word.fromU64(1)) == 0, "map uses all 160 low-first address bits and the Solidity layout")
+  run Testing.expect(result.storage.get(1).key.byteLength() == 0 && result.transient.get(0).key.byteLength() == 0, "persistent and transient slot zero coexist")
+  let incomplete = Projection.Layout { slots: &[7], maps: &[true], transients: &[false] }
+  match move run Effect.result(Pipeline.project(&book, &mut core, state, tag, &incomplete)) {
+    Result<Projection.State, CheckError | OutOfMemoryError>.Success { value } => {
+      drop value
+      run Testing.expect(false, "a partial layout cannot silently drop checked fields")
+    }
+    Result<Projection.State, CheckError | OutOfMemoryError>.Failure { error } => match move error {
+      CheckError reason => run Testing.expect(reason == CheckError.InvalidLabel, "reject unconsumed constructor fields")
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+test effect fn kernelStorageProjection() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run projectStorage() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+test effect fn multiFrameCases() -> () ! VmError | OutOfMemoryError | AssertionError<'static> {
+  run CaseTests.runCases()
 }

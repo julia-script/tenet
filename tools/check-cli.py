@@ -196,6 +196,12 @@ def check_helpers(artifact):
     state.set_storage(account, 0, 17)
     expected = 17
     for x, y in [(7, 3), (0, 1), (modulus - 1, modulus - 1), (19, 1 << 255)]:
+        difference = invoke("rearranged(uint256,uint256)", [x, y], True)
+        assert int.from_bytes(difference, "big") == (x - y) % modulus
+        total = invoke("complement_sum(uint256,uint256)", [x, y], True)
+        assert int.from_bytes(total, "big") == (~x + y) % modulus
+        preserved = invoke("retained(uint256,uint256)", [x, y], True)
+        assert int.from_bytes(preserved, "big") == ~x % modulus
         masked = invoke("masked(uint256,uint256,uint256)", [x, y, 0xFEED], True)
         assert int.from_bytes(masked, "big") == ((x & ~y) ^ (0xFEED | y))
         result = invoke("adjusted_value(uint256,uint256)", [x, y], True)
@@ -205,6 +211,43 @@ def check_helpers(artifact):
         assert invoke("adjust(uint256)", [x]) == b""
         expected = (expected - 4 * x) % modulus
         assert state.get_storage(account, 0) == expected
+
+
+def check_bytes32(artifact):
+    from eth_abi import encode
+
+    assert artifact["manifest"]["validationScope"] == "fixed-bytes32-abi-v13"
+
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    methods = {m["name"]: m for m in artifact["abi"] if m["type"] == "function"}
+    assert methods["echo"]["inputs"][0]["type"] == methods["echo"]["outputs"][0]["type"] == "bytes32"
+    assert [p["type"] for p in methods["append_size"]["inputs"]] == ["bytes", "bytes32", "address"]
+    assert methods["offset"]["outputs"][0]["type"] == "uint256"
+
+    def invoke(signature, types, values, static=True):
+        data = keccak(signature.encode())[:4] + encode(types, values)
+        return vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=static), tx)
+
+    owner = bytes.fromhex("1234" + "00" * 17 + "ab")
+    for value in (bytes(32), bytes(range(32)), b"\x80" + bytes(31), b"\xff" * 32):
+        integer = int.from_bytes(value, "big")
+        echo = invoke("echo(bytes32)", ["bytes32"], [value])
+        assert not echo.is_error and echo.output == value
+        saved = invoke("save(bytes32)", ["bytes32"], [value], False)
+        assert not saved.is_error and state.get_storage(account, 0) == integer
+        stored = invoke("stored()", [], [])
+        assert not stored.is_error and stored.output == value
+        offset = invoke("offset(address,bytes32,uint256)", ["address", "bytes32", "uint256"], [owner, value, 1])
+        assert not offset.is_error and int.from_bytes(offset.output, "big") == (integer + 1) % 2**256
+        for size in (0, 1, 33):
+            mixed = invoke("append_size(bytes,bytes32,address)", ["bytes", "bytes32", "address"],
+                           [bytes(size), value, owner])
+            assert not mixed.is_error and mixed.output == ((integer + size) % 2**256).to_bytes(32, "big")
+
+    assert invoke("echo(uint256)", ["uint256"], [0]).is_error
+    assert invoke("echo(bytes32)", [], []).is_error
+    assert invoke("offset(address,bytes32,uint256)", ["uint256", "bytes32", "uint256"],
+                  [1 << 160, bytes(32), 0]).is_error
 
 
 def check_bytes(artifact):
@@ -974,6 +1017,10 @@ def main():
         check_helpers(json.loads(previous))
         source = project / "main.tenet"
         original = source.read_text()
+        for wrong in ("Ops.keep(Word(32n),x)", "Ops.keep(256n,x)", "Ops.keep(Word(256n))"):
+            source.write_text(original.replace("Ops.keep(Word(256n),x)", wrong))
+            run("build", success=False)
+            assert artifact.read_bytes() == previous
         source.write_text(original.replace("Word.sub(256n,x,doubled)", "Word.add(256n,x,doubled)"))
         run("build", success=False)
         assert artifact.read_bytes() == previous
@@ -987,6 +1034,34 @@ def main():
         library.write_text(library.read_text().replace("a,Word.zero(256n)", "a,a"))
         run("build", success=False)
         assert artifact.read_bytes() == previous
+        project = work / "bytes32"
+        shutil.copytree(ROOT / "examples/bytes32", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        native = json.loads(artifact.read_bytes())
+        check_bytes32(native)
+        run("build", "--release")
+        image = artifact.read_bytes()
+        released = json.loads(image)
+        assert released["deployedBytecode"] == native["deployedBytecode"]
+        assert released["manifest"]["kernels"] == ["silk", "lean-bendtt"]
+        source = project / "digest.tenet"
+        original = source.read_text()
+        for before, after in [
+            ("self.seed := Bytes32.to_word(value)", "self.seed := value"),
+            ("Bytes32.from_word(self.seed)", "Bytes32.from_word(U256.one())"),
+            ("Bytes32.from_word(self.seed)", "self.seed"),
+            ("Bytes32.to_word(value), delta", "value, delta"),
+            ("Bytes32.to_word(value), delta", "Bytes32.to_word(delta), delta"),
+            ("Bytes32.from_word(self.seed)", "Bytes32.from_word(Tx.caller())"),
+            ("view echo(value: Bytes32) -> Bytes32", "view echo(value: Bytes32) -> U256"),
+            ("contract Digest:", "event Announced{value: Bytes32}\n\ncontract Digest:"),
+            ("contract Digest:", "interface Remote:\n  view get() -> Bytes32\n\ncontract Digest:"),
+            ("contract Digest:", "interface Remote:\n  view get(x: Bytes32) -> U256\n\ncontract Digest:"),
+        ]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
         project = work / "bytes"
         shutil.copytree(ROOT / "examples/bytes", project)
         run("build", "--release")

@@ -1,0 +1,145 @@
+//! Evaluate closed contract data into sparse Solidity storage and transient slots.
+import kernel { Book, NameId }
+import kernel_core as K { Core, Node, CheckError }
+import kernel_eval as Eval
+import kernel_words as Words
+import keccak { keccak256 }
+import word { Word }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import machine { Slot }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+pub struct Layout<'a> {
+  pub slots: &'a [usize],
+  pub maps: &'a [bool],
+  pub transients: &'a [bool],
+}
+
+pub struct State {
+  pub storage: List<Slot>,
+  pub transient: List<Slot>,
+}
+
+// Solidity encodes both the address key and the mapping's declaration slot
+// as full big-endian ABI words in the Keccak preimage.
+pub fn mappingSlot(field: usize, key: Word) -> Word {
+  let base = Word.fromU64(usize.toU64(field))
+  let mut preimage: [u8; 64] = [0; 64]
+  let mut i: usize = 0
+  while i < 32 {
+    preimage[31-i] = key.lowByte(i)
+    preimage[63-i] = base.lowByte(i)
+    i = i+1
+  }
+  let hash = keccak256(&preimage)
+  return Word.fromBytes(&hash)
+}
+
+effect fn head(c: &mut Core, term: usize, fuel: &mut usize) -> Node
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mode = Eval.Mode { rigid: false, transparent: true, closed: false }
+  let value = run Eval.head(&mut c.*, mode, &mut fuel.*, term)
+  return c.nodes.get(value)
+}
+
+effect fn field(c: &mut Core, tail: &mut usize, fuel: &mut usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let pair = run head(&mut c.*, tail.*, &mut fuel.*)
+  if pair.op != K.TUP { fail CheckError.Mismatch }
+  tail.* = pair.b
+  return pair.a
+}
+
+effect fn end(c: &mut Core, tail: usize, unit: usize, fuel: &mut usize) -> ()
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let label = run head(&mut c.*, tail, &mut fuel.*)
+  if label.op != K.LAB || label.a != unit { fail CheckError.InvalidLabel }
+}
+
+struct Constructor { tag: usize, fields: usize }
+
+effect fn unpack(c: &mut Core, term: usize, fuel: &mut usize) -> Constructor
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let pair = run head(&mut c.*, term, &mut fuel.*)
+  if pair.op != K.TUP { fail CheckError.Mismatch }
+  let label = run head(&mut c.*, pair.a, &mut fuel.*)
+  if label.op != K.LAB { fail CheckError.InvalidLabel }
+  return Constructor { tag: label.a, fields: pair.b }
+}
+
+effect fn store(cells: &mut List<Slot>, slot: Word, value: Word) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+  if value.byteLength()!=0 { run cells.append(Slot { key: slot, value: value }) }
+}
+
+struct Branch { node: usize, depth: usize, key: Word }
+
+effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: usize, unit: usize,
+                  cells: &mut List<Slot>, fuel: &mut usize) -> ()
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let root = run unpack(&mut c.*, term, &mut fuel.*)
+  if root.tag == Words.nameId(book, b"None") { return run end(&mut c.*, root.fields, unit, &mut fuel.*) }
+  if root.tag != Words.nameId(book, b"Some") { fail CheckError.InvalidLabel }
+  let mut fields = root.fields
+  let node = run field(&mut c.*, &mut fields, &mut fuel.*)
+  run end(&mut c.*, fields, unit, &mut fuel.*)
+  let left = Words.nameId(book, b"storage_3a_OnlyLeft")
+  let right = Words.nameId(book, b"storage_3a_OnlyRight")
+  let both = Words.nameId(book, b"storage_3a_TwoSides")
+  let mut pending = List<Branch>.make()
+  run pending.append(Branch { node: node, depth: 0, key: Word.zero() })
+  while let Option<Branch>.Some { value: branch } = pending.pop() {
+    if branch.depth == 160 {
+      let value = run Words.readWord(&mut c.*, book, branch.node, &mut fuel.*)
+      run store(&mut cells.*, mappingSlot(slot, branch.key), value)
+    } else {
+      let fork = run unpack(&mut c.*, branch.node, &mut fuel.*)
+      if fork.tag != left && fork.tag != right && fork.tag != both { fail CheckError.InvalidLabel }
+      let mut children = fork.fields
+      if fork.tag != right {
+        let child = run field(&mut c.*, &mut children, &mut fuel.*)
+        run pending.append(Branch { node: child, depth: branch.depth+1, key: branch.key })
+      }
+      if fork.tag != left {
+        let child = run field(&mut c.*, &mut children, &mut fuel.*)
+        // Word(n) exposes its low bit first.
+        let bit = Word.fromU64(1).shiftLeft(Word.fromU64(usize.toU64(branch.depth)))
+        run pending.append(Branch { node: child, depth: branch.depth+1, key: branch.key.bitOr(bit) })
+      }
+      run end(&mut c.*, children, unit, &mut fuel.*)
+    }
+  }
+}
+
+pub effect fn project(book: &Book, c: &mut Core, term: usize, constructor: NameId, layout: &Layout<'_>) -> State
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let count = layout.slots.length
+  if layout.maps.length != count || layout.transients.length != count || term >= c.nodes.length() ||
+     c.free.get(term) != 0 || u32.toUsize(constructor.index) >= book.names.length() { fail CheckError.Mismatch }
+  let mut fuel: usize = 400000000
+  let value = run unpack(&mut c.*, term, &mut fuel)
+  if value.tag != u32.toUsize(constructor.index) { fail CheckError.InvalidLabel }
+  let mut state = State { storage: List<Slot>.make(), transient: List<Slot>.make() }
+  let unit = Words.nameId(book, b"()")
+  let mut tail = value.fields
+  let mut i: usize = 0
+  while i < count {
+    let member = run field(&mut c.*, &mut tail, &mut fuel)
+    let slot = layout.slots[i]
+    if layout.maps[i] {
+      if layout.transients[i] { fail CheckError.Mismatch }
+      run mapping(book, &mut c.*, member, slot, unit, &mut state.storage, &mut fuel)
+    } else {
+      let word = run Words.readWord(&mut c.*, book, member, &mut fuel)
+      let key = Word.fromU64(usize.toU64(slot))
+      if layout.transients[i] { run store(&mut state.transient, key, word) }
+      else { run store(&mut state.storage, key, word) }
+    }
+    i = i+1
+  }
+  run end(&mut c.*, tail, unit, &mut fuel)
+  return move state
+}

@@ -9,23 +9,19 @@ import silk.num.u32
 import kernel { Book, NameId, TermId }
 import kernel_check as Types
 import kernel_core { Core, CheckError }
-import kernel_words as WordLowering
+import kernel_words as WordLowering { Argument }
+import projection as Projection
 import flat { Flat, Fact, Operator, Program }
 import kernel_live as Live { LiveError }
 import kernel_export { encode }
 import kernel_text { FormatError }
 import silk.collections.list { List }
-import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import word { Word }
+import machine as VM { CallPlan, Callback, Slot, VmError }
 
-/// One storage or transient slot and its value.
-pub struct Cell {
-  pub slot: Word,
-  pub value: Word,
-}
-
-impl Copy for Cell {}
+/// Persistent and transient projections use the same slots as the native VM.
+pub type Cell = Slot
 
 /// The answer to one call out, as the adversary of the chain model gives it.
 pub struct Answer {
@@ -42,6 +38,9 @@ pub struct Answer {
 
 /// One call into the contract: what the frame is told, and the answers to its calls out.
 pub struct Frame {
+  /// A new transaction starts with empty transient storage. Otherwise this
+  /// frame sees the supplied projection or the preceding frame's transient state.
+  pub newTransaction: bool,
   pub caller: Word,
   pub value: Word,
   /// True for a frame entered by a read-only call: a write, a log or a call that pays reverts
@@ -64,6 +63,13 @@ pub struct Case {
   pub frames: List<Frame>,
 }
 
+/// Committed logs and the chronological external calls. Each call records
+/// its log position, prior logs, request, reply, and both storage snapshots.
+pub struct Trace {
+  pub logs: List<VM.Event>,
+  pub calls: List<VM.ExternalCall>,
+}
+
 /// Everything the chain can see of one frame. `trace` lists its logs and its calls out in
 /// order; each call out is recorded with its target, value and data, with whether the callee
 /// ran read-only, and with the storage, transient storage and balance foreign code could read
@@ -74,7 +80,7 @@ pub struct Outcome {
   pub storage: List<Cell>,
   pub transient: List<Cell>,
   pub balance: Word,
-  pub trace: List<u8>,
+  pub trace: Trace,
 }
 
 /// What a build hands back, besides the bytes.
@@ -84,7 +90,7 @@ pub struct Artifact {
 }
 
 /// An unimplemented stage is an explicit failure, even for an empty input.
-pub enum StageUnavailable { Project, Evaluate, Execute }
+pub enum StageUnavailable { Evaluate }
 
 /// Source text to a concrete block tree, with recoverable syntax diagnostics.
 pub effect fn parse(source: &[u8], diagnostics: &mut List<Diagnostic>) -> Syntax
@@ -121,6 +127,11 @@ pub effect fn exportKernel(book: &Book, out: &mut List<u8>) -> ()
 pub effect fn lower(book:&Book,core:&mut Core,entry:NameId) -> Program
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   return run WordLowering.lower(book,&mut core.*,entry)
+}
+
+pub effect fn specialize(book:&Book,core:&mut Core,entry:NameId,arguments:&[Argument]) -> Program
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run WordLowering.specialize(book,&mut core.*,entry,arguments)
 }
 
 fn opcode(operator:Operator) -> Opcode {
@@ -295,10 +306,9 @@ pub effect fn select(program:&Program,code:&mut List<Instruction>) -> ()
 
 /// The slots of a state, by the contract's layout: its storage in `storage`, its transient
 /// fields in `transient`. Both runs are compared in slots.
-pub effect fn project(book: &Book, contract: NameId, state: TermId, storage: &mut List<Cell>, transient: &mut List<Cell>) -> ()
-  ! StageUnavailable | OutOfMemoryError
-  ? &mut Allocator {
-  fail StageUnavailable.Project
+pub effect fn project(book: &Book, core: &mut Core, state: usize, constructor: NameId, layout: &Projection.Layout<'_>) -> Projection.State
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run Projection.project(book, &mut core.*, state, constructor, layout)
 }
 
 /// The reference meaning of a case: for each frame the kernel term
@@ -311,9 +321,69 @@ pub effect fn evaluate(book: &Book, contract: NameId, case: &Case, out: &mut Lis
   fail StageUnavailable.Evaluate
 }
 
-/// The same case, run as bytecode on the built-in EVM from the projected slots.
-pub effect fn execute(runtime: &[u8], storage: &[Cell], transient: &[Cell], case: &Case, out: &mut List<Outcome>) -> ()
-  ! StageUnavailable | OutOfMemoryError
-  ? &mut Allocator {
-  fail StageUnavailable.Execute
+/// Convert the VM's frame-exit state to the chain observation. Its frame
+/// balance includes the incoming transfer, which an outer revert also undoes.
+pub fn observe(frame:VM.FrameResult, priorBalance:Word) -> Outcome {
+  return Outcome{
+    reverted:frame.reverted,output:move frame.data,storage:move frame.storage,
+    transient:move frame.transient,balance:if frame.reverted {priorBalance} else {frame.balance},
+    trace:Trace{logs:move frame.logs,calls:move frame.calls},
+  }
+}
+
+/// Run an already entered, gas-abstracted frame. The case supplies a strict
+/// schedule for foreign contracts; the VM computes precompile answers itself.
+/// A nested callback schedule needs exit-state receipts for *every* inner
+/// frame, which the VM does not yet supply. Reject it before producing a trace.
+pub effect fn executeFrame(runtime:&[u8],storage:&[Cell],transient:&[Cell],address:Word,chain:Word,
+                           before:Word,frame:&Frame) -> Outcome
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  if address.byteLength()>20 || frame.caller.byteLength()>20 || (frame.readOnly && frame.value.byteLength()!=0) {
+    fail VmError.InvalidSchedule
+  }
+  let selfCall=frame.caller.compare(address)==0
+  let credited=if selfCall {before} else {before.wrappingAdd(frame.value)}
+  if (selfCall && frame.value.compare(before)>0) || credited.compare(before)<0 {fail VmError.InvalidSchedule}
+  let ctx=VM.Context{address:address,chain:chain,caller:frame.caller,value:frame.value,
+    readOnly:frame.readOnly,timestamp:frame.timestamp,number:frame.number,balance:credited}
+  let callbacks=List<Callback>.make()
+  let empty=List<Cell>.make()
+  let mut replies=List<CallPlan>.make()
+  let mut i:usize=0
+  while i<frame.answers.length() {
+    let answer=&frame.answers.asSlice()[i]
+    if answer.inner!=0 {fail VmError.InvalidSchedule}
+    run replies.append(CallPlan.Foreign{
+      reply:VM.Reply{ok:answer.ok,data:answer.data.asSlice(),gift:answer.gift},callbacks:callbacks.asSlice(),
+    })
+    i=i+1
+  }
+  let start=if frame.newTransaction {empty.asSlice()} else {transient}
+  let result=run VM.executeObserved(runtime,frame.calldata.asSlice(),storage,start,&ctx,100000,replies.asSlice())
+  return observe(move result,before)
+}
+
+/// Run one case from the independently projected state. A failed case
+/// (including an invalid schedule or unsupported world operation) appends
+/// no prefix of results. A contract REVERT is an ordinary observed outcome.
+pub effect fn execute(runtime:&[u8],storage:&[Cell],transient:&[Cell],case:&Case,out:&mut List<Outcome>) -> ()
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut results=List<Outcome>.make()
+  let mut i:usize=0
+  while i<case.frames.length() {
+    let frame=&case.frames.asSlice()[i]
+    let result=if i==0 {
+      run executeFrame(runtime,storage,transient,case.address,case.chain,case.balance,frame)
+    } else {
+      let previous=&case.frames.asSlice()[i-1]
+      if !frame.newTransaction && (frame.number.compare(previous.number)!=0 || frame.timestamp.compare(previous.timestamp)!=0) {
+        fail VmError.InvalidSchedule
+      }
+      let prior=&results.asSlice()[i-1]
+      run executeFrame(runtime,prior.storage.asSlice(),prior.transient.asSlice(),case.address,case.chain,prior.balance,frame)
+    }
+    run results.append(move result)
+    i=i+1
+  }
+  run out.appendList(move results)
 }

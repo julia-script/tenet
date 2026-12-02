@@ -1,0 +1,227 @@
+//! Native Cancun message execution against an Ethereum-style allocation.
+import machine as Machine { Account, Context, FrameResult, Slot, VmError }
+import word { Word }
+import decimal { number }
+import syntax { equal }
+import silk.json.value { Json, JsonEntry, Value }
+import silk.json.scanner { JsonError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.text.string { String }
+import silk.num.u8
+import silk.num.u64
+import silk.num.usize
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+effect fn members<'a>(obj:&'a Value) -> &'a [JsonEntry] ! VmError {
+  return match &obj.* {
+    Value.Object{entries} => entries.asSlice()
+    _ => {fail VmError.InvalidSchedule}
+  }
+}
+
+effect fn fields(obj:&Value,allowed:&[&[u8]]) -> () ! VmError {
+  let entries=run members(obj)
+  let mut i:usize=0
+  while i<entries.length {
+    let key=String.utf8Bytes(entries[i].key.view())
+    let mut j:usize=0
+    while j<allowed.length && !equal(key,allowed[j]) {j=j+1}
+    if j==allowed.length {fail VmError.InvalidSchedule}
+    i=i+1
+  }
+}
+
+effect fn hexDigit(c:u8) -> u8 ! VmError {
+  if c>=48 && c<=57 {return c-48}
+  if c>=65 && c<=70 {return c-55}
+  if c>=97 && c<=102 {return c-87}
+  fail VmError.InvalidSchedule
+}
+
+effect fn quantity(s:&[u8],width:usize) -> Word ! VmError {
+  if s.length<3 || s[0]!=48 || s[1]!=120 || s.length>2+width*2 {fail VmError.InvalidSchedule}
+  let mut bytes:[u8;32]=[0;32]
+  let mut i:usize=2
+  while i<s.length {
+    let at=64-(s.length-i)
+    let digit=run hexDigit(s[i])
+    if at%2==0 {bytes[at/2]=digit*16} else {bytes[at/2]=bytes[at/2]+digit}
+    i=i+1
+  }
+  return Word.fromBytes(&bytes)
+}
+
+effect fn scalar(field:Option<&Value>,width:usize) -> Word ! VmError {
+  if let Option<string>.Some{value:s}=Json.asString(field) {return run quantity(String.utf8Bytes(s),width)}
+  if let Option<u64>.Some{value:n}=Json.asU64(field) {return Word.fromU64(n)}
+  if field.isSome() {fail VmError.InvalidSchedule}
+  return Word.zero()
+}
+
+effect fn binary(field:Option<&Value>) -> List<u8> ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut out=List<u8>.make()
+  if !field.isSome() {return move out}
+  let text=match Json.asString(field) {
+    Option<string>.Some{value:s} => String.utf8Bytes(s)
+    Option<string>.None => {fail VmError.InvalidSchedule}
+  }
+  if text.length<2 || text[0]!=48 || text[1]!=120 || text.length%2!=0 {fail VmError.InvalidSchedule}
+  let mut i:usize=2
+  while i<text.length {
+    run out.append((run hexDigit(text[i]))*16+(run hexDigit(text[i+1])))
+    i=i+2
+  }
+  return move out
+}
+
+effect fn allocation(value:&Value) -> List<Account> ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut accounts=List<Account>.make()
+  let input=run members(value)
+  let mut i:usize=0
+  while i<input.length {
+    let address=run quantity(String.utf8Bytes(input[i].key.view()),20)
+    if Machine.accountIndex(accounts.asSlice(),address)<i {fail VmError.InvalidSchedule}
+    let account=&input[i].value
+    run fields(account,&[b"balance",b"nonce",b"code",b"storage"])
+    let mut item=Account.empty(address)
+    item.balance=run scalar(Json.field(account,"balance"),32)
+    let nonce=run scalar(Json.field(account,"nonce"),8)
+    item.nonce=nonce.limbs[0]
+    item.code=run binary(Json.field(account,"code"))
+    if let Option<&Value>.Some{value:slots}=Json.field(account,"storage") {
+      let entries=run members(slots)
+      let mut j:usize=0
+      while j<entries.length {
+        let key=run quantity(String.utf8Bytes(entries[j].key.view()),32)
+        let amount=run scalar(Option<&Value>.some(&entries[j].value),32)
+        let mut k:usize=0
+        while k<item.storage.length() {
+          if item.storage.get(k).key.compare(key)==0 {fail VmError.InvalidSchedule}
+          k=k+1
+        }
+        run item.storage.append(Slot{key:key,value:amount})
+        j=j+1
+      }
+    }
+    run accounts.append(move item)
+    i=i+1
+  }
+  return move accounts
+}
+
+effect fn appendByte(out:&mut Bytes,byte:u8) -> () ! OutOfMemoryError ? &mut Allocator {
+  let digits=b"0123456789abcdef"
+  run out.append(&[digits[u8.toUsize(byte/16)],digits[u8.toUsize(byte%16)]])
+}
+
+effect fn bytes(out:&mut Bytes,data:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"\"0x")
+  let mut i:usize=0
+  while i<data.length {run appendByte(&mut out.*,data[i])
+    i=i+1}
+  run out.append(b"\"")
+}
+
+effect fn word(out:&mut Bytes,value:Word,width:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"\"0x")
+  let mut i=width
+  while i>0 {i=i-1
+    run appendByte(&mut out.*,value.lowByte(i))}
+  run out.append(b"\"")
+}
+
+effect fn slots(out:&mut Bytes,items:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"{")
+  let mut first=true
+  let mut i:usize=0
+  while i<items.length {
+    if items[i].value.byteLength()!=0 {
+      if !first {run out.append(b",")}
+      first=false
+      run word(&mut out.*,items[i].key,32)
+      run out.append(b":")
+      run word(&mut out.*,items[i].value,32)
+    }
+    i=i+1
+  }
+  run out.append(b"}")
+}
+
+effect fn receipt(result:&FrameResult,accounts:&[Account]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out=run Bytes.copy(b"{\"status\":\"")
+  run out.append(if result.exceptional {b"exception"} else if result.reverted {b"revert"} else {b"success"})
+  run out.append(b"\",\"gasRemaining\":")
+  run number(&mut out,u64.toUsize(result.meter.left))
+  run out.append(b",\"refundCounter\":")
+  run number(&mut out,u64.toUsize(result.meter.refund))
+  run out.append(b",\"output\":")
+  run bytes(&mut out,result.data.asSlice())
+  run out.append(b",\"accounts\":{")
+  let mut i:usize=0
+  while i<result.meter.balances.length() {
+    let item=result.meter.balances.get(i)
+    if i!=0 {run out.append(b",")}
+    run word(&mut out,item.address,20)
+    run out.append(b":{\"balance\":")
+    run word(&mut out,item.amount,32)
+    run out.append(b",\"storage\":")
+    let persistent=run Machine.currentSlots(accounts,&result.meter,item.address,false)
+    run slots(&mut out,persistent.asSlice())
+    run out.append(b",\"transientStorage\":")
+    let transient=run Machine.currentSlots(accounts,&result.meter,item.address,true)
+    run slots(&mut out,transient.asSlice())
+    run out.append(b"}")
+    i=i+1
+  }
+  run out.append(b"},\"logs\":[")
+  i=0
+  while i<result.logs.length() {
+    if i!=0 {run out.append(b",")}
+    let log=&result.logs.asSlice()[i]
+    run out.append(b"{\"address\":")
+    run word(&mut out,log.address,20)
+    run out.append(b",\"topics\":[")
+    let mut j:usize=0
+    while j<log.topics.length() {
+      if j!=0 {run out.append(b",")}
+      run word(&mut out,log.topics.get(j),32)
+      j=j+1
+    }
+    run out.append(b"],\"data\":")
+    run bytes(&mut out,log.data.asSlice())
+    run out.append(b"}")
+    i=i+1
+  }
+  run out.append(b"]}\n")
+  return move out
+}
+
+pub effect fn execute(input:&[u8]) -> Bytes ! JsonError | VmError | OutOfMemoryError ? &mut Allocator {
+  let value=run Json.parse(input)
+  run fields(&value,&[b"alloc",b"to",b"gas",b"caller",b"value",b"data",b"timestamp",b"number",b"chainId",b"static"])
+  let accountField=Json.field(&value,"alloc")
+  let to=Json.field(&value,"to")
+  let limit=Json.field(&value,"gas")
+  if !to.isSome() || !limit.isSome() {fail VmError.InvalidSchedule}
+  let accounts=match accountField {
+    Option<&Value>.Some{value:a} => run allocation(a)
+    Option<&Value>.None => {fail VmError.InvalidSchedule}
+  }
+  let mut context=Context.empty()
+  if let Option<&Value>.Some{value:flag}=Json.field(&value,"static") {
+    context.readOnly=match &flag.* {Value.Bool{value:b} => b
+      _ => {fail VmError.InvalidSchedule}}
+  }
+  context.address=run scalar(to,20)
+  context.caller=run scalar(Json.field(&value,"caller"),20)
+  context.value=run scalar(Json.field(&value,"value"),32)
+  context.timestamp=run scalar(Json.field(&value,"timestamp"),32)
+  context.number=run scalar(Json.field(&value,"number"),32)
+  context.chain=run scalar(Json.field(&value,"chainId"),32)
+  let data=run binary(Json.field(&value,"data"))
+  let gas=run scalar(limit,8)
+  let result=run Machine.applyMessage(accounts.asSlice(),data.asSlice(),&context,gas.limbs[0])
+  return run receipt(&result,accounts.asSlice())
+}
