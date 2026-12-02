@@ -1801,6 +1801,16 @@ def main():
         run("build", proof, "-o", scalar_image, env=no_tools)
         native_scalars = json.loads(scalar_image.read_bytes())
         assert native_scalars["manifest"]["kernels"] == ["silk"]
+        closures = project / "local-functions.bend"
+        closures.write_text(
+            "import Base\ndef twice(+x: Bool) -> Bool: Bool.and(x,x)\n"
+            "def curried(x: Bool) -> Bool -> Bool: y => Bool.or(x,y)\n"
+            "def local(x: Bool) -> Bool:\n  both: @+arg: Bool -> Bool = +arg => Bool.and(arg,arg)\n  both(x)\n"
+            "def chained(x: Bool,y: Bool) -> Bool: curried(x)(y)\n"
+            "def cloned(x: Bool) -> Bool:\n  f = twice\n  f(x)\n"
+            "def yes() -> {local(chained(True{},False{})) == cloned(True{}) : Bool}: {==}\n"
+        )
+        run("prove", "--check-only", closures.name, env=no_tools)
         continuation = project / "native-continuation.bend"
         positive = (
             "import Base\ntype Run<-A: Data> is Type:\n"
@@ -1922,6 +1932,7 @@ def main():
         release_scalars = json.loads(scalar_image.read_bytes())
         assert release_scalars["manifest"]["kernels"] == ["silk", "lean-bendtt"]
         assert release_scalars["deployedBytecode"] == native_scalars["deployedBytecode"]
+        run("prove", "--verdict", closures.name, env=verified_env)
         run("prove", "--verdict", continuation.name, env=verified_env)
         run("prove", "--verdict", matrix.name, env=verified_env)
         run("prove", "--verdict", flags.name, env=verified_env)

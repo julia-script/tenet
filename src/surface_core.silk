@@ -308,15 +308,17 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
       value=value-1}
     return t
   }
+  let mult=q(&mut c.*)
   let name=run ident(&mut c.*)
   if take(&mut c.*,b"=>") {
     if reserved(name.asSlice()) {fail ElabError.Unsupported}
     run fresh(&scope.*,name.asSlice())
-    run scope.append(Binding{name:move name,typeId:TermId{index:u32.MAX},q:Quantity.Affine})
+    run scope.append(Binding{name:move name,typeId:TermId{index:u32.MAX},q:mult})
     let inner=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
     drop scope.pop()
-    return run add(&mut st.book,Term.Lam{quantity:Quantity.Affine,body:inner})
+    return run add(&mut st.book,Term.Lam{quantity:mult,body:inner})
   }
+  if mult!=Quantity.Affine {fail ElabError.Unsupported}
   if equal(name.asSlice(),b"Type") || equal(name.asSlice(),b"Data") {
     let q=run label(&mut st.book,if equal(name.asSlice(),b"Type") {b"Q1"} else {b"Q2"})
     return run add(&mut st.book,Term.Kind{quantity:q})
@@ -397,7 +399,7 @@ effect fn applyArgs(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut t=value
   let mut ty=domain
-  if take(&mut c.*,b"(") {
+  while take(&mut c.*,b"(") {
     if domain.index==u32.MAX {fail ElabError.Unsupported}
     if take(&mut c.*,b")") {
       if let Term.All{quantity:_,domain:_,codomain:_}=get(&st.book,ty) {fail ElabError.Unsupported}
@@ -709,11 +711,25 @@ effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding
       }
       let quantity=q(&mut value)
       let name=run symbolName(&mut value)
+      let typed=take(&mut value,b":")
+      let mut annotation=TermId{index:u32.MAX}
+      if typed {annotation=run typeExpr(&mut st.*,m,&mut value,&mut scope.*,0)}
       run need(&mut value,b"=")
-      let rhs=run expression(&mut st.*,m,&mut value,&mut scope.*,0)
+      let mut rhs=run expression(&mut st.*,m,&mut value,&mut scope.*,0)
       run end(&mut value)
+      if typed {rhs=run add(&mut st.book,Term.Ann{term:rhs,annotation:annotation})}
+      else {
+        // A known signature supplies the quantities at subsequent applications.
+        // The kernel independently checks the full let value and every use.
+        match get(&st.book,rhs) {
+          Term.Ref{name:symbol} => {annotation=st.book.defs.asSlice()[definition(&st.book,symbol)].annotation}
+          Term.Ann{term:_,annotation:ty} => {annotation=ty}
+          Term.Var{index} => {annotation=scope.asSlice()[scope.length()-1-u32.toUsize(index)].typeId}
+          _ => {}
+        }
+      }
       run lets.append(Local.Let{q:quantity,value:rhs})
-      run scope.append(Binding{name:move name,q:quantity,typeId:rhs})
+      run scope.append(Binding{name:move name,q:quantity,typeId:annotation})
       i=i+1
     }
   } else if i!=last {fail ElabError.Unsupported}
