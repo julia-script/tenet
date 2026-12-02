@@ -44,6 +44,8 @@ The [deposits example](examples/deposits) accumulates ETH per caller in a Solidi
 
 The allowances example declares `Map<Address, Map<Address, U256>>` and reads or writes an ordered pair with `self.allowances[owner][spender]`. Each address contributes a separate Solidity-compatible Keccak calculation. The checked model removes a row when its last value becomes zero. [Allowances example](examples/allowances)
 
+Persistent storage supports named records with `U256`, `Address`, and `Bool` members. Declare a record before the contract, as in `record Position{credits: U256, owner: Address, live: Bool}`, then declare a state field of type `Position` and access its members with `self.current.owner`. Each record starts on a slot boundary and its members use Solidity packing. The artifact lists member slots and byte offsets. Proofs can name the record constructor and quantify over entire record values. [Records example](examples/records)
+
 The [vault release](examples/vault) records the hashes of all four original declarations in its manifest. The CI artifact `tenet-vault-cancun` contains its ABI, layout, creation and runtime bytecode, and source maps.
 
 The [guarded flash loan](examples/flash-loan) uses transient storage to lock before a transfer, then checks the returned balance before unlocking. Both kernels prove that a committed loan covers its starting balance in unbounded arithmetic, a held lock refuses entry, and every successful frame restores the incoming lock value. The Cancun test checks repayment, the custom underpayment error and rollback.

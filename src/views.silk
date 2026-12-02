@@ -1,6 +1,7 @@
 //! Straight-line contracts with word storage, nonpayable entries, and views. The same
 //! expression tree supplies a transparent Bend definition and EVM instructions.
 import initializer as Init { Plan, Source, Store }
+import records as Records
 import pipeline as Pipeline
 import kernel_words { Argument }
 import flat { Flat, Program, Operator, Fact }
@@ -220,7 +221,7 @@ struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
 pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
 pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pub signature:Word}
-pub struct Contract { pub imports:Bytes,pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub packing:List<Packed.Member>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<u8>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
+pub struct Contract { pub records:List<Records.Definition>,pub groups:List<Records.Group>,pub imports:Bytes,pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub packing:List<Packed.Member>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<u8>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 impl Method {
   pub fn usesLiteral(self:&Self,value:Word) -> bool {
@@ -733,7 +734,7 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     run need(&mut c.*,b")")
   } else if Syntax.equal(id.asSlice(), b"self") && take(&mut c.*, b".") {
     if m.sends {m.resumes=true}
-    let name = run ident(&mut c.*)
+    let name = run storageName(&mut c.*)
     node.op = Op.Field
     node.a = run fieldIndex(fields, name.asSlice())
     node.address=m.fieldWidths.get(node.a)==20
@@ -902,6 +903,41 @@ effect fn guardedWord(c:&mut Cursor<'_>,method:&mut Method,fields:&[Bytes],maps:
   run method.expr.append(Expr {witness:Syntax.ROOT,op:op,a:left,b:right,address:false})
   method.fallible=true
   return result
+}
+
+effect fn storageName(c:&mut Cursor<'_>) -> Bytes ! SourceError | OutOfMemoryError ? &mut Allocator {
+  let mut name=run ident(&mut c.*)
+  if take(&mut c.*,b".") {
+    let member=run ident(&mut c.*)
+    run name.append(b".")
+    run name.append(member.asSlice())
+  }
+  return move name
+}
+
+effect fn recordHeader(c:&mut Cursor<'_>) -> Records.Definition ! SourceError | OutOfMemoryError ? &mut Allocator {
+  run need(&mut c.*,b"record")
+  let mut d=Records.Definition{name:run ident(&mut c.*),members:List<Bytes>.make(),widths:List<usize>.make()}
+  let typeName=d.name.asSlice()
+  if Syntax.equal(typeName,b"Bool") || Syntax.equal(typeName,b"U256") || Syntax.equal(typeName,b"Address") || Syntax.equal(typeName,b"Map") {fail SourceError.DuplicateName}
+  run need(&mut c.*,b"{")
+  while true {
+    let name=run ident(&mut c.*)
+    let mut j:usize=0
+    while j<d.members.length() {
+      if Syntax.equal(name.asSlice(),d.members.asSlice()[j].asSlice()) {fail SourceError.DuplicateName}
+      j=j+1
+    }
+    run need(&mut c.*,b":")
+    let width:usize=if take(&mut c.*,b"Address") {20} else if take(&mut c.*,b"Bool") {1} else {run need(&mut c.*,b"U256")
+      32}
+    run d.members.append(move name)
+    run d.widths.append(width)
+    if take(&mut c.*,b"}") {break}
+    run need(&mut c.*,b",")
+  }
+  run end(&mut c.*)
+  return move d
 }
 
 effect fn fieldIndex(fields: &[Bytes], name: &[u8]) -> usize ! SourceError {
@@ -1175,6 +1211,8 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
   let mut interfaces=List<Interface>.make()
   let mut root = Syntax.ROOT
   let mut methods = List<Method>.make()
+  let mut records=List<Records.Definition>.make()
+  let mut groups=List<Records.Group>.make()
   let mut fields = List<Bytes>.make()
   let mut maps=List<u8>.make()
   let mut transients=List<bool>.make()
@@ -1226,6 +1264,15 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       }
       run interfaces.append(Interface{name:move interfaceName,methods:move signatures})
     }
+    else if n.form==Form.Record && root==Syntax.ROOT && n.parent==Syntax.ROOT {
+      let record=run recordHeader(&mut c)
+      let mut j:usize=0
+      while j<records.length() {
+        if Syntax.equal(records.asSlice()[j].name.asSlice(),record.name.asSlice()) {fail SourceError.DuplicateName}
+        j=j+1
+      }
+      run records.append(move record)
+    }
     else if n.form==Form.Error && root==Syntax.ROOT && n.parent==Syntax.ROOT {
       let decl=run eventHeader(text,true)
       let id=decl.signature.shiftRight(Word.fromU64(224))
@@ -1249,6 +1296,11 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     else if n.form == Form.Contract && root == Syntax.ROOT && n.parent == Syntax.ROOT {
       run need(&mut c, b"contract")
       name = run ident(&mut c)
+      let mut t:usize=0
+      while t<records.length() {
+        if Syntax.equal(records.asSlice()[t].name.asSlice(),name.asSlice()) {fail SourceError.DuplicateName}
+        t=t+1
+      }
       run need(&mut c, b":")
       run end(&mut c)
       root = i
@@ -1264,10 +1316,48 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       transientBlock=i
     } else if n.parent!=Syntax.ROOT && (n.parent==state || n.parent==transientBlock) && n.form==Form.Statement {
       let transient=n.parent==transientBlock
+      let field = run ident(&mut c)
+      let mut j:usize=0
+      while j<fields.length() {
+        if Syntax.equal(fields.asSlice()[j].asSlice(),field.asSlice()) {fail SourceError.DuplicateName}
+        j=j+1
+      }
+      j=0
+      while j<groups.length() {
+        if Syntax.equal(groups.asSlice()[j].field.asSlice(),field.asSlice()) {fail SourceError.DuplicateName}
+        j=j+1
+      }
+      run need(&mut c,b":")
+      let saved=c.at
+      let typeName=run ident(&mut c)
+      j=0
+      while j<records.length() && !Syntax.equal(records.asSlice()[j].name.asSlice(),typeName.asSlice()) {j=j+1}
+      if j<records.length() {
+        if transient {fail SourceError.UnsupportedContract}
+        run end(&mut c)
+        let def=&records.asSlice()[j]
+        run groups.append(Records.Group{first:fields.length(),count:def.members.length(),definition:j,field:run Bytes.copy(field.asSlice()),typeName:move typeName})
+        storageCursor.align()
+        let mut k:usize=0
+        while k<def.members.length() {
+          let mut path=run Bytes.copy(field.asSlice())
+          run path.append(b".")
+          run path.append(def.members.asSlice()[k].asSlice())
+          let placed=storageCursor.place(def.widths.get(k))
+          run fields.append(move path)
+          run slots.append(placed.slot)
+          run packing.append(placed.member)
+          run transients.append(false)
+          run maps.append(0)
+          k=k+1
+        }
+        storageCursor.align()
+        i=i+1
+        continue
+      }
+      c.at=saved
       run transients.append(transient)
       if transient {transientCount=transientCount+1}
-      let field = run ident(&mut c)
-      run need(&mut c, b":")
       let mut levels:u8=0
       while take(&mut c,b"Map") {
         if transient || levels==2 {fail SourceError.UnsupportedContract}
@@ -1287,11 +1377,6 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
       run packing.append(placed.member)
       run maps.append(levels)
       run end(&mut c)
-      let mut j: usize = 0
-      while j < fields.length() {
-        if Syntax.equal(fields.asSlice()[j].asSlice(), field.asSlice()) { fail SourceError.DuplicateName }
-        j = j + 1
-      }
       run fields.append(move field)
     } else if n.form == Form.Init && n.parent == root && root != Syntax.ROOT && !explicitInit {
       init.payable=take(&mut c,b"payable")
@@ -1339,7 +1424,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         } else {
           run need(&mut stmt,b"self")
           run need(&mut stmt,b".")
-          let field=run ident(&mut stmt)
+          let field=run storageName(&mut stmt)
           let slot=run fieldIndex(fields.asSlice(),field.asSlice())
           if maps.get(slot)!=0 || transients.get(slot) || packing.get(slot).width==20 {fail SourceError.UnsupportedExpression}
           run need(&mut stmt,b":=")
@@ -1469,7 +1554,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
             if method.sends {method.writesAfter=true}
             if copyable {fail SourceError.ExpectedToken}
             run need(&mut term,b".")
-            let dest=run ident(&mut term)
+            let dest=run storageName(&mut term)
             field=run fieldIndex(fields.asSlice(),dest.asSlice())
             address=packing.get(field).width==20
             expected=if packing.get(field).width==1 {ScalarKind.Flag} else {ScalarKind.Word}
@@ -1624,7 +1709,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     i = i + 1
   }
   if root == Syntax.ROOT || methods.length() == 0 { fail SourceError.UnsupportedContract }
-  return Contract {imports:run importsOf(source),init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,packing:move packing,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
+  return Contract {records:move records,groups:move groups,imports:run importsOf(source),init:move init,helpers:move helpers,transientCount:transientCount,transients:move transients,slots:move slots,packing:move packing,errors:move errors,events:move events,maps:move maps,explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
 }
 
 effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -1795,7 +1880,9 @@ effect fn flowState(out:&mut Bytes,c:&Contract,bindings:&List<usize>) -> () ! Ou
   let mut i:usize=0
   while i<bindings.length() {
     if i!=0 {run out.append(b",")}
+    run Records.openMember(c.groups.asSlice(),i,b"",&mut out.*)
     run indexed(&mut out.*,b"field",bindings.get(i))
+    run Records.closeMember(c.groups.asSlice(),i,&mut out.*)
     i=i+1
   }
   run out.append(b"}")
@@ -1889,6 +1976,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
   if contract.mapDepth()==2 {
     run out.append(b"def NestedMap() -> Data: Maps.NestedTable\ndef nested_empty() -> NestedMap: None{}\ndef nested_get(m: NestedMap,a: Word(160n),b: Word(160n)) -> Word(256n): Maps.nested_get(m,a,b)\ndef nested_put(m: NestedMap,a: Word(160n),b: Word(160n),v: Word(256n)) -> NestedMap: Maps.nested_put(m,a,b,v)\n")
   }
+  run Records.emitTypes(contract.records.asSlice(),&mut out)
   run out.append(contract.helpers.asSlice())
   let count = contract.fields.length()
   if count != 0 {
@@ -1900,6 +1988,15 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
     let mut k: usize = 0
     while k < count {
       if k != 0 { run out.append(b", ") }
+      let g=Records.start(contract.groups.asSlice(),k)
+      if g<contract.groups.length() {
+        let group=&contract.groups.asSlice()[g]
+        run out.append(group.field.asSlice())
+        run out.append(b": ")
+        run out.append(group.typeName.asSlice())
+        k=k+group.count
+        continue
+      }
       run out.append(contract.fields.asSlice()[k].asSlice())
       run out.append(b": ")
       run out.append(if contract.maps.get(k)==2 {b"NestedMap"} else if contract.maps.get(k)==1 {b"AddressMap"} else {contract.fieldType(k)})
@@ -2026,7 +2123,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
       let mut k:usize=0
       while k<count {
         if k!=0 {run out.append(b",")}
+        run Records.openMember(contract.groups.asSlice(),k,b"",&mut out)
         run indexed(&mut out,b"f",k)
+        run Records.closeMember(contract.groups.asSlice(),k,&mut out)
         k=k+1
       }
       run indexed(&mut out,b"}: f",field)
@@ -2095,7 +2194,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
       j = 0
       while j < count {
         if j != 0 { run out.append(b", ") }
+        run Records.openMember(contract.groups.asSlice(),j,b"",&mut out)
         run indexed(&mut out, b"+field", j)
+        run Records.closeMember(contract.groups.asSlice(),j,&mut out)
         run bindings.append(j)
         j = j + 1
       }
@@ -2106,7 +2207,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         j=0
         while j<count {
           if j!=0 {run out.append(b",")}
+          run Records.openMember(contract.groups.asSlice(),j,b"",&mut out)
           run indexed(&mut out,b"+field",count+view.statements.length()+j)
+          run Records.closeMember(contract.groups.asSlice(),j,&mut out)
           j=j+1
         }
       }
@@ -2183,7 +2286,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
             let mut k:usize=0
             while k<count {
               if k!=0 {run out.append(b",")}
+              run Records.openMember(contract.groups.asSlice(),k,b"",&mut out)
               run indexed(&mut out,b"field",bindings.get(k))
+              run Records.closeMember(contract.groups.asSlice(),k,&mut out)
               k=k+1
             }
             run out.append(b"}")
@@ -2329,7 +2434,9 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
       j = 0
       while j < count {
         if j != 0 { run out.append(b", ") }
+        run Records.openMember(contract.groups.asSlice(),j,b"",&mut out)
         run indexed(&mut out, b"field", bindings.get(j))
+        run Records.closeMember(contract.groups.asSlice(),j,&mut out)
         j = j + 1
       }
       run out.append(b"}")

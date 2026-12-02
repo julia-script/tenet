@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -630,9 +631,21 @@ def check_solc_layout(artifact, declarations, *, bytecode=False):
             assert not reference[key]["storage"]
             continue
         actual = artifact[key]
-        fields = [{k: f[k] for k in ("label", "slot", "offset", "type")} for f in reference[key]["storage"]]
-        assert actual["storage"] == fields
-        assert actual["types"] == (reference[key]["types"] or {})
+        # solc appends a source-specific AST id to internal struct type keys.
+        # Compare canonical Solidity names, storage coordinates and nested member types.
+        def type_id(value):
+            return re.sub(r"(t_struct\([^)]*\))\d+_storage", r"\1_storage", value)
+
+        def member(field):
+            return {"label": field["label"], "slot": field["slot"], "offset": field["offset"], "type": type_id(field["type"])}
+
+        assert actual["storage"] == [member(field) for field in reference[key]["storage"]]
+        types = {}
+        for tag, definition in (reference[key]["types"] or {}).items():
+            if "members" in definition:
+                definition = {**definition, "members": [member(field) for field in definition["members"]]}
+            types[type_id(tag)] = definition
+        assert actual["types"] == types
     if bytecode:
         image = reference["evm"]
         return {"bytecode": "0x" + image["bytecode"]["object"],
@@ -666,6 +679,51 @@ def check_addition(artifact):
                 expected = (bytes.fromhex("4e487b71") + (17).to_bytes(32, "big") if signature == b"divide(uint256)"
                             else keccak(b"TooLarge(uint256,uint256)")[:4] + bytes(64))
                 assert result.is_error and result.output == expected and state.get_storage(account, 0) == value
+
+
+def check_records(artifact):
+    reference = check_solc_layout(artifact, """
+        struct Position { uint256 credits; address owner; bool live; }
+        bool enabled; Position current; bool locked; Position previous;
+        constructor() { current.live = true; current.credits = 13; }
+        function update(address account, bool flag, uint256 amount) external {
+            current.owner=account; current.live=flag; current.credits=amount;
+        }
+        function owner() external view returns(address) { return current.owner; }
+        function live() external view returns(bool) { return current.live; }
+        function credits() external view returns(uint256) { return current.credits; }
+    """, bytecode=True)
+    assert artifact["manifest"]["validationScope"] == "record-storage-v1"
+    assert [(f["label"], f["slot"]) for f in artifact["storageLayout"]["storage"]] == [
+        ("enabled", "0"), ("current", "1"), ("locked", "3"), ("previous", "4")]
+    members = artifact["storageLayout"]["types"]["t_struct(Position)_storage"]["members"]
+    assert [(m["label"],m["slot"],m["offset"]) for m in members] == [
+        ("credits","0",0), ("owner","1",0), ("live","1",20)]
+
+    def observations(image):
+        state, address, sender, tx, vm, runtime = deploy_cancun(image, reject_trailing=False)
+        def call(signature, args=(), static=False):
+            data = keccak(signature)[:4] + b"".join(v.to_bytes(32,"big") for v in args)
+            return vm.apply_message(state, Message(500_000,address,sender,0,data,runtime,is_static=static),tx)
+        assert state.get_storage(address,1) == 13 and state.get_storage(address,2) == 1 << 160
+        for key, value in [(0,1), (3,1), (4,2**159+3), (5,31337)]:
+            state.set_storage(address,key,value)
+        results = []
+        for args in [(2**160-1,0,2**255+7),(0,1,0)]:
+            assert call(b"update(address,bool,uint256)",args,static=True).is_error
+            assert not call(b"update(address,bool,uint256)",args).is_error
+            for sig, word in zip([b"owner()",b"live()",b"credits()"],args):
+                returned=call(sig,static=True)
+                assert not returned.is_error and returned.output==word.to_bytes(32,"big")
+            slots=[state.get_storage(address,i) for i in range(6)]
+            assert slots == [1,args[2],args[0] | (args[1]<<160),1,2**159+3,31337]
+            results.append(slots)
+        for args in [(2**160,0,0),(0,2,0)]:
+            assert call(b"update(address,bool,uint256)",args).is_error
+        return results
+    actual=observations(artifact)
+    if reference:
+        assert observations(reference)==actual
 
 
 def check_packed_fields(artifact):
@@ -1237,6 +1295,20 @@ def main():
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
+        project = work / "record-fields"
+        shutil.copytree(ROOT / "examples/records", project)
+        run("build", "--release")
+        artifact = project / "tenet-artifact.json"
+        image = artifact.read_bytes()
+        check_records(json.loads(image))
+        source = project / "ledger.tenet"
+        original = source.read_text()
+        for before, after in [("self.current.owner := owner","self.previous.owner := owner"),
+                              ("self.current.live := live","self.current.live := credits"),
+                              ("self.current.credits := credits","self.current.missing := credits")]:
+            source.write_text(original.replace(before,after))
+            run("build",success=False)
+            assert artifact.read_bytes()==image
         project = work / "packed-fields"
         shutil.copytree(ROOT / "examples/packed-fields", project)
         run("build", "--release")
