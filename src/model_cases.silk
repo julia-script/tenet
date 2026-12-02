@@ -1,0 +1,340 @@
+//! Differential samples start from a closed source state. The input bytes and
+//! frame context are the only shared inputs to the kernel and Cancun runs.
+import kernel { Book, NameId }
+import kernel_core as K { Core, CheckError }
+import kernel_words as Words
+import kernel_text as Text { FormatError }
+import decimal { number }
+import artifact { ProjectionCase, initSample }
+import scalar { ScalarKind }
+import model_properties as Properties { Declaration, PropertyError, Rules }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import model_evaluation as Model
+import pipeline as Pipeline
+import projection { Layout }
+import views { REPLY_LIMIT, Contract, Method }
+import machine as VM { Context, Event, Reply, Slot, VmError }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import syntax { equal }
+import word { Word }
+import silk.collections.bytes { Bytes }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+effect fn symbol(book:&Book,module:&[u8],local:&[u8]) -> NameId
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut name=run Bytes.copy(module)
+  run name.append(b"_3a_")
+  let mut i:usize=0
+  while i<local.length {
+    if local[i]==95 {run name.append(b"__")} else {run name.append(&[local[i]])}
+    i=i+1
+  }
+  let id=Words.nameId(book,name.asSlice())
+  if id==K.NONE {fail CheckError.UnknownName}
+  return NameId{index:usize.toU32(id)}
+}
+
+effect fn word(bytes:&mut Bytes,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=32
+  while i>0 {i=i-1
+    run bytes.append(&[value.lowByte(i)])}
+}
+
+effect fn calldata(method:&Method) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut bytes=Bytes.make()
+  if method.receive {return move bytes}
+  let selector=Word.fromU64(method.selector)
+  run bytes.append(&[selector.lowByte(3),selector.lowByte(2),selector.lowByte(1),selector.lowByte(0)])
+  let mut tails=Bytes.make()
+  let mut i:usize=0
+  while i<method.args.length() {
+    if method.argBytes.get(i) {
+      run word(&mut bytes,Word.fromU64(usize.toU64(32*method.args.length()+tails.length())))
+      run word(&mut tails,Word.fromU64(1))
+      run word(&mut tails,Word.fromU64(0x53).shiftLeft(Word.fromU64(248)))
+    } else {
+      let value=if method.argAddresses.get(i) {Word.fromU64(usize.toU64(0x301+i))}
+        else if method.flagArgument(i) {Word.fromU64(1)}
+        else if equal(method.paramABI(i),b"int256") {Word.fromU64(1).shiftLeft(Word.fromU64(255))}
+        else if equal(method.paramABI(i),b"bytes32") {Word.fromU64(0xba).shiftLeft(Word.fromU64(248)).bitOr(Word.fromU64(3))}
+        else {Word.fromU64(usize.toU64(1+i))}
+      run word(&mut bytes,value)
+    }
+    i=i+1
+  }
+  run bytes.append(tails.asSlice())
+  return move bytes
+}
+
+fn slotsEqual(a:&[Slot],b:&[Slot]) -> bool {
+  let mut i:usize=0
+  while i<a.length {
+    if VM.load(b,a[i].key).compare(a[i].value)!=0 {return false}
+    i=i+1
+  }
+  i=0
+  while i<b.length {
+    if VM.load(a,b[i].key).compare(b[i].value)!=0 {return false}
+    i=i+1
+  }
+  return true
+}
+
+fn logsEqual(left:&[Event],right:&[Event]) -> bool {
+  if left.length!=right.length {return false}
+  let mut i:usize=0
+  while i<left.length {
+    let a=&left[i]
+    let b=&right[i]
+    if a.address.compare(b.address)!=0 || !equal(a.data.asSlice(),b.data.asSlice()) || a.topics.length()!=b.topics.length() {return false}
+    let mut j:usize=0
+    while j<a.topics.length() {
+      if a.topics.get(j).compare(b.topics.get(j))!=0 {return false}
+      j=j+1
+    }
+    i=i+1
+  }
+  return true
+}
+
+pub struct Account { pub state:usize, pub balance:Word, pub consumed:usize, pub reverted:bool }
+
+pub effect fn compareFrame(book:&Book,c:&mut Core,entry:NameId,state:usize,ctor:NameId,layout:&Layout<'_>,
+                           code:&[u8],ctx:&Context,input:&[u8],replies:&[Reply<'_>]) -> Account
+  ! CheckError | VmError | OutOfMemoryError ? &mut Allocator {
+  return run compareScheduled(book,&mut c.*,entry,state,ctor,layout,code,ctx,input,replies,&[],&[])
+}
+
+pub effect fn compareScheduled(book:&Book,c:&mut Core,entry:NameId,state:usize,ctor:NameId,layout:&Layout<'_>,
+                                code:&[u8],ctx:&Context,input:&[u8],replies:&[Reply<'_>],spans:&[Pipeline.Answer],children:&[Pipeline.Frame]) -> Account
+  ! CheckError | VmError | OutOfMemoryError ? &mut Allocator {
+  let rules=Rules.empty()
+  return match move run Effect.result(compareProperties(book,&mut c.*,entry,state,ctor,layout,code,ctx,input,replies,spans,children,&rules)) {
+    Result<Account,PropertyError | CheckError | VmError | OutOfMemoryError>.Success{value} => move value
+    Result<Account,PropertyError | CheckError | VmError | OutOfMemoryError>.Failure{error} => match move error {
+      PropertyError unused => {drop unused
+        fail CheckError.Mismatch}
+      CheckError why => {fail why}
+      VmError why => {fail why}
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+}
+
+pub effect fn compareProperties(book:&Book,c:&mut Core,entry:NameId,state:usize,ctor:NameId,layout:&Layout<'_>,
+                                code:&[u8],ctx:&Context,input:&[u8],replies:&[Reply<'_>],spans:&[Pipeline.Answer],children:&[Pipeline.Frame],rules:&Rules) -> Account
+  ! PropertyError | CheckError | VmError | OutOfMemoryError ? &mut Allocator {
+  let original=run Pipeline.project(book,&mut c.*,state,ctor,layout)
+  let mut fuel:usize=100000000
+  let mut model=if children.length==0 {
+    run Pipeline.evaluate(book,&mut c.*,entry,state,ctx,input,replies)
+  } else {
+    run Model.scheduled(book,&mut c.*,entry,state,ctx,input,replies,spans,children,0,&mut fuel)
+  }
+  let before=if ctx.caller.compare(ctx.address)==0 {ctx.balance} else {ctx.balance.wrappingSub(ctx.value)}
+  if model.reverted {model.balance=before}
+  let mut frame=Pipeline.Frame{caller:ctx.caller,value:ctx.value,readOnly:ctx.readOnly,timestamp:ctx.timestamp,
+    number:ctx.number,newTransaction:false,calldata:List<u8>.make(),answers:List<Pipeline.Answer>.make()}
+  run frame.calldata.appendBytes(input)
+  let mut n:usize=0
+  while n<model.consumed {
+    let mut bytes=List<u8>.make()
+    run bytes.appendBytes(replies[n].data)
+    run frame.answers.append(Pipeline.Answer{ok:replies[n].ok,data:move bytes,gift:replies[n].gift,inner:if n<spans.length {spans[n].inner} else {0}})
+    n=n+1
+  }
+  let mut observed=List<Pipeline.Outcome>.make()
+  run Pipeline.executeBranch(code,original.storage.asSlice(),original.transient.asSlice(),ctx.address,ctx.chain,before,&frame,children,&mut observed)
+  let mut cursor:usize=0
+  run compareReceipts(book,&mut c.*,ctor,layout,&model,observed.asSlice(),&mut cursor,rules)
+  if cursor!=observed.length() {fail CheckError.Mismatch}
+  return Account{state:model.state,balance:model.balance,consumed:model.consumed,reverted:model.reverted}
+}
+
+effect fn compareReceipts(book:&Book,c:&mut Core,ctor:NameId,layout:&Layout<'_>,model:&Model.Outcome,frames:&[Pipeline.Outcome],cursor:&mut usize,rules:&Rules) -> ()
+  ! PropertyError | CheckError | OutOfMemoryError ? &mut Allocator {
+  if cursor.*>=frames.length {fail CheckError.Mismatch}
+  let vm=&frames[cursor.*]
+  cursor.*=cursor.*+1
+  let finalState=run Pipeline.project(book,&mut c.*,model.state,ctor,layout)
+  if model.reverted!=vm.reverted || !equal(model.output.asSlice(),vm.output.asSlice()) ||
+    model.balance.compare(vm.balance)!=0 || !slotsEqual(finalState.storage.asSlice(),vm.storage.asSlice()) ||
+    !slotsEqual(finalState.transient.asSlice(),vm.transient.asSlice()) || !logsEqual(model.logs.asSlice(),vm.trace.logs.asSlice()) ||
+    model.calls.length()!=vm.trace.calls.length() {fail CheckError.Mismatch}
+  let mut i:usize=0
+  while i<model.calls.length() {
+    let a=&model.calls.asSlice()[i]
+    let b=&vm.trace.calls.asSlice()[i]
+    let back=run Pipeline.project(book,&mut c.*,a.state,ctor,layout)
+    if b.depth!=a.depth || a.readOnly!=b.readOnly || a.target.compare(b.target)!=0 || a.value.compare(b.value)!=0 ||
+      !equal(a.data.asSlice(),b.data.asSlice()) || a.balance.compare(b.balance)!=0 || a.accepted!=b.accepted ||
+      a.returnedBalance.compare(b.returnedBalance)!=0 || !equal(a.output.asSlice(),b.output.asSlice()) ||
+      b.logCount!=a.priorLogs.length() || !logsEqual(a.priorLogs.asSlice(),b.priorLogs.asSlice()) ||
+      !slotsEqual(back.storage.asSlice(),b.storage.asSlice()) || !slotsEqual(back.transient.asSlice(),b.transient.asSlice()) {fail CheckError.Mismatch}
+    i=i+1
+  }
+  run Properties.observe(book,&mut c.*,rules,model,vm.balance,vm.trace.calls.asSlice())
+  i=0
+  while i<model.children.length() {
+    run compareReceipts(book,&mut c.*,ctor,layout,&model.children.asSlice()[i],frames,&mut cursor.*,rules)
+    i=i+1
+  }
+}
+
+pub effect fn check(text:&[u8],module:&[u8],contract:&Contract,code:&[u8],declarations:&[Declaration],created:&[ProjectionCase],initialBalance:Word) -> ()
+  ! PropertyError | FormatError | CheckError | VmError | OutOfMemoryError ? &mut Allocator {
+  // Stateless modules expose their definitions directly, with no chain entry.
+  if contract.fields.length()==0 {return}
+  let mut offset:usize=0
+  let book=run Text.parse(text,&mut offset)
+  let mut c=run K.read(&book)
+  c.memoizeClosedHeads=true
+  let entry=run symbol(&book,module,if contract.hasPayments() {b"observed_entry"} else {b"entry"})
+  let empty=run symbol(&book,module,b"empty_state")
+  let ctor=run symbol(&book,module,contract.name.asSlice())
+  let mut state=run c.put(K.REF,1,u32.toUsize(empty.index),0,0)
+  let layout=Layout{groups:contract.groups.asSlice(),packing:contract.packing.asSlice(),slots:contract.slots.asSlice(),maps:contract.maps.asSlice(),transients:contract.transients.asSlice()}
+  let mut rules=Rules.empty()
+  let mut prop:usize=0
+  while prop<declarations.length {
+    let decl=&declarations[prop]
+    let mut owner=run Bytes.copy(b"module")
+    run number(&mut owner,decl.module)
+    let name=run symbol(&book,owner.asSlice(),decl.name.asSlice())
+    if decl.transition {run rules.transitions.append(u32.toUsize(name.index))}
+    else {run rules.invariants.append(u32.toUsize(name.index))}
+    prop=prop+1
+  }
+  if rules.active() {
+    if created.length==0 {fail CheckError.Mismatch}
+    let l=Model.labels(&book)
+    if contract.init.custom() {
+      let initializer=run symbol(&book,module,b"initial_state")
+      let reference=run c.put(K.REF,1,u32.toUsize(initializer.index),0,0)
+      let mut args=List<usize>.make()
+      run args.append(run Model.encodeWord(&mut c,&l,initialBalance,256))
+      let mut j:usize=0
+      while j<contract.init.args.length() {
+        let arg=contract.init.types.get(j)
+        let value=initSample(&contract.init,j)
+        let term=if arg.kind==ScalarKind.Flag {
+          run Model.data(&mut c,&l,Words.nameId(&book,if value.byteLength()==0 {b"False"} else {b"True"}),&[])
+        } else {
+          let bits=run Model.encodeWord(&mut c,&l,value,arg.bits())
+          if arg.kind.nominal() {
+            let tag=Words.nameId(&book,if arg.kind==ScalarKind.Bytes32 {b"bytes32_3a_Bytes32"} else {b"signed_3a_Signed"})
+            run Model.data(&mut c,&l,tag,&[bits])
+          } else {bits}
+        }
+        run args.append(term)
+        j=j+1
+      }
+      state=run Model.apply(&mut c,reference,args.asSlice())
+    }
+    let start=run Pipeline.project(&book,&mut c,state,ctor,&layout)
+    if !slotsEqual(start.storage.asSlice(),created[0].storage.asSlice()) || !slotsEqual(start.transient.asSlice(),created[0].transient.asSlice()) {fail CheckError.Mismatch}
+    let funds=run Model.encodeWord(&mut c,&l,initialBalance,256)
+    run Properties.check(&book,&mut c,&l,rules.invariants.asSlice(),&[state,funds],&[Word.zero(),Word.fromU64(1)])
+  }
+  let mut ctx=Context.empty()
+  ctx.address=Word.fromU64(0x100)
+  ctx.caller=Word.fromU64(0x200)
+  ctx.chain=Word.fromU64(1)
+  ctx.number=Word.fromU64(7)
+  ctx.timestamp=Word.fromU64(11)
+  ctx.balance=if rules.active() {initialBalance.wrappingAdd(Word.fromU64(19))} else {Word.fromU64(19)}
+  if rules.active() && ctx.balance.compare(initialBalance)<0 {fail CheckError.Mismatch}
+  if rules.active() {
+    let l=Model.labels(&book)
+    let funded=run Model.encodeWord(&mut c,&l,ctx.balance,256)
+    run Properties.check(&book,&mut c,&l,rules.invariants.asSlice(),&[state,funded],&[Word.zero(),Word.fromU64(1)])
+  }
+  // A partial selector cannot identify a method, including the receive entry.
+  let mut sampledCallback=false
+  let mut account=run compareProperties(&book,&mut c,entry,state,ctor,&layout,code,&ctx,b"\x55",&[],&[],&[],&rules)
+  let mut i:usize=0
+  while i<contract.methods.length() {
+    let method=&contract.methods.asSlice()[i]
+    ctx.value=if method.payable {Word.fromU64(1)} else {Word.zero()}
+    ctx.balance=account.balance.wrappingAdd(ctx.value)
+    let bytes=run calldata(method)
+    let mut scalar:[u8;32]=[0;32]
+    scalar[31]=1
+    let mut blob:[u8;64]=[0;64]
+    blob[31]=32
+    let mut replies=List<Reply>.make()
+    let mut refused=List<Reply>.make()
+    let mut staticReplies=List<Reply>.make()
+    let mut n:usize=0
+    while n<method.transferCount() {
+      let site=method.site(n)
+      let payload:&[u8]=if site.bytesResult {Slice.view(&blob,0,64)} else if site.typed && !site.unit {Slice.view(&scalar,0,32)} else {b""}
+      run replies.append(Reply{ok:true,gift:if site.query {Word.zero()} else {Word.fromU64(2)},data:payload})
+      run staticReplies.append(Reply{ok:true,gift:Word.zero(),data:payload})
+      run refused.append(Reply{ok:false,gift:Word.zero(),data:b"refused"})
+      n=n+1
+    }
+    let mut flag:usize=0
+    while flag<method.args.length() {
+      if method.flagArgument(flag) {
+        let mut changed=run Bytes.copy(bytes.asSlice())
+        let last=4+32*flag+31
+        let data=changed.asMutSlice()
+        data[last]=0
+        drop run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,changed.asSlice(),replies.asSlice(),&[],&[],&rules)
+        let invalid=changed.asMutSlice()
+        invalid[last]=2
+        let rejected=run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,changed.asSlice(),&[],&[],&[],&rules)
+        if !rejected.reverted {fail CheckError.Mismatch}
+      }
+      flag=flag+1
+    }
+    // Compare both reply paths from the same account. The successful schedule's
+    // exit state and balance feed the next ABI entry in this transaction.
+    if refused.length()!=0 {
+      drop run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),refused.asSlice(),&[],&[],&rules)
+    }
+    let readonly=Context{address:ctx.address,caller:ctx.caller,value:Word.zero(),balance:account.balance,
+      timestamp:ctx.timestamp,number:ctx.number,chain:ctx.chain,readOnly:true}
+    drop run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&readonly,bytes.asSlice(),staticReplies.asSlice(),&[],&[],&rules)
+    let next=run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),replies.asSlice(),&[],&[],&rules)
+    if next.consumed!=0 && !sampledCallback {
+      let mut tooLarge=List<u8>.make()
+      run tooLarge.appendRepeated(97,REPLY_LIMIT+1)
+      let mut kind:usize=0
+      while kind<2 {
+        let response=Reply{ok:kind==0,gift:Word.zero(),data:tooLarge.asSlice()}
+        let oversize=run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),&[move response],&[],&[],&rules)
+        if !oversize.reverted || oversize.consumed!=1 {fail CheckError.Mismatch}
+        kind=kind+1
+      }
+      // Re-enter before the first foreign answer. Prefer an entry which writes
+      // without another call; a view can still observe the handed-off state.
+      let mut childInput=run Bytes.copy(b"\x55")
+      let mut j:usize=0
+      while j<contract.methods.length() {
+        let member=&contract.methods.asSlice()[j]
+        if !member.sends {
+          childInput=run calldata(member)
+          if member.writes {break}
+        }
+        j=j+1
+      }
+      let mut callback=Pipeline.Frame{caller:Word.fromU64(0x401),value:Word.zero(),newTransaction:false,readOnly:false,
+        timestamp:ctx.timestamp,number:ctx.number,calldata:List<u8>.make(),answers:List<Pipeline.Answer>.make()}
+      run callback.calldata.appendBytes(childInput.asSlice())
+      let span=Pipeline.Answer{ok:true,data:List<u8>.make(),gift:Word.zero(),inner:1}
+      let children=[move callback]
+      let spans=[move span]
+      drop run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),replies.asSlice(),&spans,&children,&rules)
+      drop run compareProperties(&book,&mut c,entry,account.state,ctor,&layout,code,&ctx,bytes.asSlice(),refused.asSlice(),&spans,&children,&rules)
+      sampledCallback=true
+    }
+    account=move next
+    i=i+1
+  }
+}

@@ -1,0 +1,482 @@
+//! Normalize a checked kernel definition at symbolic inputs and lower its
+//! residual word data and primitives to a first-order expression graph.
+import kernel { Book, NameId }
+import kernel_core as K { Core, Node, CheckError }
+import kernel_eval as Eval { Relation }
+import bit_circuit { Circuit, Gate }
+import flat { Flat, Operator, Program }
+import word { Word }
+import syntax { equal }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import silk.num.usize
+import silk.num.u32
+import silk.core.ownership { Copy }
+
+/// Compile-time arguments instantiate the checked definition before erasure.
+pub union Argument {
+  Runtime { pub expression: usize },
+  Flag { pub expression: usize },
+  KnownFlag { pub value: bool },
+  Natural { pub value: usize },
+  WordType { pub width: usize },
+}
+impl Copy for Argument {}
+
+enum Primitive { Other, Zero, Inc, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight, Pick, Compare, Less, Equal }
+
+fn primitive(name: &[u8]) -> Primitive {
+  if equal(name,b"shifts_3a_left") {return Primitive.ShiftLeft}
+  if equal(name,b"shifts_3a_right") {return Primitive.ShiftRight}
+  if equal(name,b"Bool.pick") {return Primitive.Pick}
+  if equal(name,b"Word.cmp") {return Primitive.Compare}
+  if equal(name,b"Cmp.is__lt") {return Primitive.Less}
+  if equal(name,b"Cmp.is__eq") {return Primitive.Equal}
+  if equal(name,b"Word.zero") {return Primitive.Zero}
+  if equal(name,b"Word.inc") {return Primitive.Inc}
+  if equal(name,b"Word.add") {return Primitive.Add}
+  if equal(name,b"Word.sub") {return Primitive.Sub}
+  if equal(name,b"Word.mul") {return Primitive.Mul}
+  if equal(name,b"Word.and") {return Primitive.And}
+  if equal(name,b"Word.or") {return Primitive.Or}
+  if equal(name,b"Word.xor") {return Primitive.Xor}
+  if equal(name,b"Word.not") {return Primitive.Not}
+  return Primitive.Other
+}
+
+pub fn nameId(book:&Book, name:&[u8]) -> usize {
+  let mut i:usize=0
+  while i<book.names.length() {
+    if equal(book.names.asSlice()[i].asSlice(),name) {return i}
+    i=i+1
+  }
+  return K.NONE
+}
+
+// A constructor's label or argument tuple can itself be a transparent computation.
+effect fn data(c: &mut Core, term: usize, budget: &mut usize) -> Node
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let node = c.nodes.get(term)
+  if node.op == K.LAB || node.op == K.TUP { return node }
+  let mode = Eval.Mode { rigid: false, transparent: true, closed: false }
+  let reduced = run Eval.head(&mut c.*, mode, &mut budget.*, term)
+  return c.nodes.get(reduced)
+}
+
+// Read closed Word(256) data through the kernel evaluator, including values
+// computed by user-defined recursors. All constructor tags and field ends are checked.
+pub effect fn readWord(c:&mut Core,book:&Book,term:usize,budget:&mut usize) -> Word
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run readWidth(&mut c.*,book,term,256,&mut budget.*)
+}
+
+// Decode exactly the declared width, including values computed by recursors.
+pub effect fn readWidth(c:&mut Core,book:&Book,term:usize,width:usize,budget:&mut usize) -> Word
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if width>256 {fail CheckError.Mismatch}
+  let mode=Eval.Mode{rigid:false,transparent:true,closed:false}
+  let cons=nameId(book,b"WCon")
+  let nil=nameId(book,b"WNil")
+  let yes=nameId(book,b"True")
+  let no=nameId(book,b"False")
+  let unit=nameId(book,b"()")
+  let mut value=Word.zero()
+  let mut current=term
+  let mut i:usize=0
+  while i<=width {
+    let head=run Eval.head(&mut c.*,mode,&mut budget.*,current)
+    let cell=c.nodes.get(head)
+    if cell.op!=K.TUP {fail CheckError.Mismatch}
+    let tag=run data(&mut c.*,cell.a,&mut budget.*)
+    let fields=run data(&mut c.*,cell.b,&mut budget.*)
+    if tag.op!=K.LAB {fail CheckError.Mismatch}
+    if i==width {
+      if tag.a!=nil || fields.op!=K.LAB || fields.a!=unit {fail CheckError.Mismatch}
+      return value
+    }
+    if tag.a!=cons || fields.op!=K.TUP {fail CheckError.Mismatch}
+    let bitId=run Eval.head(&mut c.*,mode,&mut budget.*,fields.a)
+    let bit=c.nodes.get(bitId)
+    let rest=run data(&mut c.*,fields.b,&mut budget.*)
+    if bit.op!=K.TUP || rest.op!=K.TUP {fail CheckError.Mismatch}
+    let label=run data(&mut c.*,bit.a,&mut budget.*)
+    let bitEnd=run data(&mut c.*,bit.b,&mut budget.*)
+    let restEnd=run data(&mut c.*,rest.b,&mut budget.*)
+    if label.op!=K.LAB || bitEnd.op!=K.LAB || bitEnd.a!=unit || restEnd.op!=K.LAB || restEnd.a!=unit {fail CheckError.Mismatch}
+    if label.a==yes {value=value.bitOr(Word.fromU64(1).shiftLeft(Word.fromU64(usize.toU64(i))))}
+    else if label.a!=no {fail CheckError.Mismatch}
+    current=rest.a
+    i=i+1
+  }
+  fail CheckError.Mismatch
+}
+
+effect fn select(c:&mut Core, book:&Book, term:usize, inputs:usize, wordBits:usize, budget:&mut usize,
+                 depth:usize, code:&mut Program) -> u32
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if depth>256 || code.nodes.length()>24576 {fail CheckError.OutOfFuel}
+  let mode=Eval.Mode{rigid:false,transparent:false,closed:false}
+  let head=run Eval.head(&mut c.*,mode,&mut budget.*,term)
+  let mut n=c.nodes.get(head)
+  if n.op==K.TUP && c.free.get(head)==0 {
+    let value=run readWord(&mut c.*,book,head,&mut budget.*)
+    return run code.add(Flat.Constant{value:value})
+  }
+  if n.op==K.VAR && n.a<inputs {
+    return run code.add(Flat.Parameter{index:usize.toU32(n.a)})
+  }
+  let mut args:[usize;4]=[0;4]
+  let mut count:usize=0
+  while n.op==K.APP && count<4 {
+    args[count]=n.b
+    count=count+1
+    n=c.nodes.get(n.a)
+  }
+  if n.op!=K.REF || count==0 {fail CheckError.Mismatch}
+  let p=primitive(book.names.asSlice()[n.a].asSlice())
+  if p==Primitive.Pick && count==4 {
+    let condition=run Eval.head(&mut c.*,mode,&mut budget.*,args[2])
+    let test=c.nodes.get(condition)
+    if test.op!=K.APP {fail CheckError.Mismatch}
+    let testFn=c.nodes.get(test.a)
+    if testFn.op!=K.REF {fail CheckError.Mismatch}
+    let predicate=primitive(book.names.asSlice()[testFn.a].asSlice())
+    if predicate!=Primitive.Less && predicate!=Primitive.Equal {fail CheckError.Mismatch}
+    let cmp=run Eval.head(&mut c.*,mode,&mut budget.*,test.b)
+    let y=c.nodes.get(cmp)
+    if y.op!=K.APP {fail CheckError.Mismatch}
+    let x=c.nodes.get(y.a)
+    if x.op!=K.APP {fail CheckError.Mismatch}
+    let width=c.nodes.get(x.a)
+    if width.op!=K.APP || !(run Eval.compare(&mut c.*,mode,&mut budget.*,width.b,wordBits,Relation.Equal)) {fail CheckError.Mismatch}
+    let fnRef=c.nodes.get(width.a)
+    if fnRef.op!=K.REF || primitive(book.names.asSlice()[fnRef.a].asSlice())!=Primitive.Compare {fail CheckError.Mismatch}
+    let left=run select(&mut c.*,book,x.b,inputs,wordBits,&mut budget.*,depth+1,&mut code.*)
+    let right=run select(&mut c.*,book,y.b,inputs,wordBits,&mut budget.*,depth+1,&mut code.*)
+    let testId=run code.apply(if predicate==Primitive.Less {Operator.Less} else {Operator.Equal},&[left,right])
+    let yes=run select(&mut c.*,book,args[1],inputs,wordBits,&mut budget.*,depth+1,&mut code.*)
+    let no=run select(&mut c.*,book,args[0],inputs,wordBits,&mut budget.*,depth+1,&mut code.*)
+    return run code.add(Flat.Pick{condition:testId,then:yes,otherwise:no})
+  }
+  if (p==Primitive.ShiftLeft || p==Primitive.ShiftRight) && count==2 {
+    let value=run select(&mut c.*,book,args[1],inputs,wordBits,&mut budget.*,depth+1,&mut code.*)
+    let amount=run select(&mut c.*,book,args[0],inputs,wordBits,&mut budget.*,depth+1,&mut code.*)
+    return run code.apply(if p==Primitive.ShiftLeft {Operator.ShiftLeft} else {Operator.ShiftRight},&[value,amount])
+  }
+  if p==Primitive.Other || !(run Eval.compare(&mut c.*,mode,&mut budget.*,args[count-1],wordBits,Relation.Equal)) {fail CheckError.Mismatch}
+  if p==Primitive.Zero && count==1 {return run code.add(Flat.Constant{value:Word.zero()})}
+  if count==2 && (p==Primitive.Inc || p==Primitive.Not) {
+    let value=run select(&mut c.*,book,args[0],inputs,wordBits,&mut budget.*,depth+1,&mut code.*)
+    if p==Primitive.Not {return run code.apply(Operator.Not,&[value])}
+    let one=run code.add(Flat.Constant{value:Word.fromU64(1)})
+    return run code.apply(Operator.Add,&[value,one])
+  }
+  if count!=3 {fail CheckError.Mismatch}
+  let op=if p==Primitive.Add {Operator.Add} else if p==Primitive.Sub {Operator.Sub} else if p==Primitive.Mul {Operator.Mul}
+    else if p==Primitive.And {Operator.And} else if p==Primitive.Or {Operator.Or} else if p==Primitive.Xor {Operator.Xor}
+    else {fail CheckError.Mismatch}
+  let left=run select(&mut c.*,book,args[1],inputs,wordBits,&mut budget.*,depth+1,&mut code.*)
+  let right=run select(&mut c.*,book,args[0],inputs,wordBits,&mut budget.*,depth+1,&mut code.*)
+  return run code.apply(op,&[left,right])
+}
+
+pub effect fn prepare(book:&Book) -> Core ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut c=run K.read(book)
+  let mut id:usize=0
+  while id<book.names.length() {
+    let ix=c.indices.get(id)
+    let name=book.names.asSlice()[id].asSlice()
+    let p=primitive(name)
+    if ix!=K.NONE && ((p!=Primitive.Other && p!=Primitive.Pick) || equal(name,b"Word")) {
+      let mut d=c.defs.get(ix)
+      d.opaque=true
+      c.defs.set(ix,d)
+    }
+    id=id+1
+  }
+  return move c
+}
+
+effect fn reference(c:&mut Core,book:&Book,name:&[u8]) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let id=nameId(book,name)
+  if id==K.NONE || c.indices.get(id)==K.NONE {fail CheckError.UnknownName}
+  return run c.put(K.REF,1,id,0,0)
+}
+
+pub effect fn wordTerm(c:&mut Core,book:&Book,term:usize,inputs:usize,width:usize,budget:&mut usize,program:&mut Program) -> u32
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run select(&mut c.*,book,term,inputs,width,&mut budget.*,0,&mut program.*)
+}
+
+// Constructor representation of a checked Nat literal. Charge its unary size
+// to the same specialization budget as reduction.
+pub effect fn natural(c:&mut Core,book:&Book,size:usize,budget:&mut usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if size>budget.* {fail CheckError.OutOfFuel}
+  budget.*=budget.*-size
+  let zero=nameId(book,b"Zero")
+  let succ=nameId(book,b"Succ")
+  let unit=nameId(book,b"()")
+  if zero==K.NONE || succ==K.NONE || unit==K.NONE {fail CheckError.UnknownName}
+  let end=run c.put(K.LAB,1,unit,0,0)
+  let z=run c.put(K.LAB,1,zero,0,0)
+  let next=run c.put(K.LAB,1,succ,0,0)
+  let mut result=run c.put(K.TUP,1,z,end,0)
+  let mut i:usize=0
+  while i<size {
+    let fields=run c.put(K.TUP,1,result,end,0)
+    result=run c.put(K.TUP,1,next,fields,0)
+    i=i+1
+  }
+  return result
+}
+
+// A checked tagged value can flow through arbitrary transparent constructors
+// and eliminators. Specialize their kernel case trees at each Boolean choice
+// while keeping all word inputs symbolic.
+effect fn boolean(c:&mut Core,book:&Book,value:bool) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let tag=nameId(book,if value {b"True"} else {b"False"})
+  let unit=nameId(book,b"()")
+  if tag==K.NONE || unit==K.NONE {fail CheckError.UnknownName}
+  let label=run c.put(K.LAB,1,tag,0,0)
+  let fields=run c.put(K.LAB,1,unit,0,0)
+  return run c.put(K.TUP,1,label,fields,0)
+}
+
+// Keep only the four Base gates neutral while inspecting a bit. Transparent
+// user functions can produce the expression, and the two kernels subsequently
+// check the complete Base gate definitions against the emitted word program.
+struct Gates { names:[usize;4], definitions:[usize;4], opaque:[bool;4] }
+
+fn gates(c:&Core,book:&Book) -> Gates {
+  let names=[nameId(book,b"Bool.and"),nameId(book,b"Bool.or"),nameId(book,b"Bool.xor"),nameId(book,b"Bool.not")]
+  let mut result=Gates{names:names,definitions:[K.NONE;4],opaque:[false;4]}
+  let mut i:usize=0
+  while i<4 {
+    if names[i]!=K.NONE {
+      let ix=c.indices.get(names[i])
+      result.definitions[i]=ix
+      if ix!=K.NONE {result.opaque[i]=c.defs.get(ix).opaque}
+    }
+    i=i+1
+  }
+  return move result
+}
+
+fn stopGates(c:&mut Core,g:&Gates,stop:bool) -> () {
+  let mut i:usize=0
+  while i<4 {
+    let ix=g.definitions[i]
+    if ix!=K.NONE {
+      let mut d=c.defs.get(ix)
+      d.opaque=stop || g.opaque[i]
+      c.defs.set(ix,d)
+    }
+    i=i+1
+  }
+}
+
+effect fn bitExpression(c:&mut Core,g:&Gates,circuit:&mut Circuit,term:usize,bit:usize,inputs:usize,
+                        no:usize,yes:usize,budget:&mut usize,depth:usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if depth>=256 || budget.*==0 {fail CheckError.OutOfFuel}
+  budget.*=budget.*-1
+  let mode=Eval.Mode{closed:false,transparent:false,rigid:false}
+  let id=run Eval.head(&mut c.*,mode,&mut budget.*,term)
+  let n=c.nodes.get(id)
+  if id==no || id==yes {return run circuit.intern(if id==no {Gate.Zero} else {Gate.One},0,0)}
+  if n.op==K.VAR && n.a/256<inputs {return run circuit.intern(Gate.Input,n.a/256,bit+255-n.a%256)}
+  if n.op!=K.APP {fail CheckError.Mismatch}
+  let f=c.nodes.get(n.a)
+  if f.op==K.REF && f.a==g.names[3] {
+    let a=run bitExpression(&mut c.*,g,&mut circuit.*,n.b,bit,inputs,no,yes,&mut budget.*,depth+1)
+    return run circuit.intern(Gate.Not,a,0)
+  }
+  if f.op!=K.APP {fail CheckError.Mismatch}
+  let op=c.nodes.get(f.a)
+  if op.op!=K.REF {fail CheckError.Mismatch}
+  let gate=if op.a==g.names[0] {Gate.And} else if op.a==g.names[1] {Gate.Or}
+    else if op.a==g.names[2] {Gate.Xor} else {fail CheckError.Mismatch}
+  let a=run bitExpression(&mut c.*,g,&mut circuit.*,f.b,bit,inputs,no,yes,&mut budget.*,depth+1)
+  let b=run bitExpression(&mut c.*,g,&mut circuit.*,n.b,bit,inputs,no,yes,&mut budget.*,depth+1)
+  return run circuit.intern(gate,a,b)
+}
+
+// Open word arguments into WCon spines. Neutral Bool variables encode both
+// the argument and its bit position, without enumerating any input values.
+effect fn positionalWord(c:&mut Core,book:&Book,term:usize,inputs:usize,budget:&mut usize) -> Program
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mode=Eval.Mode{closed:false,transparent:false,rigid:false}
+  let wnil=nameId(book,b"WNil")
+  let wcon=nameId(book,b"WCon")
+  let unit=nameId(book,b"()")
+  if wnil==K.NONE || wcon==K.NONE || unit==K.NONE {fail CheckError.InvalidLabel}
+  let end=run c.put(K.LAB,1,unit,0,0)
+  let empty=run c.put(K.LAB,1,wnil,0,0)
+  let cons=run c.put(K.LAB,1,wcon,0,0)
+  let nil=run c.put(K.TUP,1,empty,end,0)
+  let mut env=List<usize>.make()
+  let mut arg=inputs
+  while arg>0 {
+    arg=arg-1
+    let mut spine=nil
+    let mut j:usize=256
+    while j>0 {
+      j=j-1
+      let v=run c.put(K.VAR,1,arg*256+j,0,0)
+      let tail=run c.put(K.TUP,1,spine,end,0)
+      let fields=run c.put(K.TUP,1,v,tail,0)
+      spine=run c.put(K.TUP,1,cons,fields,0)
+    }
+    run env.append(spine)
+  }
+  let no=run boolean(&mut c.*,book,false)
+  let yes=run boolean(&mut c.*,book,true)
+  let zero=nameId(book,b"Word.zero")
+  let mut tail=run Eval.sub(&mut c.*,term,env.asSlice(),0,K.NONE,0)
+  let g=gates(&c.*,book)
+  let mut circuit=Circuit.make()
+  let mut bit:usize=0
+  while true {
+    let t=run Eval.head(&mut c.*,mode,&mut budget.*,tail)
+    let n=c.nodes.get(t)
+    if n.op==K.APP {
+      let f=c.nodes.get(n.a)
+      if f.op!=K.REF || f.a!=zero {fail CheckError.Mismatch}
+      let width=run natural(&mut c.*,book,256-bit,&mut budget.*)
+      if !(run Eval.compare(&mut c.*,mode,&mut budget.*,n.b,width,Relation.Equal)) {fail CheckError.Mismatch}
+      break
+    }
+    if bit==256 {
+      if t!=nil {fail CheckError.Mismatch}
+      break
+    }
+    if n.op!=K.TUP || n.a!=cons {fail CheckError.Mismatch}
+    let fields=c.nodes.get(n.b)
+    if fields.op!=K.TUP {fail CheckError.Mismatch}
+    let rest=c.nodes.get(fields.b)
+    if rest.op!=K.TUP || rest.b!=end {fail CheckError.Mismatch}
+    stopGates(&mut c.*,&g,true)
+    let expression=run Effect.result(bitExpression(&mut c.*,&g,&mut circuit,fields.a,bit,inputs,no,yes,&mut budget.*,0))
+    stopGates(&mut c.*,&g,false)
+    match move expression {
+      Result<usize,CheckError | OutOfMemoryError>.Success{value} => {circuit.output(value,bit)}
+      Result<usize,CheckError | OutOfMemoryError>.Failure{error} => {fail move error}
+    }
+    tail=rest.a
+    bit=bit+1
+  }
+  return run circuit.compile()
+}
+
+pub const MAX_FLAGS:usize=8
+pub const MAX_STRUCTURAL_WORDS:usize=2
+
+effect fn selectCases(c:&mut Core,book:&Book,term:usize,inputs:usize,wordBits:usize,budget:&mut usize,
+                      flags:&[usize],at:usize,env:&mut List<usize>,code:&mut Program) -> u32
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if at==flags.length {
+    let leaf=run Eval.sub(&mut c.*,term,env.asSlice(),0,K.NONE,0)
+    return run select(&mut c.*,book,leaf,inputs,wordBits,&mut budget.*,0,&mut code.*)
+  }
+  let index=flags[at]
+  let position=inputs-1-index
+  env.set(position,run boolean(&mut c.*,book,true))
+  let yes=run selectCases(&mut c.*,book,term,inputs,wordBits,&mut budget.*,flags,at+1,&mut env.*,&mut code.*)
+  env.set(position,run boolean(&mut c.*,book,false))
+  let no=run selectCases(&mut c.*,book,term,inputs,wordBits,&mut budget.*,flags,at+1,&mut env.*,&mut code.*)
+  env.set(position,K.NONE)
+  let test=run code.add(Flat.Parameter{index:usize.toU32(index)})
+  return run code.add(Flat.Pick{condition:test,then:yes,otherwise:no})
+}
+
+effect fn residual(book:&Book,c:&mut Core,entry:NameId,arguments:&[Argument],atCall:bool) -> Program
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let id=u32.toUsize(entry.index)
+  if id>=c.indices.length() || c.indices.get(id)==K.NONE {fail CheckError.UnknownName}
+  let mut ty=c.defs.get(c.indices.get(id)).ty
+  let mut term=run c.put(K.REF,1,id,0,0)
+  let mode=Eval.Mode{rigid:false,transparent:false,closed:false}
+  let mut budget:usize=1000000
+  let wordBits=run natural(&mut c.*,book,256,&mut budget)
+  let word=run reference(&mut c.*,book,b"Word")
+  let abiWord=run c.put(K.APP,1,word,wordBits,0)
+  let mut inputs:usize=0
+  let mut flags=List<usize>.make()
+  let mut i:usize=0
+  while true {
+    ty=run Eval.head(&mut c.*,mode,&mut budget,ty)
+    let binder=c.nodes.get(ty)
+    if binder.op!=K.ALL {break}
+    if atCall && i>=arguments.length {fail CheckError.ExpectedType}
+    let actual=if atCall {arguments[i]} else {Argument.Runtime{expression:i}}
+    let input=match actual {
+      Argument.Runtime{expression:_} => {
+        if !(run Eval.compare(&mut c.*,mode,&mut budget,binder.a,abiWord,Relation.Equal)) {fail CheckError.ExpectedType}
+        let index=inputs
+        inputs=inputs+1
+        run c.put(K.VAR,1,index,0,0)
+      }
+      Argument.Flag{expression:_} => {
+        let flag=run reference(&mut c.*,book,b"Bool")
+        if !(run Eval.compare(&mut c.*,mode,&mut budget,binder.a,flag,Relation.Equal)) {fail CheckError.ExpectedType}
+        if flags.length()>=MAX_FLAGS {fail CheckError.OutOfFuel}
+        run flags.append(inputs)
+        let index=inputs
+        inputs=inputs+1
+        run c.put(K.VAR,1,index,0,0)
+      }
+      Argument.KnownFlag{value} => {
+        let flag=run reference(&mut c.*,book,b"Bool")
+        if !(run Eval.compare(&mut c.*,mode,&mut budget,binder.a,flag,Relation.Equal)) {fail CheckError.ExpectedType}
+        run boolean(&mut c.*,book,value)
+      }
+      Argument.Natural{value} => {
+        let nat=run reference(&mut c.*,book,b"Nat")
+        if !(run Eval.compare(&mut c.*,mode,&mut budget,nat,binder.a,Relation.Equal)) {fail CheckError.ExpectedType}
+        if value==256 {wordBits} else {run natural(&mut c.*,book,value,&mut budget)}
+      }
+      Argument.WordType{width} => {
+        let kind=c.type2
+        if !(run Eval.compare(&mut c.*,mode,&mut budget,kind,binder.a,Relation.Fits)) {fail CheckError.ExpectedType}
+        let size=if width==256 {wordBits} else {run natural(&mut c.*,book,width,&mut budget)}
+        run c.put(K.APP,1,word,size,0)
+      }
+    }
+    term=run c.put(K.APP,binder.q,term,input,0)
+    ty=run Eval.inst(&mut c.*,binder.b,input)
+    i=i+1
+  }
+  if (atCall && i!=arguments.length) || !(run Eval.compare(&mut c.*,mode,&mut budget,ty,abiWord,Relation.Equal)) {fail CheckError.ExpectedType}
+  let mut program=Program.make()
+  if flags.length()==0 {
+    let chosen=run Effect.result(select(&mut c.*,book,term,inputs,wordBits,&mut budget,0,&mut program))
+    if let Result<u32,CheckError | OutOfMemoryError>.Failure{error}=move chosen {
+      match move error {
+        OutOfMemoryError oom => {fail move oom}
+        CheckError reason => {
+          if inputs==0 || inputs>MAX_STRUCTURAL_WORDS || reason!=CheckError.Mismatch {fail reason}
+          program=run positionalWord(&mut c.*,book,term,inputs,&mut budget)
+        }
+      }
+    }
+  } else {
+    let mut env=List<usize>.make()
+    run env.appendRepeated(K.NONE,inputs)
+    drop run selectCases(&mut c.*,book,term,inputs,wordBits,&mut budget,flags.asSlice(),0,&mut env,&mut program)
+  }
+  program.parameters=inputs
+  return move program
+}
+
+pub effect fn lower(book:&Book,c:&mut Core,entry:NameId) -> Program
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run residual(book,&mut c.*,entry,&[],false)
+}
+
+pub effect fn specialize(book:&Book,c:&mut Core,entry:NameId,arguments:&[Argument]) -> Program
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run residual(book,&mut c.*,entry,arguments,true)
+}

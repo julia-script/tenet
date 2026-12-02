@@ -5,6 +5,8 @@ import kernel { Book }
 import kernel_core as K { Core, Node, CheckError }
 import kernel_eval as E { Mode, Relation }
 import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
 const FUEL: usize = 400000000
@@ -182,7 +184,65 @@ effect fn infer(c: &mut Core, s: &mut Scope, t: usize) -> usize
   fail CheckError.ExpectedType
 }
 
+// The second field's type may depend on the first. Save that substitution
+// until the first field has checked, even when both fields contain nested pairs.
+struct TupleTail {
+  first: usize,
+  second: usize,
+  codomain: usize
+}
+
+effect fn checkTuple(c: &mut Core, s: &mut Scope, root: usize, ty: usize) -> ()
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut tails = List<TupleTail>.make()
+  let mut term = root
+  let mut expected = ty
+  while true {
+    let pair = c.nodes.get(term)
+    if pair.op == K.TUP {
+      let sigma = run form(&mut c.*, &s.*, expected, K.SIG)
+      if sigma.q != pair.q {
+        fail CheckError.InvalidQuantity
+      }
+      run tails.append(TupleTail { first: pair.a, second: pair.b, codomain: sigma.b })
+      term = pair.a
+      expected = sigma.a
+    } else {
+      run check(&mut c.*, &mut s.*, term, expected)
+      if let Option<TupleTail>.Some { value: tail } = tails.pop() {
+        expected = run E.inst(&mut c.*, tail.codomain, tail.first)
+        term = tail.second
+      } else {
+        return
+      }
+    }
+  }
+}
+
+// Constructor eliminations and binders in a single match may nest thousands
+// of times. Preserve the order of dependent checks and scope restoration
+// with an explicit stack instead of a native stack frame for each step.
+union CheckStep {
+  Term { term:usize, expected:usize },
+  Leave,
+}
+impl Copy for CheckStep {}
+
 effect fn check(c: &mut Core, s: &mut Scope, t: usize, ty: usize) -> ()
+  ! CheckError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut steps=List<CheckStep>.make()
+  run visit(&mut c.*,&mut s.*,t,ty,&mut steps)
+  while let Option<CheckStep>.Some{value}=steps.pop() {
+    match value {
+      CheckStep.Leave => {run s.pop(&mut c.*)}
+      CheckStep.Term{term,expected} => {run visit(&mut c.*,&mut s.*,term,expected,&mut steps)}
+    }
+  }
+}
+
+effect fn visit(c: &mut Core, s: &mut Scope, t: usize, ty: usize, steps:&mut List<CheckStep>) -> ()
   ! CheckError | OutOfMemoryError
   ? &mut Allocator {
   let type2 = c.type2
@@ -199,8 +259,8 @@ effect fn check(c: &mut Core, s: &mut Scope, t: usize, ty: usize) -> ()
     let value = run s.zeta(&mut c.*, n.a)
     let lifted = run E.shift(&mut c.*, value, 1)
     run s.push(&mut c.*, v, lifted)
-    run check(&mut c.*, &mut s.*, n.b, expected)
-    run s.pop(&mut c.*)
+    run steps.append(CheckStep.Leave)
+    run steps.append(CheckStep.Term{term:n.b,expected:expected})
   } else if n.op == K.LAM {
     let f = run form(&mut c.*, &s.*, ty, K.ALL)
     if (n.q == 0) != (f.q == 0) {
@@ -211,8 +271,8 @@ effect fn check(c: &mut Core, s: &mut Scope, t: usize, ty: usize) -> ()
       run check(&mut c.*, &mut s.*, domain, type2)
     }
     run s.push(&mut c.*, domain, K.NONE)
-    run check(&mut c.*, &mut s.*, n.a, f.b)
-    run s.pop(&mut c.*)
+    run steps.append(CheckStep.Leave)
+    run steps.append(CheckStep.Term{term:n.a,expected:f.b})
   } else if n.op == K.SIG {
     let f = run form(&mut c.*, &s.*, ty, K.KIND)
     let g = run c.makeNode(f)
@@ -220,16 +280,10 @@ effect fn check(c: &mut Core, s: &mut Scope, t: usize, ty: usize) -> ()
     run check(&mut c.*, &mut s.*, n.a, domain)
     let target = run E.shift(&mut c.*, g, 1)
     run s.push(&mut c.*, n.a, K.NONE)
-    run check(&mut c.*, &mut s.*, n.b, target)
-    run s.pop(&mut c.*)
+    run steps.append(CheckStep.Leave)
+    run steps.append(CheckStep.Term{term:n.b,expected:target})
   } else if n.op == K.TUP {
-    let f = run form(&mut c.*, &s.*, ty, K.SIG)
-    if f.q != n.q {
-      fail CheckError.InvalidQuantity
-    }
-    run check(&mut c.*, &mut s.*, n.a, f.a)
-    let rest = run E.inst(&mut c.*, f.b, n.a)
-    run check(&mut c.*, &mut s.*, n.b, rest)
+    run checkTuple(&mut c.*, &mut s.*, t, ty)
   } else if n.op == K.LAB {
     let f = run form(&mut c.*, &s.*, ty, K.ENU)
     if !c.has(f.a, n.a) {
@@ -247,7 +301,7 @@ effect fn check(c: &mut Core, s: &mut Scope, t: usize, ty: usize) -> ()
     let p = run E.sub(&mut c.*, f.b, &[pair], 2, K.NONE, 0)
     let inner = run c.put(K.ALL, f.q, d.b, p, 0)
     let handler = run c.put(K.ALL, E.field(d.q, f.q), d.a, inner, 0)
-    run check(&mut c.*, &mut s.*, n.a, handler)
+    run steps.append(CheckStep.Term{term:n.a,expected:handler})
   } else if n.op == K.MAT || n.op == K.EFQ {
     let f = run form(&mut c.*, &s.*, ty, K.ALL)
     let d = run form(&mut c.*, &s.*, f.a, K.ENU)
@@ -265,11 +319,11 @@ effect fn check(c: &mut Core, s: &mut Scope, t: usize, ty: usize) -> ()
     }
     let tag = run c.put(K.LAB, 1, n.c, 0, 0)
     let hit = run E.inst(&mut c.*, f.b, tag)
-    run check(&mut c.*, &mut s.*, n.a, hit)
     let labels = run c.omit(d.a, n.c)
     let remaining = run c.put(K.ENU, 1, labels, 0, 0)
     let miss = run c.put(K.ALL, f.q, remaining, f.b, 0)
-    run check(&mut c.*, &mut s.*, n.b, miss)
+    run steps.append(CheckStep.Term{term:n.b,expected:miss})
+    run steps.append(CheckStep.Term{term:n.a,expected:hit})
   } else if n.op == K.RFL {
     let eq = run form(&mut c.*, &s.*, ty, K.EQL)
     run s.fit(&mut c.*, eq.a, eq.b, Relation.Equal)
@@ -288,14 +342,14 @@ effect fn check(c: &mut Core, s: &mut Scope, t: usize, ty: usize) -> ()
     let into = run E.sub(&mut c.*, n.b, &[eq.b, n.a], 0, K.NONE, 0)
     run s.fit(&mut c.*, into, ty, Relation.Fits)
     let from = run E.sub(&mut c.*, n.b, &[eq.a, refl], 0, K.NONE, 0)
-    run check(&mut c.*, &mut s.*, n.c, from)
+    run steps.append(CheckStep.Term{term:n.c,expected:from})
   } else if E.elim(&c.*, n) {
     let domain = run infer(&mut c.*, &mut s.*, n.b)
     let i = c.nodes.get(n.b).a
     let env = List<usize>.make()
     let motive = run E.sub(&mut c.*, ty, env.asSlice(), 0, i, 0)
     let target = run c.put(K.ALL, n.q, domain, motive, 0)
-    run check(&mut c.*, &mut s.*, n.a, target)
+    run steps.append(CheckStep.Term{term:n.a,expected:target})
   } else {
     let inf = run infer(&mut c.*, &mut s.*, t)
     run s.fit(&mut c.*, inf, ty, Relation.Fits)
@@ -306,6 +360,7 @@ pub effect fn book(b: &Book, index: &mut usize) -> ()
   ! CheckError | OutOfMemoryError
   ? &mut Allocator {
   let mut c = run K.read(b)
+  c.memoizeClosedHeads=true
   let mut s = Scope {
     types: List<usize>.make(),
     values: List<usize>.make(),

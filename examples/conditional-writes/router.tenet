@@ -1,0 +1,210 @@
+import Base
+
+interface Feed:
+  view quote(value: U256) -> U256
+  entry settle(value: U256) -> Address
+  entry notify(value: U256)
+  view flag() -> Bool
+  view delta() -> I256
+  view digest() -> Bytes32
+  view render(value: U256, data: Bytes) -> Bytes
+
+error TooMuch{available: U256, requested: U256}
+event Noted{who: indexed Address, active: indexed Bool, value: U256}
+contract Router:
+  state:
+    left: U256
+    right: U256
+    total: U256
+    enabled: Bool
+
+  entry route(on: Bool, +amount: U256):
+    do Tx<Router, Unit>:
+      if on:
+        self.left := amount
+        self.total := U256.add_wrap(self.left, self.right)
+      else:
+        self.right := amount
+        self.total := U256.sub_wrap(self.left, self.right)
+
+  entry compare(+a: U256, +b: U256):
+    do Tx<Router, Unit>:
+      self.left := a
+      if U256.lt(a, b):
+        self.enabled := True{}
+        self.right := a
+      else:
+        self.enabled := False{}
+        self.right := b
+      self.total := U256.add_wrap(self.left, self.right)
+
+  view sum() -> U256:
+    self.total
+
+  view active() -> Bool:
+    self.enabled
+
+  entry nested(outer: Bool, inner: Bool, +x: U256):
+    do Tx<Router, Unit>:
+      if outer:
+        if inner:
+          self.left := x
+        else:
+          self.right := x
+      else:
+        self.total := x
+      if self.enabled:
+        self.total := self.left
+      else:
+        self.total := U256.add_wrap(self.total, x)
+
+  entry assign(flag: Bool, value: U256):
+    do Tx<Router, Unit>:
+      if flag:
+        self.left := value
+      else:
+        self.right := value
+
+  entry same(flag: Bool, value: U256):
+    do Tx<Router, Unit>:
+      if flag:
+        self.left := value
+      else:
+        self.left := value
+
+  entry announce(+on: Bool, extra: Bool, +who: Address, +x: U256):
+    do Tx<Router, Unit>:
+      Tx.emit(Noted{who, False{}, self.total})
+      if on:
+        self.total := x
+        Tx.emit(Noted{who, True{}, self.total})
+        Tx.emit(Noted{who, False{}, U256.add_wrap(x, U256.one())})
+      else:
+        if extra:
+          Tx.emit(Noted{who, True{}, x})
+        else:
+          self.right := x
+      Tx.emit(Noted{who, on, self.total})
+
+  entry pay_if(on: Bool, +to: Address, +value: U256):
+    do Tx<Router, Unit>:
+      if on:
+        self.total := value
+        Tx.emit(Noted{to, True{}, self.total})
+        Tx.send(to, value)
+      else:
+        self.right := value
+        Tx.emit(Noted{to, False{}, self.right})
+
+  entry pay_else(first: Bool, second: Bool, to: Address, value: U256):
+    do Tx<Router, Unit>:
+      if first:
+        self.left := value
+      else:
+        if second:
+          self.right := value
+        else:
+          Tx.send(to, value)
+
+  entry settle(on: Bool, +to: Address, +value: U256):
+    do Tx<Router, Unit>:
+      if on:
+        self.left := value
+        Tx.emit(Noted{to,True{},self.left})
+        Tx.send(to, value)
+      else:
+        self.right := value
+      self.total := U256.add_wrap(self.left,self.right)
+      Tx.emit(Noted{to,False{},self.total})
+
+
+  entry guarded(on: Bool, to: Address, +value: U256, +budget: U256):
+    do Tx<Router, Unit>:
+      bound: U256.LE(value,budget) <- Tx.need(U256.check_le(value,budget), TooMuch{budget,value})
+      if on:
+        self.right := U256.sub(budget,value,bound)
+        Tx.send(to,value)
+      else:
+        self.right := budget
+      self.total := U256.add_wrap(self.left,self.right)
+
+  entry liquid(on: Bool, to: Address, value: U256):
+    do Tx<Router, Unit>:
+      if on:
+        Tx.send(to,value)
+      else:
+        self.right := value
+      self.total := Tx.balance()
+
+
+  entry quote_if(on: Bool, target: Address, +value: U256):
+    do Tx<Router, Unit>:
+      if on:
+        price: U256 <- Tx.ask(Feed.quote(value),target)
+        self.right := price
+      else:
+        self.right := value
+      self.total := U256.add_wrap(self.left,self.right)
+
+  entry notify_if(on: Bool, target: Address, value: U256):
+    do Tx<Router, Unit>:
+      if on:
+        self.left := value
+      else:
+        Tx.call(Feed.notify(value),target,U256.zero())
+      self.total := self.left
+
+  entry owner_if(on: Bool, target: Address, +value: U256):
+    do Tx<Router, Unit>:
+      if on:
+        who: Address <- Tx.call(Feed.settle(value),target,value)
+        Tx.emit(Noted{who,True{},value})
+      else:
+        self.right := value
+
+
+  entry flag_if(on: Bool, target: Address):
+    do Tx<Router, Unit>:
+      if on:
+        value: Bool <- Tx.ask(Feed.flag(),target)
+        self.enabled := value
+      else:
+        self.enabled := False{}
+
+  entry delta_if(on: Bool, target: Address):
+    do Tx<Router, Unit>:
+      if on:
+        value: I256 <- Tx.ask(Feed.delta(),target)
+        self.total := I256.to_word(value)
+      else:
+        self.total := U256.zero()
+
+  entry digest_if(on: Bool, target: Address):
+    do Tx<Router, Unit>:
+      if on:
+        value: Bytes32 <- Tx.ask(Feed.digest(),target)
+        self.total := Bytes32.to_word(value)
+      else:
+        self.total := U256.zero()
+
+
+  entry render_if(on: Bool, target: Address, input: Bytes):
+    do Tx<Router, Unit>:
+      if on:
+        output: Bytes <- Tx.ask(Feed.render(self.left,input),target)
+        self.right := Bytes.length(output)
+      else:
+        self.right := U256.zero()
+      self.total := self.right
+
+
+  entry remember_if(on: Bool, to: Address):
+    do Tx<Router, Unit>:
+      if on:
+        prior: U256 <- self.left
+        Tx.send(to,U256.zero())
+        new_left: U256 <- self.left
+        self.total := U256.add_wrap(prior,new_left)
+      else:
+        prior: U256 <- self.right
+        self.total := prior

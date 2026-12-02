@@ -1,0 +1,230 @@
+//! Prove a checked helper's word graph by cases, then instantiate that
+//! theorem at the actual call when validating the decoded EVM instruction stream.
+import decimal { indexed, number }
+import word_text { wordLiteral }
+import frame_inputs as FrameInputs
+import kernel_words { Argument, MAX_FLAGS, MAX_STRUCTURAL_WORDS }
+import syntax as Syntax
+import views as Views { Contract, Method }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub effect fn boolCases(out:&mut Bytes,flags:&List<usize>,prefix:&[u8]) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if flags.length()==0 {run out.append(b"{==}\n")
+    return true}
+  if flags.length()>MAX_FLAGS {return false}
+  run out.append(b"match")
+  let mut caseIndex:usize=0
+  let mut cases:usize=1
+  while caseIndex<flags.length() {
+    run out.append(b" ")
+    run out.append(prefix)
+    run number(&mut out.*,flags.get(caseIndex))
+    cases=cases*2
+    caseIndex=caseIndex+1
+  }
+  run out.append(b":\n")
+  caseIndex=0
+  while caseIndex<cases {
+    run out.append(b"    case")
+    let mut mask=caseIndex
+    let mut j:usize=0
+    while j<flags.length() {
+      run out.append(if mask%2==1 {b" True{}"} else {b" False{}"})
+      mask=mask/2
+      j=j+1
+    }
+    run out.append(b": {==}\n")
+    caseIndex=caseIndex+1
+  }
+  return true
+}
+
+// The branch theorem quantifies over flags independently of their computations.
+// Its two sides keep the checked helper and the selected graph distinct until
+// the kernel checks each constructor case and the final specialization.
+pub effect fn helperImports(contract:&Contract,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  let mut bitProof=false
+  while i<contract.methods.length() {
+    let m=&contract.methods.asSlice()[i]
+    if m.proofSite!=Syntax.ROOT {
+      if !bitProof && m.helpers.asSlice()[m.proofSite].mergedWordBits.byteLength()!=0 {
+        run out.append(b"import ./bit_positions.bend as BitPositions\n")
+        bitProof=true
+      }
+      run out.append(b"import ./")
+      run out.append(m.helpers.asSlice()[m.proofSite].owner.asSlice())
+      run out.append(b".bend as ")
+      run indexed(&mut out.*,b"TaggedModule",i)
+      run out.append(b"\n")
+    }
+    i=i+1
+  }
+}
+
+pub effect fn helperEquality(m:&Method,id:usize,out:&mut Bytes) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if m.proofSite==Syntax.ROOT {return true}
+  let h=&m.helpers.asSlice()[m.proofSite]
+  let mut actuals=List<usize>.make()
+  let mut flags=List<usize>.make()
+  let mut call=Bytes.make()
+  run indexed(&mut call,b"TaggedModule",id)
+  run call.append(b".")
+  let symbol=h.name.asSlice()
+  let mut member:usize=0
+  while member<symbol.length && symbol[member]!=46 {member=member+1}
+  let start=if member==symbol.length {0} else {member+1}
+  run call.append(Slice.view(symbol,start,symbol.length-start))
+  run call.append(b"(")
+  run out.append(b"\n\ndef ")
+  run indexed(&mut out.*,b"taggedBody",id)
+  run out.append(b"(")
+  let mut i:usize=0
+  while i<h.args.length() {
+    if i!=0 {run call.append(b",")}
+    let mut flag=false
+    let expr=match h.args.get(i) {
+      Argument.Runtime{expression} => expression
+      Argument.Flag{expression} => {flag=true
+        expression}
+      Argument.KnownFlag{value} => {run call.append(if value {b"True{}"} else {b"False{}"})
+        Syntax.ROOT}
+      Argument.Natural{value} => {run number(&mut call,value)
+        run call.append(b"n")
+        Syntax.ROOT}
+      Argument.WordType{width} => {run call.append(b"Word(")
+        run number(&mut call,width)
+        run call.append(b"n)")
+        Syntax.ROOT}
+    }
+    if expr!=Syntax.ROOT {
+      let pos=actuals.length()
+      if pos!=0 {run out.append(b",")}
+      run indexed(&mut out.*,b"+t",pos)
+      run out.append(if flag {b": Bool"} else {b": Word(256n)"})
+      if flag {run flags.append(pos)}
+      run indexed(&mut call,b"t",pos)
+      run actuals.append(expr)
+    }
+    i=i+1
+  }
+  run call.append(b")")
+  run out.append(b") -> {")
+  let bindings=List<usize>.make()
+  run Views.renderTerm(m,Views.viewRoot(m),&bindings,actuals.asSlice(),&mut out.*)
+  run out.append(b" == ")
+  run out.append(call.asSlice())
+  run out.append(b" : Word(256n)}:\n  ")
+  if h.destructuredWord {
+    if actuals.length()==0 || actuals.length()>MAX_STRUCTURAL_WORDS || flags.length()!=0 {return false}
+    let mut inputs=List<Bytes>.make()
+    run out.append(b"match")
+    let mut arg:usize=0
+    while arg<actuals.length() {
+      run out.append(b" ")
+      run indexed(&mut out.*,b"t",arg)
+      let mut spine=Bytes.make()
+      i=0
+      while i<256 {
+        run spine.append(b"WCon{")
+        run indexed(&mut spine,b"bits",arg)
+        run indexed(&mut spine,b"x",i)
+        run spine.append(b",")
+        i=i+1
+      }
+      run spine.append(b"WNil{}")
+      while i>0 {run spine.append(b"}")
+        i=i-1}
+      run inputs.append(move spine)
+      arg=arg+1
+    }
+    run out.append(b":\n    case")
+    arg=0
+    while arg<inputs.length() {run out.append(b" ")
+      run out.append(inputs.asSlice()[arg].asSlice())
+      arg=arg+1}
+    if h.mergedWordBits.byteLength()==0 {run out.append(b": {==}\n")} else {
+      run out.append(b":")
+      arg=0
+      while arg<inputs.length() {
+        run out.append(b"\n      ")
+        run indexed(&mut out.*,b"+t",arg)
+        run out.append(b": Word(256n) = ")
+        run out.append(inputs.asSlice()[arg].asSlice())
+        arg=arg+1
+      }
+      run out.append(b"\n      BitPositions.preserves(256n,")
+      run wordLiteral(&mut out.*,h.mergedWordBits,256)
+      run out.append(b",")
+      run out.append(call.asSlice())
+      run out.append(b")\n")
+    }
+    return true
+  }
+  return run boolCases(&mut out.*,&flags,b"t")
+}
+
+effect fn alias(out:&mut Bytes,name:&[u8],input:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"+")
+  run out.append(name)
+  run out.append(b" = ")
+  run indexed(&mut out.*,b"x",input)
+  run out.append(b"\n  ")
+}
+
+pub effect fn helperEvidence(c:&Contract,m:&Method,id:usize,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut bindings=List<usize>.make()
+  let fields=c.fields.length()
+  let mut i:usize=0
+  while i<fields {
+    run indexed(&mut out.*,b"+field",i)
+    run out.append(b" = ")
+    run indexed(&mut out.*,b"x",i)
+    run out.append(b"\n  ")
+    run bindings.append(i)
+    i=i+1
+  }
+  i=0
+  while i<m.args.length() {
+    run indexed(&mut out.*,b"+arg",i)
+    run out.append(b" = ")
+    run out.append(m.argScalars.get(i).fromWord())
+    run indexed(&mut out.*,b"x",fields+i)
+    if m.argScalars.get(i).nominal() {run out.append(b")")}
+    run out.append(b"\n  ")
+    i=i+1
+  }
+  let mut next=fields+m.args.length()
+  if m.payable {run alias(&mut out.*,b"callValue",next)
+    next=next+1}
+  if m.readsCaller {run alias(&mut out.*,b"frameCaller",next)
+    next=next+1}
+  i=0
+  while i<FrameInputs.COUNT {
+    if m.environment[i] {run alias(&mut out.*,FrameInputs.input(i).parameter,next)
+      next=next+1}
+    i=i+1
+  }
+  run indexed(&mut out.*,b"taggedBody",id)
+  run out.append(b"(")
+  let h=&m.helpers.asSlice()[m.proofSite]
+  let mut first=true
+  i=0
+  while i<h.args.length() {
+    let pos=match h.args.get(i) {
+      Argument.Runtime{expression} => expression
+      Argument.Flag{expression} => expression
+      _ => Syntax.ROOT
+    }
+    if pos!=Syntax.ROOT {
+      if !first {run out.append(b",")}
+      run Views.renderTerm(m,pos,&bindings,&[],&mut out.*)
+      first=false
+    }
+    i=i+1
+  }
+  run out.append(b")\n")
+}

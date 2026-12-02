@@ -1,0 +1,260 @@
+//! Constructor arguments are appended to initcode by the Solidity ABI. Their
+//! offsets depend on the complete image and cannot be read with CALLDATALOAD.
+import decimal { number }
+import evm { creationForViews, push, assemble, Instruction, AssemblyError }
+import storage_codegen as PackedCode
+import storage_layout { Member }
+import scalar { Scalar, ScalarKind }
+import word { Word }
+import word_text { wordLiteral }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+pub enum Source { Arg, Literal, Payment }
+pub struct Store {pub field:usize,pub source:Source,pub arg:usize,pub literal:Word}
+impl Copy for Store {}
+pub struct Assignment { pub value:Store, pub start:usize, pub end:usize }
+impl Copy for Assignment {}
+
+// An instruction interval in the image and the original byte span that produced it.
+pub struct Origin { pub first:usize, pub limit:usize, pub start:usize, pub end:usize }
+impl Copy for Origin {}
+pub struct Guard {pub lo:usize,pub hi:usize,pub error:usize,pub selector:usize,pub after:usize,pub start:usize,pub end:usize}
+impl Copy for Guard {}
+pub struct Operand {pub value:Store,pub indexed:bool}
+impl Copy for Operand {}
+pub struct Emission {pub event:usize,pub signature:Word,pub operands:List<Operand>,pub after:usize,pub start:usize,pub end:usize}
+pub struct Plan {
+  pub emissions:List<Emission>,
+  pub guards:List<Guard>,
+  pub args:List<Bytes>,pub types:List<Scalar>, pub copies:List<bool>, pub stores:List<Assignment>, pub payable:bool
+}
+impl Plan {
+  pub fn make() -> Plan {return Plan{emissions:List<Emission>.make(),guards:List<Guard>.make(),types:List<Scalar>.make(),args:List<Bytes>.make(),copies:List<bool>.make(),stores:List<Assignment>.make(),payable:false}}
+  pub fn typed(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.types.length() {
+      let arg=self.types.get(i)
+      if arg.address || arg.kind!=ScalarKind.Word {return true}
+      i=i+1
+    }
+    return false
+  }
+  pub fn custom(self:&Self) -> bool {return self.payable || self.args.length()!=0 || self.stores.length()!=0 || self.emissions.length()!=0}
+}
+
+effect fn push4(out:&mut List<u8>,value:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(0x63)
+  run out.appendBytes(&[usize.toU8((value/16777216)%256),usize.toU8((value/65536)%256),
+    usize.toU8((value/256)%256),usize.toU8(value%256)])
+}
+
+fn patch(out:&mut List<u8>,offset:usize,value:usize) -> () {
+  out.set(offset+1,usize.toU8((value/16777216)%256))
+  out.set(offset+2,usize.toU8((value/65536)%256))
+  out.set(offset+3,usize.toU8((value/256)%256))
+  out.set(offset+4,usize.toU8(value%256))
+}
+
+effect fn loadValue(out:&mut List<u8>,item:Store) -> () ! OutOfMemoryError ? &mut Allocator {
+  match item.source {
+    Source.Arg => {run push4(&mut out.*,32*item.arg)
+      run out.append(0x51)}
+    Source.Literal => {run push(&mut out.*,item.literal)}
+    Source.Payment => {run out.append(0x34)}
+  }
+}
+
+effect fn emitLog(out:&mut List<u8>,event:&Emission,scratch:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut bytes:usize=0
+  let mut topics:usize=1
+  let mut i:usize=0
+  while i<event.operands.length() {
+    let operand=event.operands.get(i)
+    if !operand.indexed {
+      run loadValue(&mut out.*,operand.value)
+      run push4(&mut out.*,scratch+bytes)
+      run out.append(0x52)
+      bytes=bytes+32
+    }
+    i=i+1
+  }
+  while i>0 {
+    i=i-1
+    let operand=event.operands.get(i)
+    if operand.indexed {
+      run loadValue(&mut out.*,operand.value)
+      topics=topics+1
+    }
+  }
+  run push(&mut out.*,event.signature)
+  run push4(&mut out.*,bytes)
+  run push4(&mut out.*,scratch)
+  run out.append(usize.toU8(0xa0+topics))
+}
+
+pub effect fn creation(plan:&Plan,slots:&List<usize>,packing:&List<Member>,runtime:&[u8]) -> List<u8>
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let mut origins=List<Origin>.make()
+  return run creationWithOrigins(plan,slots,packing,runtime,&mut origins)
+}
+
+pub effect fn creationWithOrigins(plan:&Plan,slots:&List<usize>,packing:&List<Member>,runtime:&[u8],origins:&mut List<Origin>) -> List<u8>
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  if !plan.custom() {return run creationForViews(runtime)}
+  let mut code=List<u8>.make()
+  if !plan.payable {run code.appendBytes(b"\x34\x15\x60\x08\x57\x5f\x5f\xfd\x5b")}
+  let total=code.length()
+  run push4(&mut code,0)
+  run code.appendBytes(b"\x38\x14\x60")
+  let valid=usize.toU8(code.length()+5)
+  run code.append(valid)
+  run code.appendBytes(b"\x57\x5f\x5f\xfd\x5b")
+  let count=32*plan.args.length()
+  run push4(&mut code,count)
+  let arguments=code.length()
+  run push4(&mut code,0)
+  run code.appendBytes(b"\x5f\x39")
+  let mut i:usize=0
+  while i<plan.types.length() {
+    let bits=plan.types.get(i).bits()
+    if bits<256 {
+      run push4(&mut code,32*i)
+      run code.appendBytes(&[0x51,0x60,usize.toU8(bits),0x1c,0x15])
+      let branch=code.length()
+      run push4(&mut code,0)
+      run code.appendBytes(b"\x57\x5f\x5f\xfd\x5b")
+      let valid=code.length()-1
+      patch(&mut code,branch,valid)
+    }
+    i=i+1
+  }
+  i=0
+  let mut emitted:usize=0
+  let mut guarded=false
+  while i<=plan.stores.length() {
+    let guardDue=!guarded && plan.guards.length()!=0 && plan.guards.get(0).after==i
+    if emitted<plan.emissions.length() {
+      let event=&plan.emissions.asSlice()[emitted]
+      if event.after==i && (!guardDue || event.start<plan.guards.get(0).start) {
+        let first=code.length()
+        run emitLog(&mut code,event,count)
+        run origins.append(Origin{first:first,limit:code.length(),start:event.start,end:event.end})
+        emitted=emitted+1
+        continue
+      }
+    }
+    if guardDue {
+      guarded=true
+      let g=plan.guards.get(0)
+      let first=code.length()
+      run push4(&mut code,32*g.hi)
+      run code.append(0x51)
+      run push4(&mut code,32*g.lo)
+      run code.appendBytes(b"\x51\x11\x15")
+      let branch=code.length()
+      run push4(&mut code,0)
+      run code.append(0x57)
+      // The error buffer follows every decoded argument so encoding never overwrites one.
+      run push4(&mut code,g.selector)
+      run push4(&mut code,count)
+      run code.append(0x52)
+      run push4(&mut code,32*g.lo)
+      run code.append(0x51)
+      run push4(&mut code,count+32)
+      run code.append(0x52)
+      run push4(&mut code,32*g.hi)
+      run code.append(0x51)
+      run push4(&mut code,count+64)
+      run code.appendBytes(b"\x52\x60\x44")
+      run push4(&mut code,count+28)
+      run code.append(0xfd)
+      let success=code.length()
+      patch(&mut code,branch,success)
+      run code.append(0x5b)
+      run origins.append(Origin{first:first,limit:code.length(),start:g.start,end:g.end})
+      continue
+    }
+    if i==plan.stores.length() {break}
+    let assignment=plan.stores.get(i)
+    let item=assignment.value
+    let first=code.length()
+    run loadValue(&mut code,item)
+    if packing.get(item.field).width==32 {
+      run push4(&mut code,slots.get(item.field))
+      run code.append(0x55)
+    } else {
+      let mut store=List<Instruction>.make()
+      run PackedCode.store(&mut store,slots.get(item.field),packing.get(item.field),false)
+      let bytes=run assemble(&store)
+      run code.appendBytes(bytes.asSlice())
+    }
+    run origins.append(Origin{first:first,limit:code.length(),start:assignment.start,end:assignment.end})
+    i=i+1
+  }
+  run push4(&mut code,runtime.length)
+  run code.append(0x80)
+  let offset=code.length()
+  run push4(&mut code,0)
+  run code.appendBytes(b"\x5f\x39\x5f\xf3")
+  let start=code.length()
+  patch(&mut code,offset,start)
+  patch(&mut code,arguments,start+runtime.length)
+  patch(&mut code,total,start+runtime.length+count)
+  run code.appendBytes(runtime)
+  return move code
+}
+
+pub effect fn params(out:&mut Bytes,plan:&Plan,typed:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  if typed {run out.append(b"+payment: Word(256n)")} else {run out.append(b"payment")}
+  let mut i:usize=0
+  while i<plan.args.length() {
+    run out.append(b",")
+    if typed && plan.copies.get(i) {run out.append(b"+")}
+    run out.append(b"a")
+    run number(&mut out.*,i)
+    if typed {
+      let arg=plan.types.get(i)
+      run out.append(b": ")
+      run out.append(arg.kind.ty(arg.address))
+    }
+    i=i+1
+  }
+}
+
+pub effect fn value(out:&mut Bytes,plan:&Plan,from:Store,member:Member) -> () ! OutOfMemoryError ? &mut Allocator {
+  run typedValue(&mut out.*,plan,from,member.scalar(),false)
+}
+pub effect fn typedValue(out:&mut Bytes,plan:&Plan,from:Store,scalar:Scalar,decoded:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let width=scalar.storageBytes()
+  match from.source {
+    Source.Arg => {
+      let arg=plan.types.get(from.arg)
+      let cast=width==32 && arg.kind!=scalar.kind
+      if cast && scalar.kind.nominal() {run out.append(scalar.kind.fromWord())}
+      if cast {run out.append(arg.kind.toWord())}
+      if decoded && arg.kind.nominal() {run out.append(arg.kind.fromWord())}
+      run out.append(b"a")
+      run number(&mut out.*,from.arg)
+      if decoded && arg.kind.nominal() {run out.append(b")")}
+      if cast && arg.kind!=ScalarKind.Word {run out.append(b")")}
+      if cast && scalar.kind.nominal() {run out.append(b")")}
+    }
+    Source.Literal => {
+      if width==1 {run out.append(if from.literal.byteLength()==0 {b"False{}"} else {b"True{}"})}
+      else {
+        run out.append(scalar.kind.fromWord())
+        run wordLiteral(&mut out.*,from.literal,width*8)
+        if scalar.kind.nominal() {run out.append(b")")}
+      }
+    }
+    Source.Payment => {
+      run out.append(scalar.kind.fromWord())
+      run out.append(b"payment")
+      if scalar.kind.nominal() {run out.append(b")")}
+    }
+  }
+}

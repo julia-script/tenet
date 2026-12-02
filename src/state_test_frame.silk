@@ -1,4 +1,10 @@
 //! Recipient-frame runner used by the published Ethereum state fixture checks.
+import decimal { number }
+import world_frame as World
+import silk.json.scanner { JsonError }
+import console { write }
+import silk.num.u64
+import silk.num.u8
 import syntax { equal }
 import silk.collections.bytes { Bytes }
 import machine as Machine { Context, Slot, VmError }
@@ -12,16 +18,54 @@ import silk.system.filesystem { FileSystem, FileError, Path }
 import silk.system.filesystem_machine { MachineFileSystem }
 
 effect fn frame(args:&[Bytes]) -> ()
-  ! FileError | OutOfMemoryError | VmError | WriterError
+  ! FileError | JsonError | OutOfMemoryError | VmError | WriterError
   ? &mut Allocator | &mut FileSystem | &mut Writer {
+  if args.length==2 && equal(args[0].asSlice(),b"--world") {
+    let path=run Path.fromBytes(args[1].asSlice())
+    let input=run FileSystem.readFile(&path)
+    let receipt=run World.execute(input.asSlice())
+    return run Writer.writeAll(receipt.asSlice())
+  }
   let output = args.length==3 && equal(args[2].asSlice(),b"--output")
-  if args.length!=2 && !output {fail VmError.InvalidSchedule}
+  let metered=args.length==4 && equal(args[2].asSlice(),b"--gas")
+  if args.length!=2 && !metered && !output {fail VmError.InvalidSchedule}
   let codePath = run Path.fromBytes(args[0].asSlice())
   let dataPath = run Path.fromBytes(args[1].asSlice())
   let code = run FileSystem.readFile(&codePath)
   let data = run FileSystem.readFile(&dataPath)
   let empty = List<Slot>.make()
   let ctx = Context.empty()
+  if metered {
+    let limit=args[3].asSlice()
+    if limit.length==0 {fail VmError.InvalidSchedule}
+    let mut value:u64=0
+    let mut i:usize=0
+    while i<limit.length {
+      let c=limit[i]
+      if c<48 || c>57 {fail VmError.InvalidSchedule}
+      let digit=u8.toU64(c-48)
+      if value>(18446744073709551615-digit)/10 {fail VmError.InvalidSchedule}
+      value=value*10+digit
+      i=i+1
+    }
+    let result=run Machine.executeMetered(code.asSlice(),data.asSlice(),empty.asSlice(),&ctx,value)
+    let mut json=run Bytes.copy(b"{\"status\":\"")
+    run json.append(if result.exceptional {b"exception"} else if result.reverted {b"revert"} else {b"success"})
+    run json.append(b"\",\"gasRemaining\":")
+    run number(&mut json,u64.toUsize(result.meter.left))
+    run json.append(b",\"refundCounter\":")
+    run number(&mut json,u64.toUsize(result.meter.refund))
+    run json.append(b",\"output\":\"0x")
+    let digits=b"0123456789abcdef"
+    i=0
+    while i<result.data.length() {
+      let byte=result.data.get(i)
+      run json.append(&[digits[u8.toUsize(byte/16)],digits[u8.toUsize(byte%16)]])
+      i=i+1
+    }
+    run json.append(b"\"}\n")
+    return run Writer.writeAll(json.asSlice())
+  }
   let result = run Machine.execute(code.asSlice(),data.asSlice(),empty.asSlice(),empty.asSlice(),&ctx,100000)
   if output && !result.reverted {return run Writer.writeAll(result.data.asSlice())}
   if result.reverted || result.logs.length() != 0 || result.calls.length() != 0 || result.data.length() != 0 { fail VmError.InvalidSchedule }
@@ -44,8 +88,24 @@ pub effect fn runFrame(args:&[Bytes]) -> i32 ! OutOfMemoryError ? &mut Allocator
   let mut stdout = StdoutWriter.make()
   let mut fs = run MachineFileSystem.make()
   return match move run Effect.result(frame(args) |> Effect.provideMut<Writer>(&mut stdout) |> Effect.provideMut<FileSystem>(&mut fs)) {
-    Result<(), FileError | OutOfMemoryError | VmError | WriterError>.Success { .. } => 0
-    Result<(), FileError | OutOfMemoryError | VmError | WriterError>.Failure { error } => { drop error
-      return 1 }
+    Result<(), FileError | JsonError | OutOfMemoryError | VmError | WriterError>.Success { .. } => 0
+    Result<(), FileError | JsonError | OutOfMemoryError | VmError | WriterError>.Failure {error} => {
+      let message=match move error {
+        VmError fault => match fault {
+          VmError.UnsupportedInstruction => b"native frame cannot execute this world-state operation; use tenet execute for a block transition\n"
+          VmError.MissingBlockHash => {
+            drop run Effect.result(write(b"BLOCKHASH requested a recent block missing from blockHashes\n",true))
+            return 3
+          }
+          VmError.UnsupportedPrecompile => b"precompile provider unavailable\n"
+          VmError.ResourceLimit => b"native frame reached the host resource limit\n"
+          _ => b"invalid frame parameters or exceptional halt\n"
+        }
+        JsonError _ => b"invalid world JSON\n"
+        _ => b"could not read frame inputs or write result\n"
+      }
+      drop run Effect.result(write(message,true))
+      return 1
+    }
   }
 }

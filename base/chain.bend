@@ -39,30 +39,33 @@ def Ends(-S: Data, s: S, b: N.U256, t: S, v: N.U256) -> Data:
 # The operational relation contains no invariant, transition, or proof that
 # a callback is safe. A successful payment justifies its returned account
 # by another batch of real transactions and an optional bounded gift.
-def Valid(~S: Data, ~entry: Entry(S), sc: Script<S>, s: S, +b: N.U256, job: Job<S>, t: S, v: N.U256) -> Data:
+def Valid_body(-S: Data, -entry: Entry(S), sc: Script<S>, s: S, +b: N.U256, job: Job<S>, t: S, v: N.U256) -> Data:
   match sc job:
     case EndBatch{} Batch{}: Ends(S, s, b, t, v)
     case Forced{+amount, rest} Batch{}:
-      Facts(N.U256.Fits(b, amount),Valid(S, entry, rest, s, N.U256.add_wrap(b, amount), Batch{}, t, v))
+      Facts(N.U256.Fits(b, amount),Valid_body(S, entry, rest, s, N.U256.add_wrap(b, amount), Batch{}, t, v))
     case RolledBack{rest} Batch{}:
-      Valid(S, entry, rest, s, b, Batch{}, t, v)
+      Valid_body(S, entry, rest, s, b, Batch{}, t, v)
     case Invoke{+env, data, +mid, +bal, frame, rest} Batch{}:
       Facts(N.U256.Fits(b, pay(env)),
-        Facts(Valid(S, entry, frame, s, N.U256.add_wrap(b, pay(env)), Frame{entry(s, N.U256.add_wrap(b, pay(env)), env, data)}, mid, bal),
-        Valid(S, entry, rest, mid, bal, Batch{}, t, v)))
+        Facts(Valid_body(S, entry, frame, s, N.U256.add_wrap(b, pay(env)), Frame{entry(s, N.U256.add_wrap(b, pay(env)), env, data)}, mid, bal),
+        Valid_body(S, entry, rest, mid, bal, Batch{}, t, v)))
     case ReturnFrame{} Frame{F.Over{state, data}}: Ends(S, state, b, t, v)
     case SkipLog{rest} Frame{F.Logged{log, next}}:
-      Valid(S, entry, rest, s, b, Frame{next}, t, v)
+      Valid_body(S, entry, rest, s, b, Frame{next}, t, v)
     case PaidBack{+mid, +bal, +gift, bytes, inner, rest} Frame{F.Yield{st, +req, next}}:
       Facts(F.CanPay(req, b),
-        Facts(Valid(S, entry, inner, st, Word.sub(256n, b, F.Request.pay(req)), Batch{}, mid, bal),
+        Facts(Valid_body(S, entry, inner, st, Word.sub(256n, b, F.Request.pay(req)), Batch{}, mid, bal),
         Facts(N.U256.Fits(bal, gift),
-        Valid(S, entry, rest, mid, N.U256.add_wrap(bal, gift), Frame{next(mid, N.U256.add_wrap(bal, gift), F.Good{bytes})}, t, v))))
+        Valid_body(S, entry, rest, mid, N.U256.add_wrap(bal, gift), Frame{next(mid, N.U256.add_wrap(bal, gift), F.Good{bytes})}, t, v))))
     case Refused{bytes, rest} Frame{F.Yield{+st, req, next}}:
-      Valid(S, entry, rest, st, b, Frame{next(st, b, F.Bad{bytes})}, t, v)
+      Valid_body(S, entry, rest, st, b, Frame{next(st, b, F.Bad{bytes})}, t, v)
     case ReadBack{r, rest} Frame{F.Ask{+st, query, next}}:
-      Valid(S, entry, rest, st, b, Frame{next(st, b, r)}, t, v)
+      Valid_body(S, entry, rest, st, b, Frame{next(st, b, r)}, t, v)
     case any work: Empty
+
+def Valid(~S: Data, ~entry: Entry(S), sc: Script<S>, s: S, +b: N.U256, job: Job<S>, t: S, v: N.U256) -> Data:
+  Valid_body(S,entry,sc,s,b,job,t,v)
 
 def Good(-S: Data, -T: Data, I: S -> N.U256 -> Type, tr: S -> T, t0: T, s: S, b: N.U256) -> Type:
   (I(s, b) & {tr(s) == t0 : T})

@@ -1,6 +1,7 @@
 import Base
 import ./numbers.bend as N
 import ./abi.bend as A
+import ./boolean_abi.bend as BABI
 import ./trace.bend as F
 import ./chain.bend as C
 
@@ -114,22 +115,34 @@ def chain(e: C.Env) -> Word(256n):
   match e:
     case C.Env{who,v,t,n,addr,id,ro}: id
 
-def construct_clear(~S: Data,~T: Data,~I: S -> Word(256n) -> Type,~tr: S -> T,+s: S,+b: Word(256n),e: C.Env,d: F.Bytes,g: Bool,start: I(s,b)) ->
+def construct_clear_body(-S: Data,-T: Data,-I: S -> Word(256n) -> Type,-tr: S -> T,+s: S,+b: Word(256n),e: C.Env,d: F.Bytes,g: Bool,start: I(s,b)) ->
     (C.LocalInit(S,C.Tx.run(S,construct(S,d,g),e,s,b)) & F.Keeps(S,T,I,tr,tr(s),b,C.Tx.run(S,construct(S,d,g),e,s,b))):
   match d g:
     case Nil{} True{}: (Unit{},start,{==})
     case Nil{} False{}: (Unit{},Unit{})
     case Con{x,xs} free: (Unit{},Unit{})
 
-def initial_clear(~S: Data,~T: Data,~I: S -> Word(256n) -> Type,~tr: S -> T,+s: S,start: @b: Word(256n) -> I(s,b)) ->
+def construct_clear(~S: Data,~T: Data,~I: S -> Word(256n) -> Type,~tr: S -> T,+s: S,+b: Word(256n),e: C.Env,d: F.Bytes,g: Bool,start: I(s,b)) ->
+    (C.LocalInit(S,C.Tx.run(S,construct(S,d,g),e,s,b)) & F.Keeps(S,T,I,tr,tr(s),b,C.Tx.run(S,construct(S,d,g),e,s,b))):
+  construct_clear_body(S,T,I,tr,s,b,e,d,g,start)
+
+def initial_clear_body(-S: Data,-T: Data,-I: S -> Word(256n) -> Type,-tr: S -> T,+s: S,start: @b: Word(256n) -> I(s,b)) ->
     C.InitRule(S,T,I,tr,tr(s),s,init(S)):
   +pre => +e => d => fit =>
     +bal = N.U256.add_wrap(pre,C.pay(e))
-    construct_clear(S,T,I,tr,s,bal,e,d,zero(C.pay(e)),start(bal))
+    construct_clear_body(S,T,I,tr,s,bal,e,d,zero(C.pay(e)),start(bal))
+
+def initial_clear(~S: Data,~T: Data,~I: S -> Word(256n) -> Type,~tr: S -> T,+s: S,start: @b: Word(256n) -> I(s,b)) ->
+    C.InitRule(S,T,I,tr,tr(s),s,init(S)):
+  initial_clear_body(S,T,I,tr,s,start)
+
+def initial_body(-S: Data,-I: S -> Word(256n) -> Type,+s: S,start: @b: Word(256n) -> I(s,b)) ->
+    C.InitRule(S,Unit,I,x => Unit{},Unit{},s,init(S)):
+  initial_clear_body(S,Unit,I,x => Unit{},s,start)
 
 def initial(~S: Data,~I: S -> Word(256n) -> Type,+s: S,start: @b: Word(256n) -> I(s,b)) ->
     C.InitRule(S,Unit,I,x => Unit{},Unit{},s,init(S)):
-  initial_clear(S,Unit,I,x => Unit{},s,start)
+  initial_body(S,I,s,start)
 
 def unit_result(data: F.Bytes) -> Maybe<&2,Unit>:
   match data:
@@ -190,6 +203,16 @@ def reply_word_or(reply: F.Reply,fallback: Word(256n)) -> Word(256n):
     case F.Bad{data}: word_or(A.Abi.word(data),fallback)
     case F.Good{data}: word_or(A.Abi.word(data),fallback)
 
+def word_case(decoded: Maybe<&2,Word(256n)>,some: Word(256n),none: Word(256n)) -> Word(256n):
+  match decoded:
+    case Some{value}: some
+    case None{}: none
+
+def reply_word_case(reply: F.Reply,some: Word(256n),none: Word(256n)) -> Word(256n):
+  match reply:
+    case F.Bad{data}: word_case(A.Abi.word(data),some,none)
+    case F.Good{data}: word_case(A.Abi.word(data),some,none)
+
 type PaymentStep is Data:
   Pay{to: F.Address,value: Word(256n),before: List<&2,F.Log>}
 
@@ -204,3 +227,126 @@ def batch(-S: Data,steps: List<&2,PaymentStep>,+static: Bool,st: S,+balance: Wor
     case Con{Pay{to,+v,before},rest}:
       batch_logs(S,static,before,gate(S,Bool.not(Bool.or(Bool.and(static,Bool.not(zero(v))),Cmp.is_lt(Word.cmp(256n,balance,v)))),
         F.Yield{st,F.Request{to,v,Nil{}},back => liquid => reply => transfer_reply(S,reply,batch(S,rest,static,back,liquid,after))}))
+
+# Resumption of a general call sequence. The mode fixes both the EVM call
+# instruction and how a successful return is decoded.
+type OutputKind is Data:
+  SendOutput{}
+  RawOutput{}
+  UnitOutput{}
+  WordOutput{}
+  AddressOutput{}
+  FlagOutput{}
+
+def present(-T: Data,x: Maybe<&2,T>) -> Bool:
+  match x:
+    case None{}: False{}
+    case Some{v}: True{}
+def flag_result(data: Maybe<&2,Word(256n)>) -> Maybe<&2,Bool>:
+  match data:
+    case None{}: None{}
+    case Some{v}: BABI.decode(v)
+def flag_or_false(flag: Maybe<&2,Bool>) -> Bool:
+  match flag:
+    case None{}: False{}
+    case Some{v}: v
+def reply_flag(reply: F.Reply) -> Bool:
+  match reply:
+    case F.Bad{reason}: False{}
+    case F.Good{data}: flag_or_false(flag_result(A.Abi.word(data)))
+def valid_output(kind: OutputKind,data: F.Bytes) -> Bool:
+  match kind:
+    case UnitOutput{}: present(Unit,unit_result(data))
+    case WordOutput{}: present(Word(256n),A.Abi.word(data))
+    case AddressOutput{}: present(F.Address,address_result(data))
+    case FlagOutput{}: present(Bool,flag_result(A.Abi.word(data)))
+    case other: True{}
+def strict_output(-S: Data,kind: OutputKind,reply: F.Reply,k: F.Reply -> F.Run<S>) -> F.Run<S>:
+  match reply:
+    case F.Bad{reason}: F.Stop{reason}
+    case F.Good{+data}: gate(S,valid_output(kind,data),k(F.Good{data}))
+def resume_output(-S: Data,kind: OutputKind,reply: F.Reply,k: F.Reply -> F.Run<S>) -> F.Run<S>:
+  match kind:
+    case RawOutput{}: k(reply)
+    case other: strict_output(S,other,reply,k)
+def address_or_zero(x: Maybe<&2,F.Address>) -> F.Address:
+  match x:
+    case None{}: Word.zero(160n)
+    case Some{v}: v
+def reply_address(reply: F.Reply) -> F.Address:
+  match reply:
+    case F.Bad{d}: Word.zero(160n)
+    case F.Good{d}: address_or_zero(address_result(d))
+
+def perform(-S: Data,kind: OutputKind,query: Bool,static: Bool,+st: S,+balance: Word(256n),to: F.Address,+v: Word(256n),data: F.Bytes,
+            k: S -> Word(256n) -> F.Reply -> F.Run<S>) -> F.Run<S>:
+  match query:
+    case True{}: F.Ask{st,F.Query{to,data},back => liquid => reply => resume_output(S,kind,reply,k(back,liquid))}
+    case False{}: gate(S,Bool.not(Bool.and(static,Bool.not(zero(v)))),raw_call(S,st,to,v,data,balance,back => liquid => reply => resume_output(S,kind,reply,k(back,liquid))))
+
+def log_one(-S: Data,static: Bool,event: F.Log,k: Unit -> F.Run<S>) -> F.Run<S>: gate(S,Bool.not(static),F.Logged{event,k(Unit{})})
+
+def write_access(-S: Data,static: Bool,k: Unit -> F.Run<S>) -> F.Run<S>: gate(S,Bool.not(static),k(Unit{}))
+
+def check_fit(-S: Data,ok: Bool,k: Unit -> F.Run<S>) -> F.Run<S>:
+  match ok:
+    case False{}: F.Stop{panic()}
+    case True{}: k(Unit{})
+
+type Returned<-S: Data> is Data:
+  Returned{state: S,balance: Word(256n),reply: F.Reply}
+
+type Seen<-S: Data> is Data:
+  Incomplete{}
+  Completed{state: S,output: F.Bytes}
+  Refused{error: F.Bytes}
+  ObservedCall{state: S,request: F.Request,rest: Seen<S>}
+  ObservedQuery{state: S,query: F.Query,rest: Seen<S>}
+
+# Project a finite run for comparison with a concrete bytecode execution.
+def observe(-S: Data,fuel: Nat,tree: F.Run<S>,answers: List<&2,Returned<S>>) -> Seen<S>:
+  match fuel tree answers:
+    case 1n+p F.Over{st,out} Nil{}: Completed{st,out}
+    case 1n+p F.Stop{err} Nil{}: Refused{err}
+    case 1n+p F.Logged{log,tail} xs: observe(S,p,tail,xs)
+    case 1n+p F.Yield{st,req,k} Con{Returned{back,b,reply},xs}: ObservedCall{st,req,observe(S,p,k(back,b,reply),xs)}
+    case 1n+p F.Ask{st,q,k} Con{Returned{back,b,reply},xs}: ObservedQuery{st,q,observe(S,p,k(back,b,reply),xs)}
+    case n t xs: Incomplete{}
+
+# The chosen arm hands the current state and balance to the common suffix.
+# A revert or malformed reply does not reach that suffix.
+def branch(-S: Data,condition: Bool,yes: (S -> N.U256 -> F.Run<S>) -> F.Run<S>,no: (S -> N.U256 -> F.Run<S>) -> F.Run<S>,next: S -> N.U256 -> F.Run<S>) -> F.Run<S>:
+  match condition:
+    case True{}: yes(next)
+    case False{}: no(next)
+
+# Eliminate the canonical ABI selector and fixed-word argument spine.
+def selector(-T: Data,head: Maybe<&2,A.Decoded<4n>>,yes: @+id: Word(32n) -> @+data: F.Bytes -> T,no: T) -> T:
+  match head:
+    case None{}: no
+    case Some{A.ReadBytes{id,data}}: yes(id,data)
+
+def unpack_words(-T: Data,decoded: Maybe<&2,List<&2,Word(256n)>>,yes: List<&2,Word(256n)> -> T,no: T) -> T:
+  match decoded:
+    case None{}: no
+    case Some{words}: yes(words)
+
+def next_word(-T: Data,words: List<&2,Word(256n)>,yes: Word(256n) -> List<&2,Word(256n)> -> T,no: T) -> T:
+  match words:
+    case Nil{}: no
+    case Con{word,tail}: yes(word,tail)
+
+def end_words(-T: Data,words: List<&2,Word(256n)>,yes: T,no: T) -> T:
+  match words:
+    case Nil{}: yes
+    case Con{word,tail}: no
+
+# A zero-argument constructor accepts only an empty ABI word list. On success
+# the continuation receives the initialized state and the incoming balance.
+def empty_args(-S: Data,args: Maybe<&2,List<&2,Word(256n)>>,ok: Bool,fresh: S) -> C.Tx(S,F.Bytes):
+  match args ok:
+    case Some{Nil{}} True{}: e => s => b => k => k(Nil{},fresh,b)
+    case other flag: e => s => b => k => F.Stop{Nil{}}
+
+def empty_constructor(-S: Data,d: F.Bytes,payable: Bool,initialize: @+v: Word(256n) -> S) -> C.Tx(S,F.Bytes):
+  +e => s => b => k => empty_args(S,words(0n,d),Bool.or(payable,zero(C.pay(e))),initialize(C.pay(e)))(e,s,b,k)

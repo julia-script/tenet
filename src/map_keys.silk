@@ -1,0 +1,337 @@
+//! Each key has a source type, trie width and Solidity layout identity.
+import records as Records { Definition }
+import syntax { equal }
+import storage_layout { Member, Placement }
+import scalar { Scalar, ScalarKind }
+import word { Word }
+import decimal { number }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub enum Key { Address, U256, Bytes32, Signed, Flag }
+impl Key {
+  pub fn fromScalar(scalar:Scalar) -> Self {
+    if scalar.address {return Key.Address}
+    return match scalar.kind {
+      ScalarKind.Word => Key.U256
+      ScalarKind.Bytes32 => Key.Bytes32
+      ScalarKind.Signed => Key.Signed
+      ScalarKind.Flag => Key.Flag
+    }
+  }
+  pub fn scalar(self:Self) -> Scalar {
+    let kind=match self {
+      Key.Signed => ScalarKind.Signed
+      Key.Bytes32 => ScalarKind.Bytes32
+      Key.Flag => ScalarKind.Flag
+      _ => ScalarKind.Word
+    }
+    return Scalar{kind:kind,address:self==Key.Address}
+  }
+  pub fn width(self:Self) -> usize {return self.scalar().bits()}
+  pub fn bits(self:Self) -> &'static [u8] {return if self==Key.Address {b"160n"} else if self==Key.Flag {b"1n"} else {b"256n"}}
+  pub fn label(self:Self) -> &'static [u8] {return self.scalar().kind.abi(self==Key.Address)}
+  pub fn id(self:Self) -> &'static [u8] {return self.scalar().storageId()}
+  pub fn model(self:Self) -> &'static [u8] {return self.scalar().kind.ty(self==Key.Address)}
+  pub fn accepts(self:Self,w:Word) -> bool {
+    if self==Key.Address {return w.byteLength()<=20}
+    if self==Key.Flag {return w.compare(Word.fromU64(1))<=0}
+    return true
+  }
+}
+
+pub struct Shape {pub keys:List<Key>,pub value:Scalar,pub record:Records.Definition}
+pub enum Name { Type, Empty, Get, Put }
+impl Shape {
+  pub fn scalar() -> Self {return Shape{record:Definition.empty(),keys:List<Key>.make(),value:Scalar{kind:ScalarKind.Word,address:false}}}
+  pub effect fn from(keys:&[Key]) -> Self ! OutOfMemoryError ? &mut Allocator {
+    let mut shape=Shape.scalar()
+    run shape.keys.appendSlice(keys)
+    return move shape
+  }
+  pub effect fn tail(self:&Self,from:usize) -> Self ! OutOfMemoryError ? &mut Allocator {
+    let mut shape=run Shape.from(self.suffix(from))
+    shape.value=self.value
+    shape.record=run self.record.copy()
+    return move shape
+  }
+  pub fn wordValue(self:&Self) -> bool {return !self.recordValue() && self.value.kind==ScalarKind.Word && !self.value.address}
+  pub fn recordValue(self:&Self) -> bool {return self.record.members.length()!=0}
+  pub fn fields(self:&Self) -> usize {return if self.recordValue() {self.record.members.length()} else {1}}
+  pub fn place(self:&Self,i:usize) -> Placement {
+    if self.recordValue() {return self.record.placement(i)}
+    return Placement{slot:0,member:self.member()}
+  }
+  pub fn leafType(self:&Self) -> &[u8] {return if self.recordValue() {self.record.name.asSlice()} else {self.value.kind.ty(self.value.address)}}
+  pub effect fn accessor(self:&Self,kind:Name,field:usize,prefix:&[u8],suffix:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.write(kind,prefix,b"",&mut out.*)
+    if self.recordValue() {
+      run out.append(b"_member_")
+      run namePart(&mut out.*,self.record.members.asSlice()[field].asSlice())
+    }
+    run out.append(suffix)
+  }
+  pub fn member(self:&Self) -> Member {return Member{kind:self.value.kind,width:self.value.storageBytes(),offset:0}}
+  pub fn depth(self:&Self) -> usize {return self.keys.length()}
+  pub fn key(self:&Self,i:usize) -> Key {return self.keys.get(i)}
+  pub fn suffix(self:&Self,i:usize) -> &[Key] {return Slice.view(self.keys.asSlice(),i,self.depth()-i)}
+  pub fn same(self:&Self,other:&[Key]) -> bool {
+    if self.depth()!=other.length {return false}
+    let mut i:usize=0
+    while i<other.length {if self.key(i)!=other[i] {return false}
+      i=i+1}
+    return true
+  }
+  pub fn uses(self:&Self,k:Key) -> bool {
+    let mut i:usize=0
+    while i<self.depth() {if self.key(i)==k {return true}
+      i=i+1}
+    return false
+  }
+  pub fn legacy(self:&Self) -> bool {return self.wordValue() && (self.depth()==1 || self.depth()==2) && self.key(0)==Key.Address && (self.depth()==1 || self.key(1)==Key.Address)}
+  pub effect fn write(self:&Self,kind:Name,prefix:&[u8],suffix:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    run out.append(prefix)
+    if self.legacy() {
+      let nested=self.depth()==2
+      run out.append(if kind==Name.Type {if nested {b"NestedMap"} else {b"AddressMap"}}
+        else if kind==Name.Get {if nested {b"nested_get"} else {b"map_get"}}
+        else if kind==Name.Put {if nested {b"nested_put"} else {b"map_put"}}
+        else {if nested {b"nested_empty"} else {b"map_empty"}})
+    } else {
+      run out.append(if kind==Name.Type {b"Map"} else if kind==Name.Get {b"map_get"} else if kind==Name.Put {b"map_put"} else {b"map_empty"})
+      let mut i:usize=0
+      while i<self.depth() {run out.append(b"_")
+        run out.append(self.key(i).label())
+        i=i+1}
+      if !self.wordValue() {run out.append(if self.recordValue() {b"_to_record_"} else {b"_to_"})
+        if self.recordValue() {run namePart(&mut out.*,self.record.name.asSlice())}
+        else {run out.append(self.value.kind.abi(self.value.address))}}
+    }
+    run out.append(suffix)
+  }
+  pub effect fn solidity(self:&Self,from:usize,id:bool,contract:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut i=from
+    while i<self.depth() {
+      run out.append(if id {b"t_mapping("} else {b"mapping("})
+      run out.append(if id {self.key(i).id()} else {self.key(i).label()})
+      run out.append(if id {b","} else {b" => "})
+      i=i+1
+    }
+    if self.recordValue() {
+      if id {run Records.typeKey(self.record.name.asSlice(),&mut out.*)} else {
+        run out.append(b"struct ")
+        run out.append(contract)
+        run out.append(b".")
+        run out.append(self.record.name.asSlice())
+      }
+    } else {run out.append(if id {self.value.storageId()} else {self.value.kind.abi(self.value.address)})}
+    while i>from {run out.append(b")")
+      i=i-1}
+  }
+
+  effect fn scalarAccess(self:&Self,out:&mut Bytes,writing:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+    let kind=self.value.kind
+    let ty=self.leafType()
+    if writing {
+      run trieCall(&mut out.*,b"MapStorage.Trie.put(",self.key(0),ty)
+      run out.append(b",Maps.keep_value(")
+      run out.append(ty)
+      run out.append(b",v,")
+      if self.recordValue() {
+        run out.append(b"record_zero_")
+        run out.append(self.record.name.asSlice())
+        run out.append(b"(v)")
+      } else {run out.append(if kind==ScalarKind.Flag {b"Bool.not(v)"} else if self.value.address {b"Cmp.is_eq(Word.cmp(160n,v,Word.zero(160n)))"}
+        else if kind==ScalarKind.Bytes32 {b"Cmp.is_eq(Word.cmp(256n,B32.to_word(v),Word.zero(256n)))"}
+        else {b"Cmp.is_eq(Word.cmp(256n,Signed.to_word(v),Word.zero(256n)))"})}
+      run out.append(b")")
+    } else {
+      // Canonical ABI decoding reconstructs the public nominal constructor.
+      if kind.nominal() {run out.append(kind.fromWord())
+        run out.append(kind.toWord())}
+      run out.append(b"Maps.value_or(")
+      run out.append(ty)
+      run out.append(b",")
+      run trieCall(&mut out.*,b"MapStorage.Trie.at(",self.key(0),ty)
+      run out.append(b"),")
+      if self.recordValue() {run self.record.zero(b"",&mut out.*)} else {run out.append(self.value.zero())}
+      if kind.nominal() {run out.append(b"))")}
+    }
+  }
+
+  // Emit a layer of trie operations. Every inner layer is itself a sparse
+  // trie. Erasing its last word erases the outer row as well.
+  pub effect fn definition(self:&Self,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    let child=run self.tail(1)
+    let nested=child.depth()!=0
+    let mut ty=Bytes.make()
+    run self.write(Name.Type,b"",b"",&mut ty)
+    let mut valueType=Bytes.make()
+    if nested {run child.write(Name.Type,b"",b"",&mut valueType)} else {run valueType.append(self.leafType())}
+    run self.write(Name.Type,b"def ",b"() -> Data: MapStorage.Trie(",&mut out.*)
+    run out.append(self.key(0).bits())
+    run out.append(b",")
+    run out.append(valueType.asSlice())
+    run out.append(b")\n")
+    run self.write(Name.Empty,b"def ",b"() -> ",&mut out.*)
+    run out.append(ty.asSlice())
+    run out.append(b": None{}\n")
+    if nested {
+      run tyHelper(&mut out.*,ty.asSlice(),b"def row_",b"(opt: Maybe<&2,")
+      run out.append(valueType.asSlice())
+      run out.append(b">) -> ")
+      run out.append(valueType.asSlice())
+      run out.append(b":\n  match opt:\n    case None{}: None{}\n    case Some{r}: r\n")
+      run tyHelper(&mut out.*,ty.asSlice(),b"def keep_",b"(r: ")
+      run out.append(valueType.asSlice())
+      run out.append(b") -> Maybe<&2,")
+      run out.append(valueType.asSlice())
+      run out.append(b">:\n  match r:\n    case None{}: None{}\n    case Some{r}: Some{Some{r}}\n")
+    }
+    let mut n:usize=0
+    while n<2 {
+      let writing=n==1
+      run self.write(if writing {Name.Put} else {Name.Get},b"def ",if nested && writing {b"(+m: "} else {b"(m: "},&mut out.*)
+      run out.append(ty.asSlice())
+      let mut i:usize=0
+      while i<self.depth() {
+        run out.append(if nested && writing && i==0 {b",+k"} else {b",k"})
+        run number(&mut out.*,i)
+        run out.append(b": ")
+        run out.append(self.key(i).model())
+        i=i+1
+      }
+      if writing {
+        run out.append(if !nested && !self.wordValue() {b",+v: "} else {b",v: "})
+        run out.append(self.leafType())
+      }
+      run out.append(b") -> ")
+      run out.append(if writing {ty.asSlice()} else {self.leafType()})
+      run out.append(b": ")
+      if !nested && !self.wordValue() {
+        run self.scalarAccess(&mut out.*,writing)
+      } else if !nested {
+        run out.append(if writing {b"Maps.put_word("} else {b"Maps.get_word("})
+        run out.append(self.key(0).bits())
+        run out.append(b",m,")
+        run rawKey(&mut out.*,self.key(0))
+        if writing {run out.append(b",v")}
+      } else {
+        if writing {
+          run trieCall(&mut out.*,b"MapStorage.Trie.put(",self.key(0),valueType.asSlice())
+          run tyHelper(&mut out.*,ty.asSlice(),b",keep_",b"(")
+        }
+        run child.write(if writing {Name.Put} else {Name.Get},b"",b"(",&mut out.*)
+        run tyHelper(&mut out.*,ty.asSlice(),b"row_",b"(")
+        run trieCall(&mut out.*,b"MapStorage.Trie.at(",self.key(0),valueType.asSlice())
+        run out.append(b"))")
+        i=1
+        while i<self.depth() {run out.append(b",k")
+          run number(&mut out.*,i)
+          i=i+1}
+        if writing {run out.append(b",v))")}
+      }
+      run out.append(b")\n")
+      n=n+1
+    }
+    if self.recordValue() {run self.memberDefinitions(ty.asSlice(),&mut out.*)}
+  }
+
+  effect fn memberDefinitions(self:&Self,ty:&[u8],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut f:usize=0
+    while f<self.fields() {
+      let scalar=self.record.scalars.get(f)
+      let mut n:usize=0
+      while n<2 {
+        let put=n!=0
+        run self.accessor(if put {Name.Put} else {Name.Get},f,b"def ",if put {b"(+m: "} else {b"(m: "},&mut out.*)
+        run out.append(ty)
+        let mut i:usize=0
+        let mut args=run Bytes.copy(b"m")
+        while i<self.depth() {
+          run out.append(if put {b",+k"} else {b",k"})
+          run number(&mut out.*,i)
+          run out.append(b": ")
+          run out.append(self.key(i).model())
+          run args.append(b",k")
+          run number(&mut args,i)
+          i=i+1
+        }
+        if put {run out.append(b",v: ")
+          run out.append(scalar.kind.ty(scalar.address))}
+        run out.append(b") -> ")
+        run out.append(if put {ty} else {scalar.kind.ty(scalar.address)})
+        run out.append(b": ")
+        if put {
+          run self.write(Name.Put,b"",b"(",&mut out.*)
+          run out.append(args.asSlice())
+          run out.append(b",")
+        }
+        if !put && scalar.kind.nominal() {
+          run out.append(scalar.kind.fromWord())
+          run out.append(scalar.kind.toWord())
+        }
+        run out.append(if put {b"record_set_"} else {b"record_get_"})
+        run out.append(self.record.name.asSlice())
+        run out.append(b"_at_")
+        run number(&mut out.*,f)
+        run self.write(Name.Get,b"(",b"(",&mut out.*)
+        run out.append(args.asSlice())
+        run out.append(if put {b"),v))\n"} else if scalar.kind.nominal() {b"))))\n"} else {b"))\n"})
+        n=n+1
+      }
+      f=f+1
+    }
+  }
+}
+
+// Prevent a user identifier containing "_member_" from imitating the
+// separator between a generated mapping type and its member accessor.
+effect fn namePart(out:&mut Bytes,name:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<name.length {
+    run out.append(&[name[i]])
+    if name[i]==95 {run out.append(b"_")}
+    i=i+1
+  }
+}
+
+effect fn rawKey(out:&mut Bytes,key:Key) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(match key {
+    Key.Bytes32 => b"B32.to_word(k0)"
+    Key.Signed => b"Signed.to_word(k0)"
+    Key.Flag => b"WCon{k0,WNil{}}"
+    _ => b"k0"
+  })
+}
+effect fn tyHelper(out:&mut Bytes,ty:&[u8],prefix:&[u8],suffix:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(prefix)
+  run out.append(ty)
+  run out.append(suffix)
+}
+effect fn trieCall(out:&mut Bytes,operation:&[u8],key:Key,value:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(operation)
+  run out.append(key.bits())
+  run out.append(b",")
+  run out.append(value)
+  run out.append(b",m,")
+  run rawKey(&mut out.*,key)
+}
+
+// A parent definition and the Solidity types table both reference all suffixes.
+pub effect fn collect(shapes:&mut List<Shape>,shape:&Shape) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i=shape.depth()
+  while i>0 {
+    i=i-1
+    let suffix=shape.suffix(i)
+    let mut j:usize=0
+    while j<shapes.length() {
+      let other=&shapes.asSlice()[j]
+      if equal(other.record.name.asSlice(),shape.record.name.asSlice()) && other.value.kind==shape.value.kind && other.value.address==shape.value.address && other.same(suffix) {break}
+      j=j+1
+    }
+    if j==shapes.length() {run shapes.append(run shape.tail(i))}
+  }
+}

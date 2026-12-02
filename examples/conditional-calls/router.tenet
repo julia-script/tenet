@@ -1,0 +1,107 @@
+import Base
+
+interface Peer:
+  entry update(value: U256) -> U256
+  view inspect(value: U256) -> U256
+
+error Short{available: U256, requested: U256}
+event Stage{step: indexed U256, value: U256}
+
+contract Router:
+  state:
+    current: U256
+    settled: U256
+    liquid: U256
+
+  entry update(value: U256):
+    do Tx<Router, Unit>:
+      self.current := value
+
+  entry route(first: Bool, second: Bool, +peer: Address, +value: U256):
+    do Tx<Router, Unit>:
+      if first:
+        self.current := value
+        Tx.emit(Stage{1,self.current})
+        a: U256 <- Tx.call(Peer.update(self.current),peer,U256.one())
+        self.current := U256.add_wrap(a,self.current)
+      else:
+        self.current := U256.add_wrap(self.current,U256.one())
+      if second:
+        Tx.emit(Stage{2,self.current})
+        b: U256 <- Tx.call(Peer.update(self.current),peer,U256.one())
+        self.settled := U256.add_wrap(self.current,b)
+      else:
+        self.settled := self.current
+      self.liquid := Tx.balance()
+
+  entry alternatives(first: Bool, second: Bool, +peer: Address, +value: U256):
+    do Tx<Router, Unit>:
+      if first:
+        if second:
+          price: U256 <- Tx.ask(Peer.inspect(value),peer)
+          self.settled := price
+        else:
+          Tx.send(peer,value)
+      else:
+        self.current := value
+      self.liquid := Tx.balance()
+
+  entry chain(on: Bool, +peer: Address):
+    do Tx<Router, Unit>:
+      Tx.send(peer,U256.one())
+      if on:
+        Tx.send(peer,U256.one())
+        amount: U256 <- Tx.ask(Peer.inspect(self.current),peer)
+        self.settled := amount
+      else:
+        self.settled := U256.zero()
+      Tx.send(peer,U256.one())
+      self.liquid := Tx.balance()
+
+  entry bounded(on: Bool, +v: U256):
+    do Tx<Router, Unit>:
+      if on:
+        +old: U256 <- self.current
+        bound: U256.LE(v,old) <- Tx.need(U256.check_le(v,old), Short{old,v})
+        self.current := U256.sub(old,v,bound)
+      else:
+        checked: U256 <- Tx.fit(self.current +? v)
+        self.current := checked
+      self.settled := self.current
+
+  entry protected(on: Bool, peer: Address, +v: U256):
+    do Tx<Router, Unit>:
+      if on:
+        Tx.send(peer,U256.one())
+        +old: U256 <- self.current
+        bound: U256.LE(v,old) <- Tx.need(U256.check_le(v,old), Short{old,v})
+        self.settled := U256.sub(old,v,bound)
+      else:
+        self.settled := v
+
+  entry combine(on: Bool,+a: U256,+b: U256):
+    do Tx<Router, Unit>:
+      if on:
+        bound: U256.MulFits(a,b) <- Tx.need(U256.check_mul_fits(a,b), Short{a,b})
+        self.settled := U256.mul(a,b,bound)
+      else:
+        bound: U256.Fits(a,b) <- Tx.need(U256.check_fits(a,b), Short{a,b})
+        self.settled := U256.add(a,b,bound)
+
+  entry check_only(on: Bool,+a: U256,+b: U256):
+    do Tx<Router, Unit>:
+      if on:
+        bound: U256.LE(a,b) <- Tx.need(U256.check_le(a,b), Short{b,a})
+      else:
+        sum: U256 <- Tx.fit(a +? b)
+
+  entry once(outer: Bool, inner: Bool, +a: U256, +b: U256):
+    do Tx<Router, Unit>:
+      if outer:
+        witness: U256.LE(a,b) <- Tx.need(U256.check_le(a,b), Short{b,a})
+        if inner:
+          self.current := U256.sub(b,a,witness)
+        else:
+          self.settled := U256.sub(b,a,witness)
+      else:
+        self.current := a

@@ -1,6 +1,7 @@
 //! Capture-avoiding substitution and weak-head conversion for BendTT.
 //! Definition bodies unfold only after their complete case tree matches.
 import kernel_core as K { Core, Node, CheckError }
+import silk.core.option { Option }
 import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -142,144 +143,209 @@ effect fn val(c: &mut Core, m: Mode, fuel: &mut usize, q: u8, t: usize) -> usize
   if !m.closed || q != 2 {
     return t
   }
+  let cache=c.memoizeClosedHeads && !m.rigid && c.free.get(t)==0
+  let table:usize=if m.transparent {1} else {0}
+  if cache && t<c.closedValues[table].length() && c.closedValues[table].get(t)!=K.NONE {
+    run tick(&mut fuel.*)
+    return c.closedValues[table].get(t)
+  }
   let id = run head(&mut c.*, m, &mut fuel.*, t)
   let n = c.nodes.get(id)
-  if n.op != K.TUP {
-    return id
+  let result=if n.op==K.TUP {
+    let a = run val(&mut c.*, m, &mut fuel.*, field(n.q, 2), n.a)
+    let b = run val(&mut c.*, m, &mut fuel.*, 2, n.b)
+    run c.put(K.TUP, n.q, a, b, 0)
+  } else {id}
+  if cache {
+    let length=c.closedValues[table].length()
+    if t>=length {run c.closedValues[table].appendRepeated(K.NONE,t+1-length)}
+    c.closedValues[table].set(t,result)
   }
-  let a = run val(&mut c.*, m, &mut fuel.*, field(n.q, 2), n.a)
-  let b = run val(&mut c.*, m, &mut fuel.*, 2, n.b)
-  return run c.put(K.TUP, n.q, a, b, 0)
+  return result
 }
 
-// Try a case-tree walk using a private argument stack. A failed walk
-// preserves the caller's original application including all arguments.
-effect fn walk(
-  c: &mut Core,
-  m: Mode,
-  fuel: &mut usize,
-  tree: usize,
-  stack: &List<Arg>,
-  full: bool,
-) -> usize
-  ! CheckError | OutOfMemoryError
-  ? &mut Allocator {
-  let mut args = List<Arg>.make()
-  run args.appendSlice(stack.asSlice())
-  let mut env = List<usize>.make()
-  let mut t = tree
+// A case tree has a private copy of the arguments. If a pattern gets stuck,
+// the suspended application retains its original head and every argument.
+struct Walk {
+  tree:usize, full:bool, args:List<Arg>, env:List<usize>, quantity:u8,
+}
+
+impl Walk {
+  fn empty() -> Self {
+    return Walk{tree:K.NONE,full:false,args:List<Arg>.make(),env:List<usize>.make(),quantity:0}
+  }
+  effect fn begin(tree:usize,full:bool,args:&[Arg]) -> Self ! OutOfMemoryError ? &mut Allocator {
+    let mut w=Walk.empty()
+    w.tree=tree
+    w.full=full
+    run w.args.appendSlice(args)
+    return move w
+  }
+  effect fn leaf(self:&Self,c:&mut Core) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+    let leaf=run sub(&mut c.*,self.tree,self.env.asSlice(),0,K.NONE,0)
+    return run assemble(&mut c.*,leaf,&self.args)
+  }
+}
+
+union MatchStep { Done { term:usize }, Scrutinee { term:usize } }
+
+effect fn walk(c:&mut Core,m:Mode,fuel:&mut usize,w:&mut Walk,matched:usize) -> MatchStep
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  // The original call already spent its tick and popped its argument before
+  // requesting this scrutinee. Resume directly at that pattern.
+  if matched!=K.NONE {
+    let pattern=c.nodes.get(w.tree)
+    let value=c.nodes.get(matched)
+    if pattern.op==K.PRJ && value.op==K.TUP {
+      run w.args.append(Arg{q:w.quantity,id:value.b})
+      run w.args.append(Arg{q:field(value.q,w.quantity),id:value.a})
+      w.tree=pattern.a
+    } else if pattern.op==K.MAT && value.op==K.LAB {
+      if value.a==pattern.c {w.tree=pattern.a} else {
+        w.tree=pattern.b
+        run w.args.append(Arg{q:w.quantity,id:matched})
+      }
+    } else {return MatchStep.Done{term:K.NONE}}
+    if !w.full {return MatchStep.Done{term:run w.leaf(&mut c.*)}}
+  }
   while true {
     run tick(&mut fuel.*)
-    let n = c.nodes.get(t)
-    if elim(&c.*, n) {
-      let v = run sub(&mut c.*, n.b, env.asSlice(), 0, K.NONE, 0)
-      run args.append(Arg { q: n.q, id: v })
-      t = n.a
-    } else if takes(n.op) && args.length() > 0 && n.op != K.EFQ {
-      let arg = args.get(args.length() - 1)
-      drop args.pop()
-      if n.op == K.LAM {
-        let v = run val(&mut c.*, m, &mut fuel.*, n.q, arg.id)
-        run env.append(v)
-        t = n.a
-      } else {
-        let id = run head(&mut c.*, m, &mut fuel.*, arg.id)
-        let x = c.nodes.get(id)
-        if n.op == K.PRJ && x.op == K.TUP {
-          run args.append(Arg { q: arg.q, id: x.b })
-          run args.append(Arg { q: field(x.q, arg.q), id: x.a })
-          t = n.a
-        } else if n.op == K.MAT && x.op == K.LAB {
-          if x.a == n.c {
-            t = n.a
-          } else {
-            t = n.b
-            run args.append(Arg { q: arg.q, id: id })
+    let n=c.nodes.get(w.tree)
+    if elim(&c.*,n) {
+      let v=run sub(&mut c.*,n.b,w.env.asSlice(),0,K.NONE,0)
+      run w.args.append(Arg{q:n.q,id:v})
+      w.tree=n.a
+    } else if takes(n.op) && w.args.length()>0 && n.op!=K.EFQ {
+      let arg=w.args.get(w.args.length()-1)
+      drop w.args.pop()
+      if n.op!=K.LAM {
+        w.quantity=arg.q
+        return MatchStep.Scrutinee{term:arg.id}
+      }
+      let v=run val(&mut c.*,m,&mut fuel.*,n.q,arg.id)
+      run w.env.append(v)
+      w.tree=n.a
+    } else {
+      if takes(n.op) || !w.full {return MatchStep.Done{term:K.NONE}}
+      break
+    }
+    if !w.full {break}
+  }
+  return MatchStep.Done{term:run w.leaf(&mut c.*)}
+}
+
+struct Reduction {origin:usize,term:usize,args:List<Arg>}
+impl Reduction {
+  fn start(term:usize) -> Self {return Reduction{origin:term,term:term,args:List<Arg>.make()}}
+}
+struct Pending { reduction:Reduction, pattern:Walk }
+union HeadStep { Done, Match { body:usize, full:bool } }
+
+effect fn reduce(c:&mut Core,m:Mode,fuel:&mut usize,h:&mut Reduction) -> HeadStep
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  while true {
+    run tick(&mut fuel.*)
+    let n=c.nodes.get(h.term)
+    if n.op==K.ANN {h.term=n.a}
+    else if n.op==K.LET {
+      let v=run val(&mut c.*,m,&mut fuel.*,n.q,n.a)
+      h.term=run inst(&mut c.*,n.b,v)
+    } else if n.op==K.APP {
+      run h.args.append(Arg{q:n.q,id:n.b})
+      h.term=n.a
+    } else if n.op==K.RWT {
+      let e=run head(&mut c.*,m,&mut fuel.*,n.a)
+      if e==c.reflexive {h.term=n.c} else {
+        h.term=run c.put(K.RWT,1,e,n.b,n.c)
+        break
+      }
+    } else if n.op==K.MEET {
+      let a=run head(&mut c.*,m,&mut fuel.*,n.a)
+      let b=run head(&mut c.*,m,&mut fuel.*,n.b)
+      h.term=if a==c.qs[2] {b} else if b==c.qs[2] {a}
+        else if a==c.qs[0] || b==c.qs[0] {c.qs[0]} else if a==c.qs[1] && b==a {a}
+        else {run c.put(K.MEET,1,a,b,0)}
+      break
+    } else if n.op==K.REF {
+      if m.rigid {break}
+      let ix=c.indices.get(n.a)
+      if ix==K.NONE {fail CheckError.UnknownName}
+      let d=c.defs.get(ix)
+      if d.opaque && !m.transparent {break}
+      return HeadStep.Match{body:d.body,full:true}
+    } else if takes(n.op) && h.args.length()!=0 {
+      return HeadStep.Match{body:h.term,full:false}
+    } else {break}
+  }
+  return HeadStep.Done
+}
+
+fn cacheable(c:&Core,m:Mode,term:usize) -> bool {
+  return c.memoizeClosedHeads && !m.rigid && c.free.get(term)==0
+}
+fn cached(c:&Core,m:Mode,table:usize,term:usize) -> usize {
+  if cacheable(c,m,term) && term<c.closedHeads[table].length() {return c.closedHeads[table].get(term)}
+  return K.NONE
+}
+effect fn finish(c:&mut Core,m:Mode,table:usize,h:&Reduction) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let result=run assemble(&mut c.*,h.term,&h.args)
+  if cacheable(&c.*,m,h.origin) {
+    let heads=&mut c.closedHeads[table]
+    let n=heads.length()
+    if h.origin>=n {run heads.appendRepeated(K.NONE,h.origin+1-n)}
+    heads.set(h.origin,result)
+  }
+  return result
+}
+
+pub effect fn head(c:&mut Core,m:Mode,fuel:&mut usize,term:usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let table:usize=if m.closed {if m.transparent {3} else {2}} else if m.transparent {1} else {0}
+  let mut answer=cached(&c.*,m,table,term)
+  if answer!=K.NONE {run tick(&mut fuel.*)
+    return answer}
+  let mut h=Reduction.start(term)
+  let mut w=Walk.empty()
+  let mut pending=List<Pending>.make()
+  let mut matching=false
+  while true {
+    if !matching {
+      match run reduce(&mut c.*,m,&mut fuel.*,&mut h) {
+        HeadStep.Done => {answer=run finish(&mut c.*,m,table,&h)}
+        HeadStep.Match{body,full} => {
+          w=run Walk.begin(body,full,h.args.asSlice())
+          matching=true
+          answer=K.NONE
+        }
+      }
+    }
+    if matching {
+      match run walk(&mut c.*,m,&mut fuel.*,&mut w,answer) {
+        MatchStep.Scrutinee{term:next} => {
+          answer=cached(&c.*,m,table,next)
+          if answer!=K.NONE {run tick(&mut fuel.*)} else {
+            run pending.append(Pending{reduction:move h,pattern:move w})
+            h=Reduction.start(next)
+            w=Walk.empty()
+            matching=false
           }
-        } else {
-          return K.NONE
+          continue
+        }
+        MatchStep.Done{term:next} => {
+          matching=false
+          if next!=K.NONE {h.term=next
+            h.args.clear()
+            continue}
+          answer=run finish(&mut c.*,m,table,&h)
         }
       }
-    } else {
-      if takes(n.op) || !full {
-        return K.NONE
-      }
-      break
     }
-    if !full {
-      break
-    }
+    if let Option<Pending>.Some{value:parent}=move pending.pop() {
+      h=move parent.reduction
+      w=move parent.pattern
+      matching=true
+    } else {return answer}
   }
-  let leaf = run sub(&mut c.*, t, env.asSlice(), 0, K.NONE, 0)
-  return run assemble(&mut c.*, leaf, &args)
-}
-
-pub effect fn head(c: &mut Core, m: Mode, fuel: &mut usize, term: usize) -> usize
-  ! CheckError | OutOfMemoryError
-  ? &mut Allocator {
-  let mut t = term
-  let mut args = List<Arg>.make()
-  while true {
-    run tick(&mut fuel.*)
-    let n = c.nodes.get(t)
-    if n.op == K.ANN {
-      t = n.a
-    } else if n.op == K.LET {
-      let v = run val(&mut c.*, m, &mut fuel.*, n.q, n.a)
-      t = run inst(&mut c.*, n.b, v)
-    } else if n.op == K.APP {
-      run args.append(Arg { q: n.q, id: n.b })
-      t = n.a
-    } else if n.op == K.RWT {
-      let e = run head(&mut c.*, m, &mut fuel.*, n.a)
-      if e == c.reflexive {
-        t = n.c
-      } else {
-        t = run c.put(K.RWT, 1, e, n.b, n.c)
-        break
-      }
-    } else if n.op == K.MEET {
-      let a = run head(&mut c.*, m, &mut fuel.*, n.a)
-      let b = run head(&mut c.*, m, &mut fuel.*, n.b)
-      if a == c.qs[2] {
-        t = b
-      } else if b == c.qs[2] {
-        t = a
-      } else if a == c.qs[0] || b == c.qs[0] {
-        t = c.qs[0]
-      } else if a == c.qs[1] && b == a {
-        t = a
-      } else {
-        t = run c.put(K.MEET, 1, a, b, 0)
-      }
-      break
-    } else {
-      let mut body = t
-      if n.op == K.REF {
-        if m.rigid {
-          break
-        }
-        let ix = c.indices.get(n.a)
-        if ix == K.NONE {
-          fail CheckError.UnknownName
-        }
-        let d = c.defs.get(ix)
-        if d.opaque && !m.transparent {
-          break
-        }
-        body = d.body
-      } else if !takes(n.op) || args.length() == 0 {
-        break
-      }
-      let reduced = run walk(&mut c.*, m, &mut fuel.*, body, &args, n.op == K.REF)
-      if reduced == K.NONE {
-        break
-      }
-      args.clear()
-      t = reduced
-    }
-  }
-  return run assemble(&mut c.*, t, &args)
 }
 
 pub enum Relation {

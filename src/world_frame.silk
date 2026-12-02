@@ -1,0 +1,447 @@
+//! Native Cancun message execution against an Ethereum-style allocation.
+import machine as Machine { Account, Context, FrameResult, Slot, VmError }
+import frame_gas { BlockHash, Meter }
+import word { Word }
+import decimal { number }
+import syntax { equal }
+import silk.json.value { Json, JsonEntry, Value }
+import silk.json.scanner { JsonError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.text.string { String }
+import silk.num.u8
+import silk.num.u64
+import silk.num.usize
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+effect fn members<'a>(obj:&'a Value) -> &'a [JsonEntry] ! VmError {
+  return match &obj.* {
+    Value.Object{entries} => entries.asSlice()
+    _ => {fail VmError.InvalidSchedule}
+  }
+}
+
+effect fn fields(obj:&Value,allowed:&[&[u8]]) -> () ! VmError {
+  let entries=run members(obj)
+  let mut i:usize=0
+  while i<entries.length {
+    let key=String.utf8Bytes(entries[i].key.view())
+    let mut j:usize=0
+    while j<allowed.length && !equal(key,allowed[j]) {j=j+1}
+    if j==allowed.length {fail VmError.InvalidSchedule}
+    i=i+1
+  }
+}
+
+effect fn hexDigit(c:u8) -> u8 ! VmError {
+  if c>=48 && c<=57 {return c-48}
+  if c>=65 && c<=70 {return c-55}
+  if c>=97 && c<=102 {return c-87}
+  fail VmError.InvalidSchedule
+}
+
+effect fn quantity(s:&[u8],width:usize) -> Word ! VmError {
+  if s.length<3 || s[0]!=48 || s[1]!=120 || s.length>2+width*2 {fail VmError.InvalidSchedule}
+  let mut bytes:[u8;32]=[0;32]
+  let mut i:usize=2
+  while i<s.length {
+    let at=64-(s.length-i)
+    let digit=run hexDigit(s[i])
+    if at%2==0 {bytes[at/2]=digit*16} else {bytes[at/2]=bytes[at/2]+digit}
+    i=i+1
+  }
+  return Word.fromBytes(&bytes)
+}
+
+effect fn scalar(field:Option<&Value>,width:usize) -> Word ! VmError {
+  if let Option<string>.Some{value:s}=Json.asString(field) {return run quantity(String.utf8Bytes(s),width)}
+  if let Option<u64>.Some{value:n}=Json.asU64(field) {return Word.fromU64(n)}
+  if field.isSome() {fail VmError.InvalidSchedule}
+  return Word.zero()
+}
+
+effect fn binary(field:Option<&Value>) -> List<u8> ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut out=List<u8>.make()
+  if !field.isSome() {return move out}
+  let text=match Json.asString(field) {
+    Option<string>.Some{value:s} => String.utf8Bytes(s)
+    Option<string>.None => {fail VmError.InvalidSchedule}
+  }
+  if text.length<2 || text[0]!=48 || text[1]!=120 || text.length%2!=0 {fail VmError.InvalidSchedule}
+  let mut i:usize=2
+  while i<text.length {
+    run out.append((run hexDigit(text[i]))*16+(run hexDigit(text[i+1])))
+    i=i+2
+  }
+  return move out
+}
+
+effect fn allocation(value:&Value) -> List<Account> ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut accounts=List<Account>.make()
+  let input=run members(value)
+  let mut i:usize=0
+  while i<input.length {
+    let address=run quantity(String.utf8Bytes(input[i].key.view()),20)
+    if Machine.accountIndex(accounts.asSlice(),address)<i {fail VmError.InvalidSchedule}
+    let account=&input[i].value
+    run fields(account,&[b"balance",b"nonce",b"code",b"storage"])
+    let mut item=Account.empty(address)
+    item.balance=run scalar(Json.field(account,"balance"),32)
+    let nonce=run scalar(Json.field(account,"nonce"),8)
+    item.nonce=nonce.limbs[0]
+    item.code=run binary(Json.field(account,"code"))
+    if let Option<&Value>.Some{value:slots}=Json.field(account,"storage") {
+      let entries=run members(slots)
+      let mut j:usize=0
+      while j<entries.length {
+        let key=run quantity(String.utf8Bytes(entries[j].key.view()),32)
+        let amount=run scalar(Option<&Value>.some(&entries[j].value),32)
+        let mut k:usize=0
+        while k<item.storage.length() {
+          if item.storage.get(k).key.compare(key)==0 {fail VmError.InvalidSchedule}
+          k=k+1
+        }
+        run item.storage.append(Slot{key:key,value:amount})
+        j=j+1
+      }
+    }
+    run accounts.append(move item)
+    i=i+1
+  }
+  return move accounts
+}
+
+effect fn appendByte(out:&mut Bytes,byte:u8) -> () ! OutOfMemoryError ? &mut Allocator {
+  let digits=b"0123456789abcdef"
+  run out.append(&[digits[u8.toUsize(byte/16)],digits[u8.toUsize(byte%16)]])
+}
+
+effect fn bytes(out:&mut Bytes,data:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"\"0x")
+  let mut i:usize=0
+  while i<data.length {run appendByte(&mut out.*,data[i])
+    i=i+1}
+  run out.append(b"\"")
+}
+
+effect fn word(out:&mut Bytes,value:Word,width:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"\"0x")
+  let mut i=width
+  while i>0 {i=i-1
+    run appendByte(&mut out.*,value.lowByte(i))}
+  run out.append(b"\"")
+}
+
+effect fn slots(out:&mut Bytes,items:&[Slot]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"{")
+  let mut first=true
+  let mut i:usize=0
+  while i<items.length {
+    if items[i].value.byteLength()!=0 {
+      if !first {run out.append(b",")}
+      first=false
+      run word(&mut out.*,items[i].key,32)
+      run out.append(b":")
+      run word(&mut out.*,items[i].value,32)
+    }
+    i=i+1
+  }
+  run out.append(b"}")
+}
+
+effect fn receipt(result:&FrameResult,accounts:&[Account]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out=run Bytes.copy(b"{\"status\":\"")
+  run out.append(if result.exceptional {b"exception"} else if result.reverted {b"revert"} else {b"success"})
+  run out.append(b"\",\"gasRemaining\":")
+  run number(&mut out,u64.toUsize(result.meter.left))
+  run out.append(b",\"refundCounter\":")
+  run number(&mut out,u64.toUsize(result.meter.refund))
+  run out.append(b",\"output\":")
+  run bytes(&mut out,result.data.asSlice())
+  run out.append(b",\"accounts\":{")
+  let mut i:usize=0
+  let mut first=true
+  while i<result.meter.balances.length() {
+    let item=result.meter.balances.get(i)
+    if !result.meter.system && result.meter.deleted(item.address) {i=i+1
+      continue}
+    if !first {run out.append(b",")}
+    first=false
+    run word(&mut out,item.address,20)
+    run out.append(b":{\"balance\":")
+    run word(&mut out,item.amount,32)
+    run out.append(b",\"nonce\":")
+    run number(&mut out,u64.toUsize(result.meter.nonce(item.address)))
+    run out.append(b",\"code\":")
+    run bytes(&mut out,Machine.codeAt(accounts,&result.meter,item.address))
+    run out.append(b",\"storage\":")
+    let persistent=run Machine.currentSlots(accounts,&result.meter,item.address,false)
+    run slots(&mut out,persistent.asSlice())
+    run out.append(b",\"transientStorage\":")
+    let transient=run Machine.currentSlots(accounts,&result.meter,item.address,true)
+    run slots(&mut out,transient.asSlice())
+    run out.append(b"}")
+    i=i+1
+  }
+  run out.append(b"},\"logs\":[")
+  i=0
+  while i<result.logs.length() {
+    if i!=0 {run out.append(b",")}
+    let log=&result.logs.asSlice()[i]
+    run out.append(b"{\"address\":")
+    run word(&mut out,log.address,20)
+    run out.append(b",\"topics\":[")
+    let mut j:usize=0
+    while j<log.topics.length() {
+      if j!=0 {run out.append(b",")}
+      run word(&mut out,log.topics.get(j),32)
+      j=j+1
+    }
+    run out.append(b"],\"data\":")
+    run bytes(&mut out,log.data.asSlice())
+    run out.append(b"}")
+    i=i+1
+  }
+  run out.append(b"]}\n")
+  return move out
+}
+
+effect fn array<'a>(field:Option<&'a Value>) -> &'a [Value] ! VmError {
+  if let Option<&Value>.Some{value:v}=field {
+    return match &v.* {Value.Array{values} => values.asSlice()
+      _ => {fail VmError.InvalidSchedule}}
+  }
+  return &[]
+}
+
+effect fn words(field:Option<&Value>,out:&mut List<Word>,max:usize) -> () ! VmError | OutOfMemoryError ? &mut Allocator {
+  let values=run array(field)
+  if values.length>max {fail VmError.InvalidSchedule}
+  let mut i:usize=0
+  while i<values.length {run out.append(run scalar(Option<&Value>.some(&values[i]),32))
+    i=i+1}
+}
+
+effect fn configure(value:&Value,meter:&mut Meter) -> u64 ! VmError | OutOfMemoryError ? &mut Allocator {
+  meter.header.coinbase=run scalar(Json.field(value,"coinbase"),20)
+  meter.header.gasPrice=run scalar(Json.field(value,"gasPrice"),32)
+  meter.header.gasLimit=run scalar(Json.field(value,"gasLimit"),32)
+  meter.header.prevRandao=run scalar(Json.field(value,"prevRandao"),32)
+  meter.header.baseFee=run scalar(Json.field(value,"baseFee"),32)
+  if Json.field(value,"blobBaseFee").isSome() {meter.header.blobBaseFee=run scalar(Json.field(value,"blobBaseFee"),32)}
+  let hashes=run array(Json.field(value,"blockHashes"))
+  if hashes.length>256 {fail VmError.InvalidSchedule}
+  let mut n:usize=0
+  while n<hashes.length {
+    let entry=&hashes[n]
+    let hash=match &entry.* {
+      Value.Null => BlockHash{known:false,hash:Word.zero()}
+      _ => BlockHash{known:true,hash:run scalar(Option<&Value>.some(entry),32)}
+    }
+    run meter.history.append(hash)
+    n=n+1
+  }
+  run words(Json.field(value,"blobHashes"),&mut meter.blobs,if Json.field(value,"transaction").isSome() {usize.MAX} else {6})
+  let accesses=run array(Json.field(value,"accessList"))
+  let mut cost:u64=0
+  let mut i:usize=0
+  while i<accesses.length {
+    let entry=&accesses[i]
+    run fields(entry,&[b"address",b"storageKeys"])
+    if !Json.field(entry,"address").isSome() {fail VmError.InvalidSchedule}
+    let address=run scalar(Json.field(entry,"address"),20)
+    let keys=run array(Json.field(entry,"storageKeys"))
+    cost=cost+2400+1900*usize.toU64(keys.length)
+    run meter.touch(address)
+    let mut k:usize=0
+    while k<keys.length {run meter.touchSlot(address,run scalar(Option<&Value>.some(&keys[k]),32))
+      k=k+1}
+    i=i+1
+  }
+  return cost
+}
+
+effect fn rejection(reason:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out=run Bytes.copy(b"{\"rejected\":\"")
+  run out.append(reason)
+  run out.append(b"\"}\n")
+  return move out
+}
+
+// EELS recovers the signer before it submits this normalized transaction.
+// Charge intrinsic gas once. The frame snapshot is taken after prepayment so
+// execution rollback preserves both the sender nonce and the gas purchase.
+effect fn transaction(tx:&Value,accounts:&mut List<Account>,data:&[u8],ctx:&Context,initial:Meter,accessCost:u64)
+  -> Bytes ! VmError | OutOfMemoryError ? &mut Allocator {
+  run fields(tx,&[b"nonce",b"blockGasRemaining",b"maxFeePerGas",b"maxPriorityFeePerGas",b"create",b"maxFeePerBlobGas",b"blobGasRemaining"])
+  let mut meter=move initial
+  let limit=meter.left
+  let remaining=run scalar(Json.field(tx,"blockGasRemaining"),8)
+  let nonce=run scalar(Json.field(tx,"nonce"),32)
+  let sender=ctx.caller
+  let mut creating=false
+  if let Option<&Value>.Some{value:flag}=Json.field(tx,"create") {
+    creating=match &flag.* {Value.Bool{value:b} => b
+      _ => {fail VmError.InvalidSchedule}}
+  }
+  let mut intrinsic:u64=21000+accessCost
+  if creating {intrinsic=intrinsic+32000+2*((usize.toU64(data.length)+31)/32)}
+  let mut i:usize=0
+  while i<data.length {let byteCost:u64=if data[i]==0 {4} else {16}
+    intrinsic=intrinsic+byteCost
+    i=i+1}
+  if intrinsic>limit {return run rejection(b"intrinsicGas")}
+  if nonce.compare(Word.fromU64(18446744073709551615))>=0 {return run rejection(b"nonceOverflow")}
+  if creating && data.length>49152 {return run rejection(b"initCodeSize")}
+  if limit>remaining.limbs[0] {return run rejection(b"blockGas")}
+  let blob=Json.field(tx,"maxFeePerBlobGas").isSome()
+  let blobGas:u64=if blob {131072*usize.toU64(meter.blobs.length())} else {0}
+  if blob {
+    let available=run scalar(Json.field(tx,"blobGasRemaining"),8)
+    if blobGas>available.limbs[0] {return run rejection(b"blockBlobGas")}
+  }
+  let index=Machine.accountIndex(accounts.asSlice(),sender)
+  if index==accounts.length() {run accounts.append(Account.empty(sender))}
+  let envelopePrice=meter.header.gasPrice
+  let mut cap=envelopePrice
+  let mut price=envelopePrice
+  if Json.field(tx,"maxFeePerGas").isSome() {
+    cap=run scalar(Json.field(tx,"maxFeePerGas"),32)
+    let priority=run scalar(Json.field(tx,"maxPriorityFeePerGas"),32)
+    if priority.compare(cap)>0 {return run rejection(b"priorityFee")}
+    if cap.compare(meter.header.baseFee)<0 {return run rejection(b"baseFee")}
+    let allowance=cap.wrappingSub(meter.header.baseFee)
+    price=meter.header.baseFee.wrappingAdd(if priority.compare(allowance)<0 {priority} else {allowance})
+  } else if price.compare(meter.header.baseFee)<0 {return run rejection(b"baseFee")}
+  let mut blobCap=Word.zero()
+  if blob {
+    if creating || meter.blobs.length()==0 {return run rejection(b"blobTargetOrCount")}
+    let mut k:usize=0
+    while k<meter.blobs.length() {
+      if meter.blobs.get(k).lowByte(31)!=1 {return run rejection(b"blobVersion")}
+      k=k+1
+    }
+    blobCap=run scalar(Json.field(tx,"maxFeePerBlobGas"),32)
+    if blobCap.compare(meter.header.blobBaseFee)<0 {return run rejection(b"blobFee")}
+  }
+  let account=&mut accounts.asMutSlice()[index]
+  if account.nonce!=nonce.limbs[0] {return run rejection(b"nonce")}
+  if ctx.value.compare(account.balance)>0 {return run rejection(b"funds")}
+  let mut spendable=account.balance.wrappingSub(ctx.value)
+  if blob {
+    let units=Word.fromU64(blobGas)
+    if blobCap.compare(spendable.divMod(units).quotient)>0 {return run rejection(b"funds")}
+    spendable=spendable.wrappingSub(blobCap.wrappingMul(units))
+  }
+  if cap.compare(spendable.divMod(Word.fromU64(limit)).quotient)>0 {return run rejection(b"funds")}
+  if account.code.length()!=0 {return run rejection(b"senderCode")}
+  account.nonce=account.nonce+1
+  account.balance=account.balance.wrappingSub(price.wrappingMul(Word.fromU64(limit)))
+  account.balance=account.balance.wrappingSub(meter.header.blobBaseFee.wrappingMul(Word.fromU64(blobGas)))
+  meter.header.gasPrice=price
+  meter.left=limit-intrinsic
+  let tip=price.wrappingSub(meter.header.baseFee)
+  let beneficiary=meter.header.coinbase
+  let mut entered=ctx.*
+  if creating {entered.address=Machine.creationAddress(sender,nonce.limbs[0],false,Word.zero(),b"")}
+  let mut result=run Machine.allocated(accounts.asSlice(),data,&entered,move meter,true,creating)
+  let used=limit-result.meter.left
+  let credited=if result.meter.refund<used/5 {result.meter.refund} else {used/5}
+  let billed=used-credited
+  run result.meter.deposit(sender,price.wrappingMul(Word.fromU64(limit-billed)))
+  run result.meter.deposit(beneficiary,tip.wrappingMul(Word.fromU64(billed)))
+  let mut answer=run Bytes.copy(b"{\"gasUsed\":")
+  run number(&mut answer,u64.toUsize(billed))
+  run answer.append(b",\"blobGasUsed\":")
+  run number(&mut answer,u64.toUsize(blobGas))
+  run answer.append(b",\"receipt\":")
+  let frame=run receipt(&result,accounts.asSlice())
+  run answer.append(frame.asSlice())
+  run answer.append(b"}\n")
+  return move answer
+}
+
+// Withdrawals credit Gwei after all transactions. Repeated recipients see
+// prior credits. The host commits these balances and encodes the ordered trie.
+effect fn withdrawals(value:&Value,accounts:&[Account]) -> Bytes
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  run fields(value,&[b"alloc",b"withdrawals"])
+  let records=run array(Json.field(value,"withdrawals"))
+  let mut balances=Meter.make(false,0)
+  let mut i:usize=0
+  while i<accounts.length {run balances.setBalance(accounts[i].address,accounts[i].balance)
+    i=i+1}
+  let mut out=run Bytes.copy(b"[")
+  let gwei=Word.fromU64(1000000000)
+  let maxGwei=Word.zero().bitNot().divMod(gwei).quotient
+  i=0
+  while i<records.length {
+    let item=&records[i]
+    run fields(item,&[b"address",b"amount"])
+    if !Json.field(item,"address").isSome() || !Json.field(item,"amount").isSome() {fail VmError.InvalidSchedule}
+    let address=run scalar(Json.field(item,"address"),20)
+    let amount=run scalar(Json.field(item,"amount"),32)
+    if amount.compare(maxGwei)>0 {fail VmError.InvalidSchedule}
+    run balances.deposit(address,amount.wrappingMul(gwei))
+    if i!=0 {run out.append(b",")}
+    run word(&mut out,balances.balance(address),32)
+    i=i+1
+  }
+  run out.append(b"]\n")
+  return move out
+}
+
+effect fn beaconRoot(value:&Value,accounts:&[Account]) -> Bytes
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  run fields(value,&[b"alloc",b"parentBeaconBlockRoot",b"timestamp",b"number",b"chainId",b"coinbase",b"gasLimit",b"prevRandao",b"baseFee",b"blobBaseFee",b"blockHashes"])
+  let root=run binary(Json.field(value,"parentBeaconBlockRoot"))
+  if root.length()!=32 {fail VmError.InvalidSchedule}
+  let mut ctx=Context.empty()
+  ctx.caller=run quantity(b"0xfffffffffffffffffffffffffffffffffffffffe",20)
+  ctx.address=run quantity(b"0x000f3df6d732807ef1319fb7b8bb8522d0beac02",20)
+  ctx.timestamp=run scalar(Json.field(value,"timestamp"),32)
+  ctx.number=run scalar(Json.field(value,"number"),32)
+  ctx.chain=run scalar(Json.field(value,"chainId"),32)
+  let mut meter=Meter.make(true,30000000)
+  drop run configure(value,&mut meter)
+  meter.system=true
+  meter.header.gasPrice=meter.header.baseFee
+  let result=run Machine.allocated(accounts,root.asSlice(),&ctx,move meter,false,false)
+  return run receipt(&result,accounts)
+}
+
+pub effect fn execute(input:&[u8]) -> Bytes ! JsonError | VmError | OutOfMemoryError ? &mut Allocator {
+  let value=run Json.parse(input)
+  let accountField=Json.field(&value,"alloc")
+  let mut accounts=match accountField {
+    Option<&Value>.Some{value:a} => run allocation(a)
+    Option<&Value>.None => {fail VmError.InvalidSchedule}
+  }
+  if Json.field(&value,"withdrawals").isSome() {return run withdrawals(&value,accounts.asSlice())}
+  if Json.field(&value,"parentBeaconBlockRoot").isSome() {return run beaconRoot(&value,accounts.asSlice())}
+  run fields(&value,&[b"alloc",b"to",b"gas",b"caller",b"value",b"data",b"timestamp",b"number",b"chainId",b"static",b"coinbase",b"gasPrice",b"gasLimit",b"prevRandao",b"baseFee",b"blobBaseFee",b"blockHashes",b"blobHashes",b"accessList",b"transaction"])
+  let to=Json.field(&value,"to")
+  let limit=Json.field(&value,"gas")
+  if !to.isSome() || !limit.isSome() {fail VmError.InvalidSchedule}
+  let mut context=Context.empty()
+  if let Option<&Value>.Some{value:flag}=Json.field(&value,"static") {
+    context.readOnly=match &flag.* {Value.Bool{value:b} => b
+      _ => {fail VmError.InvalidSchedule}}
+  }
+  context.address=run scalar(to,20)
+  context.caller=run scalar(Json.field(&value,"caller"),20)
+  context.value=run scalar(Json.field(&value,"value"),32)
+  context.timestamp=run scalar(Json.field(&value,"timestamp"),32)
+  context.number=run scalar(Json.field(&value,"number"),32)
+  context.chain=run scalar(Json.field(&value,"chainId"),32)
+  let data=run binary(Json.field(&value,"data"))
+  let gas=run scalar(limit,8)
+  let mut meter=Meter.make(true,gas.limbs[0])
+  let accessCost=run configure(&value,&mut meter)
+  if let Option<&Value>.Some{value:tx}=Json.field(&value,"transaction") {
+    return run transaction(tx,&mut accounts,data.asSlice(),&context,move meter,accessCost)
+  }
+  let result=run Machine.allocated(accounts.asSlice(),data.asSlice(),&context,move meter,true,false)
+  return run receipt(&result,accounts.asSlice())
+}

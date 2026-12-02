@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -18,14 +19,6 @@ jobs:
           repository: bendlang/bend
           ref: 6180be5b21c4af6895395b27ad3cde026909364e
           path: upstream-bend
-      - name: Install Lean
-        working-directory: ${{ runner.temp }}
-        run: |
-          curl --fail --location --retry 3 -O https://github.com/leanprover/lean4/releases/download/v4.34.0/lean-4.34.0-linux.tar.zst
-          echo 'caaa98356098c85dc0fcbbd28e1ec66f39eb6551829972b752ff20e1286b646b  lean-4.34.0-linux.tar.zst' | sha256sum -c -
-          tar --zstd -xf lean-4.34.0-linux.tar.zst
-          echo "$PWD/lean-4.34.0-linux/bin" >> "$GITHUB_PATH"
-      - run: python3 tools/check-proofs.py --bend upstream-bend
       - name: Install Silk
         working-directory: ${{ runner.temp }}
         run: |
@@ -38,21 +31,44 @@ jobs:
       - run: |
           silk check
           silk test --root src/tests.silk
+          silk build
+      - name: Build the original vault with only the Tenet executable
+        env:
+          TENET_BENDTT: /nonexistent/tenet-verifier
+        run: |
+          tenet=build/x86_64-unknown-linux-gnu/dev/tenet
+          env -u TENET_BEND PATH=/nonexistent "$tenet" build examples/vault/PROOF.tenet -o "$RUNNER_TEMP/native-vault.json"
+          jq -e '.manifest.kernels == ["silk"]' "$RUNNER_TEMP/native-vault.json"
+      - name: Install the pinned BendTT verifier for independent reference checks
+        run: |
+          verifier=$(bun runtime/verifier.mjs --install)
+          echo "BENDTT=$verifier" >> "$GITHUB_ENV"
+          echo "TENET_BENDTT=$verifier" >> "$GITHUB_ENV"
+      - run: python3 tools/generate-word-prelude.py --bend upstream-bend --check
+      - run: python3 tools/check-proofs.py --bend upstream-bend --tenet build/x86_64-unknown-linux-gnu/dev/tenet
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: |
-          python -m pip install py-evm==0.12.1b1 'eth-hash[pycryptodome]'
+          python -m pip install py-evm==0.12.1b1 eth-abi==5.2.0 'eth-hash[pycryptodome]'
           python -m venv "$RUNNER_TEMP/cancun-spec"
           "$RUNNER_TEMP/cancun-spec/bin/pip" install ethereum-execution==2.20.0
           export TENET_PYTHON="$RUNNER_TEMP/cancun-spec/bin/python"
           python tools/check-precompiles.py
+          python tools/check-frame-gas.py
+          python tools/check-frame-world.py
+          python tools/check-creation-state-tests.py
+          python tools/check-signed-transactions.py
           python tools/check-state-tests.py
+          python tools/check-state-tests.py --transient
           TENET_BEND="$GITHUB_WORKSPACE/upstream-bend" python tools/check-vault.py --compare-model --release --output "$RUNNER_TEMP/tenet-vault.json"
       - name: Verify the source vault under arbitrary nested calls
         env:
           TENET_BEND: ${{ github.workspace }}/upstream-bend
-        run: build/x86_64-unknown-linux-gnu/dev/tenet prove --verdict examples/vault/TRACE.tenet
+        run: |
+          tenet=build/x86_64-unknown-linux-gnu/dev/tenet
+          env -u TENET_BEND PATH=/nonexistent TENET_BENDTT=/nonexistent/tenet-verifier "$tenet" prove --check-only examples/vault/TRACE.tenet
+          "$tenet" prove --verdict examples/vault/TRACE.tenet
       - uses: actions/upload-artifact@v4
         with:
           name: tenet-vault-cancun

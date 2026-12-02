@@ -1,0 +1,156 @@
+import Base
+import ./boolean_abi.tenet as BABI
+import ./numbers.bend as N
+import ./abi.bend as A
+import ./runtime.tenet as R
+import ./trace.bend as F
+
+type KindOfArg is Data:
+  Scalar{}
+  Account{}
+  Truth{}
+  Blob{}
+type Value is Data:
+  ScalarValue{word: N.U256}
+  AccountValue{who: F.Address}
+  TruthValue{flag: Bool}
+  BlobValue{data: F.Bytes}
+type Heads is Data:
+  Heads{words: List<&2,N.U256>,tail: F.Bytes}
+type Piece is Data:
+  Piece{data: F.Bytes,tail: F.Bytes}
+
+def size_word() -> N.U256: N.Word.low(256n,N.Word.num(32n,R.bits(32)))
+def one() -> N.U256: Word.inc(256n,Word.zero(256n))
+def advance(p: N.U256) -> N.U256: Word.add(256n,p,size_word())
+def low5(w: N.U256) -> Word(5n):
+  match w:
+    case WCon{a,WCon{b,WCon{c,WCon{d,WCon{e,t}}}}}: WCon{a,WCon{b,WCon{c,WCon{d,WCon{e,WNil{}}}}}}
+def padding(n: N.U256) -> Nat: Word.to_nat(5n,Word.sub(5n,Word.zero(5n),low5(n)))
+def padded(+n: N.U256) -> N.U256:
+  +mask = Word.sub(256n,size_word(),one())
+  Word.and(256n,Word.add(256n,n,mask),Word.not(256n,mask))
+
+def cons_head(value: N.U256,rest: Maybe<&2,Heads>) -> Maybe<&2,Heads>:
+  match rest:
+    case None{}: None{}
+    case Some{Heads{ws,ts}}: Some{Heads{Con{value,ws},ts}}
+def head_next(x: Maybe<&2,A.Decoded<32n>>,k: F.Bytes -> Maybe<&2,Heads>) -> Maybe<&2,Heads>:
+  match x:
+    case None{}: None{}
+    case Some{A.ReadBytes{value,data}}: cons_head(value,k(data))
+def headers(kinds: List<&2,KindOfArg>,data: F.Bytes) -> Maybe<&2,Heads>:
+  match kinds:
+    case Nil{}: Some{Heads{Nil{},data}}
+    case Con{kind,rest}: head_next(A.Abi.take(32n,data),d => headers(rest,d))
+
+# Recurse on available input, including when the claimed length is a full U256.
+def split(data: F.Bytes,+n: N.U256,+rev: F.Bytes) -> Maybe<&2,Piece>:
+  match data:
+    case Nil{}: Bool.pick(Maybe<&2,Piece>,R.zero(n),Some{Piece{List.reverse(&2,Word(8n),rev),Nil{}}},None{})
+    case Con{+h,+t}: Bool.pick(Maybe<&2,Piece>,R.zero(n),Some{Piece{List.reverse(&2,Word(8n),rev),Con{h,t}}},
+                           split(t,Word.sub(256n,n,one()),Con{h,rev}))
+def skip_zero(n: Nat,data: F.Bytes) -> Maybe<&2,F.Bytes>:
+  match n:
+    case 0n: Some{data}
+    case 1n+p:
+      match data:
+        case Nil{}: None{}
+        case Con{h,t}: Bool.pick(Maybe<&2,F.Bytes>,Cmp.is_eq(Word.cmp(8n,h,Word.zero(8n))),skip_zero(p,t),None{})
+
+def cons_value(v: Value,more: Maybe<&2,List<&2,Value>>) -> Maybe<&2,List<&2,Value>>:
+  match more:
+    case None{}: None{}
+    case Some{vs}: Some{Con{v,vs}}
+def account_value(a: Maybe<&2,F.Address>,more: Maybe<&2,List<&2,Value>>) -> Maybe<&2,List<&2,Value>>:
+  match a:
+    case None{}: None{}
+    case Some{who}: cons_value(AccountValue{who},more)
+def truth_value(flag: Maybe<&2,Bool>,more: Maybe<&2,List<&2,Value>>) -> Maybe<&2,List<&2,Value>>:
+  match flag:
+    case None{}: None{}
+    case Some{b}: cons_value(TruthValue{b},more)
+def blob_tail(v: F.Bytes,tail: Maybe<&2,F.Bytes>,k: F.Bytes -> Maybe<&2,List<&2,Value>>) -> Maybe<&2,List<&2,Value>>:
+  match tail:
+    case None{}: None{}
+    case Some{t}: cons_value(BlobValue{v},k(t))
+def blob_piece(piece: Maybe<&2,Piece>,n: N.U256,k: F.Bytes -> Maybe<&2,List<&2,Value>>) -> Maybe<&2,List<&2,Value>>:
+  match piece:
+    case None{}: None{}
+    case Some{Piece{v,t}}: blob_tail(v,skip_zero(padding(n),t),k)
+def blob_len(head: Maybe<&2,A.Decoded<32n>>,p: N.U256,k: N.U256 -> F.Bytes -> Maybe<&2,List<&2,Value>>) -> Maybe<&2,List<&2,Value>>:
+  match head:
+    case None{}: None{}
+    case Some{A.ReadBytes{+n,data}}: blob_piece(split(data,n,Nil{}),n,k(Word.add(256n,advance(p),padded(n))))
+def values(kinds: List<&2,KindOfArg>,heads: List<&2,N.U256>,+p: N.U256,+tail: F.Bytes) -> Maybe<&2,List<&2,Value>>:
+  match kinds heads:
+    case Nil{} Nil{}:
+      match tail:
+        case Nil{}: Some{Nil{}}
+        case Con{h,t}: None{}
+    case Con{Scalar{},rest} Con{w,ws}: cons_value(ScalarValue{w},values(rest,ws,p,tail))
+    case Con{Truth{},rest} Con{w,ws}: truth_value(BABI.decode(w),values(rest,ws,p,tail))
+    case Con{Account{},rest} Con{w,ws}: account_value(R.address(w),values(rest,ws,p,tail))
+    case Con{Blob{},rest} Con{w,ws}: Bool.pick(Maybe<&2,List<&2,Value>>,Cmp.is_eq(Word.cmp(256n,w,p)),
+      blob_len(A.Abi.take(32n,tail),p,next => d => values(rest,ws,next,d)),None{})
+    case ks hs: None{}
+def head_size(kinds: List<&2,KindOfArg>) -> N.U256:
+  match kinds:
+    case Nil{}: Word.zero(256n)
+    case Con{h,t}: advance(head_size(t))
+def unpack(+kinds: List<&2,KindOfArg>,h: Maybe<&2,Heads>) -> Maybe<&2,List<&2,Value>>:
+  match h:
+    case None{}: None{}
+    case Some{Heads{ws,t}}: values(kinds,ws,head_size(kinds),t)
+def decode(+kinds: List<&2,KindOfArg>,data: F.Bytes) -> Maybe<&2,List<&2,Value>>:
+  unpack(kinds,headers(kinds,data))
+def encode_blob(+data: F.Bytes) -> F.Bytes:
+  +n = R.byte_length(data)
+  R.bytes(size_word(),R.bytes(n,List.append(&2,Word(8n),data,A.Abi.zeros(padding(n)))))
+
+# The head has one slot per argument. Each byte-string tail contains its
+# length followed by data and zero padding. Offsets start after the selector.
+def slots(vs: List<&2,Value>) -> N.U256:
+  match vs:
+    case Nil{}: Word.zero(256n)
+    case Con{v,rest}: advance(slots(rest))
+def encode_heads(vs: List<&2,Value>,p: N.U256) -> F.Bytes:
+  match vs:
+    case Nil{}: Nil{}
+    case Con{ScalarValue{v},rest}: R.bytes(v,encode_heads(rest,p))
+    case Con{TruthValue{b},rest}: R.bytes(BABI.word(b),encode_heads(rest,p))
+    case Con{AccountValue{a},rest}: R.bytes(R.wide(a),encode_heads(rest,p))
+    case Con{BlobValue{d},rest}:
+      +i = p
+      R.bytes(i,encode_heads(rest,Word.add(256n,advance(i),padded(R.byte_length(d)))))
+def encode_tails(vs: List<&2,Value>) -> F.Bytes:
+  match vs:
+    case Nil{}: Nil{}
+    case Con{BlobValue{+d},rest}:
+      +n = R.byte_length(d)
+      R.bytes(n,List.append(&2,Word(8n),d,List.append(&2,Word(8n),A.Abi.zeros(padding(n)),encode_tails(rest))))
+    case Con{other,rest}: encode_tails(rest)
+def encode(+vs: List<&2,Value>) -> F.Bytes:
+  List.append(&2,Word(8n),encode_heads(vs,slots(vs)),encode_tails(vs))
+
+def only_blob(vs: Maybe<&2,List<&2,Value>>) -> Maybe<&2,F.Bytes>:
+  match vs:
+    case Some{Con{BlobValue{d},Nil{}}}: Some{d}
+    case other: None{}
+def decoded_blob(data: F.Bytes) -> Maybe<&2,F.Bytes>:
+  only_blob(decode(Con{Blob{},Nil{}},data))
+def strict_blob(-S: Data,reply: F.Reply,k: F.Reply -> F.Run<S>) -> F.Run<S>:
+  match reply:
+    case F.Bad{reason}: F.Stop{reason}
+    case F.Good{+data}: R.gate(S,R.present(F.Bytes,decoded_blob(data)),k(F.Good{data}))
+def perform_blob(-S: Data,query: Bool,static: Bool,st: S,balance: N.U256,to: F.Address,v: N.U256,input: F.Bytes,
+                  k: S -> N.U256 -> F.Reply -> F.Run<S>) -> F.Run<S>:
+  R.perform(S,R.RawOutput{},query,static,st,balance,to,v,input,back => liquid => reply => strict_blob(S,reply,k(back,liquid)))
+def blob_or_empty(d: Maybe<&2,F.Bytes>) -> F.Bytes:
+  match d:
+    case None{}: Nil{}
+    case Some{xs}: xs
+def reply_blob(reply: F.Reply) -> F.Bytes:
+  match reply:
+    case F.Good{d}: blob_or_empty(decoded_blob(d))
+    case F.Bad{d}: Nil{}

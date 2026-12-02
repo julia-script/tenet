@@ -1,0 +1,78 @@
+//! Read and replace one logical field while preserving the other bytes of its slot.
+import storage_layout { Member }
+import evm { Instruction, Opcode }
+import flat { Flat, Operator, Program }
+import word { Word }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+pub effect fn projectWord(p:&mut Program,raw:u32,member:Member) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  if member.width==32 {return raw}
+  let mut part=raw
+  if member.offset!=0 {
+    let shift=run p.add(Flat.Constant{value:member.shift()})
+    part=run p.apply(Operator.ShiftRight,&[part,shift])
+  }
+  let mask=run p.add(Flat.Constant{value:member.mask()})
+  let field=run p.apply(Operator.And,&[mask,part])
+  if member.width==1 {
+    let zero=run p.apply(Operator.IsZero,&[field])
+    return run p.apply(Operator.IsZero,&[zero])
+  }
+  return field
+}
+
+pub effect fn read(code:&mut List<Instruction>,member:Member) -> () ! OutOfMemoryError ? &mut Allocator {
+  if member.width==32 {return}
+  if member.offset!=0 {
+    run code.append(Instruction.Push{value:member.shift()})
+    run code.append(Instruction.Plain{opcode:Opcode.Shr})
+  }
+  run code.append(Instruction.Push{value:member.mask()})
+  run code.append(Instruction.Plain{opcode:Opcode.And})
+  if member.width==1 {
+    run code.append(Instruction.Plain{opcode:Opcode.Iszero})
+    run code.append(Instruction.Plain{opcode:Opcode.Iszero})
+  }
+}
+
+pub effect fn store(code:&mut List<Instruction>,slot:usize,member:Member,transient:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let key=Word.fromU64(usize.toU64(slot))
+  if member.width!=32 {
+    run code.append(Instruction.Push{value:key})
+    run code.append(Instruction.Plain{opcode:if transient {Opcode.Tload} else {Opcode.Sload}})
+    run code.append(Instruction.Push{value:member.positioned().bitNot()})
+    run code.append(Instruction.Plain{opcode:Opcode.And})
+    run code.append(Instruction.Swap{depth:1})
+    if member.offset!=0 {
+      run code.append(Instruction.Push{value:member.shift()})
+      run code.append(Instruction.Plain{opcode:Opcode.Shl})
+    }
+    run code.append(Instruction.Push{value:member.positioned()})
+    run code.append(Instruction.Plain{opcode:Opcode.And})
+    run code.append(Instruction.Plain{opcode:Opcode.Or})
+  }
+  run code.append(Instruction.Push{value:key})
+  run code.append(Instruction.Plain{opcode:if transient {Opcode.Tstore} else {Opcode.Sstore}})
+}
+
+// The incoming stack ends with the new value and the previously computed hash.
+// Retain that hash for the SSTORE after replacing the low bytes of its old word.
+pub effect fn storeMapping(code:&mut List<Instruction>,part:Member) -> () ! OutOfMemoryError ? &mut Allocator {
+  if part.width!=32 {
+    run code.append(Instruction.Swap{depth:1})
+    run code.append(Instruction.Dup{depth:2})
+    run code.append(Instruction.Plain{opcode:Opcode.Sload})
+    run code.append(Instruction.Push{value:part.positioned().bitNot()})
+    run code.append(Instruction.Plain{opcode:Opcode.And})
+    run code.append(Instruction.Swap{depth:1})
+    if part.offset!=0 {run code.append(Instruction.Push{value:part.shift()})
+      run code.append(Instruction.Plain{opcode:Opcode.Shl})}
+    run code.append(Instruction.Push{value:part.positioned()})
+    run code.append(Instruction.Plain{opcode:Opcode.And})
+    run code.append(Instruction.Plain{opcode:Opcode.Or})
+    run code.append(Instruction.Swap{depth:1})
+  }
+  run code.append(Instruction.Plain{opcode:Opcode.Sstore})
+}

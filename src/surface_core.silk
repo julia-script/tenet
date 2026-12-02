@@ -1,0 +1,2118 @@
+//! Native elaboration of word modules, tagged data, functions and dependent equality laws.
+//! A project leaves this path as a whole if it needs another surface construct.
+import kernel_instance as InstanceCore
+import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
+import kernel_slice as KernelSlice
+import kernel_text as Text { FormatError }
+import kernel_export as Export
+import decimal { number }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import syntax as S { Form, Syntax, Diagnostic, equal }
+import silk.build.source { Source }
+import silk.crypto.sha2 { Sha256 }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileSystem, FileError, Path }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+
+pub enum ElabError { Unsupported, Invalid }
+struct Cursor<'a> { text:&'a [u8], at:usize }
+struct Alias { name:Bytes, module:Bytes }
+struct Module { name:Bytes, source:Bytes, tree:Syntax, aliases:List<Alias> }
+struct Field { quantity:Quantity, typeId:TermId }
+impl Copy for Field {}
+struct Ctor { parent:NameId, tag:NameId, fields:List<Field> }
+struct Family { name:NameId, arity:usize }
+impl Copy for Family {}
+struct Template { name:NameId, count:usize }
+impl Copy for Template {}
+struct Instance { template:NameId, key:Bytes, name:NameId }
+struct State { publicNames:List<bool>, templates:List<Template>, instances:List<Instance>,activeTemplate:u32, emptyTypes:List<NameId>, families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
+struct Binding { name:Bytes, typeId:TermId, q:Quantity }
+union Local { Let { q:Quantity, value:TermId }, Rewrite { proof:TermId, motive:TermId } }
+impl Copy for Local {}
+
+fn white(ch:u8) -> bool {return ch==32 || ch==10 || ch==13 || ch==9}
+fn ws(c:&mut Cursor<'_>) -> () {
+  while c.at<c.text.length && white(c.text[c.at]) {c.at=c.at+1}
+}
+fn literal(c:&mut Cursor<'_>,token:&[u8]) -> bool {
+  if token.length>c.text.length-c.at || !equal(Slice.view(c.text,c.at,token.length),token) {return false}
+  c.at=c.at+token.length
+  return true
+}
+fn take(c:&mut Cursor<'_>,token:&[u8]) -> bool {
+  ws(&mut c.*)
+  return literal(&mut c.*,token)
+}
+effect fn keyword(c:&mut Cursor<'_>,token:&[u8]) -> () ! ElabError {
+  if !take(&mut c.*,token) || c.at>=c.text.length || !white(c.text[c.at]) {fail ElabError.Unsupported}
+}
+effect fn need(c:&mut Cursor<'_>,token:&[u8]) -> () ! ElabError {
+  if !take(&mut c.*,token) {fail ElabError.Unsupported}
+}
+effect fn end(c:&mut Cursor<'_>) -> () ! ElabError {
+  ws(&mut c.*)
+  if c.at!=c.text.length {fail ElabError.Unsupported}
+}
+fn letter(ch:u8) -> bool {return (ch>=65 && ch<=90) || (ch>=97 && ch<=122) || ch==95}
+effect fn ident(c:&mut Cursor<'_>) -> Bytes ! ElabError | OutOfMemoryError ? &mut Allocator {
+  ws(&mut c.*)
+  let start=c.at
+  if start>=c.text.length || !letter(c.text[start]) {fail ElabError.Unsupported}
+  c.at=c.at+1
+  while c.at<c.text.length {
+    let ch=c.text[c.at]
+    if !letter(ch) && !(ch>=48 && ch<=57) {break}
+    c.at=c.at+1
+  }
+  return run Bytes.copy(Slice.view(c.text,start,c.at-start))
+}
+fn reserved(name:&[u8]) -> bool {
+  return equal(name,b"def") || equal(name,b"type") || equal(name,b"law") || equal(name,b"match") ||
+    equal(name,b"case") || equal(name,b"do") || equal(name,b"return") || equal(name,b"for") ||
+    equal(name,b"exs") || equal(name,b"where") || equal(name,b"is") || equal(name,b"import") ||
+    equal(name,b"Type") || equal(name,b"Data") || equal(name,b"Kind") || equal(name,b"Quant")
+}
+effect fn symbolName(c:&mut Cursor<'_>) -> Bytes ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let name=run ident(&mut c.*)
+  if reserved(name.asSlice()) {fail ElabError.Unsupported}
+  return move name
+}
+fn q(c:&mut Cursor<'_>) -> Quantity {
+  if take(&mut c.*,b"+") {return Quantity.Copyable}
+  if take(&mut c.*,b"-") {return Quantity.Erased}
+  return Quantity.Affine
+}
+fn line<'a>(m:&'a Module,i:usize) -> &'a [u8] {
+  let n=m.tree.nodes.get(i)
+  return Slice.view(m.source.asSlice(),n.start,n.end-n.start)
+}
+fn lookupName(b:&Book,key:&[u8]) -> usize {
+  let mut i:usize=0
+  while i<b.names.length() {if equal(b.names.asSlice()[i].asSlice(),key) {return i}
+    i=i+1}
+  return usize.MAX
+}
+effect fn intern(b:&mut Book,key:&[u8]) -> NameId ! OutOfMemoryError ? &mut Allocator {
+  let mut i=lookupName(&b.*,key)
+  if i==usize.MAX {i=b.names.length()
+    run b.names.append(run Bytes.copy(key))}
+  return NameId{index:usize.toU32(i)}
+}
+effect fn add(b:&mut Book,term:Term) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let i=b.terms.length()
+  run b.terms.append(term)
+  return TermId{index:usize.toU32(i)}
+}
+fn get(b:&Book,id:TermId) -> Term {return b.terms.get(u32.toUsize(id.index))}
+fn definition(b:&Book,name:NameId) -> usize {
+  let mut i:usize=0
+  while i<b.defs.length() {if b.defs.asSlice()[i].name.index==name.index {return i}
+    i=i+1}
+  return usize.MAX
+}
+effect fn qualified(st:&State,module:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut result=Bytes.make()
+  if !equal(module,st.root.asSlice()) {
+    let mut i:usize=0
+    while i<module.length {
+      if module[i]==95 {run result.append(b"__")} else {run result.append(Slice.view(module,i,1))}
+      i=i+1
+    }
+    run result.append(b"_3a_")
+  }
+  let mut i:usize=0
+  while i<name.length {
+    if name[i]==95 {run result.append(b"__")} else {run result.append(Slice.view(name,i,1))}
+    i=i+1
+  }
+  return move result
+}
+fn owner<'a>(m:&'a Module,alias:&[u8]) -> &'a [u8] {
+  let mut i:usize=0
+  while i<m.aliases.length() {
+    let a=&m.aliases.asSlice()[i]
+    if equal(alias,a.name.asSlice()) {return a.module.asSlice()}
+    i=i+1
+  }
+  return b""
+}
+effect fn dotted(c:&mut Cursor<'_>,first:&[u8]) -> Bytes ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut path=run Bytes.copy(first)
+  while take(&mut c.*,b".") {
+    run path.append(b".")
+    let member=run symbolName(&mut c.*)
+    run path.append(member.asSlice())
+  }
+  return move path
+}
+fn reservedBase(name:&[u8],constructorName:bool) -> bool {
+  let names=Source.read("base/kernel/base-names.txt")
+  let tag:u8=if constructorName {99} else {116}
+  let mut start:usize=0
+  while start<names.length {
+    let mut stop=start
+    while stop<names.length && names[stop]!=10 {stop=stop+1}
+    if stop-start==name.length+2 && names[start]==tag && equal(Slice.view(names,start+2,name.length),name) {return true}
+    start=stop+1
+  }
+  return false
+}
+fn baseName(name:&[u8]) -> bool {
+  return equal(name,b"Equal") || equal(name,b"U32") || equal(name,b"Empty") || equal(name,b"Maybe") || equal(name,b"List") || equal(name,b"Pair") || equal(name,b"Exists") || equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
+}
+fn baseMember(name:&[u8],member:&[u8]) -> bool {
+  if equal(name,b"Equal") {return equal(member,b"sym") || equal(member,b"trans") || equal(member,b"cong")}
+  if equal(name,b"U32") {return equal(member,b"is_eq")}
+  if equal(name,b"Pair") {return equal(member,b"fst") || equal(member,b"snd")}
+  if equal(name,b"Cmp") {return equal(member,b"is_lt") || equal(member,b"is_eq")}
+  if !equal(name,b"Word") && !equal(name,b"Bool") {return false}
+  if equal(name,b"Bool") && equal(member,b"pick") {return true}
+  if equal(member,b"and") || equal(member,b"or") || equal(member,b"xor") || equal(member,b"not") {return true}
+  return equal(name,b"Word") && (equal(member,b"zero") || equal(member,b"inc") ||
+    equal(member,b"add") || equal(member,b"sub") || equal(member,b"mul") || equal(member,b"cmp") ||
+    equal(member,b"shl") || equal(member,b"shr"))
+}
+effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if take(&mut c.*,b".") {
+    let member=run symbolName(&mut c.*)
+    let module=owner(m,name)
+    let path=run dotted(&mut c.*,member.asSlice())
+    if module.length!=0 {
+      let key=run qualified(st,module,path.asSlice())
+      let index=lookupName(&st.book,key.asSlice())
+      if index<st.publicNames.length() && !st.publicNames.get(index) {fail ElabError.Invalid}
+      return move key
+    }
+    if !baseName(name) {
+      let mut local=run Bytes.copy(name)
+      run local.append(b".")
+      run local.append(path.asSlice())
+      return run qualified(st,m.name.asSlice(),local.asSlice())
+    }
+    if path.length()!=member.length() {fail ElabError.Unsupported}
+    if !baseMember(name,member.asSlice()) {fail ElabError.Unsupported}
+    let mut symbol=run Bytes.copy(name)
+    run symbol.append(b".")
+    let mut i:usize=0
+    while i<member.length() {
+      if member.asSlice()[i]==95 {run symbol.append(b"__")} else {run symbol.append(Slice.view(member.asSlice(),i,1))}
+      i=i+1
+    }
+    return move symbol
+  }
+  let local=run qualified(st,m.name.asSlice(),name)
+  let id=lookupName(&st.book,local.asSlice())
+  if id!=usize.MAX {
+    let decl=definition(&st.book,NameId{index:usize.toU32(id)})
+    if decl>=st.baseCount && decl!=usize.MAX {return move local}
+  }
+  if baseName(name) {return run Bytes.copy(name)}
+  fail ElabError.Unsupported
+}
+effect fn label(b:&mut Book,name:&[u8]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let id=run intern(&mut b.*,name)
+  return run add(&mut b.*,Term.Lab{name:id})
+}
+effect fn pair(b:&mut Book,a:TermId,t:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  return run add(&mut b.*,Term.Tup{quantity:Quantity.Affine,first:a,second:t})
+}
+effect fn constructor(b:&mut Book,name:&[u8],args:&[TermId]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let mut tail=run label(&mut b.*,b"()")
+  let mut n=args.length
+  while n>0 {n=n-1
+    tail=run pair(&mut b.*,args[n],tail)}
+  let tag=run label(&mut b.*,name)
+  return run pair(&mut b.*,tag,tail)
+}
+fn baseCtor(name:&[u8]) -> usize {
+  if equal(name,b"Con") || equal(name,b"WCon") || equal(name,b"Tuple") {return 2}
+  if equal(name,b"U32") || equal(name,b"Some") || equal(name,b"Succ") {return 1}
+  if equal(name,b"Nil") || equal(name,b"None") || equal(name,b"WNil") || equal(name,b"True") || equal(name,b"False") || equal(name,b"Unit") || equal(name,b"Zero") {return 0}
+  return usize.MAX
+}
+fn ctorIndex(st:&State,key:&[u8]) -> usize {
+  let name=lookupName(&st.book,key)
+  let mut i:usize=0
+  while i<st.ctors.length() {
+    if u32.toUsize(st.ctors.asSlice()[i].tag.index)==name {return i}
+    i=i+1
+  }
+  return usize.MAX
+}
+// A rewrite motive binds its endpoint and the equality evidence in that
+// order. Neither binding is in scope when checking the continuation.
+effect fn rewritePrefix(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> Local
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut evidenceName=Bytes.make()
+  ws(&mut c.*)
+  if c.at<c.text.length && letter(c.text[c.at]) {
+    let saved=c.at
+    let candidate=run symbolName(&mut c.*)
+    if take(&mut c.*,b"@") {evidenceName=move candidate} else {c.at=saved}
+  }
+  let proof=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  run need(&mut c.*,b":")
+  run scope.append(Binding{name:run Bytes.copy(b"_"),typeId:TermId{index:u32.MAX},q:Quantity.Erased})
+  run scope.append(Binding{name:move evidenceName,typeId:TermId{index:u32.MAX},q:Quantity.Erased})
+  let motive=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  drop scope.pop()
+  drop scope.pop()
+  drop take(&mut c.*,b";")
+  return Local.Rewrite{proof:proof,motive:motive}
+}
+effect fn continueStep(book:&mut Book,step:Local,body:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  return match step {
+    Local.Let{q,value} => run add(&mut book.*,Term.Let{quantity:q,value:value,body:body})
+    Local.Rewrite{proof,motive} => run add(&mut book.*,Term.Rwt{proof:proof,motive:motive,body:body})
+  }
+}
+effect fn quantType(b:&mut Book) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let at=b.labels.length()
+  let erased=run intern(&mut b.*,b"Q0")
+  let affine=run intern(&mut b.*,b"Q1")
+  let copy=run intern(&mut b.*,b"Q2")
+  run b.labels.appendSlice(&[erased,affine,copy])
+  return run add(&mut b.*,Term.Enu{labels:usize.toU32(at),count:3})
+}
+effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if depth>512 {fail ElabError.Unsupported}
+  ws(&mut c.*)
+  if take(&mut c.*,b"&0") {return run label(&mut st.book,b"Q0")}
+  if take(&mut c.*,b"&1") {return run label(&mut st.book,b"Q1")}
+  if take(&mut c.*,b"&2") {return run label(&mut st.book,b"Q2")}
+  if take(&mut c.*,b"%") {
+    let step=run rewritePrefix(&mut st.*,m,&mut c.*,&mut scope.*,depth)
+    let rest=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    return run continueStep(&mut st.book,step,rest)
+  }
+  if take(&mut c.*,b"(") {
+    let mut elements=List<TermId>.make()
+    run elements.append(run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1))
+    while take(&mut c.*,b",") {run elements.append(run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1))}
+    run need(&mut c.*,b")")
+    let mut n=elements.length()-1
+    let mut value=elements.get(n)
+    while n>0 {
+      n=n-1
+      value=run constructor(&mut st.book,b"Tuple",&[elements.get(n),value])
+    }
+    return value
+  }
+  if take(&mut c.*,b"{") {
+    if take(&mut c.*,b"==") {run need(&mut c.*,b"}")
+      return run add(&mut st.book,Term.Rfl)}
+    let left=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    if take(&mut c.*,b":") {
+      let ty=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+      run need(&mut c.*,b"}")
+      return run add(&mut st.book,Term.Ann{term:left,annotation:ty})
+    }
+    run need(&mut c.*,b"==")
+    let right=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    run need(&mut c.*,b":")
+    let ty=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    run need(&mut c.*,b"}")
+    return run add(&mut st.book,Term.Eql{left:left,right:right,annotation:ty})
+  }
+  if c.at<c.text.length && c.text[c.at]>=48 && c.text[c.at]<=57 {
+    let mut value:usize=0
+    while c.at<c.text.length && c.text[c.at]>=48 && c.text[c.at]<=57 {
+      let digit=u8.toUsize(c.text[c.at]-48)
+      if value>(4294967295-digit)/10 {fail ElabError.Unsupported}
+      value=value*10+digit
+      c.at=c.at+1
+    }
+    if !literal(&mut c.*,b"n") {
+      if lookupName(&st.book,b"U32")==usize.MAX {fail ElabError.Unsupported}
+      let mut bits=run constructor(&mut st.book,b"WNil",&[])
+      let mut n:usize=32
+      while n>0 {
+        n=n-1
+        let bit=run constructor(&mut st.book,if usize.bitAnd(usize.shiftRight(value,n),1)==1 {b"True"} else {b"False"},&[])
+        bits=run constructor(&mut st.book,b"WCon",&[bit,bits])
+      }
+      return run constructor(&mut st.book,b"U32",&[bits])
+    }
+    if value>4096 {fail ElabError.Unsupported}
+    if value==1 && literal(&mut c.*,b"+") {
+      let predecessor=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+      return run constructor(&mut st.book,b"Succ",&[predecessor])
+    }
+    let mut t=run constructor(&mut st.book,b"Zero",&[])
+    while value>0 {t=run constructor(&mut st.book,b"Succ",&[t])
+      value=value-1}
+    return t
+  }
+  let mult=q(&mut c.*)
+  let name=run ident(&mut c.*)
+  if take(&mut c.*,b"=>") {
+    if reserved(name.asSlice()) {fail ElabError.Unsupported}
+    run scope.append(Binding{name:move name,typeId:TermId{index:u32.MAX},q:mult})
+    let inner=run lambdaBody(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    drop scope.pop()
+    return run add(&mut st.book,Term.Lam{quantity:mult,body:inner})
+  }
+  if mult!=Quantity.Affine {fail ElabError.Unsupported}
+  if equal(name.asSlice(),b"Quant") {return run quantType(&mut st.book)}
+  if equal(name.asSlice(),b"Kind") {
+    run need(&mut c.*,b"(")
+    let rank=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    run need(&mut c.*,b")")
+    return run add(&mut st.book,Term.Kind{quantity:rank})
+  }
+  if equal(name.asSlice(),b"Type") || equal(name.asSlice(),b"Data") {
+    let q=run label(&mut st.book,if equal(name.asSlice(),b"Type") {b"Q1"} else {b"Q2"})
+    return run add(&mut st.book,Term.Kind{quantity:q})
+  }
+  let memberStart=c.at
+  let mut member=Bytes.make()
+  if take(&mut c.*,b".") {member=run symbolName(&mut c.*)}
+  if take(&mut c.*,b"{") {
+    let mut args=List<TermId>.make()
+    if !take(&mut c.*,b"}") {
+      while true {
+        run args.append(run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1))
+        if take(&mut c.*,b"}") {break}
+        run need(&mut c.*,b",")
+      }
+    }
+    let builtin=if member.length()==0 {baseCtor(name.asSlice())} else {usize.MAX}
+    if builtin!=usize.MAX {
+      if builtin!=args.length() {fail ElabError.Invalid}
+      return run constructor(&mut st.book,name.asSlice(),args.asSlice())
+    }
+    let key=if member.length()==0 {run qualified(&st.*,m.name.asSlice(),name.asSlice())}
+      else {
+        let module=owner(m,name.asSlice())
+        if module.length==0 {fail ElabError.Unsupported}
+        run qualified(&st.*,module,member.asSlice())
+      }
+    let index=ctorIndex(&st.*,key.asSlice())
+    if index==usize.MAX {fail ElabError.Unsupported}
+    let spec=&st.ctors.asSlice()[index]
+    if spec.fields.length()!=args.length() {fail ElabError.Invalid}
+    let mut tail=run label(&mut st.book,b"()")
+    let mut n=args.length()
+    while n>0 {n=n-1
+      tail=run add(&mut st.book,Term.Tup{quantity:spec.fields.get(n).quantity,first:args.get(n),second:tail})}
+    let tag=run add(&mut st.book,Term.Lab{name:spec.tag})
+    return run pair(&mut st.book,tag,tail)
+  }
+  c.at=memberStart
+  let mut i=scope.length()
+  while i>0 {i=i-1
+    if equal(name.asSlice(),scope.asSlice()[i].name.asSlice()) {
+      let domain=scope.asSlice()[i].typeId
+      let bound=run add(&mut st.book,Term.Var{index:usize.toU32(scope.length()-i-1)})
+      return run applyArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,bound,domain)
+
+    }
+  }
+  let path=run resolve(&st.*,m,&mut c.*,name.asSlice())
+  let ix=lookupName(&st.book,path.asSlice())
+  let d=if ix==usize.MAX {usize.MAX} else {definition(&st.book,NameId{index:usize.toU32(ix)})}
+  if d==usize.MAX {
+    let spec=libraryInstance(path.asSlice())
+    if spec.root.length!=0 {
+      let id=lookupName(&st.book,spec.root)
+      if id==usize.MAX {fail ElabError.Unsupported}
+      let target=definition(&st.book,NameId{index:usize.toU32(id)})
+      if target>=st.baseCount {fail ElabError.Unsupported}
+      let publicName=run intern(&mut st.book,path.asSlice())
+      return run templateCall(&mut st.*,m,&mut c.*,&mut scope.*,depth,target,Template{name:publicName,count:spec.count})
+    }
+    let forwarded=libraryTemplate(path.asSlice())
+    let helper=lookupName(&st.book,forwarded.helper)
+    if forwarded.count==0 || helper==usize.MAX {fail ElabError.Unsupported}
+    let decl=definition(&st.book,NameId{index:usize.toU32(helper)})
+    if decl>=st.baseCount {fail ElabError.Unsupported}
+    let publicName=run intern(&mut st.book,path.asSlice())
+    return run templateCall(&mut st.*,m,&mut c.*,&mut scope.*,depth,decl,Template{name:publicName,count:forwarded.count})
+  }
+  let ref=NameId{index:usize.toU32(ix)}
+  let ty=st.book.defs.asSlice()[d].annotation
+  let value=run add(&mut st.book,Term.Ref{name:ref})
+  let mut k:usize=0
+  while k<st.families.length() {
+    let family=st.families.asSlice()[k]
+    if family.name.index==ref.index {
+      run need(&mut c.*,b"<")
+      let mut term=value
+      let mut j:usize=0
+      while j<family.arity {
+        if j!=0 {run need(&mut c.*,b",")}
+        let argument=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+        term=run add(&mut st.book,Term.App{quantity:Quantity.Erased,function:term,argument:argument})
+        j=j+1
+      }
+      run need(&mut c.*,b">")
+      return term
+    }
+    k=k+1
+  }
+  k=0
+  while k<st.templates.length() {
+    let template=st.templates.get(k)
+    if template.name.index==ref.index {
+      if st.activeTemplate==template.name.index {
+        return run templateSelf(&mut st.*,m,&mut c.*,&mut scope.*,depth,value,ty,template)
+      }
+      if st.pending.get(d) {fail ElabError.Unsupported}
+      return run templateCall(&mut st.*,m,&mut c.*,&mut scope.*,depth,d,template)
+    }
+    k=k+1
+  }
+  return run applyArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,value,ty)
+}
+// Read a visible function binder through transparent type aliases. Arguments
+// are skipped only across the matching outer lambdas. A type whose function
+// shape depends on an argument stays unresolved and goes to the bootstrap.
+fn functionBinder(b:&Book,ty:TermId) -> TermId {
+  let mut head=ty
+  let mut applied:usize=0
+  let mut fuel:usize=128
+  while head.index!=u32.MAX && fuel>0 {
+    fuel=fuel-1
+    match get(b,head) {
+      Term.All{quantity:_,domain:_,codomain:_} => {if applied==0 {return head}
+        break}
+      Term.App{quantity:_,function,argument:_} => {head=function
+        applied=applied+1}
+      Term.Ref{name} => {
+        let index=definition(b,name)
+        if index==usize.MAX || b.defs.asSlice()[index].opaque {break}
+        head=b.defs.asSlice()[index].body
+      }
+      Term.Lam{quantity:_,body} => {if applied==0 {break}
+        applied=applied-1
+        head=body}
+      _ => {break}
+    }
+  }
+  return TermId{index:u32.MAX}
+}
+
+fn valueSignature(b:&Book,scope:&List<Binding>,value:TermId) -> TermId {
+  let mut head=value
+  let mut arguments:usize=0
+  while let Term.App{quantity:_,function,argument:_}=get(b,head) {
+    head=function
+    arguments=arguments+1
+  }
+  let unknown=TermId{index:u32.MAX}
+  let mut ty=match get(b,head) {
+    Term.Ref{name} => {
+      let index=definition(b,name)
+      if index==usize.MAX {return unknown}
+      b.defs.asSlice()[index].annotation
+    }
+    Term.Var{index} => {
+      let n=u32.toUsize(index)
+      if n>=scope.length() {return unknown}
+      scope.asSlice()[scope.length()-n-1].typeId
+    }
+    Term.Ann{term:_,annotation} => annotation
+    _ => {return unknown}
+  }
+  while arguments>0 {
+    let binder=functionBinder(b,ty)
+    if binder.index==u32.MAX {return unknown}
+    if let Term.All{quantity:_,domain:_,codomain}=get(b,binder) {ty=codomain}
+    arguments=arguments-1
+  }
+  return ty
+}
+
+struct EtaBinder { actual:Quantity, expected:Quantity, domain:TermId, input:TermId }
+impl Copy for EtaBinder {}
+
+// Write a finite eta expansion at a higher-order argument. Each new variable
+// comes from the expected function and is passed at the callee's quantity.
+// Higher-order parameters, including transaction continuations, follow the
+// same rule. A let keeps free variables of an open application in scope.
+effect fn etaArgument(b:&mut Book,value:TermId,sourceType:TermId,expectedType:TermId,fuel:&mut usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut actual=sourceType
+  let mut want=expectedType
+  let mut binders=List<EtaBinder>.make()
+  while true {
+    let target=functionBinder(&b.*,want)
+    if target.index==u32.MAX {break}
+    let source=functionBinder(&b.*,actual)
+    if source.index==u32.MAX {return value}
+    if fuel.*==0 {fail ElabError.Unsupported}
+    fuel.*=fuel.*-1
+    if let Term.All{quantity:outer,domain:input,codomain:tail}=get(&b.*,target) {
+      if let Term.All{quantity:inner,domain,codomain}=get(&b.*,source) {
+        run binders.append(EtaBinder{actual:inner,expected:outer,domain:domain,input:input})
+        want=tail
+        actual=codomain
+      }
+    }
+  }
+  if binders.length()==0 {return value}
+  let mut capture=false
+  let mut term=match get(&b.*,value) {
+    Term.Ref{name:_} => value
+    Term.Var{index} => run add(&mut b.*,Term.Var{index:index+usize.toU32(binders.length())})
+    _ => {
+      capture=true
+      run add(&mut b.*,Term.Var{index:usize.toU32(binders.length())})
+    }
+  }
+  let mut i:usize=0
+  while i<binders.length() {
+    let binder=binders.get(i)
+    let variable=run add(&mut b.*,Term.Var{index:usize.toU32(binders.length()-1-i)})
+    let input=run etaArgument(&mut b.*,variable,binder.input,binder.domain,&mut fuel.*)
+    term=run add(&mut b.*,Term.App{quantity:binder.actual,function:term,argument:input})
+    i=i+1
+  }
+  while i>0 {i=i-1
+    term=run add(&mut b.*,Term.Lam{quantity:binders.get(i).expected,body:term})
+  }
+  if capture {return run add(&mut b.*,Term.Let{quantity:Quantity.Affine,value:value,body:term})}
+  return term
+}
+
+effect fn functionArgument(b:&mut Book,scope:&List<Binding>,value:TermId,expected:TermId) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if functionBinder(&b.*,expected).index==u32.MAX {return value}
+  let actual=valueSignature(&b.*,scope,value)
+  if actual.index==u32.MAX {return value}
+  let mut fuel:usize=128
+  return run etaArgument(&mut b.*,value,actual,expected,&mut fuel)
+}
+
+effect fn applyArgs(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,value:TermId,domain:TermId) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut t=value
+  let mut ty=domain
+  while take(&mut c.*,b"(") {
+    if domain.index==u32.MAX {fail ElabError.Unsupported}
+    if take(&mut c.*,b")") {
+      if let Term.All{quantity:_,domain:_,codomain:_}=get(&st.book,ty) {fail ElabError.Unsupported}
+      return t
+    }
+    while true {
+      let signature=functionBinder(&st.book,ty)
+      if signature.index==u32.MAX {fail ElabError.Unsupported}
+      if let Term.All{quantity,domain:argType,codomain}=get(&st.book,signature) {
+        let input=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+        let arg=run functionArgument(&mut st.book,&scope.*,input,argType)
+        t=run add(&mut st.book,Term.App{quantity:quantity,function:t,argument:arg})
+        ty=codomain
+      }
+      if take(&mut c.*,b")") {break}
+      run need(&mut c.*,b",")
+    }
+  }
+  return t
+}
+
+// An instance removes a leading binder by substituting a closed term. Its local
+// lambdas, dependent pair tails and rewrite motives retain their own binders.
+struct Replacement { value:TermId, template:Template, target:NameId, rewriteCalls:bool }
+impl Copy for Replacement {}
+
+fn selfPrefix(b:&Book,t:TermId,template:Template) -> bool {
+  let mut head=t
+  let mut i:usize=0
+  while i<template.count {
+    match get(b,head) {
+      Term.App{quantity:_,function,argument:_} => {head=function}
+      _ => {return false}
+    }
+    i=i+1
+  }
+  return match get(b,head) {
+    Term.Ref{name} => name.index==template.name.index
+    _ => false
+  }
+}
+
+effect fn substitute(b:&mut Book,t:TermId,arg:Replacement,level:u32,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if depth>2048 {fail ElabError.Unsupported}
+  if arg.rewriteCalls && selfPrefix(&b.*,t,arg.template) {return run add(&mut b.*,Term.Ref{name:arg.target})}
+  let next=depth+1
+  let node=match get(&b.*,t) {
+    Term.Var{index} => {
+      if index<level {return t}
+      if index==level {return arg.value}
+      Term.Var{index:index-1}
+    }
+    Term.Ann{term,annotation} => Term.Ann{term:run substitute(&mut b.*,term,arg,level,next),
+      annotation:run substitute(&mut b.*,annotation,arg,level,next)}
+    Term.Let{quantity,value,body} => Term.Let{quantity:quantity,value:run substitute(&mut b.*,value,arg,level,next),
+      body:run substitute(&mut b.*,body,arg,level+1,next)}
+    Term.Kind{quantity} => Term.Kind{quantity:run substitute(&mut b.*,quantity,arg,level,next)}
+    Term.Meet{left,right} => Term.Meet{left:run substitute(&mut b.*,left,arg,level,next),
+      right:run substitute(&mut b.*,right,arg,level,next)}
+    Term.All{quantity,domain,codomain} => Term.All{quantity:quantity,domain:run substitute(&mut b.*,domain,arg,level,next),
+      codomain:run substitute(&mut b.*,codomain,arg,level+1,next)}
+    Term.Lam{quantity,body} => Term.Lam{quantity:quantity,body:run substitute(&mut b.*,body,arg,level+1,next)}
+    Term.App{quantity,function,argument} => Term.App{quantity:quantity,function:run substitute(&mut b.*,function,arg,level,next),
+      argument:run substitute(&mut b.*,argument,arg,level,next)}
+    Term.Sig{quantity,first,second} => Term.Sig{quantity:quantity,first:run substitute(&mut b.*,first,arg,level,next),
+      second:run substitute(&mut b.*,second,arg,level+1,next)}
+    Term.Tup{quantity,first,second} => Term.Tup{quantity:quantity,first:run substitute(&mut b.*,first,arg,level,next),
+      second:run substitute(&mut b.*,second,arg,level,next)}
+    Term.Prj{handler} => Term.Prj{handler:run substitute(&mut b.*,handler,arg,level,next)}
+    Term.Mat{label,handler,otherwise} => Term.Mat{label:label,handler:run substitute(&mut b.*,handler,arg,level,next),
+      otherwise:run substitute(&mut b.*,otherwise,arg,level,next)}
+    Term.Eql{left,right,annotation} => Term.Eql{left:run substitute(&mut b.*,left,arg,level,next),
+      right:run substitute(&mut b.*,right,arg,level,next),
+      annotation:run substitute(&mut b.*,annotation,arg,level,next)}
+    Term.Rwt{proof,motive,body} => Term.Rwt{proof:run substitute(&mut b.*,proof,arg,level,next),
+      motive:run substitute(&mut b.*,motive,arg,level+2,next),
+      body:run substitute(&mut b.*,body,arg,level,next)}
+    _ => {return t}
+  }
+  return run add(&mut b.*,node)
+}
+
+effect fn instanceName(st:&State,template:NameId,suffix:&[u8],index:usize) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut name=run Bytes.copy(st.book.names.asSlice()[u32.toUsize(template.index)].asSlice())
+  // Source underscores are doubled by qualified(), so this escaped '~' cannot collide.
+  run name.append(b"_7e_")
+  run number(&mut name,st.instances.length())
+  run name.append(suffix)
+  if suffix.length!=0 {run number(&mut name,index)}
+  return move name
+}
+
+// Reuse an instance on a self-call only when its entire compile-time prefix
+// names the original parameters in order. Both kernels then check descent on
+// the specialized runtime arguments. Changing this prefix defers to Bend.
+effect fn templateSelf(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,source:TermId,signature:TermId,template:Template) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  run need(&mut c.*,b"(")
+  let mut value=source
+  let mut ty=signature
+  let mut i:usize=0
+  let mut marked=true
+  while i<template.count {
+    if i!=0 {run need(&mut c.*,b",")}
+    if marked {marked=take(&mut c.*,b"~")}
+    let arg=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    match get(&st.book,arg) {
+      Term.Var{index} => {if i>=scope.length() || u32.toUsize(index)!=scope.length()-i-1 {fail ElabError.Unsupported}}
+      _ => {fail ElabError.Unsupported}
+    }
+    match get(&st.book,ty) {
+      Term.All{quantity,domain:_,codomain} => {
+        value=run add(&mut st.book,Term.App{quantity:quantity,function:value,argument:arg})
+        ty=codomain
+      }
+      _ => {fail ElabError.Invalid}
+    }
+    i=i+1
+  }
+  return run remainingArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,value,ty)
+}
+
+struct LibraryTemplate { helper:&'static [u8], count:usize }
+// The generator checks that each authenticated public template passes its
+// entire parameter list to an ordinary definition with the same erased type.
+fn libraryTemplate(name:&[u8]) -> LibraryTemplate {
+  let rows=Source.read("base/kernel/library-templates.txt")
+  let mut start:usize=0
+  while start<rows.length {
+    let mut sep=start
+    while sep<rows.length && rows[sep]!=32 {sep=sep+1}
+    let mut end=sep+1
+    while end<rows.length && rows[end]!=32 {end=end+1}
+    if end+2>=rows.length || rows[end+2]!=10 || rows[end+1]<49 || rows[end+1]>57 {break}
+    if equal(name,Slice.view(rows,start,sep-start)) {
+      return LibraryTemplate{helper:Slice.view(rows,sep+1,end-sep-1),count:u8.toUsize(rows[end+1]-48)}
+    }
+    start=end+3
+  }
+  return LibraryTemplate{helper:b"",count:0}
+}
+
+struct Stage {root:&'static [u8],parameters:&'static [u8],closure:&'static [u8],count:usize}
+impl Copy for Stage {}
+
+fn token<'a>(text:&'a [u8],at:&mut usize,sep:u8) -> &'a [u8] {
+  let begin=at.*
+  while at.*<text.length && text[at.*]!=sep {at.*=at.*+1}
+  let end=at.*
+  if at.*<text.length {at.*=at.*+1}
+  return Slice.view(text,begin,end-begin)
+}
+
+fn libraryInstance(name:&[u8]) -> Stage {
+  let rows=Source.read("base/kernel/library-instances.txt")
+  let mut pos:usize=0
+  while pos<rows.length {
+    let line=token(rows,&mut pos,10)
+    let mut at:usize=0
+    let owner=token(line,&mut at,124)
+    if equal(owner,name) {
+      let root=token(line,&mut at,124)
+      let params=token(line,&mut at,124)
+      let closure=token(line,&mut at,124)
+      let mut i:usize=0
+      let mut count:usize=0
+      while i<params.length {drop token(params,&mut i,32)
+        count=count+1}
+      return Stage{root:root,parameters:params,closure:closure,count:count}
+    }
+  }
+  return Stage{root:b"",parameters:b"",closure:b"",count:0}
+}
+
+// Each opaque parameter model is discarded. Its actual argument is checked at
+// the substituted domain, then every dependent definition is checked anew.
+effect fn concreteInstance(st:&mut State,template:Template,spec:Stage,values:&[TermId]) -> NameId ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let original=st.book.names.length()
+  let mut names=List<u32>.make()
+  run names.appendRepeated(u32.MAX,original)
+  let mut actuals=List<u32>.make()
+  run actuals.appendRepeated(u32.MAX,original)
+  let mut at:usize=0
+  let mut n:usize=0
+  while at<spec.parameters.length {
+    let parameterId=lookupName(&st.book,token(spec.parameters,&mut at,32))
+    if parameterId>=original || n>=values.length {fail ElabError.Unsupported}
+    actuals.set(parameterId,usize.toU32(n))
+    n=n+1
+  }
+  let mut defs=List<usize>.make()
+  at=0
+  while at<spec.closure.length {
+    let key=token(spec.closure,&mut at,32)
+    let id=lookupName(&st.book,key)
+    if id>=original {fail ElabError.Unsupported}
+    let d=definition(&st.book,NameId{index:usize.toU32(id)})
+    if d>=st.baseCount {fail ElabError.Unsupported}
+    let fresh=run instanceName(&st.*,template.name,b".stage",defs.length())
+    let target=run intern(&mut st.book,fresh.asSlice())
+    names.set(id,target.index)
+    run defs.append(d)
+  }
+  let mut memo=List<u32>.make()
+  run memo.appendRepeated(u32.MAX,st.book.terms.length())
+  n=0
+  while n<defs.length() {
+    let def=st.book.defs.get(defs.get(n))
+    let id=u32.toUsize(def.name.index)
+    let ty=run InstanceCore.rename(&mut st.book,def.annotation,&names,&mut memo)
+    let slot=actuals.get(id)
+    let body=if slot!=u32.MAX {values[u32.toUsize(slot)]} else {run InstanceCore.rename(&mut st.book,def.body,&names,&mut memo)}
+    run st.book.defs.append(Def{name:NameId{index:names.get(id)},annotation:ty,body:body,opaque:slot==u32.MAX && def.opaque,emission:def.emission})
+    run st.pending.append(false)
+    n=n+1
+  }
+  return NameId{index:names.get(lookupName(&st.book,spec.root))}
+}
+
+effect fn templateCall(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,decl:usize,template:Template) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  run need(&mut c.*,b"(")
+  let mut values=List<TermId>.make()
+  let mut key=Bytes.make()
+  let mut marked=true
+  let mut i:usize=0
+  while i<template.count {
+    if i!=0 {run need(&mut c.*,b",")}
+    if marked {marked=take(&mut c.*,b"~")}
+    let arg=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    let text=match move run Effect.result(Export.closedKey(&st.book,arg)) {
+      Result<Bytes,FormatError | OutOfMemoryError>.Success{value} => move value
+      Result<Bytes,FormatError | OutOfMemoryError>.Failure{error} => match move error {
+        FormatError why => {drop why
+          fail ElabError.Unsupported}
+        OutOfMemoryError oom => {fail move oom}
+      }
+    }
+    run key.append(text.asSlice())
+    run key.append(b"\n")
+    if key.length()>32768 {fail ElabError.Unsupported}
+    run values.append(arg)
+    i=i+1
+  }
+  let mut seen:usize=0
+  while seen<st.instances.length() {
+    let other=&st.instances.asSlice()[seen]
+    if other.template.index==template.name.index && equal(other.key.asSlice(),key.asSlice()) {break}
+    seen=seen+1
+  }
+  let mut name=template.name
+  if seen<st.instances.length() {name=st.instances.asSlice()[seen].name} else {
+    // Check the generic body at fresh opaque constants as well as the actual
+    // closed values. Even when only one instance is used, the generic check
+    // cannot exploit that instance's values to justify an invalid definition.
+    let mut generic=true
+    let mut j:usize=0
+    while j<st.instances.length() {
+      if st.instances.asSlice()[j].template.index==template.name.index {generic=false}
+      j=j+1
+    }
+    if generic && st.book.defs.asSlice()[decl].name.index==template.name.index {drop run makeInstance(&mut st.*,decl,template,values.asSlice(),true)}
+    let spec=libraryInstance(st.book.names.asSlice()[u32.toUsize(template.name.index)].asSlice())
+    name=if spec.count!=0 {run concreteInstance(&mut st.*,template,spec,values.asSlice())} else {run makeInstance(&mut st.*,decl,template,values.asSlice(),false)}
+    run st.instances.append(Instance{template:template.name,key:move key,name:name})
+  }
+  let id=definition(&st.book,name)
+  let ty=st.book.defs.asSlice()[id].annotation
+  let value=run add(&mut st.book,Term.Ref{name:name})
+  return run remainingArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,value,ty)
+}
+
+// An unused template still needs its generic check. These inhabitants are
+// installed behind opaque parameter names and never stand in for a live call.
+effect fn parameterModel(st:&mut State,domain:TermId) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
+  match get(&st.book,domain) {
+    Term.Ref{name} => {
+      let key=st.book.names.asSlice()[u32.toUsize(name.index)].asSlice()
+      let tag=if equal(key,b"Nat") {b"Zero"} else if equal(key,b"Bool") {b"False"} else if equal(key,b"Unit") {b"Unit"} else {fail ElabError.Unsupported}
+      return run constructor(&mut st.book,tag,&[])
+    }
+    Term.Kind{quantity:_} => {
+      let inhabitant=run intern(&mut st.book,b"Bool")
+      return run add(&mut st.book,Term.Ref{name:inhabitant})
+    }
+    Term.All{quantity,domain:input,codomain} => {
+      if let Term.Ref{name:x}=get(&st.book,input) {
+        if let Term.Ref{name:y}=get(&st.book,codomain) {
+          if x.index==y.index && quantity!=Quantity.Erased {
+            let variable=run add(&mut st.book,Term.Var{index:0})
+            return run add(&mut st.book,Term.Lam{quantity:quantity,body:variable})
+          }
+        }
+      }
+      fail ElabError.Unsupported
+    }
+    _ => {fail ElabError.Unsupported}
+  }
+}
+
+effect fn makeInstance(st:&mut State,decl:usize,template:Template,values:&[TermId],generic:bool) -> NameId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let fresh=run instanceName(&st.*,template.name,if generic {b".generic"} else {b""},0)
+  let name=run intern(&mut st.book,fresh.asSlice())
+  let mut ty=st.book.defs.asSlice()[decl].annotation
+  let helper=st.book.defs.asSlice()[decl].name
+  let linked=helper.index!=template.name.index
+  let mut value=if linked {run add(&mut st.book,Term.Ref{name:helper})} else {st.book.defs.asSlice()[decl].body}
+  let mut i:usize=0
+  while i<template.count {
+    let argName=run instanceName(&st.*,template.name,if generic {b".parameter"} else {b".arg"},i)
+    match get(&st.book,ty) {
+      Term.All{quantity,domain,codomain} => {
+        // Even an unused argument must independently check against its actual domain.
+        let argument=if values.length==0 {run parameterModel(&mut st.*,domain)} else {values[i]}
+        run register(&mut st.*,argName.asSlice(),domain,argument,false)
+        let last=st.book.defs.length()-1
+        let definition=&mut st.book.defs.asMutSlice()[last]
+        definition.opaque=generic
+        let ax=run intern(&mut st.book,argName.asSlice())
+        let ref=run add(&mut st.book,Term.Ref{name:ax})
+        let mut replacement=Replacement{value:ref,template:template,target:name,rewriteCalls:false}
+        ty=run substitute(&mut st.book,codomain,replacement,0,0)
+        if linked {
+          if quantity!=Quantity.Erased && quantity!=Quantity.Affine {fail ElabError.Invalid}
+          let mut fuel:usize=128
+          let input=run etaArgument(&mut st.book,ref,domain,domain,&mut fuel)
+          value=run add(&mut st.book,Term.App{quantity:quantity,function:value,argument:input})
+        } else {
+          replacement.rewriteCalls=i==0
+          match get(&st.book,value) {
+            Term.Lam{quantity:_,body} => {value=run substitute(&mut st.book,body,replacement,0,0)}
+            _ => {fail ElabError.Unsupported}
+          }
+        }
+      }
+      _ => {fail ElabError.Invalid}
+    }
+    i=i+1
+  }
+  run register(&mut st.*,fresh.asSlice(),ty,value,false)
+  return name
+}
+
+effect fn remainingArgs(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,head:TermId,signature:TermId) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut value=head
+  let mut ty=signature
+  while take(&mut c.*,b",") {
+    match get(&st.book,ty) {
+      Term.All{quantity,domain:_,codomain} => {
+        let arg=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+        value=run add(&mut st.book,Term.App{quantity:quantity,function:value,argument:arg})
+        ty=codomain
+      }
+      _ => {fail ElabError.Unsupported}
+    }
+  }
+  run need(&mut c.*,b")")
+  return run applyArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,value,ty)
+}
+
+effect fn fresh(scope:&List<Binding>,name:&[u8]) -> () ! ElabError {
+  let mut i:usize=0
+  while i<scope.length() {
+    if equal(scope.asSlice()[i].name.asSlice(),name) {fail ElabError.Unsupported}
+    i=i+1
+  }
+}
+effect fn productType(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if depth>512 {fail ElabError.Unsupported}
+  let domain=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth)
+  if !take(&mut c.*,b"&") {return domain}
+  let right=run productType(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  return run typePair(&mut st.book,b"Pair",domain,right)
+}
+effect fn typePair(book:&mut Book,name:&[u8],left:TermId,right:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let id=run intern(&mut book.*,name)
+  let family=run add(&mut book.*,Term.Ref{name:id})
+  let partial=run add(&mut book.*,Term.App{quantity:Quantity.Erased,function:family,argument:left})
+  return run add(&mut book.*,Term.App{quantity:Quantity.Erased,function:partial,argument:right})
+}
+effect fn typeExpr(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if depth>512 {fail ElabError.Unsupported}
+  if take(&mut c.*,b"&0") {return run label(&mut st.book,b"Q0")}
+  if take(&mut c.*,b"&1") {return run label(&mut st.book,b"Q1")}
+  if take(&mut c.*,b"&2") {return run label(&mut st.book,b"Q2")}
+  let forall=take(&mut c.*,b"@")
+  if forall || take(&mut c.*,b"&") {
+    let quantity=if forall {q(&mut c.*)} else {Quantity.Erased}
+    let name=run symbolName(&mut c.*)
+    run fresh(&scope.*,name.asSlice())
+    run need(&mut c.*,b":")
+    let domain=run productType(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    run need(&mut c.*,b"->")
+    run scope.append(Binding{name:move name,typeId:domain,q:quantity})
+    let result=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    drop scope.pop()
+    if forall {return run add(&mut st.book,Term.All{quantity:quantity,domain:domain,codomain:result})}
+    let family=run add(&mut st.book,Term.Lam{quantity:Quantity.Erased,body:result})
+    return run typePair(&mut st.book,b"Exists",domain,family)
+  }
+  let domain=run productType(&mut st.*,m,&mut c.*,&mut scope.*,depth)
+  if !take(&mut c.*,b"->") {return domain}
+  // The anonymous binder still contributes one de Bruijn level to the result.
+  run scope.append(Binding{name:Bytes.make(),typeId:domain,q:Quantity.Affine})
+  let result=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  drop scope.pop()
+  return run add(&mut st.book,Term.All{quantity:Quantity.Affine,domain:domain,codomain:result})
+}
+effect fn bind(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let quantity=q(&mut c.*)
+  let name=run symbolName(&mut c.*)
+  run fresh(&scope.*,name.asSlice())
+  if !take(&mut c.*,b":") {
+    if quantity!=Quantity.Affine || c.at>=c.text.length || (c.text[c.at]!=44 && c.text[c.at]!=41 && c.text[c.at]!=62) {fail ElabError.Unsupported}
+    run scope.append(Binding{name:move name,typeId:run quantType(&mut st.book),q:Quantity.Erased})
+    return
+  }
+  let ty=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,0)
+  run scope.append(Binding{name:move name,typeId:ty,q:quantity})
+}
+effect fn all(b:&mut Book,scope:&List<Binding>,result:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let mut t=result
+  let mut n=scope.length()
+  while n>0 {n=n-1
+    let slot=&scope.asSlice()[n]
+    t=run add(&mut b.*,Term.All{quantity:slot.q,domain:slot.typeId,codomain:t})}
+  return t
+}
+effect fn lambdas(b:&mut Book,scope:&List<Binding>,n:usize,body:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let mut t=body
+  let mut i=n
+  while i>0 {i=i-1
+    t=run add(&mut b.*,Term.Lam{quantity:scope.asSlice()[i].q,body:t})}
+  return t
+}
+effect fn register(st:&mut State,key:&[u8],ty:TermId,body:TermId,law:bool) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let name=run intern(&mut st.book,key)
+  if definition(&st.book,name)!=usize.MAX {fail ElabError.Invalid}
+  run st.book.defs.append(Def{name:name,annotation:ty,body:body,opaque:false,emission:Emission.None})
+  run st.pending.append(law)
+}
+enum PatternAction { Project, Bind, Match }
+struct PatternStep { action:PatternAction, quantity:Quantity, tag:NameId }
+impl Copy for PatternStep {}
+struct Pattern { ctor:usize, aliasAt:usize, steps:List<PatternStep> }
+struct CaseRow { patterns:List<Pattern>, term:TermId, bindings:usize }
+
+effect fn datatypeHead(st:&mut State,paramType:TermId) -> NameId ! ElabError | OutOfMemoryError ? &mut Allocator {
+  // Unfold nullary transparent aliases such as F.Bytes = List<&2, Word(8n)>.
+  // The kernel still checks the original declaration and the match projection.
+  let mut expanded=paramType
+  let mut fuel:usize=64
+  while let Term.Ref{name}=get(&st.book,expanded) {
+    let d=definition(&st.book,name)
+    if d==usize.MAX || st.book.defs.asSlice()[d].opaque {break}
+    let body=st.book.defs.asSlice()[d].body
+    match get(&st.book,body) {
+      Term.Ref{name:_} => {}
+      Term.App{quantity:_,function:_,argument:_} => {}
+      _ => {break}
+    }
+    if fuel==0 {fail ElabError.Unsupported}
+    fuel=fuel-1
+    expanded=body
+  }
+  let mut head=expanded
+  while let Term.App{quantity:_,function,argument:_}=get(&st.book,head) {head=function}
+  let mut parent=match get(&st.book,head) {
+    Term.Ref{name} => name
+    _ => {fail ElabError.Unsupported}
+  }
+  if equal(st.book.names.asSlice()[u32.toUsize(parent.index)].asSlice(),b"Word") {
+    if let Term.App{quantity:_,function:_,argument}=get(&st.book,expanded) {
+      if let Term.Tup{quantity:_,first,second:_}=get(&st.book,argument) {
+        if let Term.Lab{name}=get(&st.book,first) {
+          let size=st.book.names.asSlice()[u32.toUsize(name.index)].asSlice()
+          if equal(size,b"Succ") {parent=run intern(&mut st.book,b"WCon")}
+          else if equal(size,b"Zero") {parent=run intern(&mut st.book,b"WNil")}
+        }
+      }
+    }
+  }
+  return parent
+}
+
+// An anonymous pattern has no source-visible name. Constructor names require
+// braces even when a bare token could otherwise introduce a fresh binder.
+effect fn patternBinding(st:&State,m:&Module,name:Bytes) -> Bytes ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let bytes=name.asSlice()
+  if equal(bytes,b"_") {return Bytes.make()}
+  if reservedBase(bytes,true) {fail ElabError.Unsupported}
+  let key=run qualified(st,m.name.asSlice(),bytes)
+  if ctorIndex(st,key.asSlice())!=usize.MAX || ctorIndex(st,bytes)!=usize.MAX {fail ElabError.Unsupported}
+  return move name
+}
+
+effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scope:&mut List<Binding>,inputs:&[Binding],steps:&mut List<PatternStep>,depth:usize) -> usize
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if depth>64 {fail ElabError.Unsupported}
+  let zero=take(&mut arm.*,b"0n")
+  let natural=zero || take(&mut arm.*,b"1n+")
+  let alias=if natural {run Bytes.copy(if zero {b"Zero"} else {b"Succ"})} else {run ident(&mut arm.*)}
+  let key=if !natural && take(&mut arm.*,b".") {
+    let module=owner(m,alias.asSlice())
+    if module.length==0 {fail ElabError.Unsupported}
+    let name=run symbolName(&mut arm.*)
+    run qualified(&st.*,module,name.asSlice())
+  } else if baseCtor(alias.asSlice())!=usize.MAX {run Bytes.copy(alias.asSlice())}
+    else {run qualified(&st.*,m.name.asSlice(),alias.asSlice())}
+  let index=ctorIndex(&st.*,key.asSlice())
+  if index==usize.MAX {fail ElabError.Unsupported}
+  if st.ctors.asSlice()[index].parent.index!=parent.index {fail ElabError.Unsupported}
+
+  let unit=run intern(&mut st.book,b"()")
+  let project=PatternStep{action:PatternAction.Project,quantity:Quantity.Affine,tag:unit}
+  if depth>0 {
+    // A nested constructor is irrefutable only when it is the sole arm.
+    let mut k:usize=0
+    while k<st.ctors.length() {
+      if k!=index && st.ctors.asSlice()[k].parent.index==parent.index {fail ElabError.Unsupported}
+      k=k+1
+    }
+    run steps.append(project)
+    run steps.append(PatternStep{action:PatternAction.Match,quantity:Quantity.Affine,tag:st.ctors.asSlice()[index].tag})
+  }
+  if !natural {run need(&mut arm.*,b"{")}
+  let mut j:usize=0
+  while j<st.ctors.asSlice()[index].fields.length() {
+    if j!=0 {run need(&mut arm.*,b",")}
+    run steps.append(project)
+    let saved=arm.at
+    let quantity=q(&mut arm.*)
+    let name=run symbolName(&mut arm.*)
+    ws(&mut arm.*)
+    let nested=arm.at<arm.text.length && (arm.text[arm.at]==123 || arm.text[arm.at]==46)
+    if nested {
+      let field=st.ctors.asSlice()[index].fields.get(j)
+      if quantity!=Quantity.Affine || field.typeId.index==u32.MAX {fail ElabError.Unsupported}
+      arm.at=saved
+      let owner=run datatypeHead(&mut st.*,field.typeId)
+      drop run pattern(&mut st.*,m,&mut arm.*,owner,&mut scope.*,inputs,&mut steps.*,depth+1)
+      j=j+1
+      continue
+    }
+    let binding=run patternBinding(&st.*,m,move name)
+    let mut k:usize=0
+    while k<inputs.length {
+      if equal(inputs[k].name.asSlice(),binding.asSlice()) {fail ElabError.Unsupported}
+      k=k+1
+    }
+    if binding.length()!=0 {run fresh(&scope.*,binding.asSlice())}
+    run scope.append(Binding{name:move binding,q:quantity,typeId:st.ctors.asSlice()[index].fields.get(j).typeId})
+    run steps.append(PatternStep{action:PatternAction.Bind,quantity:quantity,tag:unit})
+    j=j+1
+  }
+  if !natural {run need(&mut arm.*,b"}")}
+  run steps.append(PatternStep{action:PatternAction.Match,quantity:Quantity.Affine,tag:unit})
+  return index
+}
+
+// A variable in a mixed column denotes the original scrutinee. Specialize
+// it to the constructor selected on this path, below all intervening binders.
+effect fn selectedBody(st:&mut State,row:&CaseRow,path:&List<usize>) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut term=row.term
+  let mut bindings=row.bindings
+  let mut i=row.patterns.length()
+  while i>0 {i=i-1
+    let pat=&row.patterns.asSlice()[i]
+    if pat.ctor!=usize.MAX {continue}
+    let tag=st.ctors.asSlice()[path.get(i)].tag
+    let head=run add(&mut st.book,Term.Lab{name:tag})
+    let unit=run label(&mut st.book,b"()")
+    let value=run pair(&mut st.book,head,unit)
+    let replacement=Replacement{value:value,template:Template{name:tag,count:0},target:tag,rewriteCalls:false}
+    bindings=bindings-1
+    term=run substitute(&mut st.book,term,replacement,usize.toU32(bindings-pat.aliasAt),0)
+  }
+  return term
+}
+
+// Rows keep source order, including when a variable and a constructor overlap.
+effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&[NameId],path:&mut List<usize>,budget:&mut usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if budget.*==0 {fail ElabError.Unsupported}
+  budget.*=budget.*-1
+  let column=path.length()
+  if column==parents.length {
+    if selected.length==0 {fail ElabError.Invalid}
+    return run selectedBody(&mut st.*,&rows.asSlice()[selected[0]],&path.*)
+  }
+  let impossible=run add(&mut st.book,Term.Efq)
+  let mut dispatch=impossible
+  let mut found=false
+  let mut k=st.ctors.length()
+  while k>0 {k=k-1
+    let spec=&st.ctors.asSlice()[k]
+    if spec.parent.index!=parents[column].index {continue}
+    let tag=spec.tag
+    found=true
+    let mut group=List<usize>.make()
+    let mut explicit=false
+    let mut i:usize=0
+    while i<selected.length {
+      let row=selected[i]
+      let marker=rows.asSlice()[row].patterns.asSlice()[column].ctor
+      if marker==k {explicit=true}
+      if marker==k || marker==usize.MAX {run group.append(row)}
+      i=i+1
+    }
+    if group.length()==0 {fail ElabError.Invalid}
+    // A catch-all alone cannot introduce a constructor refinement. The
+    // original match must scrutinize this tag before specializing the alias.
+    if !explicit {fail ElabError.Unsupported}
+    let steps=&rows.asSlice()[group.get(0)].patterns.asSlice()[column].steps
+    i=1
+    while i<group.length() {
+      let other=&rows.asSlice()[group.get(i)].patterns.asSlice()[column].steps
+      if steps.length()!=other.length() {fail ElabError.Unsupported}
+      let mut j:usize=0
+      while j<steps.length() {
+        let a=steps.get(j)
+        let b=other.get(j)
+        if a.action!=b.action || a.quantity!=b.quantity || a.tag.index!=b.tag.index {fail ElabError.Unsupported}
+        j=j+1
+      }
+      i=i+1
+    }
+    run path.append(k)
+    let mut handler=run caseTree(&mut st.*,rows,group.asSlice(),parents,&mut path.*,&mut budget.*)
+    drop path.pop()
+    i=steps.length()
+    while i>0 {i=i-1
+      let step=steps.get(i)
+      handler=run add(&mut st.book,match step.action {
+        PatternAction.Project => Term.Prj{handler:handler}
+        PatternAction.Bind => Term.Lam{quantity:step.quantity,body:handler}
+        PatternAction.Match => Term.Mat{label:step.tag,handler:handler,otherwise:impossible}
+      })
+    }
+    dispatch=run add(&mut st.book,Term.Mat{label:tag,handler:handler,otherwise:dispatch})
+  }
+  if !found {
+    let mut i:usize=0
+    while i<st.emptyTypes.length() && st.emptyTypes.get(i).index!=parents[column].index {i=i+1}
+    if i==st.emptyTypes.length() {fail ElabError.Unsupported}
+    if selected.length!=0 {fail ElabError.Unsupported}
+  }
+  return run add(&mut st.book,Term.Prj{handler:dispatch})
+}
+
+effect fn pushBinding(scope:&mut List<Binding>,binding:&Binding) -> () ! OutOfMemoryError ? &mut Allocator {
+  run scope.append(Binding{name:run Bytes.copy(binding.name.asSlice()),typeId:binding.typeId,q:binding.q})
+}
+
+effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize,last:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut header=Cursor{text:line(m,start),at:0}
+  run keyword(&mut header,b"match")
+  let mut at:usize=0
+  let mut positions=List<usize>.make()
+  let mut parents=List<NameId>.make()
+  while true {
+    let input=run ident(&mut header)
+    while at<scope.length() && !equal(scope.asSlice()[at].name.asSlice(),input.asSlice()) {at=at+1}
+    if at>=scope.length() {fail ElabError.Unsupported}
+    run positions.append(at)
+    let binding=&scope.asSlice()[at]
+    if binding.q==Quantity.Erased || parents.length()>=64 {fail ElabError.Unsupported}
+    let global=run qualified(&st.*,m.name.asSlice(),input.asSlice())
+    if baseName(input.asSlice()) || owner(m,input.asSlice()).length!=0 || lookupName(&st.book,global.asSlice())!=usize.MAX {fail ElabError.Unsupported}
+    run parents.append(run datatypeHead(&mut st.*,binding.typeId))
+    at=at+1
+    if take(&mut header,b":") {break}
+  }
+  run end(&mut header)
+  let first=positions.get(0)
+  let inputs=Slice.view(scope.asSlice(),first,at-first)
+  let mut rows=List<CaseRow>.make()
+  let mut selected=List<usize>.make()
+  let mut i=start+1
+  while i<last {
+    if m.tree.nodes.get(i).parent!=start {fail ElabError.Unsupported}
+    let mut arm=Cursor{text:line(m,i),at:0}
+    run keyword(&mut arm,b"case")
+    let mut locals=List<Binding>.make()
+    let mut j:usize=0
+    while j<first {run pushBinding(&mut locals,&scope.asSlice()[j])
+      j=j+1}
+    let mut patterns=List<Pattern>.make()
+    j=0
+    while j<parents.length() {
+      let mut steps=List<PatternStep>.make()
+      let saved=arm.at
+      ws(&mut arm)
+      let mut variable=false
+      if arm.at<arm.text.length && letter(arm.text[arm.at]) {
+        drop run ident(&mut arm)
+        ws(&mut arm)
+        variable=arm.at<arm.text.length && arm.text[arm.at]!=123 && arm.text[arm.at]!=46
+      }
+      arm.at=saved
+      let aliasAt=locals.length()
+      let ctor=if variable {
+        // A nullary constructor can be substituted under arbitrary branch
+        // binders without capturing fields. Leave field-bearing families to
+        // the complete frontend until field reconstruction is available.
+        let mut k:usize=0
+        while k<st.ctors.length() {
+          let spec=&st.ctors.asSlice()[k]
+          if spec.parent.index==parents.get(j).index && spec.fields.length()!=0 {fail ElabError.Unsupported}
+          k=k+1
+        }
+        let name=run patternBinding(&st.*,m,run symbolName(&mut arm))
+        if name.length()!=0 {run fresh(&locals,name.asSlice())}
+        let input=&scope.asSlice()[positions.get(j)]
+        run locals.append(Binding{name:move name,q:input.q,typeId:input.typeId})
+        let unit=run intern(&mut st.book,b"()")
+        run steps.append(PatternStep{action:PatternAction.Match,quantity:Quantity.Affine,tag:unit})
+        usize.MAX
+      } else {run pattern(&mut st.*,m,&mut arm,parents.get(j),&mut locals,inputs,&mut steps,0)}
+      if j+1<positions.length() {
+        let mut between=positions.get(j)+1
+        while between<positions.get(j+1) {
+          let binder=&scope.asSlice()[between]
+          run fresh(&locals,binder.name.asSlice())
+          run pushBinding(&mut locals,binder)
+          run steps.append(PatternStep{action:PatternAction.Bind,quantity:binder.q,tag:NameId{index:0}})
+          between=between+1
+        }
+      }
+      run patterns.append(Pattern{ctor:ctor,aliasAt:aliasAt,steps:move steps})
+      j=j+1
+    }
+    run need(&mut arm,b":")
+    let mut armEnd=i+1
+    while armEnd<last && m.tree.nodes.get(armEnd).parent!=start {armEnd=armEnd+1}
+    let bindings=locals.length()
+    let suffix=at
+    j=suffix
+    while j<scope.length() {
+      let binding=&scope.asSlice()[j]
+      run fresh(&locals,binding.name.asSlice())
+      run pushBinding(&mut locals,binding)
+      j=j+1
+    }
+    let mut value=run blockBody(&mut st.*,m,&mut arm,&mut locals,i+1,armEnd,0)
+    j=scope.length()
+    while j>suffix {j=j-1
+      value=run add(&mut st.book,Term.Lam{quantity:scope.asSlice()[j].q,body:value})
+    }
+    run selected.append(rows.length())
+    run rows.append(CaseRow{patterns:move patterns,term:value,bindings:bindings})
+    i=armEnd
+  }
+  let mut path=List<usize>.make()
+  let mut budget:usize=65536
+  let split=run caseTree(&mut st.*,&rows,selected.asSlice(),parents.asSlice(),&mut path,&mut budget)
+  return run lambdas(&mut st.book,&scope.*,first,split)
+}
+
+effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,start:usize,last:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let params=scope.length()
+  return run blockBody(&mut st.*,m,&mut c.*,&mut scope.*,start,last,params)
+}
+
+effect fn localBinding(st:&mut State,m:&Module,value:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> Local
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let quantity=q(&mut value.*)
+  let name=run symbolName(&mut value.*)
+  let typed=take(&mut value.*,b":")
+  let mut annotation=TermId{index:u32.MAX}
+  if typed {annotation=run typeExpr(&mut st.*,m,&mut value.*,&mut scope.*,depth+1)}
+  run need(&mut value.*,b"=")
+  let mut rhs=run expression(&mut st.*,m,&mut value.*,&mut scope.*,depth+1)
+  run end(&mut value.*)
+  if typed {rhs=run add(&mut st.book,Term.Ann{term:rhs,annotation:annotation})}
+  else {
+    // A known signature supplies the quantities at subsequent applications.
+    // The kernel independently checks the full let value and every use.
+    match get(&st.book,rhs) {
+      Term.Ref{name:symbol} => {annotation=st.book.defs.asSlice()[definition(&st.book,symbol)].annotation}
+      Term.Ann{term:_,annotation:ty} => {annotation=ty}
+      Term.Var{index} => {annotation=scope.asSlice()[scope.length()-1-u32.toUsize(index)].typeId}
+      _ => {}
+    }
+  }
+  run scope.append(Binding{name:move name,q:quantity,typeId:annotation})
+  return Local.Let{q:quantity,value:rhs}
+}
+
+// Within a parenthesized call, the source tree keeps a multiline lambda
+// and its local declarations in the same logical line.
+effect fn lambdaBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut lets=List<Local>.make()
+  while true {
+    ws(&mut c.*)
+    let start=c.at
+    let mut last=start
+    while last<c.text.length && c.text[last]!=10 && c.text[last]!=13 {last=last+1}
+    if last==c.text.length {break}
+    let mut row=Cursor{text:Slice.view(c.text,start,last-start),at:0}
+    drop q(&mut row)
+    if row.at>=row.text.length || !letter(row.text[row.at]) {break}
+    drop run ident(&mut row)
+    ws(&mut row)
+    if row.at>=row.text.length {break}
+    if row.text[row.at]!=58 && (row.text[row.at]!=61 || (row.at+1<row.text.length && (row.text[row.at+1]==61 || row.text[row.at+1]==62))) {break}
+    row.at=0
+    run lets.append(run localBinding(&mut st.*,m,&mut row,&mut scope.*,depth))
+    c.at=last
+  }
+  let mut body=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  let mut i=lets.length()
+  while i>0 {i=i-1
+    drop scope.pop()
+    body=run continueStep(&mut st.book,lets.get(i),body)
+  }
+  return body
+}
+
+// Surface pairs use Base.Sigma's tagged Tuple constructor. The eliminator
+// occupies the parameter position, so dependent result types see its fields.
+effect fn pairBody(st:&mut State,m:&Module,row:&mut Cursor<'_>,scope:&List<Binding>,start:usize,last:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let n=scope.length()-1
+  let input=&scope.asSlice()[n]
+  if input.q==Quantity.Erased {fail ElabError.Unsupported}
+  let name=input.name.asSlice()
+  let global=run qualified(&st.*,m.name.asSlice(),name)
+  if baseName(name) || owner(m,name).length!=0 || lookupName(&st.book,global.asSlice())!=usize.MAX {fail ElabError.Unsupported}
+  let mut locals=List<Binding>.make()
+  let mut i:usize=0
+  while i<n {run pushBinding(&mut locals,&scope.asSlice()[i])
+    i=i+1}
+  let mut quantities=List<Quantity>.make()
+  i=0
+  while i<2 {
+    if i!=0 {run need(&mut row.*,b",")}
+    let quantity=q(&mut row.*)
+    let name=run patternBinding(&st.*,m,run symbolName(&mut row.*))
+    if name.length()!=0 {run fresh(&locals,name.asSlice())}
+    run locals.append(Binding{name:move name,typeId:TermId{index:u32.MAX},q:quantity})
+    run quantities.append(quantity)
+    i=i+1
+  }
+  run need(&mut row.*,b")")
+  run need(&mut row.*,b"=")
+  let subject=run symbolName(&mut row.*)
+  run end(&mut row.*)
+  if !equal(input.name.asSlice(),subject.asSlice()) {fail ElabError.Unsupported}
+  let mut result=run blockBody(&mut st.*,m,&mut row.*,&mut locals,start,last,0)
+  let impossible=run add(&mut st.book,Term.Efq)
+  let unit=run intern(&mut st.book,b"()")
+  result=run add(&mut st.book,Term.Mat{label:unit,handler:result,otherwise:impossible})
+  i=2
+  while i>0 {i=i-1
+    result=run add(&mut st.book,Term.Lam{quantity:quantities.get(i),body:result})
+    result=run add(&mut st.book,Term.Prj{handler:result})
+  }
+  let tag=run intern(&mut st.book,b"Tuple")
+  result=run add(&mut st.book,Term.Mat{label:tag,handler:result,otherwise:impossible})
+  result=run add(&mut st.book,Term.Prj{handler:result})
+  return run lambdas(&mut st.book,scope,n,result)
+}
+
+effect fn blockBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,start:usize,last:usize,params:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut lets=List<Local>.make()
+  let mut i=start
+  ws(&mut c.*)
+  if c.at==c.text.length {
+    if i+1<last && params>0 && params==scope.length() {
+      let mut row=Cursor{text:line(m,i),at:0}
+      if take(&mut row,b"(") {return run pairBody(&mut st.*,m,&mut row,&scope.*,i+1,last)}
+    }
+    if i<last && m.tree.nodes.get(i).block {
+      let mut block=Cursor{text:line(m,i),at:0}
+      if take(&mut block,b"match") {
+        if params!=scope.length() {fail ElabError.Unsupported}
+        return run matchBody(&mut st.*,m,&mut scope.*,i,last)}
+      let text=block.text
+      if text.length>=2 && text[text.length-2]==61 && text[text.length-1]==62 {
+        let before=scope.length()
+        block.at=0
+        while block.at<text.length {
+          if scope.length()>=512 {fail ElabError.Unsupported}
+          let quantity=q(&mut block)
+          let name=run symbolName(&mut block)
+          run fresh(&scope.*,name.asSlice())
+          run need(&mut block,b"=>")
+          run scope.append(Binding{name:move name,q:quantity,typeId:TermId{index:u32.MAX}})
+          ws(&mut block)
+        }
+        let mut binder=scope.length()
+        let mut term=run blockBody(&mut st.*,m,&mut block,&mut scope.*,i+1,last,0)
+        while binder>before {
+          binder=binder-1
+          term=run add(&mut st.book,Term.Lam{quantity:scope.asSlice()[binder].q,body:term})
+        }
+        return run lambdas(&mut st.book,&scope.*,params,term)
+      }
+    }
+    if i==last {fail ElabError.Unsupported}
+    while i+1<last {
+      let mut value=Cursor{text:line(m,i),at:0}
+      if take(&mut value,b"%") {
+        run lets.append(run rewritePrefix(&mut st.*,m,&mut value,&mut scope.*,0))
+        run end(&mut value)
+        i=i+1
+        continue
+      }
+      run lets.append(run localBinding(&mut st.*,m,&mut value,&mut scope.*,0))
+      i=i+1
+    }
+  } else if i!=last {fail ElabError.Unsupported}
+  let mut result=if i==last {
+    let t=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,0)
+    run end(&mut c.*)
+    t
+  } else {
+    let mut expr=Cursor{text:line(m,i),at:0}
+    let t=run typeExpr(&mut st.*,m,&mut expr,&mut scope.*,0)
+    run end(&mut expr)
+    t
+  }
+  i=lets.length()
+  while i>0 {i=i-1
+    result=run continueStep(&mut st.book,lets.get(i),result)}
+  return run lambdas(&mut st.book,&scope.*,params,result)
+}
+
+// A data declaration is a tagged dependent pair. Its field types are
+// selected by a total match on the constructor tag, as in Bend's exporter.
+// Only a field itself or a function's result may recur on the enclosing
+// datatype. Parse every function domain without exposing the new family.
+effect fn fieldType(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,selfName:&[u8],selfId:NameId,parameters:usize,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if depth>512 {fail ElabError.Unsupported}
+  let saved=c.at
+  ws(&mut c.*)
+  if c.at<c.text.length && letter(c.text[c.at]) {
+    let ty=run ident(&mut c.*)
+    ws(&mut c.*)
+    if equal(ty.asSlice(),selfName) {
+      let mut ref=run add(&mut st.book,Term.Ref{name:selfId})
+      if parameters!=0 {
+        run need(&mut c.*,b"<")
+        let mut i:usize=0
+        while i<parameters {
+          if i!=0 {run need(&mut c.*,b",")}
+          let arg=run ident(&mut c.*)
+          if !equal(arg.asSlice(),scope.asSlice()[i].name.asSlice()) {fail ElabError.Unsupported}
+          let value=run add(&mut st.book,Term.Var{index:usize.toU32(scope.length()-1-i)})
+          ref=run add(&mut st.book,Term.App{quantity:Quantity.Erased,function:ref,argument:value})
+          i=i+1
+        }
+        run need(&mut c.*,b">")
+      }
+      return ref
+    }
+  }
+  c.at=saved
+  if take(&mut c.*,b"&") {
+    c.at=saved
+    return run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  }
+  let named=take(&mut c.*,b"@")
+  let mut name=Bytes.make()
+  let mut quantity=Quantity.Affine
+  if named {
+    quantity=q(&mut c.*)
+    name=run symbolName(&mut c.*)
+    run fresh(&scope.*,name.asSlice())
+    run need(&mut c.*,b":")
+  }
+  let domain=run productType(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  if !take(&mut c.*,b"->") {
+    if named {fail ElabError.Unsupported}
+    return domain
+  }
+  run scope.append(Binding{name:move name,q:quantity,typeId:domain})
+  let result=run fieldType(&mut st.*,m,&mut c.*,&mut scope.*,selfName,selfId,parameters,depth+1)
+  drop scope.pop()
+  return run add(&mut st.book,Term.All{quantity:quantity,domain:domain,codomain:result})
+}
+effect fn dataField(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,selfName:&[u8],selfId:NameId,parameters:usize) -> Field
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let quantity=q(&mut c.*)
+  let name=run symbolName(&mut c.*)
+  run fresh(&scope.*,name.asSlice())
+  run need(&mut c.*,b":")
+  let ty=run fieldType(&mut st.*,m,&mut c.*,&mut scope.*,selfName,selfId,parameters,0)
+  run scope.append(Binding{name:move name,q:quantity,typeId:ty})
+  return Field{quantity:quantity,typeId:ty}
+}
+effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut header=Cursor{text:line(m,start),at:0}
+  run keyword(&mut header,b"type")
+  let name=run symbolName(&mut header)
+  if reservedBase(name.asSlice(),false) {fail ElabError.Invalid}
+  if baseName(name.asSlice()) || owner(m,name.asSlice()).length!=0 {fail ElabError.Unsupported}
+  let mut params=List<Binding>.make()
+  if take(&mut header,b"<") {
+    while true {
+      run bind(&mut st.*,m,&mut header,&mut params)
+      if params.asSlice()[params.length()-1].q!=Quantity.Erased {fail ElabError.Unsupported}
+      if take(&mut header,b">") {break}
+      run need(&mut header,b",")
+    }
+  }
+  run keyword(&mut header,b"is")
+  let mut underTag=Cursor{text:header.text,at:header.at}
+  let kind=run typeExpr(&mut st.*,m,&mut header,&mut params,0)
+  if let Term.Kind{quantity:_}=get(&st.book,kind) {} else {fail ElabError.Unsupported}
+  // The arms family returns this kind underneath one additional tag binder.
+  run params.append(Binding{name:Bytes.make(),typeId:TermId{index:u32.MAX},q:Quantity.Affine})
+  let armKind=run typeExpr(&mut st.*,m,&mut underTag,&mut params,0)
+  drop params.pop()
+  run need(&mut header,b":")
+  run end(&mut header)
+  let key=run qualified(&st.*,m.name.asSlice(),name.asSlice())
+  let parent=run intern(&mut st.book,key.asSlice())
+  let mut arms=run Bytes.copy(key.asSlice())
+  run arms.append(b".arms")
+  let mut fields=List<TermId>.make()
+  let mut tags=List<NameId>.make()
+  let unit=run intern(&mut st.book,b"()")
+  let unitAt=st.book.labels.length()
+  run st.book.labels.append(unit)
+  let endType=run add(&mut st.book,Term.Enu{labels:usize.toU32(unitAt),count:1})
+  let mut i=start+1
+  while i<last {
+    if m.tree.nodes.get(i).parent!=start {fail ElabError.Unsupported}
+    let mut c=Cursor{text:line(m,i),at:0}
+    let ctor=run symbolName(&mut c)
+    if reservedBase(ctor.asSlice(),true) {fail ElabError.Invalid}
+    if baseCtor(ctor.asSlice())!=usize.MAX || owner(m,ctor.asSlice()).length!=0 {fail ElabError.Unsupported}
+    let ctorKey=run qualified(&st.*,m.name.asSlice(),ctor.asSlice())
+    if ctorIndex(&st.*,ctorKey.asSlice())!=usize.MAX {fail ElabError.Unsupported}
+    let tag=run intern(&mut st.book,ctorKey.asSlice())
+    run need(&mut c,b"{")
+    let mut scope=List<Binding>.make()
+    let mut j:usize=0
+    while j<params.length() {
+      let binding=&params.asSlice()[j]
+      run scope.append(Binding{name:run Bytes.copy(binding.name.asSlice()),q:binding.q,typeId:binding.typeId})
+      j=j+1
+    }
+    let mut members=List<Field>.make()
+    if !take(&mut c,b"}") {
+      while true {
+        run members.append(run dataField(&mut st.*,m,&mut c,&mut scope,name.asSlice(),parent,params.length()))
+        if take(&mut c,b"}") {break}
+        run need(&mut c,b",")
+      }
+    }
+    run end(&mut c)
+    let mut ty=endType
+    let mut n=scope.length()
+    while n>params.length() {n=n-1
+      let field=&scope.asSlice()[n]
+      ty=run add(&mut st.book,Term.Sig{quantity:field.q,first:field.typeId,second:ty})
+    }
+    run fields.append(ty)
+    run tags.append(tag)
+    run st.ctors.append(Ctor{parent:parent,tag:tag,fields:move members})
+    i=i+1
+  }
+  let at=st.book.labels.length()
+  run st.book.labels.appendSlice(tags.asSlice())
+  let choices=run add(&mut st.book,Term.Enu{labels:usize.toU32(at),count:usize.toU32(tags.length())})
+  let signature=run add(&mut st.book,Term.All{quantity:Quantity.Affine,domain:choices,codomain:armKind})
+  let mut cases=run add(&mut st.book,Term.Efq)
+  i=tags.length()
+  while i>0 {i=i-1
+    cases=run add(&mut st.book,Term.Mat{label:tags.get(i),handler:fields.get(i),otherwise:cases})}
+  let armsType=run all(&mut st.book,&params,signature)
+  let armsBody=run lambdas(&mut st.book,&params,params.length(),cases)
+  run register(&mut st.*,arms.asSlice(),armsType,armsBody,false)
+  let armsId=run intern(&mut st.book,arms.asSlice())
+  let mut function=run add(&mut st.book,Term.Ref{name:armsId})
+  i=0
+  while i<params.length() {
+    // The constructor tag is bound inside this type's parameter list.
+    let arg=run add(&mut st.book,Term.Var{index:usize.toU32(params.length()-i)})
+    function=run add(&mut st.book,Term.App{quantity:Quantity.Erased,function:function,argument:arg})
+    i=i+1
+  }
+  let tagVar=run add(&mut st.book,Term.Var{index:0})
+  let selected=run add(&mut st.book,Term.App{quantity:Quantity.Affine,function:function,argument:tagVar})
+  let ty=run add(&mut st.book,Term.Sig{quantity:Quantity.Affine,first:choices,second:selected})
+  let familyType=run all(&mut st.book,&params,kind)
+  let familyBody=run lambdas(&mut st.book,&params,params.length(),ty)
+  run register(&mut st.*,key.asSlice(),familyType,familyBody,false)
+  if tags.length()==0 {run st.emptyTypes.append(parent)}
+  if params.length()!=0 {run st.families.append(Family{name:parent,arity:params.length()})}
+}
+effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut c=Cursor{text:line(m,i),at:0}
+  let mut scope=List<Binding>.make()
+  if m.tree.nodes.get(i).form==Form.Law {
+    run keyword(&mut c,b"law")
+    let symbol=run symbolName(&mut c)
+    if baseName(symbol.asSlice()) || owner(m,symbol.asSlice()).length!=0 {fail ElabError.Unsupported}
+    let path=run dotted(&mut c,symbol.asSlice())
+    if reservedBase(path.asSlice(),false) {fail ElabError.Invalid}
+    let key=run qualified(&st.*,m.name.asSlice(),path.asSlice())
+    run need(&mut c,b":")
+    run end(&mut c)
+    if i+1>=last {fail ElabError.Invalid}
+    let mut universal=List<bool>.make()
+    let mut count:usize=0
+    let mut j=i+1
+    while j+1<last {
+      let mut clause=Cursor{text:line(m,j),at:0}
+      let quantified=take(&mut clause,b"for")
+      clause.at=0
+      run keyword(&mut clause,if quantified {b"for"} else {b"exs"})
+      let fixed=quantified && take(&mut clause,b"~")
+      if fixed {
+        if scope.length()!=count {fail ElabError.Invalid}
+        count=count+1
+      }
+      let quantity=if quantified && !fixed {q(&mut clause)} else {Quantity.Erased}
+      let name=run symbolName(&mut clause)
+      run fresh(&scope,name.asSlice())
+      run need(&mut clause,b":")
+      let mut domain=run typeExpr(&mut st.*,m,&mut clause,&mut scope,0)
+      ws(&mut clause)
+      if clause.at!=clause.text.length {
+        run keyword(&mut clause,b"where")
+        run scope.append(Binding{name:run Bytes.copy(name.asSlice()),typeId:domain,q:Quantity.Erased})
+        let predicate=run typeExpr(&mut st.*,m,&mut clause,&mut scope,0)
+        drop scope.pop()
+        let refinement=run add(&mut st.book,Term.Lam{quantity:Quantity.Erased,body:predicate})
+        domain=run typePair(&mut st.book,b"Exists",domain,refinement)
+      }
+      run end(&mut clause)
+      run scope.append(Binding{name:move name,typeId:domain,q:quantity})
+      run universal.append(quantified)
+      j=j+1
+    }
+    let mut claim=Cursor{text:line(m,j),at:0}
+    let mut ty=run typeExpr(&mut st.*,m,&mut claim,&mut scope,0)
+    run end(&mut claim)
+    j=scope.length()
+    while j>0 {j=j-1
+      let binder=&scope.asSlice()[j]
+      if universal.get(j) {ty=run add(&mut st.book,Term.All{quantity:binder.q,domain:binder.typeId,codomain:ty})}
+      else {
+        let witness=run add(&mut st.book,Term.Lam{quantity:Quantity.Erased,body:ty})
+        ty=run typePair(&mut st.book,b"Exists",binder.typeId,witness)
+      }
+    }
+    // The placeholder is inaccessible outside this stage. Every pending law
+    // must receive exactly one proof before the book is returned.
+    let pending=run add(&mut st.book,Term.Rfl)
+    run register(&mut st.*,key.asSlice(),ty,pending,true)
+    if count!=0 {
+      let name=st.book.defs.asSlice()[st.book.defs.length()-1].name
+      run st.templates.append(Template{name:name,count:count})
+    }
+    return
+  }
+  run keyword(&mut c,b"def")
+  let symbol=run symbolName(&mut c)
+  let continuation=c.at
+  if owner(m,symbol.asSlice()).length!=0 && take(&mut c,b".") {
+    let name=run symbolName(&mut c)
+    let module=owner(m,symbol.asSlice())
+    if module.length==0 {fail ElabError.Unsupported}
+    let path=run dotted(&mut c,name.asSlice())
+    let key=run qualified(&st.*,module,path.asSlice())
+    let ix=lookupName(&st.book,key.asSlice())
+    if ix==usize.MAX {fail ElabError.Unsupported}
+    let d=definition(&st.book,NameId{index:usize.toU32(ix)})
+    if d==usize.MAX || !st.pending.get(d) {fail ElabError.Invalid}
+    let mut ty=st.book.defs.asSlice()[d].annotation
+    run need(&mut c,b"(")
+    if !take(&mut c,b")") {
+      while true {
+        let arg=run symbolName(&mut c)
+        run fresh(&scope,arg.asSlice())
+        match get(&st.book,ty) {
+          Term.All{quantity,domain,codomain} => {
+            run scope.append(Binding{name:move arg,q:quantity,typeId:domain})
+            ty=codomain
+          }
+          _ => {fail ElabError.Unsupported}
+        }
+        if take(&mut c,b")") {break}
+        run need(&mut c,b",")
+      }
+    }
+    run need(&mut c,b":")
+    let mut k:usize=0
+    while k<st.templates.length() {
+      let template=st.templates.get(k)
+      if u32.toUsize(template.name.index)==ix {
+        if scope.length()<template.count {fail ElabError.Invalid}
+        st.activeTemplate=template.name.index
+      }
+      k=k+1
+    }
+    let before=st.book.defs.length()
+    let proof=run body(&mut st.*,m,&mut c,&mut scope,i+1,last)
+    st.activeTemplate=u32.MAX
+    let target=&mut st.book.defs.asMutSlice()[d]
+    target.body=proof
+    st.pending.set(d,false)
+    if st.book.defs.length()!=before {run afterInstances(&mut st.*,d)}
+    return
+  }
+  if baseName(symbol.asSlice()) || owner(m,symbol.asSlice()).length!=0 {fail ElabError.Unsupported}
+  c.at=continuation
+  let path=run dotted(&mut c,symbol.asSlice())
+  if reservedBase(path.asSlice(),false) {fail ElabError.Invalid}
+  let key=run qualified(&st.*,m.name.asSlice(),path.asSlice())
+  run need(&mut c,b"(")
+  let mut count:usize=0
+  if !take(&mut c,b")") {
+    while true {
+      let fixed=take(&mut c,b"~")
+      if fixed && scope.length()!=count {fail ElabError.Invalid}
+      if fixed {
+        ws(&mut c)
+        if c.at>=c.text.length || !letter(c.text[c.at]) {fail ElabError.Invalid}
+        let mut peek=Cursor{text:c.text,at:c.at}
+        drop run symbolName(&mut peek)
+        if !take(&mut peek,b":") {fail ElabError.Invalid}
+      }
+      run bind(&mut st.*,m,&mut c,&mut scope)
+      if fixed {
+        let binding=&mut scope.asMutSlice()[count]
+        binding.q=Quantity.Erased
+        count=count+1
+      }
+      if take(&mut c,b")") {break}
+      run need(&mut c,b",")
+    }
+  }
+  run need(&mut c,b"->")
+  let result=run typeExpr(&mut st.*,m,&mut c,&mut scope,0)
+  run need(&mut c,b":")
+  let ty=run all(&mut st.book,&scope,result)
+  // Make this signature available while elaborating recursive calls. The
+  // live checker verifies descent on the resulting constructor case tree.
+  let own=st.book.defs.length()
+  let placeholder=run add(&mut st.book,Term.Rfl)
+  run register(&mut st.*,key.asSlice(),ty,placeholder,false)
+  if count!=0 {
+    run st.templates.append(Template{name:st.book.defs.asSlice()[own].name,count:count})
+    st.activeTemplate=st.book.defs.asSlice()[own].name.index
+  }
+  let value=run body(&mut st.*,m,&mut c,&mut scope,i+1,last)
+  st.activeTemplate=u32.MAX
+  let current=&mut st.book.defs.asMutSlice()[own]
+  current.body=value
+  if own+1<st.book.defs.length() {run afterInstances(&mut st.*,own)}
+}
+
+// Instances minted in a body must precede that body's completed declaration.
+effect fn afterInstances(st:&mut State,index:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let caller=st.book.defs.remove(index)
+  run st.book.defs.append(move caller)
+  let pending=st.pending.remove(index)
+  run st.pending.append(pending)
+}
+
+// The linked definitions are the dependency closure of checked library roots.
+// Authenticate every staged source in that closure before using its BendTT.
+effect fn frameLibrary(dir:&Path,versions:&[u8]) -> bool ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let digits=b"0123456789abcdef"
+  let mut row:usize=0
+  while row<versions.length {
+    let file=row+65
+    if file>=versions.length || versions[file-1]!=32 {return false}
+    let mut end=file
+    while end<versions.length && versions[end]!=10 {end=end+1}
+    if end==versions.length {return false}
+    let path=run Path.joinBytes(dir,Slice.view(versions,file,end-file))
+    if !(run FileSystem.exists(&path)) {return false}
+    let text=run FileSystem.readFile(&path)
+    let hash=Sha256.hash(text.asSlice())
+    let mut i:usize=0
+    while i<32 {
+      let byte=u8.toUsize(hash[i])
+      if versions[row+2*i]!=digits[byte/16] || versions[row+2*i+1]!=digits[byte%16] {return false}
+      i=i+1
+    }
+    row=end+1
+  }
+  return true
+}
+
+fn libraryFile(versions:&[u8],name:&[u8]) -> bool {
+  let mut file:usize=65
+  while file<versions.length {
+    let mut end=file
+    while end<versions.length && versions[end]!=10 {end=end+1}
+    if equal(name,Slice.view(versions,file,end-file)) {return true}
+    file=end+66
+  }
+  return false
+}
+
+effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Module>,stateful:&mut bool,advanced:&mut bool,depth:usize) -> () ! ElabError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  if depth>=64 {fail ElabError.Unsupported}
+  let mut i:usize=0
+  while i<modules.length() {if equal(modules.asSlice()[i].name.asSlice(),name) {return}
+    i=i+1}
+  i=0
+  while i<seen.length() {if equal(seen.asSlice()[i].asSlice(),name) {fail ElabError.Unsupported}
+    i=i+1}
+  run seen.append(run Bytes.copy(name))
+  let mut filename=run Bytes.copy(name)
+  run filename.append(b".bend")
+  let path=run Path.joinBytes(dir,filename.asSlice())
+  if equal(name,b"boolean_abi") || equal(name,b"runtime") || equal(name,b"trace") || equal(name,b"abi") || equal(name,b"chain") || equal(name,b"numbers") {
+    if !stateful.* && !(run frameLibrary(dir,Source.read("base/kernel/stateful-sources.txt"))) {fail ElabError.Unsupported}
+    stateful.*=true
+    drop seen.pop()
+    return
+  }
+  let versions=Source.read("base/kernel/library-sources.txt")
+  if libraryFile(versions,filename.asSlice()) {
+    if !advanced.* && !(run frameLibrary(dir,versions)) {fail ElabError.Unsupported}
+    advanced.*=true
+    stateful.*=true
+    drop seen.pop()
+    return
+  }
+  let source=run FileSystem.readFile(&path)
+  let mut ds=List<Diagnostic>.make()
+  let tree=run S.parse(source.asSlice(),&mut ds)
+  if ds.length()!=0 {fail ElabError.Unsupported}
+  let mut module=Module{name:run Bytes.copy(name),source:move source,tree:move tree,aliases:List<Alias>.make()}
+  let mut base=false
+  i=0
+  while i<module.tree.nodes.length() {
+    let node=module.tree.nodes.get(i)
+    if node.parent==S.ROOT {
+      if node.form==Form.Import {
+        let mut c=Cursor{text:line(&module,i),at:0}
+        run keyword(&mut c,b"import")
+        if take(&mut c,b"Base") {run end(&mut c)
+          base=true}
+        else {
+          run need(&mut c,b"./")
+          let file=run ident(&mut c)
+          if !literal(&mut c,b".bend") || c.at>=c.text.length || !white(c.text[c.at]) {fail ElabError.Unsupported}
+          run keyword(&mut c,b"as")
+          let alias=run symbolName(&mut c)
+          run end(&mut c)
+          if baseName(alias.asSlice()) || owner(&module,alias.asSlice()).length!=0 {fail ElabError.Unsupported}
+          run load(dir,file.asSlice(),&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+          run module.aliases.append(Alias{name:move alias,module:move file})
+        }
+      } else if node.form!=Form.Definition && node.form!=Form.Law && node.form!=Form.Type {fail ElabError.Unsupported}
+    }
+    i=i+1
+  }
+  if !base {fail ElabError.Unsupported}
+  drop seen.pop()
+  run modules.append(move module)
+}
+
+effect fn basePattern(st:&mut State,owner:&[u8],tag:&[u8],arity:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut fields=List<Field>.make()
+  run fields.appendRepeated(Field{quantity:Quantity.Affine,typeId:TermId{index:u32.MAX}},arity)
+  let parent=run intern(&mut st.book,owner)
+  let label=run intern(&mut st.book,tag)
+  run st.ctors.append(Ctor{parent:parent,tag:label,fields:move fields})
+}
+// One row per constructor: qualified family, erased family arity, tag,
+// field quantities. The generator derives all four from the pinned frontend.
+effect fn libraryPatterns(st:&mut State) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let table=Source.read("base/kernel/library-patterns.txt")
+  let mut start:usize=0
+  while start<table.length {
+    let mut at=start
+    while at<table.length && table[at]!=32 {at=at+1}
+    if at+3>=table.length || table[at+1]<48 || table[at+1]>57 || table[at+2]!=32 {fail ElabError.Invalid}
+    let owner=run intern(&mut st.book,Slice.view(table,start,at-start))
+    let arity=u8.toUsize(table[at+1]-48)
+    start=at+3
+    at=start
+    while at<table.length && table[at]!=32 {at=at+1}
+    if at==table.length {fail ElabError.Invalid}
+    let tag=run intern(&mut st.book,Slice.view(table,start,at-start))
+    let mut fields=List<Field>.make()
+    at=at+1
+    if at+1<table.length && table[at]==45 && table[at+1]==10 {at=at+1}
+    while at<table.length && table[at]!=10 {
+      let q=match table[at] {
+        48 => Quantity.Erased
+        49 => Quantity.Affine
+        50 => Quantity.Copyable
+        _ => {fail ElabError.Invalid}
+      }
+      run fields.append(Field{quantity:q,typeId:TermId{index:u32.MAX}})
+      at=at+1
+    }
+    if at==table.length {fail ElabError.Invalid}
+    if arity>0 {
+      let mut i:usize=0
+      while i<st.families.length() && st.families.get(i).name.index!=owner.index {i=i+1}
+      if i==st.families.length() {run st.families.append(Family{name:owner,arity:arity})}
+    }
+    run st.ctors.append(Ctor{parent:owner,tag:tag,fields:move fields})
+    start=at+1
+  }
+}
+// Names produced by the kernel exporter can occur inside linked definitions.
+// Source imports can refer only to declarations the Bend source loader exposes.
+effect fn sourceNames(st:&mut State) -> () ! OutOfMemoryError ? &mut Allocator {
+  run st.publicNames.appendRepeated(false,st.book.names.length())
+  let names=Source.read("base/kernel/library-names.txt")
+  let mut start:usize=0
+  while start<names.length {
+    let mut end=start
+    while end<names.length && names[end]!=10 {end=end+1}
+    let index=lookupName(&st.book,Slice.view(names,start,end-start))
+    if index!=usize.MAX {st.publicNames.set(index,true)}
+    start=end+1
+  }
+}
+
+/// The staged module graph uses immutable names assigned by the snapshotter.
+/// The prelude contains checked definitions from Bend Base and, for frame
+/// projects, the source-authenticated Tenet library dependency closure.
+pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let mut seen=List<Bytes>.make()
+  let mut modules=List<Module>.make()
+  let mut stateful=false
+  let mut advanced=false
+  run load(dir,root,&mut seen,&mut modules,&mut stateful,&mut advanced,0)
+  let mut offset:usize=0
+  let prelude=run Text.parse(if advanced {Source.read("base/kernel/library.bendtt")} else if stateful {Source.read("base/kernel/stateful.bendtt")} else {Source.read("base/kernel/words.bendtt")},&mut offset)
+  let baseCount=prelude.defs.length()
+  let mut state=State{publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
+  if stateful {run sourceNames(&mut state)}
+  run state.pending.appendRepeated(false,state.book.defs.length())
+  let vacuous=run intern(&mut state.book,b"Empty")
+  run state.emptyTypes.append(vacuous)
+  let maybe=run intern(&mut state.book,b"Maybe")
+  let list=run intern(&mut state.book,b"List")
+  run state.families.append(Family{name:maybe,arity:2})
+  run state.families.append(Family{name:list,arity:2})
+  run basePattern(&mut state,b"Maybe",b"None",0)
+  run basePattern(&mut state,b"Maybe",b"Some",1)
+  run basePattern(&mut state,b"List",b"Nil",0)
+  run basePattern(&mut state,b"List",b"Con",2)
+  run basePattern(&mut state,b"WCon",b"WCon",2)
+  run basePattern(&mut state,b"WNil",b"WNil",0)
+  run basePattern(&mut state,b"Unit",b"Unit",0)
+  run basePattern(&mut state,b"Bool",b"True",0)
+  run basePattern(&mut state,b"Bool",b"False",0)
+  run basePattern(&mut state,b"Nat",b"Zero",0)
+  run basePattern(&mut state,b"Nat",b"Succ",1)
+  if stateful {run basePattern(&mut state,b"U32",b"U32",1)}
+  if advanced {run libraryPatterns(&mut state)} else if stateful {
+    let result=run intern(&mut state.book,b"trace_3a_Run")
+    let decoded=run intern(&mut state.book,b"abi_3a_Decoded")
+    run state.families.append(Family{name:result,arity:1})
+    run state.families.append(Family{name:decoded,arity:1})
+    run basePattern(&mut state,b"trace_3a_Run",b"trace_3a_Over",2)
+    run basePattern(&mut state,b"trace_3a_Run",b"trace_3a_Stop",1)
+    run basePattern(&mut state,b"trace_3a_Run",b"trace_3a_Logged",2)
+    run basePattern(&mut state,b"trace_3a_Run",b"trace_3a_Yield",3)
+    run basePattern(&mut state,b"trace_3a_Run",b"trace_3a_Ask",3)
+    run basePattern(&mut state,b"abi_3a_Decoded",b"abi_3a_ReadBytes",2)
+    run basePattern(&mut state,b"chain_3a_Env",b"chain_3a_Env",7)
+  }
+  let mut m:usize=0
+  while m<modules.length() {
+    let mod=&modules.asSlice()[m]
+    let mut i:usize=0
+    while i<mod.tree.nodes.length() {
+      let mut last=i+1
+      while last<mod.tree.nodes.length() && mod.tree.nodes.get(last).parent!=S.ROOT {last=last+1}
+      if mod.tree.nodes.get(i).form==Form.Type {run dataType(&mut state,mod,i,last)}
+      else if mod.tree.nodes.get(i).form!=Form.Import {run declaration(&mut state,mod,i,last)}
+      i=last
+    }
+    m=m+1
+  }
+  let mut d:usize=0
+  while d<state.pending.length() {if state.pending.get(d) {fail ElabError.Invalid}
+    d=d+1}
+  // Each raw template is available only to the elaborator. Export its original
+  // signature as a type, so the kernel checks every dependent domain, and
+  // export the generic and concrete bodies created above.
+  let mut k:usize=0
+  while k<state.templates.length() {
+    let template=state.templates.get(k)
+    let mut j:usize=0
+    while j<state.instances.length() && state.instances.asSlice()[j].template.index!=template.name.index {j=j+1}
+    let d=definition(&state.book,template.name)
+    if j==state.instances.length() {drop run makeInstance(&mut state,d,template,&[],true)}
+    let typeLevel=run label(&mut state.book,b"Q1")
+    let ty=run add(&mut state.book,Term.Kind{quantity:typeLevel})
+    let signature=&mut state.book.defs.asMutSlice()[d]
+    signature.body=signature.annotation
+    signature.annotation=ty
+    k=k+1
+  }
+  run KernelSlice.orderBodies(&mut state.book,state.baseCount)
+  if advanced {run KernelSlice.dependencies(&mut state.book,state.baseCount)}
+  return move state.book
+}

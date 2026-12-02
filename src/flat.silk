@@ -1,0 +1,113 @@
+//! First-order graph shared by kernel lowering and EVM instruction selection.
+import word { Word }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+/// The operations of a word that read nothing and change nothing. `select` maps each to one
+/// opcode.
+pub enum Operator {
+  Add,
+  Sub,
+  Mul,
+  Div,
+  Mod,
+  SignedDiv,
+  SignedMod,
+  AddMod,
+  MulMod,
+  Exp,
+  SignExtend,
+  Less,
+  Greater,
+  SignedLess,
+  SignedGreater,
+  Equal,
+  IsZero,
+  And,
+  Or,
+  Xor,
+  Not,
+  Byte,
+  ShiftLeft,
+  ShiftRight,
+  ShiftRightSigned,
+  Keccak,
+}
+
+/// What a frame can read of itself and of the chain. Whether the frame was entered by a
+/// read-only call is not one of them: the EVM has no instruction that says so.
+pub enum Fact {
+  Caller,
+  Value,
+  Balance,
+  SelfAddress,
+  Timestamp,
+  Number,
+  ChainId,
+  CalldataSize,
+}
+
+/// What is left of a checked book once proofs, types and unused arguments are gone: first-order
+/// code over words. Every operand is the index of an earlier node. `Yield` and `Ask` are the only
+/// nodes at which foreign code runs; storage is read and written in place, so there is nothing
+/// to flush before them.
+pub union Flat {
+  Parameter { pub index: u32 },
+  Local { pub slot: u32 },
+  /// Save a pre-call expression in frame-private memory for the continuation.
+  Capture {pub slot:u32,pub value:u32},
+  CalldataWord { pub offset: u32 },
+  Constant { pub value: Word },
+  /// One fact of the frame: who called, with what, on what balance, at what time.
+  Environment { pub fact: Fact },
+  /// One pure operator applied to `count` operands starting at `arguments`. An `Operator` has
+  /// no effect, so no storage write or call can hide in a `Primitive`.
+  Primitive { pub operator: Operator, pub arguments: u32, pub count: u32 },
+  Call { pub function: u32, pub arguments: u32, pub count: u32 },
+  /// Strict selection between two already computed words.
+  Pick { pub condition: u32, pub then: u32, pub otherwise: u32 },
+  Branch { pub condition: u32, pub then: u32, pub otherwise: u32 },
+  /// A storage read. `slot` is a node: a constant for a field, a hash for `m[k]`.
+  Load { pub slot: u32 },
+  Store { pub slot: u32, pub value: u32 },
+  TransientLoad { pub slot: u32 },
+  TransientStore { pub slot: u32, pub value: u32 },
+  /// Two ranges in operands give the ordered topics (signature first) and ABI data words.
+  Log { pub topics: u32, pub count: u32, pub data: u32, pub words:u32 },
+  /// A call that may change things, then `resume` on the reply.
+  /// Terminal empty-calldata payment. Success preserves the callback's state.
+  Send {pub target:u32,pub amount:u32},
+  Yield { pub request: u32, pub resume: u32 },
+  /// A read-only call, then `resume` on the reply.
+  Ask { pub request: u32, pub resume: u32 },
+  Return { pub value: u32 },
+  Revert { pub error: u32 },
+}
+
+impl Copy for Flat {}
+
+pub struct Program {
+  pub nodes: List<Flat>,
+  pub parameters: usize,
+  pub destructuredWord:bool,
+  pub mergedWordBits:Word,
+  /// A primitive's arguments are indices into nodes, stored in source operand order.
+  pub operands: List<u32>,
+}
+
+impl Program {
+  pub fn make() -> Program {return Program{nodes:List<Flat>.make(),parameters:0,destructuredWord:false,mergedWordBits:Word.zero(),operands:List<u32>.make()}}
+  pub effect fn add(self:&mut Self,node:Flat) -> u32 ! OutOfMemoryError ? &mut Allocator {
+    let index=usize.toU32(self.nodes.length())
+    run self.nodes.append(node)
+    return index
+  }
+  pub effect fn apply(self:&mut Self,operator:Operator,inputs:&[u32]) -> u32 ! OutOfMemoryError ? &mut Allocator {
+    let start=usize.toU32(self.operands.length())
+    run self.nodes.reserve(1)
+    run self.operands.appendSlice(inputs)
+    return run self.add(Flat.Primitive{operator:operator,arguments:start,count:usize.toU32(inputs.length)})
+  }
+}

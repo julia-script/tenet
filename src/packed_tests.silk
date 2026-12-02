@@ -1,0 +1,119 @@
+import scalar { Scalar, ScalarKind }
+import storage_layout { StorageCursor }
+import initializer as Init
+import views as Views { SourceError }
+import validator as Validator
+import silk.collections.bytes { Bytes }
+import storage_codegen as Access
+import machine as VM { Context, Slot, VmError }
+import evm { assemble, creationForViews, AssemblyError, Instruction, Opcode }
+import word { Word }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.testing.testing { Testing, AssertionError }
+
+effect fn exercise() -> () ! VmError | AssemblyError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut layout=StorageCursor.make()
+  let owner=layout.place(Scalar{kind:ScalarKind.Word,address:true})
+  let active=layout.place(Scalar{kind:ScalarKind.Flag,address:false})
+  let next=layout.place(Scalar{kind:ScalarKind.Word,address:true})
+  let word=layout.place(Scalar{kind:ScalarKind.Word,address:false})
+  run Testing.expect(owner.slot==0 && owner.member.offset==0 && active.slot==0 && active.member.offset==20 &&
+    next.slot==1 && next.member.offset==0 && word.slot==2 && word.member.offset==0,"small fields pack from the least significant byte without crossing slots")
+  // Start with dirty bytes in the owner, the flag, and padding beyond both.
+  let dirty=Word.zero().bitNot()
+  let initial=[Slot{key:Word.zero(),value:dirty}]
+  let mut ops=List<Instruction>.make()
+  run ops.append(Instruction.Push{value:Word.fromU64(7)})
+  run Access.store(&mut ops,owner.slot,owner.member,false)
+  run ops.append(Instruction.Push{value:Word.zero()})
+  run Access.store(&mut ops,active.slot,active.member,true)
+  run ops.append(Instruction.Push{value:Word.zero()})
+  run ops.append(Instruction.Plain{opcode:Opcode.Sload})
+  run Access.read(&mut ops,active.member)
+  run ops.append(Instruction.Push{value:Word.zero()})
+  run ops.append(Instruction.Plain{opcode:Opcode.Mstore})
+  run ops.append(Instruction.Push{value:Word.fromU64(32)})
+  run ops.append(Instruction.Push{value:Word.zero()})
+  run ops.append(Instruction.Plain{opcode:Opcode.Return})
+  let code=run assemble(&ops)
+  let ctx=Context.empty()
+  let result=run VM.execute(code.asSlice(),b"",&initial,&initial,&ctx,100)
+  let persistent=VM.load(result.storage.asSlice(),Word.zero())
+  let transient=VM.load(result.transient.asSlice(),Word.zero())
+  // The independent expected words clear exactly 160 low bits or the 21st byte.
+  let bit=Word.fromU64(160)
+  let keepHigh=dirty.shiftLeft(bit)
+  let clearFlag=Word.fromU64(255).shiftLeft(bit).bitNot()
+  run Testing.expect(!result.reverted && persistent.compare(keepHigh.bitOr(Word.fromU64(7)))==0 &&
+    transient.compare(clearFlag)==0,"SSTORE and TSTORE preserve neighboring fields and unallocated padding")
+  run Testing.expect(result.data.length()==32 && result.data.get(31)==1,"a dirty nonzero boolean byte is returned as one")
+}
+
+effect fn accepts(c:&Views.Contract,code:&List<u8>) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let init=run creationForViews(code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  return run Validator.verify(c,init.asSlice(),code.asSlice(),&mut goals,&mut starts)
+}
+
+effect fn corruptedMasks() -> () ! SourceError | AssemblyError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let source=b"import Base\ncontract Packed:\n  state:\n    owner: Address\n    active: Bool\n  entry set(who: Address):\n    do Tx<Packed, Unit>:\n      self.owner := who\n  view flag() -> Bool:\n    self.active\n"
+  let c=run Views.parse(source)
+  let mut code=run Views.runtime(&c)
+  run Testing.expect(run accepts(&c,&code),"original packed image validates")
+  let mut corruptedStore=false
+  let mut corruptedLoad=false
+  let mut i:usize=0
+  while i<code.length() {
+    let op=code.get(i)
+    if op==0x7f && code.length()-i>=35 && code.get(i+33)==0x16 && code.get(i+34)==0x90 {
+      let low=code.get(i+32)
+      code.set(i+32,low^1)
+      run Testing.expect(!(run accepts(&c,&code)),"reject a mask allowing a neighboring bit to survive replacement")
+      code.set(i+32,low)
+      corruptedStore=true
+    }
+    if op==0x60 && code.length()-i>=3 && code.get(i+1)==160 && code.get(i+2)==0x1c {
+      code.set(i+1,168)
+      run Testing.expect(!(run accepts(&c,&code)),"reject a read that shifts the next byte into the flag")
+      code.set(i+1,160)
+      corruptedLoad=true
+    }
+    i=i+1
+  }
+  run Testing.expect(corruptedStore && corruptedLoad,"exercise actual store mask and load shift in emitted bytecode")
+}
+
+effect fn corruptedConstructor() -> () ! SourceError | AssemblyError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let source=b"import Base\ncontract Flags:\n  state:\n    owner: Address\n  init(who: Address,unused: Bool):\n    do Tx<Flags, Unit>:\n      self.owner := who\n  view current() -> Address:\n    self.owner\n"
+  let contract=run Views.parse(source)
+  let code=run Views.runtime(&contract)
+  let mut init=run Init.creation(&contract.init,&contract.slots,&contract.packing,code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"verify original constructor guards")
+  let mut checked:usize=0
+  let mut i:usize=2
+  while i+2<init.length()-code.length() {
+    if init.get(i-2)==0x51 && init.get(i-1)==0x60 && init.get(i+1)==0x1c && init.get(i+2)==0x15 {
+      let width=init.get(i)
+      init.set(i,width+1)
+      let mut badGoals=Bytes.make()
+      let mut badStarts=List<usize>.make()
+      run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut badGoals,&mut badStarts)),"refuse constructor guard with an extra accepted bit")
+      init.set(i,width)
+      checked=checked+1
+    }
+    i=i+1
+  }
+  run Testing.expect(checked==2,"verify both the used address and unused Bool guards")
+}
+
+pub effect fn packedFields() -> () ! SourceError | VmError | AssemblyError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run exercise() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptedMasks() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptedConstructor() |> Effect.provideMut<Allocator>(&mut allocator)
+}

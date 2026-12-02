@@ -1,7 +1,27 @@
+import scalar { ScalarKind }
+import map_keys { Shape, Key, Name }
+import silk.num.u8
+import silk.build.source { Source }
+import storage_layout { Member }
+import packed_tests as PackedTests
+import model_properties { PropertyError, Rules }
+import model_cases as ModelCases
+import case_tests as CaseTests
+import pipeline as Pipeline
+import projection as Projection
+import kernel { Book, NameId }
+import kernel_core as Core { CheckError }
+import kernel_eval as Eval
+import kernel_words as Words
+import kernel_text as KernelText { FormatError }
+import silk.num.usize
+import flat { Program, Flat, Operator }
 import views as Views { SourceError }
+import initializer as Init
 import validator as Validator
 import silk.collections.bytes { Bytes }
 import vault as Vault
+import frame_gas { Meter }
 import machine as Machine { Context, Slot, VmError, CallPlan }
 import evm { assemble, creation, creationForViews, Instruction, Label, Opcode, AssemblyError }
 import keccak { keccak256 }
@@ -46,6 +66,73 @@ effect fn layout() -> () ! AssertionError<'static> | AssemblyError | OutOfMemory
 test effect fn labelRelaxation() -> () ! AssertionError<'static> | AssemblyError | OutOfMemoryError {
   let mut allocator = Allocator.systemAllocatorProvider()
   run layout() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn invalidProgram(program:&Program,code:&mut List<Instruction>) -> bool ! OutOfMemoryError ? &mut Allocator {
+  return match move run Effect.result(Pipeline.select(program,&mut code.*)) {
+    Result<(),AssemblyError | OutOfMemoryError>.Success{value:_} => false
+    Result<(),AssemblyError | OutOfMemoryError>.Failure{error} => match move error {
+      AssemblyError reason => reason==AssemblyError.InvalidProgram
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+}
+
+effect fn selectedWords() -> () ! AssemblyError | VmError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut p=Program.make()
+  let ten=run p.add(Flat.Constant{value:Word.fromU64(10)})
+  let three=run p.add(Flat.Constant{value:Word.fromU64(3)})
+  let diff=run p.apply(Operator.Sub,&[ten,three])
+  let count=run p.add(Flat.Constant{value:Word.fromU64(1)})
+  let shifted=run p.apply(Operator.ShiftLeft,&[diff,count])
+  let picked=run p.add(Flat.Pick{condition:ten,then:shifted,otherwise:three})
+  drop run p.add(Flat.Return{value:picked})
+  let mut code=List<Instruction>.make()
+  run Pipeline.select(&p,&mut code)
+  let bytes=run assemble(&code)
+  let slots=List<Slot>.make()
+  let ctx=Context.empty()
+  let result=run Machine.execute(bytes.asSlice(),b"",slots.asSlice(),slots.asSlice(),&ctx,100)
+  let mut expected:[u8;32]=[0;32]
+  expected[31]=14
+  run Testing.expect(!result.reverted && same(result.data.asSlice(),&expected),"word graph preserves operand order and normalizes a nonzero condition")
+  let before=code.length()
+  let mut bad=Program.make()
+  drop run bad.add(Flat.Parameter{index:0})
+  run Testing.expect(run invalidProgram(&bad,&mut code),"parameter outside the declared input list")
+  bad=Program.make()
+  drop run bad.apply(Operator.Not,&[0])
+  run Testing.expect(run invalidProgram(&bad,&mut code),"a word cannot refer to itself")
+  bad=Program.make()
+  let arg=run bad.add(Flat.Constant{value:Word.fromU64(1)})
+  drop run bad.apply(Operator.Sub,&[arg])
+  run Testing.expect(run invalidProgram(&bad,&mut code),"invalid primitive arity")
+  bad=Program.make()
+  drop run bad.add(Flat.Store{slot:0,value:0})
+  drop run bad.add(Flat.Constant{value:Word.zero()})
+  run Testing.expect(run invalidProgram(&bad,&mut code),"a word-only program cannot discard a store")
+  run Testing.expect(code.length()==before,"invalid program leaves the output untouched")
+
+  let mut swap=Program.make()
+  let zero=Word.zero()
+  let slot=run swap.add(Flat.Constant{value:zero})
+  let durable=run swap.add(Flat.Load{slot:slot})
+  let temporary=run swap.add(Flat.TransientLoad{slot:slot})
+  drop run swap.add(Flat.Store{slot:slot,value:temporary})
+  drop run swap.add(Flat.TransientStore{slot:slot,value:durable})
+  code.clear()
+  run Pipeline.selectState(&swap,&mut code)
+  let exchange=run assemble(&code)
+  let from=Word.fromU64(13)
+  let other=Word.fromU64(21)
+  let exchanged=run Machine.execute(exchange.asSlice(),b"",&[Slot{key:zero,value:from}],&[Slot{key:zero,value:other}],&ctx,100)
+  run Testing.expect(!exchanged.reverted && Machine.load(exchanged.storage.asSlice(),zero).compare(other)==0 &&
+    Machine.load(exchanged.transient.asSlice(),zero).compare(from)==0,"snapshot both storage namespaces before committing either store")
+}
+
+test effect fn wordGraphSelection() -> () ! AssemblyError | VmError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run selectedWords() |> Effect.provideMut<Allocator>(&mut allocator)
 }
 
 effect fn rejected(code: &List<Instruction>, expected: AssemblyError) -> bool ! OutOfMemoryError ? &mut Allocator {
@@ -222,6 +309,45 @@ effect fn precompileCases() -> () ! VmError | OutOfMemoryError | AssertionError<
   run Testing.expect(run vmFault(b"\x5f\x5f\x5f\x5f\x60\x0b\x60\xff\xfa", VmError.MissingReply), "addresses after the Cancun precompiles require a foreign reply")
 }
 
+effect fn journalSnapshots() -> () ! VmError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let address=Word{limbs:[7,0,1,0]}
+  let other=Word{limbs:[7,0,2,0]}
+  let x=Word{limbs:[9,0,0,1]}
+  let y=Word{limbs:[9,0,0,2]}
+  let first=Word.fromU64(11)
+  let second=Word.fromU64(12)
+  let mut parent=Meter.make(true,50000)
+  run parent.remember(address,x,first,false)
+  run parent.remember(address,x,second,true)
+  run parent.remember(other,x,first,true)
+  run parent.remember(address,y,first,true)
+  run Testing.expect(parent.writes.length()==4 && parent.transientValue(address,x).compare(second)==0 && parent.transientValue(other,x).compare(first)==0,"journal keys include storage class and every address limb")
+  let mut child=run parent.child(25000)
+  run child.remember(address,x,Word.zero(),true)
+  run child.remember(address,y,second,true)
+  let deleted=run Machine.currentSlots(&[],&child,address,true)
+  run Testing.expect(deleted.length()==1 && deleted.get(0).key.compare(y)==0 && deleted.get(0).value.compare(second)==0,"zero writes disappear from the observable child state")
+  run child.remember(address,x,first,true)
+  let slots=run Machine.currentSlots(&[],&child,address,true)
+  run Testing.expect(child.writes.length()==4 && slots.length()==2 && slots.get(0).key.compare(x)==0 && slots.get(1).key.compare(y)==0,"a child updates its full-width keys in first-write order")
+  let persistent=run Machine.currentSlots(&[],&child,address,false)
+  run Testing.expect(persistent.length()==1 && persistent.get(0).value.compare(first)==0 && parent.transientValue(address,x).compare(second)==0,"child changes preserve the persistent slot and the parent rollback snapshot")
+  let z=Word.zero()
+  let ctx=Context{address:address,caller:other,value:z,balance:z,timestamp:z,number:z,chain:z,readOnly:false}
+  // Write 7, call identity, overwrite with 9, then return TLOAD(1).
+  let code=b"\x60\x07\x60\x01\x5d\x5f\x5f\x5f\x5f\x60\x04\x61\xff\xff\xfa\x50\x60\x09\x60\x01\x5d\x60\x01\x5c\x5f\x52\x60\x20\x5f\xf3"
+  let frame=run Machine.executeMetered(code,b"",&[],&ctx,100000)
+  run Testing.expect(!frame.reverted && frame.calls.length()==1 && frame.transient.length()==1 && frame.data.length()==32 && frame.data.get(31)==9,"metered TLOAD and returned transient state see the final write")
+  let handoff=frame.calls.asSlice()[0].transient.asSlice()
+  run Testing.expect(handoff.length==1 && handoff[0].value.compare(Word.fromU64(7))==0 && frame.transient.get(0).value.compare(Word.fromU64(9))==0,"call-time transient snapshot is independent of later writes")
+
+}
+
+test effect fn meteredJournalIsolation() -> () ! VmError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run journalSnapshots() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
 test effect fn cancunPrecompiles() -> () ! VmError | OutOfMemoryError | AssertionError<'static> {
   let mut allocator = Allocator.systemAllocatorProvider()
   run precompileCases() |> Effect.provideMut<Allocator>(&mut allocator)
@@ -244,11 +370,339 @@ effect fn corruptTranslation() -> () ! SourceError | AssertionError<'static> | O
   runtime.set(0, 0x33)
   init = run creationForViews(runtime.asSlice())
   run Testing.expect(!(run Validator.verify(&contract, init.asSlice(), runtime.asSlice(), &mut goals, &mut starts)), "reject altered value guard")
+  let hashing=run Views.parse(b"contract Hash:\n  view digest(data: Bytes) -> Bytes32:\n    Tx.keccak(data)\n")
+  runtime=run Views.runtime(&hashing)
+  init=run creationForViews(runtime.asSlice())
+  run Testing.expect(run Validator.verify(&hashing,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts),"accept Keccak over a checked ABI slice")
+  let copy=b"\x59\x82\x82\x82\x37\x90\x50\x20"
+  let mut pos:usize=0
+  while pos+copy.length<=runtime.length() && !same(Slice.view(runtime.asSlice(),pos,copy.length),copy) {pos=pos+1}
+  run Testing.expect(pos+copy.length<=runtime.length(),"locate the Keccak operands")
+  runtime.set(pos+2,0x81)
+  init=run creationForViews(runtime.asSlice())
+  run Testing.expect(!(run Validator.verify(&hashing,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)),"reject hashing the wrong calldata slice")
+  let nested = run Views.parse(b"contract M:\n  state:\n    table: Map<Address, Map<U256, Map<Bytes32, Map<Address, U256>>>>\n  view read(a: Address, b: U256, c: Bytes32, d: Address) -> U256:\n    self.table[a][b][c][d]\n")
+  runtime = run Views.runtime(&nested)
+  init = run creationForViews(runtime.asSlice())
+  run Testing.expect(run Validator.verify(&nested, init.asSlice(), runtime.asSlice(), &mut goals, &mut starts), "accept a four-key mapping access")
+  let preimage = b"\x20\x60\x20\x52\x5f\x52\x60\x40\x5f\x20"
+  let mut i:usize=0
+  let mut depth:usize=1
+  while i+preimage.length<=runtime.length() {
+    if same(Slice.view(runtime.asSlice(),i,preimage.length),preimage) {
+      runtime.set(i+7,32)
+      init=run creationForViews(runtime.asSlice())
+      run Testing.expect(!(run Validator.verify(&nested,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)), "reject a truncated mapping hash at every nested level")
+      runtime.set(i+7,64)
+      depth=depth+1
+    }
+    i=i+1
+  }
+  run Testing.expect(depth==4,"decode one 64-byte preimage per nested key")
+
+  let product=run Views.parse(b"import Base\ncontract C:\n  state:\n    total: U256\n  entry scale(a: U256, b: U256):\n    do Tx<C, Unit>:\n      p: U256 <- Tx.fit(a *? b)\n      self.total := p\n")
+  runtime=run Views.runtime(&product)
+  init=run creationForViews(runtime.asSlice())
+  run Testing.expect(run Validator.verify(&product,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts),"accept checked multiplication")
+  let productBound=b"\x80\x15\x17\x5f\x19\x04"
+  i=0
+  while i+productBound.length<=runtime.length() && !same(Slice.view(runtime.asSlice(),i,productBound.length),productBound) {i=i+1}
+  run Testing.expect(i+productBound.length<=runtime.length(),"find normalized multiplication divisor")
+  runtime.set(i+2,0x16)
+  init=run creationForViews(runtime.asSlice())
+  run Testing.expect(!(run Validator.verify(&product,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)),"reject masking away a nonzero divisor")
+
+
+}
+
+effect fn corruptPrecompile() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError ? &mut Allocator {
+  let contract=run Views.parse(b"import Base\ncontract H:\n  view digest(data: Bytes) -> Bytes32:\n    Tx.sha256(data)\n")
+  let mut code=run Views.runtime(&contract)
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  let prefix=b"\x60\x40\x60\x02\x5a\xfa\x61\x10\x00\x3d\x11"
+  let mut pc:usize=0
+  while pc+prefix.length<=code.length() {
+    if same(Slice.view(code.asSlice(),pc,prefix.length),prefix) {
+      let mut i:usize=0
+      // Reject mutations in the decoded cap, comparison, reject target, and success guard.
+      while i<prefix.length+5 {
+        let original=code.get(pc+i)
+        code.set(pc+i,original^1)
+        let init=run creationForViews(code.asSlice())
+        run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject altered precompile call operands or success guard")
+        code.set(pc+i,original)
+        i=i+1
+      }
+      return
+    }
+    pc=pc+1
+  }
+  run Testing.expect(false,"find the emitted SHA-256 call")
+}
+
+effect fn corruptMappingMasks() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError ? &mut Allocator {
+  let c=run Views.parse(b"contract Flags:\n  state:\n    active: Map<Address, Bool>\n  entry set(a: Address, flag: Bool):\n    do Tx<Flags, Unit>:\n      self.active[a] := flag\n  view read(a: Address) -> Bool:\n    self.active[a]\n")
+  let mut runtime=run Views.runtime(&c)
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  let mut init=run creationForViews(runtime.asSlice())
+  run Testing.expect(run Validator.verify(&c,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts),"accept masked hashed slot reads and writes")
+  let mut i:usize=0
+  let mut checks:usize=0
+  while i+6<=runtime.length() {
+    let read=same(Slice.view(runtime.asSlice(),i,6),b"\x54\x60\xff\x16\x15\x15")
+    let write=same(Slice.view(runtime.asSlice(),i,6),b"\x60\xff\x16\x17\x90\x55")
+    let padding=same(Slice.view(runtime.asSlice(),i,4),b"\x90\x81\x54\x7f")
+    if read || write || padding {
+      let pos=if read {i+2} else if write {i+1} else {i+4}
+      let original=runtime.get(pos)
+      runtime.set(pos,original-1)
+      init=run creationForViews(runtime.asSlice())
+      run Testing.expect(!(run Validator.verify(&c,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)),"reject altered mapping leaf or padding mask")
+      runtime.set(pos,original)
+      checks=checks+1
+    }
+    i=i+1
+  }
+  run Testing.expect(checks==3,"exercise read, preservation and value masks")
+  let names=run Views.parse(b"record A{B_member_x: U256}\nrecord A_member_B{x: U256}\ncontract Names:\n  state:\n    first: Map<Address, A>\n    second: Map<Address, A_member_B>\n  view read(a: Address) -> U256:\n    self.first[a].B_member_x\n")
+  let mut first=Bytes.make()
+  let mut second=Bytes.make()
+  run names.maps.asSlice()[0].accessor(Name.Get,0,b"",b"",&mut first)
+  run names.maps.asSlice()[1].accessor(Name.Get,0,b"",b"",&mut second)
+  run Testing.expect(!same(first.asSlice(),second.asSlice()),"underscores in declared names cannot impersonate an accessor separator")
+  let record=run Views.parse(b"record Row{owner: Address, active: Bool, count: U256}\ncontract Book:\n  state:\n    rows: Map<Address, Row>\n  view count(a: Address) -> U256:\n    self.rows[a].count\n")
+  runtime=run Views.runtime(&record)
+  init=run creationForViews(runtime.asSlice())
+  run Testing.expect(run Validator.verify(&record,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts),"accept a field at hash plus one")
+  i=0
+  while i+5<=runtime.length() && !same(Slice.view(runtime.asSlice(),i,5),b"\x20\x60\x01\x01\x54") {i=i+1}
+  run Testing.expect(i+5<=runtime.length(),"find the relative member's storage access")
+  runtime.set(i+2,2)
+  init=run creationForViews(runtime.asSlice())
+  run Testing.expect(!(run Validator.verify(&record,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)),"reject a hashed field offset outside its declared record")
+
+}
+
+effect fn corruptEntryBranch() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let contract=run Views.parse(b"import Base\ncontract Branch:\n  state:\n    value: U256\n  entry set(on: Bool):\n    do Tx<Branch, Unit>:\n      if on:\n        self.value := U256.one()\n      else:\n        self.value := U256.zero()\n")
+  let mut runtime=run Views.runtime(&contract)
+  let mut init=run creationForViews(runtime.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&contract,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts),"accept conditional state writes")
+  let mut i:usize=0
+  while i+4<runtime.length() {
+    // The true arm must jump over the false arm to their common join.
+    if runtime.get(i)==0x55 && runtime.get(i+1)==0x60 && runtime.get(i+3)==0x56 && runtime.get(i+4)==0x5b {
+      let dest=runtime.get(i+2)
+      runtime.set(i+2,dest-1)
+      init=run creationForViews(runtime.asSlice())
+      run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)),"reject a control-flow join inside an instruction")
+      runtime.set(i+2,dest)
+      runtime.set(i+4,0x00)
+      init=run creationForViews(runtime.asSlice())
+      run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),runtime.asSlice(),&mut goals,&mut starts)),"reject an else target that does not execute a JUMPDEST")
+      return
+    }
+    i=i+1
+  }
+  run Testing.expect(false,"find the conditional store in the runtime image")
+}
+
+effect fn corruptConditionalEvent() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let c=run Views.parse(b"import Base\nevent Seen{who: indexed Address, amount: U256}\ncontract LogBranch:\n  state:\n    value: U256\n  entry report(on: Bool, +who: Address):\n    do Tx<LogBranch, Unit>:\n      if on:\n        Tx.emit(Seen{who, U256.one()})\n      else:\n        Tx.emit(Seen{who, U256.zero()})\n")
+  let mut code=run Views.runtime(&c)
+  let mut init=run creationForViews(code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"accept event-only arms")
+  let mut pc:usize=0
+  let mut seen:usize=0
+  while pc<code.length() {
+    let op=code.get(pc)
+    if op==0xa2 {
+      seen=seen+1
+      if seen==2 {
+        code.set(pc,0xa1)
+        init=run creationForViews(code.asSlice())
+        run Testing.expect(!(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject a missing indexed topic in the alternative arm")
+        return
+      }
+    }
+    pc=pc+1
+    if op>=0x60 && op<=0x7f {pc=pc+u8.toUsize(op-0x5f)}
+  }
+  run Testing.expect(false,"find both emitted LOG2 instructions")
+}
+
+effect fn corruptConditionalPayment() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let c=run Views.parse(b"import Base\ncontract PayBranch:\n  state:\n    value: U256\n  entry pay(on: Bool, target: Address):\n    do Tx<PayBranch, Unit>:\n      if on:\n        Tx.send(target, U256.zero())\n      else:\n        self.value := U256.one()\n")
+  let mut code=run Views.runtime(&c)
+  let mut init=run creationForViews(code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"accept a conditional transfer")
+  let mut pc:usize=0
+  while pc+1<code.length() {
+    let op=code.get(pc)
+    if op==0x5a && code.get(pc+1)==0xf1 {
+      code.set(pc+1,0xfa)
+      init=run creationForViews(code.asSlice())
+      run Testing.expect(!(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject an altered conditional CALL")
+      return
+    }
+    pc=pc+1
+    if op>=0x60 && op<=0x7f {pc=pc+u8.toUsize(op-0x5f)}
+  }
+  run Testing.expect(false,"find the conditional CALL")
+}
+
+effect fn corruptFlowJoin() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let c=run Views.parse(b"contract Branches:\n  state:\n    n: U256\n  entry choose(on: Bool,peer: Address):\n    do Tx<Branches, Unit>:\n      if on:\n        Tx.send(peer,U256.zero())\n      else:\n        Tx.send(peer,U256.one())\n      self.n := Tx.balance()\n")
+  let mut code=run Views.runtime(&c)
+  let mut init=run creationForViews(code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"accept both external sites and their joined state")
+  let mut pc:usize=0
+  let mut sites:usize=0
+  while pc<code.length() {
+    let op=code.get(pc)
+    if op==0xf1 {
+      sites=sites+1
+      run Testing.expect(pc+6<=code.length() && same(Slice.view(code.asSlice(),pc+1,5),b"\x61\x10\x00\x3d\x11"),"bound each foreign reply before resuming either arm")
+      code.set(pc+3,1)
+      init=run creationForViews(code.asSlice())
+      run Testing.expect(!(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject a different response cap on either control-flow path")
+      code.set(pc+3,0)
+      if sites==2 {
+        code.set(pc,0xfa)
+        init=run creationForViews(code.asSlice())
+        run Testing.expect(!(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject a different second request in the decoded control flow")
+        return
+      }
+    }
+    pc=pc+1
+    if op>=0x60 && op<=0x7f {pc=pc+u8.toUsize(op-0x5f)}
+  }
+  run Testing.expect(false,"find the branch-local request instructions")
+}
+
+effect fn corruptRawArm() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let c=run Views.parse(b"contract Raw:\n  state:\n    n: U256\n  entry go(on: Bool,peer: Address):\n    do Tx<Raw, Unit>:\n      if on:\n        r: Reply <- Tx.try_send(peer,U256.zero())\n        x: U256 <- match r:\n          case Good{data}: U256.one()\n          case Bad{why}: Bytes.length(why)\n        self.n := x\n      else:\n        self.n := U256.zero()\n")
+  let mut code=run Views.runtime(&c)
+  let mut init=run creationForViews(code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"accept exhaustive branch-local reply matching")
+  let mut pc:usize=0
+  while pc+2<code.length() {
+    let op=code.get(pc)
+    if op==0x80 && code.get(pc+1)==0x91 && code.get(pc+2)==0x18 {
+      code.set(pc+1,0x90)
+      init=run creationForViews(code.asSlice())
+      run Testing.expect(!(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject a modified raw reply selector")
+      return
+    }
+    pc=pc+1
+    if op>=0x60 && op<=0x7f {pc=pc+u8.toUsize(op-0x5f)}
+  }
+  run Testing.expect(false,"locate the raw status match")
+}
+
+effect fn corruptReplyDecode() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let contract=run Views.parse(Source.read("examples/reply-helpers/recorder.tenet"))
+  let mut code=run Views.runtime(&contract)
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  let mut init=run creationForViews(code.asSlice())
+  run Testing.expect(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"accept decoded-word and presence-only Maybe matches")
+  let mut pc:usize=0
+  let mut checkedCopy=false
+  let mut checkedStatus=false
+  while pc+10<=code.length() {
+    let op=code.get(pc)
+    if op==0x3d && same(Slice.view(code.asSlice(),pc,5),b"\x3d\x60\x20\x14\x80") {
+      code.set(pc+2,31)
+      init=run creationForViews(code.asSlice())
+      run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject copying an undersized ABI word")
+      code.set(pc+2,32)
+      checkedCopy=true
+    } else if op==0x3d && same(Slice.view(code.asSlice(),pc,10),b"\x3d\x60\x20\x14\x5f\x03\x90\x82\x18\x16") {
+      code.set(pc+8,0x17)
+      init=run creationForViews(code.asSlice())
+      run Testing.expect(!(run Validator.verify(&contract,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject a modified Maybe arm selector")
+      code.set(pc+8,0x18)
+      checkedStatus=true
+    }
+    pc=pc+1
+    if op>=0x60 && op<=0x7f {pc=pc+u8.toUsize(op-0x5f)}
+  }
+  run Testing.expect(checkedCopy && checkedStatus,"locate both Maybe selectors")
+}
+
+effect fn corruptBranchBound() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let c=run Views.parse(b"error Short{actual: U256}\ncontract Gate:\n  state:\n    n: U256\n  entry check(on: Bool,+a: U256,+b: U256):\n    do Tx<Gate, Unit>:\n      if on:\n        proof: U256.LE(a,b) <- Tx.need(U256.check_le(a,b),Short{a})\n      else:\n        self.n := b\n")
+  let mut code=run Views.runtime(&c)
+  let mut init=run creationForViews(code.asSlice())
+  let mut goals=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts),"decode branch-local custom failure")
+  let digest=keccak256(b"Short(uint256)")
+  let mut pc:usize=0
+  while pc+5<=code.length() {
+    let op=code.get(pc)
+    if op==0x63 && same(Slice.view(code.asSlice(),pc+1,4),Slice.view(&digest,0,4)) {
+      code.set(pc+1,digest[0]^1)
+      init=run creationForViews(code.asSlice())
+      run Testing.expect(!(run Validator.verify(&c,init.asSlice(),code.asSlice(),&mut goals,&mut starts)),"reject changed error selector in an otherwise valid arm")
+      return
+    }
+    pc=pc+1
+    if op>=0x60 && op<=0x7f {pc=pc+u8.toUsize(op-0x5f)}
+  }
+  run Testing.expect(false,"locate the branch-local custom error")
+}
+
+effect fn corruptInitLog() -> () ! SourceError | AssertionError<'static> | AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let c=run Views.parse(b"event Created{key: indexed U256,value: U256}\ncontract Logbook:\n  state:\n    saved: U256\n  init(key: U256,value: U256):\n    do Tx<Logbook, Unit>:\n      Tx.emit(Created{key,value})\n  view read() -> U256:\n    self.saved\n")
+  let code=run Views.runtime(&c)
+  let mut origins=List<Init.Origin>.make()
+  let mut image=run Init.creationWithOrigins(&c.init,&c.slots,&c.packing,code.asSlice(),&mut origins)
+  let mut valid=Bytes.make()
+  let mut starts=List<usize>.make()
+  run Testing.expect(run Validator.verify(&c,image.asSlice(),code.asSlice(),&mut valid,&mut starts),"recover creation log")
+  let region=origins.get(0)
+  let opcode=region.limit-1
+  image.set(opcode,0xa1)
+  let mut changed=Bytes.make()
+  run Testing.expect(!(run Validator.verify(&c,image.asSlice(),code.asSlice(),&mut changed,&mut starts)),"reject missing creation log topic")
+  image.set(opcode,0xa2)
+  let argument=region.first+4
+  run Testing.expect(image.get(argument)==32,"locate second initializer argument")
+  image.set(argument,1)
+  run Testing.expect(!(run Validator.verify(&c,image.asSlice(),code.asSlice(),&mut changed,&mut starts)),"reject misaligned constructor log operand")
+  image.set(argument,0)
+  let mut recovered=Bytes.make()
+  run Testing.expect(run Validator.verify(&c,image.asSlice(),code.asSlice(),&mut recovered,&mut starts),"recover mutated in-bounds operand")
+  run Testing.expect(!same(valid.asSlice(),recovered.asSlice()),"changed event operand must change the kernel equality")
 }
 
 test effect fn translationValidation() -> () ! SourceError | AssertionError<'static> | OutOfMemoryError | AssemblyError {
   let mut allocator = Allocator.systemAllocatorProvider()
   run corruptTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptInitLog() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptPrecompile() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptMappingMasks() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptEntryBranch() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptConditionalEvent() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptConditionalPayment() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptFlowJoin() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptRawArm() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptReplyDecode() |> Effect.provideMut<Allocator>(&mut allocator)
+  run corruptBranchBound() |> Effect.provideMut<Allocator>(&mut allocator)
 }
 
 effect fn nestedFrames() -> () ! VmError | AssemblyError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
@@ -293,4 +747,321 @@ effect fn nestedFrames() -> () ! VmError | AssemblyError | OutOfMemoryError | As
 test effect fn nestedCancunCalls() -> () ! VmError | AssemblyError | OutOfMemoryError | AssertionError<'static> {
   let mut allocator = Allocator.systemAllocatorProvider()
   run nestedFrames() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn fundedCalls(code:&[u8],remaining:u64) -> () ! VmError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let slots=List<Slot>.make()
+  let mut ctx=Context.empty()
+  ctx.address=Word.fromU64(0x1234)
+  ctx.balance=Word.fromU64(7)
+  let r=run Machine.executeMetered(code,b"",slots.asSlice(),&ctx,100000)
+  run Testing.expect(!r.reverted && r.balance.compare(Word.fromU64(5))==0 && r.meter.left==remaining,"account creation charged once")
+  let emptyHash=keccak256(b"")
+  run Testing.expect(r.data.length()==64 && r.data.get(31)==2 && same(Slice.view(r.data.asSlice(),32,32),&emptyHash),"funded empty account has a balance and empty code hash")
+}
+
+test effect fn accountCreationCharges() -> () ! VmError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run fundedCalls(b"\x5f\x5f\x5f\x5f\x60\x01\x61\x00\x04\x5a\xf1\x50\x5f\x5f\x5f\x5f\x60\x01\x61\x00\x04\x5a\xf1\x50\x61\x00\x04\x31\x5f\x52\x61\x00\x04\x3f\x60\x20\x52\x60\x40\x5f\xf3",61106) |> Effect.provideMut<Allocator>(&mut allocator)
+  run fundedCalls(b"\x5f\x5f\x5f\x5f\x60\x01\x61\xba\x11\x5a\xf1\x50\x5f\x5f\x5f\x5f\x60\x01\x61\xba\x11\x5a\xf1\x50\x61\xba\x11\x31\x5f\x52\x61\xba\x11\x3f\x60\x20\x52\x60\x40\x5f\xf3",58636) |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn constructor(book: &Book, core: &mut Core.Core, name: &[u8], unit: usize, args: &[usize]) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let label = run core.put(Core.LAB, 1, Words.nameId(book, name), 0, 0)
+  let mut tail = unit
+  let mut i = args.length
+  while i > 0 {
+    i = i - 1
+    tail = run core.put(Core.TUP, 1, args[i], tail, 0)
+  }
+  return run core.put(Core.TUP, 1, label, tail, 0)
+}
+
+// Each stuck projection spends one tick on its application, one on the
+// projector and one on its pattern. The innermost label spends one more.
+effect fn deepScrutinees() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut offset:usize=0
+  let book=run KernelText.parse(b"data : <x> = .x",&mut offset)
+  let mut core=run Core.read(&book)
+  core.memoizeClosedHeads=true
+  let mode=Eval.Mode{rigid:false,transparent:true,closed:false}
+  let label=run core.put(Core.LAB,1,Words.nameId(&book,b"x"),0,0)
+  let pattern=run core.put(Core.PRJ,1,label,0,0)
+  let mut term=label
+  let mut i:usize=0
+  while i<4096 {term=run core.put(Core.APP,1,pattern,term,0)
+    i=i+1}
+  let mut fuel:usize=3*i
+  match move run Effect.result(Eval.head(&mut core,mode,&mut fuel,term)) {
+    Result<usize,CheckError | OutOfMemoryError>.Success{value:_} => {run Testing.expect(false,"reject missing scrutinee fuel")}
+    Result<usize,CheckError | OutOfMemoryError>.Failure{error} => match move error {
+      CheckError e => {run Testing.expect(e==CheckError.OutOfFuel,"nested scrutinees exhaust the original budget")}
+      OutOfMemoryError e => {fail move e}
+    }
+  }
+  run Testing.expect(core.closedHeads[1].length()==0,"incomplete reductions must not enter the cache")
+  fuel=3*i+1
+  let stuck=run Eval.head(&mut core,mode,&mut fuel,term)
+  run Testing.expect(stuck==term && fuel==0,"stuck patterns preserve every argument and the exact cold budget")
+  fuel=1
+  let warm=run Eval.head(&mut core,mode,&mut fuel,term)
+  run Testing.expect(warm==term && fuel==0,"a completed reduction costs one cached tick")
+}
+
+test effect fn nestedScrutineeBudget() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run deepScrutinees() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn checkOpacityCache() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut offset:usize=0
+  let book=run KernelText.parse(b"opaque secret : <x,y> = .x",&mut offset)
+  let mut core=run Core.read(&book)
+  core.memoizeClosedHeads=true
+  let reference=run core.put(Core.REF,1,Words.nameId(&book,b"secret"),0,0)
+  let opaque=Eval.Mode{rigid:false,transparent:false,closed:false}
+  let reveal=Eval.Mode{rigid:false,transparent:true,closed:false}
+  let mut fuel:usize=100
+  let data=run Eval.head(&mut core,reveal,&mut fuel,reference)
+  run Testing.expect(core.nodes.get(data).op==Core.LAB,"projection evaluates opaque data")
+  run Testing.expect((run Eval.head(&mut core,opaque,&mut fuel,reference))==reference,"a cached projection must preserve opacity during model evaluation")
+  run Testing.expect((run Eval.head(&mut core,reveal,&mut fuel,reference))==data,"an opaque head must preserve transparent results")
+  let variable=run core.put(Core.VAR,1,0,0,0)
+  let identity=run core.put(Core.LAM,2,variable,0,0)
+  let pair=run core.put(Core.TUP,2,reference,reference,0)
+  let call=run core.put(Core.APP,2,identity,pair,0)
+  let closed=Eval.Mode{rigid:false,transparent:true,closed:true}
+  let hidden=Eval.Mode{rigid:false,transparent:false,closed:true}
+  let normalized=run core.put(Core.TUP,2,data,data,0)
+  run Testing.expect((run Eval.head(&mut core,reveal,&mut fuel,call))==pair,"open evaluation preserves suspended fields")
+  run Testing.expect((run Eval.head(&mut core,closed,&mut fuel,call))==normalized,"closed copyable arguments evaluate their fields")
+  run Testing.expect((run Eval.head(&mut core,hidden,&mut fuel,call))==pair,"closed values respect declaration opacity")
+  run Testing.expect((run Eval.head(&mut core,reveal,&mut fuel,call))==pair,"eager results cannot change the open mode")
+
+}
+
+test effect fn closedHeadCacheOpacity() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run checkOpacityCache() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn projectStorage() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut offset: usize = 0
+  let book = run KernelText.parse(b"tags : <(),State,WNil,WCon,False,True,None,Some,storage_3a_OnlyLeft,storage_3a_TwoSides> = .State", &mut offset)
+  let mut core = run Core.read(&book)
+  let unit = run core.put(Core.LAB, 1, Words.nameId(&book, b"()"), 0, 0)
+  let no = run constructor(&book, &mut core, b"False", unit, &[])
+  let yes = run constructor(&book, &mut core, b"True", unit, &[])
+  let mut zero = run constructor(&book, &mut core, b"WNil", unit, &[])
+  let mut i: usize = 0
+  while i < 255 {
+    zero = run constructor(&book, &mut core, b"WCon", unit, &[no, zero])
+    i = i+1
+  }
+  let oneTerm = run constructor(&book, &mut core, b"WCon", unit, &[yes, zero])
+  // A checked word can compute its constructor fields through a let.
+  let cell = core.nodes.get(oneTerm)
+  let bound = run core.put(Core.VAR, 1, 0, 0, 0)
+  let computed = run core.put(Core.LET, 1, cell.b, bound, 0)
+  let one = run core.put(Core.TUP, 1, cell.a, computed, 0)
+  zero = run constructor(&book, &mut core, b"WCon", unit, &[no, zero])
+  // Leave a zero value at key 0 and a nonzero value at key 1 << 159.
+  let mut trie = run constructor(&book, &mut core, b"storage_3a_TwoSides", unit, &[zero, one])
+  i = 0
+  while i < 159 {
+    trie = run constructor(&book, &mut core, b"storage_3a_OnlyLeft", unit, &[trie])
+    i = i+1
+  }
+  let map = run constructor(&book, &mut core, b"Some", unit, &[trie])
+  let state = run constructor(&book, &mut core, b"State", unit, &[map, one, one])
+  let tag = NameId { index: usize.toU32(Words.nameId(&book, b"State")) }
+  let whole=Member{width:32,offset:0,kind:ScalarKind.Word}
+  let layout = Projection.Layout { groups:&[],packing:&[whole,whole,whole], slots: &[7, 0, 0], maps: &[run Shape.from(&[Key.Address]),Shape.scalar(),Shape.scalar()], transients: &[false, false, true] }
+  let result = run Pipeline.project(&book, &mut core, state, tag, &layout)
+  run Testing.expect(result.storage.length() == 2 && result.transient.length() == 1, "omit zero map leaves and keep storage namespaces separate")
+  // Keccak-256 of the padded address followed by the padded declaration slot 7.
+  let expected = Word { limbs: [0x2be0c735b65e2d73, 0xda2f3ad65631729e, 0xb1e9fa501a7cf33a, 0xd502725371c0033b] }
+  let mapCell = result.storage.get(0)
+  run Testing.expect(mapCell.key.compare(expected) == 0 && mapCell.value.compare(Word.fromU64(1)) == 0, "map uses all 160 low-first address bits and the Solidity layout")
+  run Testing.expect(result.storage.get(1).key.byteLength() == 0 && result.transient.get(0).key.byteLength() == 0, "persistent and transient slot zero coexist")
+  let incomplete = Projection.Layout { groups:&[],packing:&[whole], slots: &[7], maps: &[run Shape.from(&[Key.Address])], transients: &[false] }
+  match move run Effect.result(Pipeline.project(&book, &mut core, state, tag, &incomplete)) {
+    Result<Projection.State, CheckError | OutOfMemoryError>.Success { value } => {
+      drop value
+      run Testing.expect(false, "a partial layout cannot silently drop checked fields")
+    }
+    Result<Projection.State, CheckError | OutOfMemoryError>.Failure { error } => match move error {
+      CheckError reason => run Testing.expect(reason == CheckError.InvalidLabel, "reject unconsumed constructor fields")
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+test effect fn kernelStorageProjection() -> () ! FormatError | CheckError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run projectStorage() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+test effect fn multiFrameCases() -> () ! VmError | OutOfMemoryError | AssertionError<'static> {
+  run CaseTests.runCases()
+}
+
+test effect fn packedStorage() -> () ! SourceError | VmError | AssemblyError | AssertionError<'static> | OutOfMemoryError {
+  run PackedTests.packedFields()
+}
+
+effect fn checkClosedEntry() -> () ! FormatError | CheckError | VmError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  // The source entry returns the input bytes verbatim and retains its state.
+  let mut offset:usize=0
+  let book=run KernelText.parse(b"tags : <(),State,Nil,Con,WNil,WCon,False,True,chain_3a_Env,trace_3a_Over> = .State\nentry : *(.Q2) = λs => λb => λe => λd => (.trace_3a_Over,(s,(d,())))",&mut offset)
+  let mut core=run Core.read(&book)
+  core.memoizeClosedHeads=true
+  let entry=NameId{index:usize.toU32(Words.nameId(&book,b"entry"))}
+  let ctor=NameId{index:usize.toU32(Words.nameId(&book,b"State"))}
+  let unit=run core.put(Core.LAB,1,Words.nameId(&book,b"()"),0,0)
+  let state=run constructor(&book,&mut core,b"State",unit,&[])
+  let layout=Projection.Layout{groups:&[],packing:&[],slots:&[],maps:&[],transients:&[]}
+  let ctx=Context.empty()
+  let input=b"\x80\x00\x12"
+  // CALLDATACOPY(0,0,size), RETURN(0,size).
+  drop run ModelCases.compareFrame(&book,&mut core,entry,state,ctor,&layout,b"\x36\x5f\x5f\x37\x36\x5f\xf3",&ctx,input,&[])
+  // Change only the deployed runtime. The return still succeeds but drops the data.
+  match move run Effect.result(ModelCases.compareFrame(&book,&mut core,entry,state,ctor,&layout,b"\x5f\x5f\xf3",&ctx,input,&[])) {
+    Result<ModelCases.Account,CheckError | VmError | OutOfMemoryError>.Success{..} => run Testing.expect(false,"return bytes must match the independently reduced entry")
+    Result<ModelCases.Account,CheckError | VmError | OutOfMemoryError>.Failure{error} => match move error {
+      CheckError why => run Testing.expect(why==CheckError.Mismatch,"mismatched runtime observation")
+      VmError why => {fail why}
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+}
+
+test effect fn independentAbiFrameEvaluation() -> () ! FormatError | CheckError | VmError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run checkClosedEntry() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn modelWord(book:&Book,core:&mut Core.Core,unit:usize,width:usize,value:Word) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut word=run constructor(book,&mut core.*,b"WNil",unit,&[])
+  let yes=run constructor(book,&mut core.*,b"True",unit,&[])
+  let no=run constructor(book,&mut core.*,b"False",unit,&[])
+  let mut i=width
+  while i>0 {
+    i=i-1
+    word=run constructor(book,&mut core.*,b"WCon",unit,&[if value.bit(i) {yes} else {no},word])
+  }
+  return word
+}
+
+effect fn compareCallbackBytes() -> () ! FormatError | CheckError | VmError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  // Empty input yields once and returns no bytes. Nonempty input echoes its bytes.
+  let mut source=run Bytes.copy(b"tags : <(),State,Nil,Con,WNil,WCon,False,True,chain_3a_Env,trace_3a_Over,trace_3a_Yield,trace_3a_Request,trace_3a_Good> = .State\nrequest : <()> = ()\n")
+  run source.append(b"resume : *(.Q2) = λs => λb => λr => (.trace_3a_Over,(s,((.Nil,()),())))\n")
+  run source.append(b"route : *(.Q2) = λ{(,):λ{.Nil:λu => λs => λd => (.trace_3a_Yield,(s,(request,(resume,())))); λ{.Con:λu => λs => λd => (.trace_3a_Over,(s,(d,()))); λ{}}}}\n")
+  run source.append(b"entry : *(.Q2) = λs => λb => λe => λd => (((route d) s) d)")
+  let mut offset:usize=0
+  let book=run KernelText.parse(source.asSlice(),&mut offset)
+  let mut core=run Core.read(&book)
+  let unit=run core.put(Core.LAB,1,Words.nameId(&book,b"()"),0,0)
+  let state=run constructor(&book,&mut core,b"State",unit,&[])
+  let entry=NameId{index:usize.toU32(Words.nameId(&book,b"entry"))}
+  let ctor=NameId{index:usize.toU32(Words.nameId(&book,b"State"))}
+  let target=run modelWord(&book,&mut core,unit,160,Word.fromU64(32))
+  let payment=run modelWord(&book,&mut core,unit,256,Word.zero())
+  let empty=run constructor(&book,&mut core,b"Nil",unit,&[])
+  let request=run constructor(&book,&mut core,b"trace_3a_Request",unit,&[target,payment,empty])
+  let id=core.indices.get(Words.nameId(&book,b"request"))
+  let mut def=core.defs.get(id)
+  def.body=request
+  core.defs.set(id,def)
+  core.memoizeClosedHeads=true
+  let layout=Projection.Layout{groups:&[],packing:&[],slots:&[],maps:&[],transients:&[]}
+  let ctx=Context.empty()
+  let mut callback=Pipeline.Frame{caller:Word.fromU64(32),value:Word.zero(),newTransaction:false,readOnly:false,
+    timestamp:ctx.timestamp,number:ctx.number,calldata:List<u8>.make(),answers:List<Pipeline.Answer>.make()}
+  run callback.calldata.appendBytes(b"child")
+  let frames=[move callback]
+  let spans=[Pipeline.Answer{inner:1,ok:true,gift:Word.zero(),data:List<u8>.make()}]
+  let replies=[Machine.Reply{ok:true,gift:Word.zero(),data:b""}]
+  // The root issues CALL, ignores the foreign output and returns no data.
+  let mut code=run Bytes.copy(b"\x36\x60\x11\x57\x5f\x5f\x5f\x5f\x5f\x60\x20\x5a\xf1\x50\x5f\x5f\xf3\x5b\x36\x5f\x5f\x37\x36\x5f\xf3")
+  drop run ModelCases.compareScheduled(&book,&mut core,entry,state,ctor,&layout,code.asSlice(),&ctx,b"",&replies,&spans,&frames)
+  // Change only the callback's returned length. The outer observation alone still agrees.
+  let bytes=code.asMutSlice()
+  bytes[22]=0x5f
+  match move run Effect.result(ModelCases.compareScheduled(&book,&mut core,entry,state,ctor,&layout,code.asSlice(),&ctx,b"",&replies,&spans,&frames)) {
+    Result<ModelCases.Account,CheckError | VmError | OutOfMemoryError>.Success{..} => run Testing.expect(false,"a changed callback return must invalidate an identical root receipt")
+    Result<ModelCases.Account,CheckError | VmError | OutOfMemoryError>.Failure{error} => match move error {
+      CheckError why => run Testing.expect(why==CheckError.Mismatch,"observe nested returndata")
+      VmError why => {fail why}
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+}
+
+test effect fn independentCallbackReceipt() -> () ! FormatError | CheckError | VmError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run compareCallbackBytes() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+
+effect fn observedInvariant() -> () ! FormatError | CheckError | PropertyError | VmError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut offset:usize=0
+  let book=run KernelText.parse(b"tags : <(),State,Nil,Con,WNil,WCon,False,True,chain_3a_Env,trace_3a_Over,trace_3a_Ended> = .State\nentry : *(.Q2) = λs => λb => λe => λd => (.trace_3a_Over,(s,(d,())))\nzero : <()> = ()\nbalance_zero : *(.Q2) = λs => λb => {b == zero : *(.Q2)}\nzero_address : <()> = ()\ncreator_only : *(.Q2) = λwho => λs => λt => λo => {who == zero_address : *(.Q2)}", &mut offset)
+  let mut core=run Core.read(&book)
+  let unit=run core.put(Core.LAB,1,Words.nameId(&book,b"()"),0,0)
+  let state=run constructor(&book,&mut core,b"State",unit,&[])
+  let zero=run modelWord(&book,&mut core,unit,256,Word.zero())
+  let index=core.indices.get(Words.nameId(&book,b"zero"))
+  let mut def=core.defs.get(index)
+  def.body=zero
+  core.defs.set(index,def)
+  let address=run modelWord(&book,&mut core,unit,160,Word.zero())
+  let addressIndex=core.indices.get(Words.nameId(&book,b"zero_address"))
+  let mut addrDef=core.defs.get(addressIndex)
+  addrDef.body=address
+  core.defs.set(addressIndex,addrDef)
+  core.memoizeClosedHeads=true
+  let mut rules=Rules.empty()
+  run rules.invariants.append(Words.nameId(&book,b"balance_zero"))
+  let entry=NameId{index:usize.toU32(Words.nameId(&book,b"entry"))}
+  let ctor=NameId{index:usize.toU32(Words.nameId(&book,b"State"))}
+  let layout=Projection.Layout{groups:&[],packing:&[],slots:&[],maps:&[],transients:&[]}
+  let mut ctx=Context.empty()
+  let code=b"\x36\x5f\x5f\x37\x36\x5f\xf3"
+  drop run ModelCases.compareProperties(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[],&[],&[],&rules)
+  ctx.balance=Word.fromU64(1)
+  // The same model and deployed runtime still agree after a one-wei gift.
+  drop run ModelCases.compareFrame(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[])
+  match move run Effect.result(ModelCases.compareProperties(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[],&[],&[],&rules)) {
+    Result<ModelCases.Account,PropertyError | CheckError | VmError | OutOfMemoryError>.Success{..} => run Testing.expect(false,"matching VM and model outputs cannot discharge a violated property")
+    Result<ModelCases.Account,PropertyError | CheckError | VmError | OutOfMemoryError>.Failure{error} => match move error {
+      PropertyError why => run Testing.expect(!why.unsupported && same(why.name.asSlice(),b"balance_zero"),"report the concrete violated invariant")
+      CheckError why => {fail why}
+      VmError why => {fail why}
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+  rules.invariants.clear()
+  run rules.transitions.append(Words.nameId(&book,b"creator_only"))
+  drop run ModelCases.compareProperties(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[],&[],&[],&rules)
+  ctx.caller=Word.fromU64(2)
+  drop run ModelCases.compareFrame(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[])
+  match move run Effect.result(ModelCases.compareProperties(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[],&[],&[],&rules)) {
+    Result<ModelCases.Account,PropertyError | CheckError | VmError | OutOfMemoryError>.Success{..} => run Testing.expect(false,"a matching committed frame can violate its transition predicate")
+    Result<ModelCases.Account,PropertyError | CheckError | VmError | OutOfMemoryError>.Failure{error} => match move error {
+      PropertyError why => run Testing.expect(!why.unsupported && same(why.name.asSlice(),b"creator_only"),"report the concrete violated transition")
+      CheckError why => {fail why}
+      VmError why => {fail why}
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+
+}
+
+test effect fn rejectedObservedInvariant() -> () ! FormatError | CheckError | PropertyError | VmError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run observedInvariant() |> Effect.provideMut<Allocator>(&mut allocator)
 }

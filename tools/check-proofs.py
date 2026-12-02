@@ -17,6 +17,8 @@ def main():
     parser.add_argument("--bend", required=True, type=Path, help="checkout of bendlang/bend")
     parser.add_argument("--require-agreement", action="store_true",
                         help="run the design's strict checker-agreement gate on the original spikes")
+    parser.add_argument("--tenet", type=Path,
+                        help="also check Tenet mode agreement and both kernels on the complete erased fixture")
     args = parser.parse_args()
     bend = args.bend.resolve()
     revision = subprocess.check_output(["git", "-C", bend, "rev-parse", "HEAD"], text=True).strip()
@@ -25,9 +27,10 @@ def main():
     if subprocess.run(["git", "-C", bend, "diff", "--quiet", "HEAD", "--", "bend2"]).returncode:
         parser.error("bend2 has local changes")
     env = os.environ.copy()
-    # Bend may substitute an arbitrary checker via BENDTT. Use the kernel
-    # it builds from this checkout with its version-checked Lean compiler.
-    env.pop("BENDTT", None)
+    # Verify the released checker before giving the upstream CLI its executable path.
+    kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"],
+                                     env=env, text=True).strip()
+    env["BENDTT"] = kernel
     env.pop("BEND_DIR", None)
     failed = False
     books = sorted((ROOT / "spike").glob("*.bend"))
@@ -51,6 +54,34 @@ def main():
                 ok = result.returncode == 0 and "ALL PROOFS CHECK" in result.stdout.splitlines()
             status = ("rejected as expected" if reason else "accepted") if ok else "UNEXPECTED"
             print(f"{book.relative_to(ROOT)} {flag}  {status}", flush=True)
+            if not ok:
+                print(result.stdout, file=sys.stderr)
+                failed = True
+    if args.tenet:
+        tenet = args.tenet.resolve()
+        env["TENET_BEND"] = str(bend)
+        for source in sorted((ROOT / "spike").glob("*.bend")):
+            reason = OPEN_GOALS.get(source.name)
+            if source.name == "erased.bend":
+                reason = "cheat"
+            for mode in ("--check-only", "--verdict"):
+                result = subprocess.run([tenet, "prove", mode, source], env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                ok = (result.returncode == 1 and reason in result.stdout if reason else
+                      result.returncode == 0 and "ALL PROOFS CHECK" in result.stdout.splitlines())
+                print(f"tenet {source.name} {mode}  {'passed' if ok else 'UNEXPECTED'}", flush=True)
+                if not ok:
+                    print(result.stdout, file=sys.stderr)
+                    failed = True
+        # The upstream exporter omits the duplicated affine lambda in dead code.
+        # The complete fixture retains that lambda at its original binder quantity.
+        # Invoke the reference binary separately so native rejection cannot mask it.
+        fixture = ROOT / "tools/fixtures/erased-complete.bendtt"
+        for argv, reason in [([tenet, "kernel", fixture], "native type check rejected cheat"),
+                             ([kernel, fixture], "In cheat:")]:
+            result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            ok = result.returncode == 1 and reason in result.stdout
+            print(f"{Path(argv[0]).name} complete erased fixture  {'rejected' if ok else 'UNEXPECTED'}")
             if not ok:
                 print(result.stdout, file=sys.stderr)
                 failed = True

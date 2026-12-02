@@ -1,128 +1,34 @@
 //! The compiler, as its stages. Each stage is one function between two small representations;
 //! the bootstrap compiler implements its supported fragment in views, artifact and prover.
+import surface_core as Surface { ElabError }
+import silk.system.filesystem { FileSystem, FileError, Path }
 import syntax as Frontend { Diagnostic, Syntax }
-import evm { Instruction }
+import evm { Instruction, Opcode, AssemblyError }
+import silk.num.usize
+import silk.num.u32
 import kernel { Book, NameId, TermId }
 import kernel_check as Types
-import kernel_core { CheckError }
+import kernel_core { Core, CheckError }
+import kernel_state as StateLowering
+import kernel_words as WordLowering { Argument }
+import projection as Projection
+import flat { Flat, Fact, Operator, Program }
 import kernel_live as Live { LiveError }
 import kernel_export { encode }
 import kernel_text { FormatError }
 import silk.collections.list { List }
-import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import word { Word }
+import machine as VM { Context, Reply, Slot, VmError }
+import model_evaluation as Model
+import frame_script as Script
+import silk.collections.slice { Slice }
 
-/// The operations of a word that read nothing and change nothing. `select` maps each to one
-/// opcode.
-pub enum Operator {
-  Add,
-  Sub,
-  Mul,
-  Div,
-  Mod,
-  SignedDiv,
-  SignedMod,
-  AddMod,
-  MulMod,
-  Exp,
-  SignExtend,
-  Less,
-  Greater,
-  SignedLess,
-  SignedGreater,
-  Equal,
-  IsZero,
-  And,
-  Or,
-  Xor,
-  Not,
-  Byte,
-  ShiftLeft,
-  ShiftRight,
-  ShiftRightSigned,
-  Keccak,
-}
+/// Persistent and transient projections use the same slots as the native VM.
+pub type Cell = Slot
 
-/// What a frame can read of itself and of the chain. Whether the frame was entered by a
-/// read-only call is not one of them: the EVM has no instruction that says so.
-pub enum Fact {
-  Caller,
-  Value,
-  Balance,
-  SelfAddress,
-  Timestamp,
-  Number,
-  ChainId,
-  CalldataSize,
-}
-
-/// What is left of a checked book once proofs, types and unused arguments are gone: first-order
-/// code over words. Every operand is the index of an earlier node. `Yield` and `Ask` are the only
-/// nodes at which foreign code runs; storage is read and written in place, so there is nothing
-/// to flush before them.
-pub union Flat {
-  Local { pub slot: u32 },
-  Constant { pub value: Word },
-  /// One fact of the frame: who called, with what, on what balance, at what time.
-  Environment { pub fact: Fact },
-  /// One pure operator applied to `count` operands starting at `arguments`. An `Operator` has
-  /// no effect, so no storage write or call can hide in a `Primitive`.
-  Primitive { pub operator: Operator, pub arguments: u32, pub count: u32 },
-  Call { pub function: u32, pub arguments: u32, pub count: u32 },
-  Branch { pub condition: u32, pub then: u32, pub otherwise: u32 },
-  /// A storage read. `slot` is a node: a constant for a field, a hash for `m[k]`.
-  Load { pub slot: u32 },
-  Store { pub slot: u32, pub value: u32 },
-  TransientLoad { pub slot: u32 },
-  TransientStore { pub slot: u32, pub value: u32 },
-  /// A log with `count` topics starting at `topics`.
-  Log { pub topics: u32, pub count: u32, pub data: u32 },
-  /// A call that may change things, then `resume` on the reply.
-  Yield { pub request: u32, pub resume: u32 },
-  /// A read-only call, then `resume` on the reply.
-  Ask { pub request: u32, pub resume: u32 },
-  Return { pub value: u32 },
-  Revert { pub error: u32 },
-}
-
-pub struct Program {
-  pub nodes: List<Flat>,
-}
-
-/// One storage or transient slot and its value.
-pub struct Cell {
-  pub slot: Word,
-  pub value: Word,
-}
-
-impl Copy for Cell {}
-
-/// The answer to one call out, as the adversary of the chain model gives it.
-pub struct Answer {
-  /// False: the call failed and was rolled back; `gift` and `inner` are then unused.
-  pub ok: bool,
-  /// The bytes returned, or the bytes of the revert.
-  pub data: List<u8>,
-  /// ETH forced in while the call ran. Zero for the answer to a read-only call.
-  pub gift: Word,
-  /// How many of the frames that follow in the case run inside this call, before it returns.
-  /// Inside a read-only call they are read-only too.
-  pub inner: u32,
-}
-
-/// One call into the contract: what the frame is told, and the answers to its calls out.
-pub struct Frame {
-  pub caller: Word,
-  pub value: Word,
-  /// True for a frame entered by a read-only call: a write, a log or a call that pays reverts
-  /// it, and a call that pays nothing runs read-only. Such a frame is sent no value.
-  pub readOnly: bool,
-  pub timestamp: Word,
-  pub number: Word,
-  pub calldata: List<u8>,
-  pub answers: List<Answer>,
-}
+pub type Answer = Script.Answer
+pub type Frame = Script.Frame
 
 /// One test: a contract state, as a closed term of the book, a balance, and the frames run on
 /// it in order. The state is a term and not a list of slots because a map's slot is a hash of
@@ -135,17 +41,25 @@ pub struct Case {
   pub frames: List<Frame>,
 }
 
+/// Committed logs and the chronological external calls. Each call records
+/// its log position, prior logs, request, reply, and both storage snapshots.
+pub struct Trace {
+  pub logs: List<VM.Event>,
+  pub calls: List<VM.ExternalCall>,
+}
+
 /// Everything the chain can see of one frame. `trace` lists its logs and its calls out in
 /// order; each call out is recorded with its target, value and data, with whether the callee
 /// ran read-only, and with the storage, transient storage and balance foreign code could read
 /// at that moment.
 pub struct Outcome {
+  pub mapHashes:List<VM.MapHash>,
   pub reverted: bool,
   pub output: List<u8>,
   pub storage: List<Cell>,
   pub transient: List<Cell>,
   pub balance: Word,
-  pub trace: List<u8>,
+  pub trace: Trace,
 }
 
 /// What a build hands back, besides the bytes.
@@ -154,9 +68,6 @@ pub struct Artifact {
   pub creation: List<u8>,
 }
 
-/// An unimplemented stage is an explicit failure, even for an empty input.
-pub enum StageUnavailable { Elaborate, Lower, Select, Project, Evaluate, Execute }
-
 /// Source text to a concrete block tree, with recoverable syntax diagnostics.
 pub effect fn parse(source: &[u8], diagnostics: &mut List<Diagnostic>) -> Syntax
   ! OutOfMemoryError
@@ -164,12 +75,10 @@ pub effect fn parse(source: &[u8], diagnostics: &mut List<Diagnostic>) -> Syntax
   return run Frontend.parse(source, &mut diagnostics.*)
 }
 
-/// Syntax to kernel terms: every sugar gone, every annotation written, every template
-/// instantiated, so the book is closed BendTT before it is checked or exported.
-pub effect fn elaborate(syntax: &Syntax, diagnostics: &mut List<Diagnostic>) -> Book
-  ! StageUnavailable | OutOfMemoryError
-  ? &mut Allocator {
-  fail StageUnavailable.Elaborate
+/// Elaborate the snapshotted word-module graph into a closed kernel book.
+pub effect fn elaborate(dir:&Path,module:&[u8]) -> Book
+  ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  return run Surface.project(dir,module)
 }
 
 /// Check both affinity and types. The first rejected definition is returned by index.
@@ -189,39 +98,414 @@ pub effect fn exportKernel(book: &Book, out: &mut List<u8>) -> ()
   run out.appendBytes(bytes.asSlice())
 }
 
-/// Drops what running code never computes with, converts closures, plans storage.
-pub effect fn lower(book: &Book) -> Program ! StageUnavailable | OutOfMemoryError ? &mut Allocator {
-  fail StageUnavailable.Lower
+/// Specialize a checked word-valued entry at symbolic word arguments. Reuse
+/// the prepared kernel arena for every entry in the same checked book.
+pub effect fn lower(book:&Book,core:&mut Core,entry:NameId) -> Program
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run WordLowering.lower(book,&mut core.*,entry)
 }
 
-/// Stack scheduling and selection: one function at a time, no global optimizer.
-pub effect fn select(program: &Program, code: &mut List<Instruction>) -> ()
-  ! StageUnavailable | OutOfMemoryError
-  ? &mut Allocator {
-  fail StageUnavailable.Select
+pub effect fn lowerState(book:&Book,core:&mut Core,entry:NameId,constructor:NameId,slots:&[usize],transient:&[bool],arguments:usize,payable:bool,shape:StateLowering.ResultShape<'_>) -> StateLowering.Phases
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run StateLowering.lower(book,&mut core.*,entry,constructor,slots,transient,arguments,payable,move shape)
+}
+
+pub effect fn specialize(book:&Book,core:&mut Core,entry:NameId,arguments:&[Argument]) -> Program
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run WordLowering.specialize(book,&mut core.*,entry,arguments)
+}
+
+fn opcode(operator:Operator) -> Opcode {
+  return match operator {
+    Operator.Add => Opcode.Add
+    Operator.Sub => Opcode.Sub
+    Operator.Mul => Opcode.Mul
+    Operator.Div => Opcode.Div
+    Operator.Mod => Opcode.Mod
+    Operator.SignedDiv => Opcode.Sdiv
+    Operator.SignedMod => Opcode.Smod
+    Operator.AddMod => Opcode.Addmod
+    Operator.MulMod => Opcode.Mulmod
+    Operator.Exp => Opcode.Exp
+    Operator.SignExtend => Opcode.Signextend
+    Operator.Less => Opcode.Lt
+    Operator.Greater => Opcode.Gt
+    Operator.SignedLess => Opcode.Slt
+    Operator.SignedGreater => Opcode.Sgt
+    Operator.Equal => Opcode.Eq
+    Operator.IsZero => Opcode.Iszero
+    Operator.And => Opcode.And
+    Operator.Or => Opcode.Or
+    Operator.Xor => Opcode.Xor
+    Operator.Not => Opcode.Not
+    Operator.Byte => Opcode.Byte
+    Operator.ShiftLeft => Opcode.Shl
+    Operator.ShiftRight => Opcode.Shr
+    Operator.ShiftRightSigned => Opcode.Sar
+    Operator.Keccak => Opcode.Keccak256
+  }
+}
+
+fn factOpcode(fact:Fact) -> Opcode {
+  return match fact {
+    Fact.Caller => Opcode.Caller
+    Fact.Value => Opcode.Callvalue
+    Fact.Balance => Opcode.Selfbalance
+    Fact.SelfAddress => Opcode.Address
+    Fact.Timestamp => Opcode.Timestamp
+    Fact.Number => Opcode.Number
+    Fact.ChainId => Opcode.Chainid
+    Fact.CalldataSize => Opcode.Calldatasize
+  }
+}
+
+effect fn plain(code:&mut List<Instruction>,op:Opcode) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Plain{opcode:op})
+}
+effect fn push(code:&mut List<Instruction>,value:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Push{value:Word.fromU64(usize.toU64(value))})
+}
+
+fn arity(op:Operator) -> usize {
+  if op==Operator.Not || op==Operator.IsZero {return 1}
+  if op==Operator.AddMod || op==Operator.MulMod {return 3}
+  return 2
+}
+
+// The expression graph is topological. Each visited reference must precede its
+// parent. Sharing is expanded under a budget to bound code size and stack depth.
+effect fn emitNode(p:&Program,index:usize,parent:usize,depth:usize,budget:&mut usize,code:&mut List<Instruction>) -> ()
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  if index>=parent || depth>=256 || budget.*==0 {fail AssemblyError.InvalidProgram}
+  budget.*=budget.*-1
+  match p.nodes.get(index) {
+    Flat.Constant{value} => {run code.append(Instruction.Push{value:value})}
+    Flat.Parameter{index:arg} => {
+      run push(&mut code.*,4+32*u32.toUsize(arg))
+      run plain(&mut code.*,Opcode.Calldataload)
+    }
+    Flat.CalldataWord{offset} => {
+      run push(&mut code.*,u32.toUsize(offset))
+      run plain(&mut code.*,Opcode.Calldataload)
+    }
+    Flat.Local{slot} => {
+      run push(&mut code.*,64+32*u32.toUsize(slot))
+      run plain(&mut code.*,Opcode.Mload)
+    }
+    Flat.Environment{fact} => {run plain(&mut code.*,factOpcode(fact))}
+    Flat.Load{slot} => {
+      run emitNode(p,u32.toUsize(slot),index,depth+1,&mut budget.*,&mut code.*)
+      run plain(&mut code.*,Opcode.Sload)
+    }
+    Flat.TransientLoad{slot} => {
+      run emitNode(p,u32.toUsize(slot),index,depth+1,&mut budget.*,&mut code.*)
+      run plain(&mut code.*,Opcode.Tload)
+    }
+    Flat.Primitive{operator,arguments,count} => {
+      let n=u32.toUsize(count)
+      let start=u32.toUsize(arguments)
+      if n!=arity(operator) || start>p.operands.length() || n>p.operands.length()-start {fail AssemblyError.InvalidProgram}
+      let shift=operator==Operator.ShiftLeft || operator==Operator.ShiftRight || operator==Operator.ShiftRightSigned
+      let mut i:usize=0
+      while i<n {
+        let child=p.operands.get(start+if shift {i} else {n-1-i})
+        run emitNode(p,u32.toUsize(child),index,depth+1,&mut budget.*,&mut code.*)
+        i=i+1
+      }
+      run plain(&mut code.*,opcode(operator))
+    }
+    Flat.Pick{condition,then:yes,otherwise:no} => {
+      run emitNode(p,u32.toUsize(no),index,depth+1,&mut budget.*,&mut code.*)
+      run emitNode(p,u32.toUsize(yes),index,depth+1,&mut budget.*,&mut code.*)
+      run emitNode(p,u32.toUsize(condition),index,depth+1,&mut budget.*,&mut code.*)
+      // Comparisons already produce zero or one. Normalize arbitrary words.
+      let boolean=match p.nodes.get(u32.toUsize(condition)) {
+        Flat.Primitive{operator,arguments:_,count:_} => operator==Operator.Equal || operator==Operator.IsZero ||
+          operator==Operator.Less || operator==Operator.Greater || operator==Operator.SignedLess || operator==Operator.SignedGreater
+        _ => false
+      }
+      if !boolean {run plain(&mut code.*,Opcode.Iszero)
+        run plain(&mut code.*,Opcode.Iszero)}
+      run push(&mut code.*,0)
+      run plain(&mut code.*,Opcode.Sub)
+      run code.append(Instruction.Swap{depth:1})
+      run code.append(Instruction.Dup{depth:3})
+      run plain(&mut code.*,Opcode.Xor)
+      run plain(&mut code.*,Opcode.And)
+      run plain(&mut code.*,Opcode.Xor)
+    }
+    _ => {fail AssemblyError.InvalidProgram}
+  }
+}
+
+effect fn validateExpressions(program:&Program,limit:usize,wordProgram:bool,frameLocals:bool) -> () ! AssemblyError {
+  let mut node:usize=0
+  while node<limit {
+    let valid=match program.nodes.get(node) {
+      Flat.Parameter{index:arg} => u32.toUsize(arg)<program.parameters
+      Flat.Constant{..} | Flat.CalldataWord{..} | Flat.Environment{..} => true
+      // State transformers use scratch memory to encode log payloads.
+      Flat.Local{..} => frameLocals
+      Flat.Load{slot} => u32.toUsize(slot)<node
+      Flat.TransientLoad{slot} => u32.toUsize(slot)<node
+      Flat.Primitive{operator,arguments,count} => {
+        let start=u32.toUsize(arguments)
+        let length=u32.toUsize(count)
+        if length!=arity(operator) || start>program.operands.length() || length>program.operands.length()-start {fail AssemblyError.InvalidProgram}
+        let mut i:usize=0
+        while i<length {
+          if u32.toUsize(program.operands.get(start+i))>=node {fail AssemblyError.InvalidProgram}
+          i=i+1
+        }
+        true
+      }
+      Flat.Pick{condition,then:yes,otherwise:no} => u32.toUsize(condition)<node && u32.toUsize(yes)<node && u32.toUsize(no)<node
+      Flat.Return{value} => wordProgram && node==limit-1 && u32.toUsize(value)<node
+      _ => false
+    }
+    if !valid {fail AssemblyError.InvalidProgram}
+    node=node+1
+  }
+}
+
+/// Select a single word expression or a word-returning frame. Only the final
+/// node can be a return. Validate in a temporary buffer before appending code.
+pub effect fn select(program:&Program,code:&mut List<Instruction>) -> ()
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let n=program.nodes.length()
+  if n==0 {fail AssemblyError.InvalidProgram}
+  run validateExpressions(program,n,true,true)
+  let mut remaining:usize=24576
+  let mut selected=List<Instruction>.make()
+  match program.nodes.get(n-1) {
+    Flat.Return{value} => {
+      run emitNode(program,u32.toUsize(value),n-1,0,&mut remaining,&mut selected)
+      run push(&mut selected,0)
+      run plain(&mut selected,Opcode.Mstore)
+      run push(&mut selected,32)
+      run push(&mut selected,0)
+      run plain(&mut selected,Opcode.Return)
+    }
+    _ => {run emitNode(program,n-1,n,0,&mut remaining,&mut selected)}
+  }
+  run code.appendSlice(selected.asSlice())
+}
+
+/// Forward the remaining gas for a prepared Cancun CALL or STATICCALL.
+pub effect fn invoke(code:&mut List<Instruction>,query:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  run plain(&mut code.*,Opcode.Gas)
+  run plain(&mut code.*,if query {Opcode.Staticcall} else {Opcode.Call})
+}
+
+effect fn selectLog(p:&Program,first:usize,topics:u32,count:u32,data:u32,words:u32,budget:&mut usize,code:&mut List<Instruction>) -> ()
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let n=u32.toUsize(count)
+  let length=u32.toUsize(words)
+  let start=u32.toUsize(topics)
+  let payload=u32.toUsize(data)
+  if n==0 || n>4 || start>p.operands.length() || n>p.operands.length()-start ||
+     payload>p.operands.length() || length>p.operands.length()-payload {fail AssemblyError.InvalidProgram}
+  let mut i:usize=0
+  while i<length {
+    run emitNode(p,u32.toUsize(p.operands.get(payload+i)),first,0,&mut budget.*,&mut code.*)
+    run push(&mut code.*,64+32*i)
+    run plain(&mut code.*,Opcode.Mstore)
+    i=i+1
+  }
+  i=n
+  while i>0 {
+    i=i-1
+    run emitNode(p,u32.toUsize(p.operands.get(start+i)),first,0,&mut budget.*,&mut code.*)
+  }
+  run push(&mut code.*,32*length)
+  run push(&mut code.*,64)
+  run plain(&mut code.*,if n==1 {Opcode.Log1} else if n==2 {Opcode.Log2} else if n==3 {Opcode.Log3} else {Opcode.Log4})
+}
+
+/// A state transformer's final stores use the same pre-state. Evaluate every
+/// right-hand side before committing any store, preserving captured old values.
+pub effect fn selectState(program:&Program,code:&mut List<Instruction>) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  return run selectPart(program,&mut code.*,false)
+}
+
+pub effect fn selectPart(program:&Program,code:&mut List<Instruction>,resumed:bool) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let n=program.nodes.length()
+  // The last node can hand off control. The status from its CALL enters
+  // the same bounded-reply and revert handling as every outbound request.
+  let send=n!=0 && match program.nodes.get(n-1) {Flat.Send{..} => true _ => false}
+  if resumed && send {fail AssemblyError.InvalidProgram}
+  let end=if send {n-1} else {n}
+  let mut first=end
+  while first>0 {
+    match program.nodes.get(first-1) {
+      Flat.Capture{..} => {}
+      Flat.Log{..} => {}
+      Flat.Store{..} => {}
+      Flat.TransientStore{..} => {}
+      _ => {break}
+    }
+    first=first-1
+  }
+  if first==n {fail AssemblyError.InvalidProgram}
+  run validateExpressions(program,first,false,resumed)
+  let mut selected=List<Instruction>.make()
+  let mut budget:usize=24576
+  // These logs and stores use the storage visible at the start of this
+  // phase. LOG cannot change it. Only CALL crosses between the phases.
+  let mut stores=first
+  while stores<end {
+    if let Flat.Capture{slot,value}=program.nodes.get(stores) {
+      if !send || resumed || slot>=64 {fail AssemblyError.InvalidProgram}
+      run emitNode(program,u32.toUsize(value),first,0,&mut budget,&mut selected)
+      run push(&mut selected,64+32*u32.toUsize(slot))
+      run plain(&mut selected,Opcode.Mstore)
+    } else {break}
+    stores=stores+1
+  }
+  let captures=stores!=first
+  while stores<end {
+    if let Flat.Log{topics,count,data,words}=program.nodes.get(stores) {
+      if resumed || captures {fail AssemblyError.InvalidProgram}
+      run selectLog(program,first,topics,count,data,words,&mut budget,&mut selected)
+    } else {break}
+    stores=stores+1
+  }
+  if send {
+    if let Flat.Send{target,amount}=program.nodes.get(end) {
+      let mut zero:usize=0
+      while zero<4 {run push(&mut selected,0)
+        zero=zero+1}
+      run emitNode(program,u32.toUsize(amount),first,0,&mut budget,&mut selected)
+      run emitNode(program,u32.toUsize(target),first,0,&mut budget,&mut selected)
+    }
+  }
+  if end-stores>64 {fail AssemblyError.InvalidProgram}
+  let mut i=end
+  while i>stores {
+    i=i-1
+    let value=match program.nodes.get(i) {
+      Flat.Store{value,slot:_} => value
+      Flat.TransientStore{value,slot:_} => value
+      _ => {fail AssemblyError.InvalidProgram}
+    }
+    run emitNode(program,u32.toUsize(value),first,0,&mut budget,&mut selected)
+  }
+  while i<end {
+    let slot=match program.nodes.get(i) {
+      Flat.Store{slot,value:_} => slot
+      Flat.TransientStore{slot,value:_} => slot
+      _ => {fail AssemblyError.InvalidProgram}
+    }
+    if u32.toUsize(slot)>=first {fail AssemblyError.InvalidProgram}
+    match program.nodes.get(u32.toUsize(slot)) {
+      Flat.Constant{value} => {run selected.append(Instruction.Push{value:value})}
+      _ => {fail AssemblyError.InvalidProgram}
+    }
+    let op=match program.nodes.get(i) {Flat.Store{..} => Opcode.Sstore _ => Opcode.Tstore}
+    run plain(&mut selected,op)
+    i=i+1
+  }
+  if send {run invoke(&mut selected,false)} else if !resumed {run plain(&mut selected,Opcode.Stop)}
+  run code.appendSlice(selected.asSlice())
 }
 
 /// The slots of a state, by the contract's layout: its storage in `storage`, its transient
 /// fields in `transient`. Both runs are compared in slots.
-pub effect fn project(book: &Book, contract: NameId, state: TermId, storage: &mut List<Cell>, transient: &mut List<Cell>) -> ()
-  ! StageUnavailable | OutOfMemoryError
-  ? &mut Allocator {
-  fail StageUnavailable.Project
+pub effect fn project(book: &Book, core: &mut Core, state: usize, constructor: NameId, layout: &Projection.Layout<'_>) -> Projection.State
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run Projection.project(book, &mut core.*, state, constructor, layout)
 }
 
-/// The reference meaning of a case: for each frame the kernel term
-/// `Tx.run(Contract.entry(calldata), env, s, bal)` of the checked book, evaluated by the
-/// checker's own evaluator and driven by the frame's answers. It never sees `lower`, `select`
-/// or `assemble`, so it can show any of them wrong. One outcome per frame.
-pub effect fn evaluate(book: &Book, contract: NameId, case: &Case, out: &mut List<Outcome>) -> ()
-  ! StageUnavailable | OutOfMemoryError
-  ? &mut Allocator {
-  fail StageUnavailable.Evaluate
+/// Evaluate the checked contract's ABI entry on a closed state and frame.
+pub effect fn evaluate(book:&Book,core:&mut Core,entry:NameId,state:usize,ctx:&Context,calldata:&[u8],answers:&[Reply<'_>]) -> Model.Outcome
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run Model.evaluate(book,&mut core.*,entry,state,ctx,calldata,answers)
 }
 
-/// The same case, run as bytecode on the built-in EVM from the projected slots.
-pub effect fn execute(runtime: &[u8], storage: &[Cell], transient: &[Cell], case: &Case, out: &mut List<Outcome>) -> ()
-  ! StageUnavailable | OutOfMemoryError
-  ? &mut Allocator {
-  fail StageUnavailable.Execute
+/// Convert the VM's frame-exit state to the chain observation. Its frame
+/// balance includes the incoming transfer, which an outer revert also undoes.
+pub fn observe(frame:VM.FrameResult, priorBalance:Word) -> Outcome {
+  return Outcome{
+    mapHashes:move frame.mapHashes,reverted:frame.reverted,output:move frame.data,storage:move frame.storage,
+    transient:move frame.transient,balance:if frame.reverted {priorBalance} else {frame.balance},
+    trace:Trace{logs:move frame.logs,calls:move frame.calls},
+  }
+}
+
+/// Run a gas-abstracted frame with its flat pre-order callback subtree.
+effect fn executeTree(runtime:&[u8],storage:&[Cell],transient:&[Cell],address:Word,chain:Word,
+                      before:Word,frame:&Frame,children:&[Frame]) -> VM.FrameResult
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  if address.byteLength()>20 || frame.caller.byteLength()>20 || (frame.readOnly && frame.value.byteLength()!=0) {
+    fail VmError.InvalidSchedule
+  }
+  let selfCall=frame.caller.compare(address)==0
+  let credited=if selfCall {before} else {before.wrappingAdd(frame.value)}
+  if (selfCall && frame.value.compare(before)>0) || credited.compare(before)<0 {fail VmError.InvalidSchedule}
+  let ctx=VM.Context{address:address,chain:chain,caller:frame.caller,value:frame.value,
+    readOnly:frame.readOnly,timestamp:frame.timestamp,number:frame.number,balance:credited}
+  let replies=run VM.scriptPlan(frame,children)
+  let empty=List<Cell>.make()
+  let start=if frame.newTransaction {empty.asSlice()} else {transient}
+  return run VM.executeObserved(runtime,frame.calldata.asSlice(),storage,start,&ctx,100000,replies.asSlice())
+}
+
+pub effect fn executeFrame(runtime:&[u8],storage:&[Cell],transient:&[Cell],address:Word,chain:Word,
+                           before:Word,frame:&Frame) -> Outcome ! VmError | OutOfMemoryError ? &mut Allocator {
+  let result=run executeTree(runtime,storage,transient,address,chain,before,frame,&[])
+  return observe(move result,before)
+}
+
+/// Append the root receipt followed by its callbacks in entry order.
+pub effect fn executeBranch(runtime:&[u8],storage:&[Cell],transient:&[Cell],address:Word,chain:Word,
+                            before:Word,frame:&Frame,children:&[Frame],out:&mut List<Outcome>) -> ()
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let result=run executeTree(runtime,storage,transient,address,chain,before,frame,children)
+  let mut receipts=move result.callbacks
+  // Keep the root's effect journal separate from the callback exit snapshots.
+  let root=Outcome{mapHashes:move result.mapHashes,reverted:result.reverted,output:move result.data,storage:move result.storage,
+    transient:move result.transient,balance:if result.reverted {before} else {result.balance},
+    trace:Trace{logs:move result.logs,calls:move result.calls}}
+  run out.append(move root)
+  let mut pending=List<Outcome>.make()
+  while receipts.length()>0 {
+    let last=receipts.length()-1
+    let receipt=receipts.remove(last)
+    run pending.append(Outcome{mapHashes:List<VM.MapHash>.make(),reverted:receipt.reverted,output:move receipt.data,storage:move receipt.storage,transient:move receipt.transient,
+      balance:receipt.balance,trace:Trace{logs:move receipt.logs,calls:move receipt.calls}})
+  }
+  while pending.length()>0 {
+    let last=pending.length()-1
+    run out.append(move pending.remove(last))
+  }
+}
+
+/// Run one case from the independently projected state. A failed case
+/// (including an invalid schedule or unsupported world operation) appends
+/// no prefix of results. A contract REVERT is an ordinary observed outcome.
+pub effect fn execute(runtime:&[u8],storage:&[Cell],transient:&[Cell],case:&Case,out:&mut List<Outcome>) -> ()
+  ! VmError | OutOfMemoryError ? &mut Allocator {
+  let mut results=List<Outcome>.make()
+  let mut i:usize=0
+  let mut previous:usize=0
+  while i<case.frames.length() {
+    let frame=&case.frames.asSlice()[i]
+    let n=Script.descendants(frame,case.frames.length()-i-1)
+    if n>case.frames.length()-i-1 {fail VmError.InvalidSchedule}
+    let children=Slice.view(case.frames.asSlice(),i+1,n)
+    let mut branch=List<Outcome>.make()
+    if i==0 {
+      run executeBranch(runtime,storage,transient,case.address,case.chain,case.balance,frame,children,&mut branch)
+    } else {
+      let last=&case.frames.asSlice()[previous]
+      if !frame.newTransaction && (frame.number.compare(last.number)!=0 || frame.timestamp.compare(last.timestamp)!=0) {fail VmError.InvalidSchedule}
+      let prior=&results.asSlice()[previous]
+      run executeBranch(runtime,prior.storage.asSlice(),prior.transient.asSlice(),case.address,case.chain,prior.balance,frame,children,&mut branch)
+    }
+    if branch.length()!=n+1 {fail VmError.InvalidSchedule}
+    previous=i
+    i=i+n+1
+    run results.appendList(move branch)
+  }
+  run out.appendList(move results)
 }

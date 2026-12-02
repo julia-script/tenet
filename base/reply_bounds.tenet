@@ -1,0 +1,92 @@
+import Base
+import ./trace.bend as F
+
+# Tenet caps the bytes delivered by a contract call, on both success and failure.
+def limit() -> U32: 4096
+
+def fits(room: Nat,data: F.Bytes) -> Bool:
+  match room data:
+    case any Nil{}: True{}
+    case 0n Con{head,tail}: False{}
+    case 1n+p Con{head,tail}: fits(p,tail)
+
+def allowed(n: U32,data: F.Bytes) -> Bool: fits(U32.to_nat(n),data)
+
+def acceptable(n: U32,reply: F.Reply) -> Bool:
+  match reply:
+    case F.Good{data}: allowed(n,data)
+    case F.Bad{data}: allowed(n,data)
+
+def choose(-S: Data,ok: Bool,reply: F.Reply,next: F.Reply -> F.Run<S>) -> F.Run<S>:
+  match ok:
+    case True{}: next(reply)
+    case False{}: F.Stop{Nil{}}
+
+def deliver(-S: Data,n: U32,+reply: F.Reply,next: F.Reply -> F.Run<S>) -> F.Run<S>:
+  choose(S,acceptable(n,reply),reply,next)
+
+# The compiler supplies the static upper bound on call and log instructions.
+# Every effect consumes one step. An unresolved effect at exhaustion reverts.
+def observed(-S: Data,fuel: Nat,tree: F.Run<S>) -> F.Run<S>:
+  match fuel tree:
+    case any F.Stop{data}: F.Stop{data}
+    case any F.Over{s,data}: F.Over{s,data}
+    case 1n+p F.Logged{event,rest}: F.Logged{event,observed(S,p,rest)}
+    case 1n+p F.Yield{s,req,k}: F.Yield{s,req,back => balance => reply => deliver(S,limit(),reply,r => observed(S,p,k(back,balance,r)))}
+    case 1n+p F.Ask{s,req,k}: F.Ask{s,req,back => balance => reply => deliver(S,limit(),reply,r => observed(S,p,k(back,balance,r)))}
+    case 0n F.Logged{event,rest}: F.Stop{Nil{}}
+    case 0n F.Yield{s,req,k}: F.Stop{Nil{}}
+    case 0n F.Ask{s,req,k}: F.Stop{Nil{}}
+
+# The decoded EVM guard rejects exactly when the unsigned byte count exceeds its immediate.
+def evm_allows(n: U32,data: F.Bytes) -> Bool:
+  Nat.is_le(List.length(&2,Word(8n),data),U32.to_nat(n))
+
+def length_fits(+room: Nat,+data: F.Bytes) -> {Nat.is_le(List.length(&2,Word(8n),data),room) == fits(room,data) : Bool}:
+  match room data:
+    case 0n Nil{}: {==}
+    case 1n+p Nil{}: {==}
+    case 0n Con{h,t}: {==}
+    case 1n+p Con{h,t}: length_fits(p,t)
+
+def evm_acceptable(n: U32,reply: F.Reply) -> Bool:
+  match reply:
+    case F.Good{data}: evm_allows(n,data)
+    case F.Bad{data}: evm_allows(n,data)
+
+def opcode(-S: Data,n: U32,+r: F.Reply,k: F.Reply -> F.Run<S>) -> F.Run<S>:
+  choose(S,evm_acceptable(n,r),r,k)
+
+def reply_fits(+n: U32,+r: F.Reply) -> {evm_acceptable(n,r) == acceptable(n,r) : Bool}:
+  match r:
+    case F.Good{data}: length_fits(U32.to_nat(n),data)
+    case F.Bad{data}: length_fits(U32.to_nat(n),data)
+
+def same_delivery(-S: Data,+n: U32,+r: F.Reply,k: F.Reply -> F.Run<S>) -> {opcode(S,n,r,k) == deliver(S,n,r,k) : F.Run<S>}:
+  Equal.cong(Bool,F.Run<S>,ok => choose(S,ok,r,k),evm_acceptable(n,r),acceptable(n,r),reply_fits(n,r))
+
+# An empty revert requires no postcondition. Consequently every invariant
+# established for all raw replies also holds after imposing the response cap.
+def keep_choice(-S: Data,-T: Data,-I: S -> Word(256n) -> Type,-tr: S -> T,-t0: T,-b: Word(256n),
+                ok: Bool,-r: F.Reply,-k: F.Reply -> F.Run<S>,h: F.Keeps(S,T,I,tr,t0,b,k(r))) ->
+    F.Keeps(S,T,I,tr,t0,b,choose(S,ok,r,k)):
+  match ok:
+    case True{}: h
+    case False{}: Unit{}
+
+def keeps_delivered(-S: Data,-T: Data,-I: S -> Word(256n) -> Type,-tr: S -> T,-t0: T,-b: Word(256n),
+                    +r: F.Reply,-k: F.Reply -> F.Run<S>,h: F.Keeps(S,T,I,tr,t0,b,k(r))) ->
+    F.Keeps(S,T,I,tr,t0,b,deliver(S,limit(),r,k)):
+  keep_choice(S,T,I,tr,t0,b,acceptable(limit(),r),r,k,h)
+
+def move_choice(-S: Data,-T: Data,-I: S -> Word(256n) -> Type,-tr: S -> T,-R: S -> S -> F.Out -> Type,-a: S,-b: Word(256n),
+                ok: Bool,-r: F.Reply,-k: F.Reply -> F.Run<S>,h: F.Moves(S,T,I,tr,R,a,b,k(r))) ->
+    F.Moves(S,T,I,tr,R,a,b,choose(S,ok,r,k)):
+  match ok:
+    case True{}: h
+    case False{}: Unit{}
+
+def moves_delivered(-S: Data,-T: Data,-I: S -> Word(256n) -> Type,-tr: S -> T,-R: S -> S -> F.Out -> Type,-a: S,-b: Word(256n),
+                    +r: F.Reply,-k: F.Reply -> F.Run<S>,h: F.Moves(S,T,I,tr,R,a,b,k(r))) ->
+    F.Moves(S,T,I,tr,R,a,b,deliver(S,limit(),r,k)):
+  move_choice(S,T,I,tr,R,a,b,acceptable(limit(),r),r,k,h)

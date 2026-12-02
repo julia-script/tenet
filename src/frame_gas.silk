@@ -1,0 +1,276 @@
+//! Cancun frame charges. Refunds accumulate separately from the remaining gas.
+import word { Word }
+import silk.collections.hash { Hash, HashKey, HashSeed }
+import silk.collections.hash_map { HashMap }
+import silk.core.option { Option }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+
+pub enum VmError { OutOfGas, StackUnderflow, StackOverflow, BadJump, WriteInStaticFrame, InvalidInstruction, UnsupportedInstruction, ResourceLimit, MissingReply, MissingBlockHash, InvalidSchedule, ReturnDataBounds, UnsupportedPrecompile }
+
+pub struct AccountBalance {pub address:Word,pub amount:Word}
+impl Copy for AccountBalance {}
+
+pub struct ChangedSlot {pub address:Word,pub key:Word,pub value:Word,pub transient:bool}
+impl Copy for ChangedSlot {}
+// The hash selects a bucket. Full address, key and storage class decide equality.
+struct JournalKey {address:Word,key:Word,transient:bool}
+impl Copy for JournalKey {}
+impl JournalKey {
+  fn same(a:&Self,b:&Self) -> bool {
+    return a.transient==b.transient && a.address.compare(b.address)==0 && a.key.compare(b.key)==0
+  }
+  fn hash(self:&Self,seed:&HashSeed) -> u64 {
+    let mut hash=Hash.mix(seed,if self.transient {1} else {0})
+    let mut i:usize=0
+    while i<4 {
+      hash=Hash.combine(hash,self.address.limbs[i])
+      hash=Hash.combine(hash,self.key.limbs[i])
+      i=i+1
+    }
+    return hash
+  }
+}
+impl HashKey for JournalKey {
+  equals: JournalKey.same
+  hash: JournalKey.hash
+}
+
+struct AccountNonce {address:Word,value:u64}
+impl Copy for AccountNonce {}
+pub struct NewContract {pub address:Word,pub runtime:List<u8>,pub destroyed:bool}
+struct AccessedSlot {address:Word,key:Word}
+impl Copy for AccessedSlot {}
+
+pub struct BlockHash {pub known:bool,pub hash:Word}
+impl Copy for BlockHash {}
+
+pub struct Header {
+  pub coinbase:Word,pub gasPrice:Word,pub gasLimit:Word,pub prevRandao:Word,pub baseFee:Word,pub blobBaseFee:Word,
+}
+impl Copy for Header {}
+impl Header {
+  pub fn empty() -> Header {
+    let z=Word.zero()
+    return Header{coinbase:z,gasPrice:z,gasLimit:z,prevRandao:z,baseFee:z,blobBaseFee:Word.fromU64(1)}
+  }
+}
+
+pub struct Meter {
+  pub origin:Word,pub header:Header,pub history:List<BlockHash>,pub blobs:List<Word>,
+  pub writes:List<ChangedSlot>, writeIndex:HashMap<JournalKey,usize>, nonces:List<AccountNonce>, pub created:List<NewContract>,
+  pub enabled:bool,pub system:bool,
+  pub left:u64,
+  pub refund:u64,
+  warm:List<AccessedSlot>, accounts:List<Word>,pub balances:List<AccountBalance>,
+}
+impl Meter {
+  pub fn make(enabled:bool,gas:u64) -> Meter {
+    return Meter{enabled:enabled,system:false,left:gas,refund:0,origin:Word.zero(),header:Header.empty(),history:List<BlockHash>.make(),blobs:List<Word>.make(),writes:List<ChangedSlot>.make(),writeIndex:HashMap<JournalKey,usize>.make(HashSeed{value:0}),nonces:List<AccountNonce>.make(),created:List<NewContract>.make(),warm:List<AccessedSlot>.make(),accounts:List<Word>.make(),balances:List<AccountBalance>.make()}
+  }
+  pub effect fn child(self:&Self,gas:u64) -> Meter ! OutOfMemoryError ? &mut Allocator {
+    let mut next=Meter.make(true,gas)
+    next.system=self.system
+    next.origin=self.origin
+    next.header=self.header
+    run next.history.appendSlice(self.history.asSlice())
+    run next.blobs.appendSlice(self.blobs.asSlice())
+    run next.writes.appendSlice(self.writes.asSlice())
+    run next.writeIndex.reserve(self.writes.length())
+    let mut j:usize=0
+    while j<self.writes.length() {
+      let change=self.writes.get(j)
+      drop run next.writeIndex.insert(JournalKey{address:change.address,key:change.key,transient:change.transient},j)
+      j=j+1
+    }
+    run next.nonces.appendSlice(self.nonces.asSlice())
+    let mut i:usize=0
+    while i<self.created.length() {
+      let item=&self.created.asSlice()[i]
+      let mut code=List<u8>.make()
+      run code.appendBytes(item.runtime.asSlice())
+      run next.created.append(NewContract{address:item.address,runtime:move code,destroyed:item.destroyed})
+      i=i+1
+    }
+    next.refund=self.refund
+    run next.warm.appendSlice(self.warm.asSlice())
+    run next.accounts.appendSlice(self.accounts.asSlice())
+    run next.balances.appendSlice(self.balances.asSlice())
+    return move next
+  }
+  pub fn creation(self:&Self,address:Word) -> usize {
+    let mut i:usize=0
+    while i<self.created.length() && self.created.asSlice()[i].address.compare(address)!=0 {i=i+1}
+    return i
+  }
+  pub fn deleted(self:&Self,address:Word) -> bool {
+    let i=self.creation(address)
+    return i<self.created.length() && self.created.asSlice()[i].destroyed
+  }
+  pub fn nonce(self:&Self,address:Word) -> u64 {
+    let mut i:usize=0
+    while i<self.nonces.length() {
+      let item=self.nonces.get(i)
+      if item.address.compare(address)==0 {return item.value}
+      i=i+1
+    }
+    return 0
+  }
+  pub effect fn setNonce(self:&mut Self,address:Word,nonce:u64) -> () ! OutOfMemoryError ? &mut Allocator {
+    let value=AccountNonce{address:address,value:nonce}
+    let mut i:usize=0
+    while i<self.nonces.length() {
+      if self.nonces.get(i).address.compare(address)==0 {self.nonces.set(i,value)
+        return}
+      i=i+1
+    }
+    if nonce!=0 {run self.nonces.append(value)}
+  }
+  pub effect fn touch(self:&mut Self,address:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut i:usize=0
+    while i<self.accounts.length() && self.accounts.get(i).compare(address)!=0 {i=i+1}
+    if i==self.accounts.length() {run self.accounts.append(address)}
+  }
+  pub fn balance(self:&Self,address:Word) -> Word {
+    let mut i:usize=0
+    while i<self.balances.length() {
+      let item=self.balances.get(i)
+      if item.address.compare(address)==0 {return item.amount}
+      i=i+1
+    }
+    return Word.zero()
+  }
+  pub effect fn deposit(self:&mut Self,address:Word,value:Word) -> () ! VmError | OutOfMemoryError ? &mut Allocator {
+    if value.byteLength()==0 {return}
+    let current=self.balance(address)
+    let increased=current.wrappingAdd(value)
+    if increased.compare(current)<0 {fail VmError.InvalidSchedule}
+    run self.setBalance(address,increased)
+  }
+  pub effect fn setBalance(self:&mut Self,address:Word,value:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut i:usize=0
+    while i<self.balances.length() {
+      let item=self.balances.get(i)
+      if item.address.compare(address)==0 {
+        self.balances.set(i,AccountBalance{address:address,amount:value})
+        return
+      }
+      i=i+1
+    }
+    run self.balances.append(AccountBalance{address:address,amount:value})
+  }
+  pub effect fn account(self:&mut Self,address:Word,warmCost:u64) -> () ! VmError | OutOfMemoryError ? &mut Allocator {
+    if !self.enabled {return}
+    let mut i:usize=0
+    while i<self.accounts.length() && self.accounts.get(i).compare(address)!=0 {i=i+1}
+    if i==self.accounts.length() {
+      run self.accounts.append(address)
+      run self.charge(2600)
+    } else {run self.charge(warmCost)}
+  }
+  pub effect fn touchSlot(self:&mut Self,address:Word,key:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.warm.append(AccessedSlot{address:address,key:key})
+  }
+  pub effect fn begin(self:&mut Self,caller:Word,account:Word) -> () ! OutOfMemoryError ? &mut Allocator {
+    self.origin=caller
+    if self.system {return}
+    run self.accounts.append(caller)
+    run self.accounts.append(account)
+    let beneficiary=self.header.coinbase
+    run self.touch(beneficiary)
+    let mut precompile:u64=1
+    while precompile<=10 {run self.accounts.append(Word.fromU64(precompile))
+      precompile=precompile+1}
+  }
+  pub effect fn charge(self:&mut Self,cost:u64) -> () ! VmError {
+    if !self.enabled {return}
+    if cost>self.left {fail VmError.OutOfGas}
+    self.left=self.left-cost
+  }
+  pub effect fn sized(self:&mut Self,size:Word,rate:u64,byWord:bool) -> () ! VmError {
+    if !self.enabled || size.byteLength()==0 {return}
+    let units=if byWord {size.wrappingSub(Word.fromU64(1)).shiftRight(Word.fromU64(5)).wrappingAdd(Word.fromU64(1))} else {size}
+    if units.compare(Word.fromU64(self.left/rate))>0 {fail VmError.OutOfGas}
+    run self.charge(units.limbs[0]*rate)
+  }
+  pub effect fn expand(self:&mut Self,offset:Word,length:Word,oldBytes:usize) -> () ! VmError {
+    if !self.enabled || length.byteLength()==0 {return}
+    let end=offset.wrappingAdd(length)
+    if end.compare(offset)<0 || end.byteLength()>6 {fail VmError.OutOfGas}
+    let words=(end.limbs[0]+31)/32
+    let old=usize.toU64(oldBytes/32)
+    if words<=old {return}
+    // (2^37)^2 / 512 already exceeds any possible frame budget.
+    if words>=137438953472 {fail VmError.OutOfGas}
+    let w=Word.fromU64(words)
+    let total=w.wrappingMul(w).shiftRight(Word.fromU64(9)).wrappingAdd(Word.fromU64(3*words))
+    let delta=total.wrappingSub(Word.fromU64(3*old+old*old/512))
+    if delta.byteLength()>8 {fail VmError.OutOfGas}
+    run self.charge(delta.limbs[0])
+  }
+  pub fn transientValue(self:&Self,address:Word,key:Word) -> Word {
+    let slot=JournalKey{address:address,key:key,transient:true}
+    if let Option<usize>.Some{value:index}=self.writeIndex.get(slot) {return self.writes.get(index).value}
+    return Word.zero()
+  }
+  pub effect fn remember(self:&mut Self,address:Word,key:Word,value:Word,transient:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+    let slot=JournalKey{address:address,key:key,transient:transient}
+    let change=ChangedSlot{address:address,key:key,value:value,transient:transient}
+    if let Option<usize>.Some{value:index}=self.writeIndex.get(slot) {
+      self.writes.set(index,change)
+      return
+    }
+    run self.writes.reserve(1)
+    drop run self.writeIndex.insert(slot,self.writes.length())
+    run self.writes.append(change)
+  }
+  pub effect fn storage(self:&mut Self,address:Word,key:Word,original:Word,current:Word,value:Word,write:bool) -> ()
+    ! OutOfMemoryError | VmError ? &mut Allocator {
+    if !self.enabled {return}
+    if write && self.left<=2300 {fail VmError.OutOfGas}
+    let mut i:usize=0
+    while i<self.warm.length() && (self.warm.get(i).key.compare(key)!=0 || self.warm.get(i).address.compare(address)!=0) {i=i+1}
+    let cold=i==self.warm.length()
+    if cold {
+      run self.warm.append(AccessedSlot{address:address,key:key})
+      run self.charge(2100)
+    }
+    if !write {
+      if !cold {run self.charge(100)}
+      return
+    }
+    let same=value.compare(current)==0
+    let clean=current.compare(original)==0
+    if same || !clean {run self.charge(100)} else {
+      run self.charge(if original.byteLength()==0 {20000} else {2900})
+    }
+    if same {return}
+    if original.byteLength()!=0 {
+      if current.byteLength()==0 {self.refund=self.refund-4800}
+      if value.byteLength()==0 {self.refund=self.refund+4800}
+    }
+    if !clean && original.compare(value)==0 {
+      let restore:u64=if original.byteLength()==0 {19900} else {2800}
+      self.refund=self.refund+restore
+    }
+  }
+}
+
+// Variable charges are applied when the interpreter consumes their operands.
+pub fn base(op:u8) -> u64 {
+  if op>=0x60 && op<=0x9f {return 3}
+  if op>=0xa0 && op<=0xa4 {return 375*(1+u8.toU64(op-0xa0))}
+  if op>=0x60 {return 0}
+  let costs:[u8;96]=[
+    0,3,5,3,5,5,5,5,8,8,10,5,3,3,3,3, // 0x00 through 0x0f
+    3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3, // 0x10 through 0x1f
+    30,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3, // 0x20 through 0x2f
+    2,0,2,2,2,3,2,3,2,3,2,0,0,2,3,0, // 0x30 through 0x3f
+    20,2,2,2,2,2,2,5,2,3,2,3,3,3,3,3, // 0x40 through 0x4f
+    2,3,3,3,0,0,8,10,2,2,2,1,100,100,3,2, // 0x50 through 0x5f
+  ]
+  return u8.toU64(costs[u8.toUsize(op)])
+}

@@ -1,0 +1,163 @@
+//! Multi-frame and handoff observations at the execute stage.
+import kernel { TermId }
+import pipeline as P { Answer, Case, Frame, Outcome }
+import machine as VM { Slot, VmError }
+import word { Word }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.testing.testing { Testing, AssertionError }
+
+fn w(value:u64) -> Word {return Word.fromU64(value)}
+
+effect fn input(value:u64,data:&[u8],newTx:bool,readOnly:bool) -> Frame ! OutOfMemoryError ? &mut Allocator {
+  let mut bytes=List<u8>.make()
+  run bytes.appendBytes(data)
+  return Frame{caller:w(1),value:w(value),readOnly:readOnly,newTransaction:newTx,timestamp:w(11),number:w(19),
+    calldata:move bytes,answers:List<Answer>.make()}
+}
+
+fn fixture() -> Case {
+  return Case{address:w(0xab),chain:w(42),state:TermId{index:0},balance:w(5),frames:List<Frame>.make()}
+}
+
+fn hasState(out:&Outcome,storage:u64,transient:u64,balance:u64) -> bool {
+  return VM.load(out.storage.asSlice(),w(0)).compare(w(storage))==0 &&
+    VM.load(out.transient.asSlice(),w(0)).compare(w(transient))==0 && out.balance.compare(w(balance))==0
+}
+
+effect fn script() -> () ! VmError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  // Increment both stores. Revert on nonempty calldata and return SELFBALANCE otherwise.
+  let code=b"\x5f\x54\x60\x01\x01\x5f\x55\x5f\x5c\x60\x01\x01\x5f\x5d\x36\x15\x60\x16\x57\x5f\x5f\xfd\x5b\x47\x5f\x52\x60\x20\x5f\xf3"
+  let slots=[Slot{key:w(0),value:w(10)}]
+  let transient=[Slot{key:w(0),value:w(20)}]
+  let mut testCase=fixture()
+  run testCase.frames.append(move run input(2,b"",false,false))
+  run testCase.frames.append(move run input(3,b"x",false,false))
+  run testCase.frames.append(move run input(0,b"",false,false))
+  run testCase.frames.append(move run input(0,b"",true,false))
+  run testCase.frames.append(move run input(0,b"",false,true))
+  let mut results=List<Outcome>.make()
+  run P.execute(code,&slots,&transient,&testCase,&mut results)
+  run Testing.expect(results.length()==5,"one outcome for each frame")
+  let first=&results.asSlice()[0]
+  run Testing.expect(!first.reverted && hasState(first,11,21,7) && first.output.length()==32 && first.output.get(31)==7,"frame sees both initial stores and credited value")
+  let reverted=&results.asSlice()[1]
+  run Testing.expect(reverted.reverted && hasState(reverted,11,21,7) && reverted.output.length()==0,"revert rolls back writes and incoming ETH")
+  let sibling=&results.asSlice()[2]
+  run Testing.expect(!sibling.reverted && hasState(sibling,12,22,7),"later frame sees original transient after rollback")
+  let next=&results.asSlice()[3]
+  run Testing.expect(!next.reverted && hasState(next,13,1,7),"new transaction clears transient storage")
+  let readonly=&results.asSlice()[4]
+  run Testing.expect(readonly.reverted && hasState(readonly,13,1,7),"exceptional write in static context rolls back")
+  let mut invalid=run input(0,b"",false,false)
+  invalid.number=w(20)
+  run testCase.frames.append(move invalid)
+  let rejected=match move run Effect.result(P.execute(code,&slots,&transient,&testCase,&mut results)) {
+    Result<(),VmError | OutOfMemoryError>.Success{value:_} => false
+    Result<(),VmError | OutOfMemoryError>.Failure{error} => match move error {
+      VmError fault => fault==VmError.InvalidSchedule
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+  run Testing.expect(rejected && results.length()==5,"invalid block change in a transaction leaves all earlier output intact")
+}
+
+effect fn handoff() -> () ! VmError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  // LOG0 then CALL the external account 0x20 with two wei, then REVERT.
+  let code=b"\x5f\x5f\xa0\x5f\x5f\x5f\x5f\x60\x02\x60\x20\x5a\xf1\x50\x5f\x5f\xfd"
+  let slots=[Slot{key:w(0),value:w(10)}]
+  let transient=[Slot{key:w(0),value:w(20)}]
+  let mut frame=run input(1,b"",false,false)
+  let mut reply=List<u8>.make()
+  run reply.appendBytes(b"ok")
+  run frame.answers.append(Answer{ok:true,data:move reply,gift:w(3),inner:0})
+  let out=run P.executeFrame(code,&slots,&transient,w(0xab),w(42),w(10),&frame)
+  run Testing.expect(out.reverted && hasState(&out,10,20,10) && out.trace.logs.length()==0 && out.trace.calls.length()==1,"reverted outer frame keeps the foreign handoff observation")
+  let call=&out.trace.calls.asSlice()[0]
+  run Testing.expect(call.logCount==1 && call.priorLogs.length()==1 && call.accepted && !call.readOnly &&
+    call.target.compare(w(32))==0 && call.value.compare(w(2))==0 && call.balance.compare(w(9))==0 &&
+    call.returnedBalance.compare(w(12))==0 && call.output.length()==2 && call.output.get(0)==111 &&
+    VM.load(call.storage.asSlice(),w(0)).compare(w(10))==0 && VM.load(call.transient.asSlice(),w(0)).compare(w(20))==0,
+    "trace records the callee-visible stores, log prefix, pre/post gift balances, and reply")
+  // Replace the final REVERT by an exceptional halt after the same external call.
+  let faulting=b"\x5f\x5f\xa0\x5f\x5f\x5f\x5f\x60\x02\x60\x20\x5a\xf1\x50\xfe"
+  let fault=run P.executeFrame(faulting,&slots,&transient,w(0xab),w(42),w(10),&frame)
+  run Testing.expect(fault.reverted && hasState(&fault,10,20,10) && fault.output.length()==0 && fault.trace.logs.length()==0 &&
+    fault.trace.calls.length()==1 && fault.trace.calls.asSlice()[0].priorLogs.length()==1,"external observations survive an exceptional halt")
+  let pure=run input(1,b"",false,false)
+  let exceptional=run P.executeFrame(b"\x60\xf1\x50\xfe",&slots,&transient,w(0xab),w(42),w(10),&pure)
+  run Testing.expect(exceptional.reverted && exceptional.trace.calls.length()==0 && hasState(&exceptional,10,20,10),
+    "an exceptional halt discards the ETH transfer")
+}
+
+effect fn rejects(code:&[u8],frame:&Frame,reason:VmError) -> bool ! OutOfMemoryError ? &mut Allocator {
+  return match move run Effect.result(P.executeFrame(code,&[],&[],w(0xab),w(42),w(5),frame)) {
+    Result<Outcome,VmError | OutOfMemoryError>.Success{value:_} => false
+    Result<Outcome,VmError | OutOfMemoryError>.Failure{error} => match move error {
+      VmError fault => fault==reason
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+}
+
+effect fn environment() -> () ! VmError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut frame=run input(2,b"",false,false)
+  frame.caller=w(0xab)
+  // Return CALLER, ADDRESS, CALLVALUE, SELFBALANCE, CHAINID, TIMESTAMP and NUMBER.
+  let context=b"\x33\x5f\x52\x30\x60\x20\x52\x34\x60\x40\x52\x47\x60\x60\x52\x46\x60\x80\x52\x42\x60\xa0\x52\x43\x60\xc0\x52\x60\xe0\x5f\xf3"
+  let out=run P.executeFrame(context,&[],&[],w(0xab),w(42),w(5),&frame)
+  run Testing.expect(!out.reverted && out.output.length()==224 && out.output.get(31)==0xab && out.output.get(63)==0xab &&
+    out.output.get(95)==2 && out.output.get(127)==5 && out.output.get(159)==42 && out.output.get(191)==11 && out.output.get(223)==19,
+    "world inputs reach the VM and a transfer to self leaves its balance unchanged")
+  frame.value=w(6)
+  run Testing.expect(run rejects(b"", &frame,VmError.InvalidSchedule),"insufficient funds for self-transfer")
+  frame.value=w(1)
+  frame.readOnly=true
+  run Testing.expect(run rejects(b"", &frame,VmError.InvalidSchedule),"static entry cannot receive ETH")
+  frame.readOnly=false
+  frame.value=w(0)
+  let foreign=b"\x5f\x5f\x5f\x5f\x5f\x60\x20\x5a\xf1"
+  run Testing.expect(run rejects(foreign,&frame,VmError.MissingReply),"a foreign handoff needs its scheduled reply")
+  run frame.answers.append(Answer{ok:true,data:List<u8>.make(),gift:w(0),inner:1})
+  run Testing.expect(run rejects(foreign,&frame,VmError.InvalidSchedule),"an incomplete inner frame cannot produce a successful trace")
+  let answer=&mut frame.answers.asMutSlice()[0]
+  answer.inner=0
+  run Testing.expect(run rejects(b"", &frame,VmError.InvalidSchedule),"a reply without a matching handoff is rejected")
+}
+
+effect fn nestedSchedule(accepted:bool) -> () ! VmError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut case=fixture()
+  let mut outer=run input(0,b"",false,false)
+  run outer.answers.append(Answer{ok:accepted,gift:w(0),inner:2,data:List<u8>.make()})
+  let mut inner=run input(0,b"",false,false)
+  run inner.answers.append(Answer{ok:true,gift:w(2),inner:1,data:List<u8>.make()})
+  let leaf=run input(1,b"write",false,false)
+  run case.frames.append(move outer)
+  run case.frames.append(move inner)
+  run case.frames.append(move leaf)
+  // Empty input calls out and reads slot zero. Nonempty input writes one.
+  let mut results=List<Outcome>.make()
+  run P.execute(b"\x36\x60\x16\x57\x5f\x5f\x5f\x5f\x5f\x60\x20\x5a\xf1\x50\x5f\x54\x5f\x52\x60\x20\x5f\xf3\x5b\x60\x01\x5f\x55\x5f\x54\x5f\x52\x60\x20\x5f\xf3",&[],&[],&case,&mut results)
+  run Testing.expect(results.length()==3,"root, inner, and leaf receipts are in entry order")
+  let root=&results.asSlice()[0]
+  let callback=&results.asSlice()[1]
+  let deepest=&results.asSlice()[2]
+  let expected:u8=if accepted {1} else {0}
+  run Testing.expect(!root.reverted && root.output.get(31)==expected &&
+    hasState(root,if accepted {1} else {0},0,if accepted {8} else {5}),"rejected foreign frame rolls back both callbacks")
+  run Testing.expect(!callback.reverted && callback.output.get(31)==1 && hasState(callback,1,0,8) &&
+    callback.trace.calls.length()==1,"intermediate exit preserves its nested call, paid ETH, and gift")
+  run Testing.expect(!deepest.reverted && deepest.output.get(31)==1 && hasState(deepest,1,0,6) &&
+    deepest.trace.calls.length()==0,"leaf exit is observable even if the enclosing call later rejects")
+}
+
+pub effect fn runCases() -> () ! VmError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run nestedSchedule(true) |> Effect.provideMut<Allocator>(&mut allocator)
+  run nestedSchedule(false) |> Effect.provideMut<Allocator>(&mut allocator)
+  run script() |> Effect.provideMut<Allocator>(&mut allocator)
+  run handoff() |> Effect.provideMut<Allocator>(&mut allocator)
+  run environment() |> Effect.provideMut<Allocator>(&mut allocator)
+}

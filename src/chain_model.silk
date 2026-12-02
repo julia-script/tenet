@@ -1,7 +1,10 @@
 //! Turn a checked source result into a chain-model frame. The ABI reader,
 //! log encoding and reply-dependent continuations stay inside BendTT.
+import records as Records
+import initializer as Init
 import frame_inputs as FrameInputs
-import views as Views { Contract, Event, Method, wordType }
+import scalar { wordType, ScalarKind, Scalar }
+import views as Views { Contract, Event, EventField, Method }
 import word { Word }
 import decimal { number }
 import word_text { wordLiteral }
@@ -47,6 +50,11 @@ effect fn endCalls(out: &mut Bytes, n: usize) -> ()
   }
 }
 
+effect fn endBraces(out:&mut Bytes,n:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i=n
+  while i>0 {run out.append(b"}")
+    i=i-1}
+}
 effect fn arm(out: &mut Bytes, e: &Event) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
@@ -64,16 +72,13 @@ effect fn arm(out: &mut Bytes, e: &Event) -> ()
   run out.append(b"}: ")
 }
 
-effect fn wordArg(out: &mut Bytes, address: bool, i: usize) -> ()
+effect fn wordArg(out: &mut Bytes, field: &EventField, i: usize) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
-  if address {
-    run out.append(b"RT.wide(")
-  }
+  let prefix=if field.address {b"RT.wide("} else {field.kind.toWord()}
+  run out.append(prefix)
   run indexed(&mut out.*, b"x", i)
-  if address {
-    run out.append(b")")
-  }
+  if prefix.length!=0 {run out.append(b")")}
 }
 
 effect fn packed(out: &mut Bytes, e: &Event) -> ()
@@ -85,7 +90,7 @@ effect fn packed(out: &mut Bytes, e: &Event) -> ()
     let field = &e.fields.asSlice()[i]
     if !field.indexed {
       run out.append(b"RT.bytes(")
-      run wordArg(&mut out.*, field.address, i)
+      run wordArg(&mut out.*, field, i)
       run out.append(b",")
       words = words + 1
     }
@@ -129,7 +134,7 @@ effect fn payloads(out: &mut Bytes, c: &Contract) -> ()
       let f = &e.fields.asSlice()[j]
       if f.indexed {
         run out.append(b"Con{")
-        run wordArg(&mut out.*, f.address, j)
+        run wordArg(&mut out.*, f, j)
         run out.append(b",")
       }
       j = j + 1
@@ -159,7 +164,7 @@ effect fn interpreter(out: &mut Bytes, c: &Contract) -> ()
   }
   run template(
     &mut out.*,
-    b"\ndef interpret(static: Bool,changed: Bool,result: Checked) -> F.Run<$0>:\n  match result:\n    case ArithmeticPanic{}: F.Stop{RT.panic()}\n",
+    b"\ndef interpret(+static: Bool,+changed: Bool,result: Checked) -> F.Run<$0>:\n  match result:\n    case ArithmeticPanic{}: F.Stop{RT.panic()}\n",
     &[state],
   )
   if c.errors.length() != 0 {
@@ -209,6 +214,11 @@ effect fn interpreter(out: &mut Bytes, c: &Contract) -> ()
       &[state],
     )
   }
+  if c.hasConditionalPayment() {
+    let tail=if c.events.length()!=0 {b",events"} else {b""}
+    // Every path that skips the terminal send contains a write or a log.
+    run template(&mut out.*,b"def interpret_payment(static: Bool,changed: Bool,step: Checked) -> F.Run<$0>:\n  match step:\n    case Succeeded{st$1}: interpret(static,True{},Succeeded{st$1})\n    case other: interpret(static,changed,other)\n",&[state,tail])
+  }
   if c.hasBatch() {
     run template(&mut out.*,b"def run_batch(+static: Bool,+changed: Bool,b: Word(256n),result: Checked) -> F.Run<$0>:\n  match result:\n    case Batch{st,transfers,after}: RT.gate($0,Bool.not(Bool.and(static,changed)),RT.batch($0,transfers,static,st,b,after))\n    case other: interpret(static,changed,other)\n",&[state])
   }
@@ -219,7 +229,7 @@ effect fn interpreter(out: &mut Bytes, c: &Contract) -> ()
     let after=if c.events.length()!=0 {b"raw_logs(after)"} else {b"Nil{}"}
     run template(&mut out.*,b"\ndef start_continued(+static: Bool,changed: Bool,result: Checked,next: $0 -> Word(256n) -> F.Run<$0>) -> F.Run<$0>:\n  match result:\n    case Continued{st,to,+v,final$1}: RT.gate($0,Bool.not(Bool.and(static,Bool.or(changed,Bool.not(RT.zero(v))))),RT.logs($0,$2,F.Yield{st,F.Request{to,v,Nil{}},back => liquid => reply => RT.transfer_reply($0,reply,next(back,liquid))}))\n",&[state,tail,before])
     if c.hasPostChecks() {run template(&mut out.*,b"    case Deferred{st,to,+v,data,$1err}: RT.gate($0,Bool.not(Bool.and(static,Bool.or(changed,Bool.not(RT.zero(v))))),RT.logs($0,$2,F.Yield{st,F.Request{to,v,Nil{}},back => liquid => reply => RT.transfer_reply($0,reply,next(back,liquid))}))\n",&[state,prefix,before])}
-    run out.append(b"    case other: interpret(static,changed,other)\n")
+    run out.append(if c.hasConditionalPayment() {b"    case other: interpret_payment(static,changed,other)\n"} else {b"    case other: interpret(static,changed,other)\n"})
     run template(&mut out.*,b"def finish_continued(static: Bool,changed: Bool,result: Checked) -> F.Run<$0>:\n  match result:\n    case Continued{st,to,v,final$1}: RT.gate($0,Bool.not(Bool.and(static,changed)),RT.logs($0,$2,F.Over{final,Nil{}}))\n",&[state,tail,after])
     if c.hasInterfaces() {
       run template(&mut out.*,b"    case Foreign{st,to,v,data,final$1}: RT.gate($0,Bool.not(Bool.and(static,changed)),RT.logs($0,$2,F.Over{final,Nil{}}))\n",&[state,tail,after])
@@ -239,7 +249,7 @@ effect fn interpreter(out: &mut Bytes, c: &Contract) -> ()
     if c.hasInterfaces() {
       run template(&mut out.*,b"def start_foreign(+static: Bool,changed: Bool,query: Bool,result: Checked,next: $0 -> Word(256n) -> F.Reply -> F.Run<$0>) -> F.Run<$0>:\n  match result:\n    case Foreign{st,to,+v,data,final$1}: RT.gate($0,Bool.not(Bool.and(static,Bool.or(changed,Bool.not(RT.zero(v))))),RT.logs($0,$2,RT.issue($0,query,st,to,v,data,next)))\n",&[state,tail,before])
       if c.hasPostChecks() {run template(&mut out.*,b"    case Deferred{st,to,+v,data,$1err}: RT.gate($0,Bool.not(Bool.and(static,Bool.or(changed,Bool.not(RT.zero(v))))),RT.logs($0,$2,RT.issue($0,query,st,to,v,data,next)))\n",&[state,prefix,before])}
-      run out.append(b"    case other: interpret(static,changed,other)\n")
+      run out.append(if c.hasConditionalPayment() {b"    case other: interpret_payment(static,changed,other)\n"} else {b"    case other: interpret(static,changed,other)\n"})
     }
   }
 }
@@ -266,10 +276,13 @@ effect fn invoke(out: &mut Bytes, m: &Method, returned:bool) -> ()
       run out.append(FrameInputs.input(env).fromFrame)}
     env=env+1
   }
-  if m.resumes {run out.append(if returned {b",back,liquid"} else {b",s,Word.zero(256n)"})}
-  if m.raw {run out.append(if returned {b",reply"} else {b",F.Good{Nil{}}"})}
+  if m.composed() {return run out.append(b",RT.frozen(e),b)")}
+  if m.resumes {
+    if returned {run template(&mut out.*,b",$0_back,$0_liquid",&[m.name.asSlice()])} else {run out.append(b",s,Word.zero(256n)")}
+  }
+  if m.raw {if returned {run template(&mut out.*,b",$0_reply",&[m.name.asSlice()])} else {run out.append(b",F.Good{Nil{}}")}}
   if m.typed && !m.unit {
-    run out.append(if returned {b",answer"} else if m.replyAddress {b",Word.zero(160n)"} else {b",Word.zero(256n)"})
+    if returned {run template(&mut out.*,b",$0_answer",&[m.name.asSlice()])} else {run out.append(if m.blobReply() {b",Nil{}"} else if m.flagReply() {b",False{}"} else if m.replyAddress {b",Word.zero(160n)"} else {b",Word.zero(256n)"})}
   }
   run out.append(b")")
 }
@@ -284,15 +297,15 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
   while j < m.args.length() {
     run indexed(&mut out.*, if m.resumes {b",+x"} else {b",x"}, j)
     run out.append(b": ")
-    run out.append(wordType(m.argAddresses.get(j)))
+    run out.append(m.paramType(j))
     j = j + 1
   }
   run template(&mut out.*, b") -> F.Run<$0>:\n  ", &[state])
   if !m.payable {
     run template(&mut out.*, b"RT.gate($0,RT.zero(C.pay(e)),", &[state])
   }
-  if m.fallible {
-    run out.append(if m.batch() {b"run_batch(RT.frozen(e),"} else if m.raw {b"start_raw(b,RT.frozen(e),"} else if m.foreignRequest() {b"start_foreign(RT.frozen(e),"} else if m.resumes {b"start_continued(RT.frozen(e),"} else {b"interpret(RT.frozen(e),"})
+  if m.composed() {run invoke(&mut out.*,m,false)} else if m.fallible {
+    run out.append(if m.batch() {b"run_batch(RT.frozen(e),"} else if m.raw {b"start_raw(b,RT.frozen(e),"} else if m.foreignRequest() {b"start_foreign(RT.frozen(e),"} else if m.resumes {b"start_continued(RT.frozen(e),"} else if m.branchPayment {b"interpret_payment(RT.frozen(e),"} else {b"interpret(RT.frozen(e),"})
     run out.append(
       if (m.sends && m.changedBeforeSend) || (!m.sends && m.mutates) {
         b"True{},"
@@ -304,14 +317,14 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     if m.typed && !m.raw {run out.append(if m.query {b"True{},"} else {b"False{},"})}
     run invoke(&mut out.*, m,false)
     if m.resumes {
-      run out.append(b",back => liquid => ")
-      if m.raw {run out.append(b"reply => ")} else if m.typed {
-        let ty=if m.unit {b"Unit"} else {wordType(m.replyAddress)}
-        let decoder=if m.unit {b"RT.unit_result"} else if m.replyAddress {b"RT.address_result"} else {b"A.Abi.word"}
-        run template(&mut out.*,b"reply => RT.decode_reply($0,$1,$2,reply,answer => ",&[state,ty,decoder])
+      run template(&mut out.*,b",$0_back => $0_liquid => ",&[name])
+      if m.raw {run template(&mut out.*,b"$0_reply => ",&[name])} else if m.typed {
+        let ty=if m.unit {b"Unit"} else {m.checkedReplyType()}
+        let decoder=if m.unit {b"RT.unit_result"} else if m.blobReply() {b"DABI.decoded_blob"} else if m.flagReply() {b"(data => RT.flag_result(A.Abi.word(data)))"} else if m.replyAddress {b"RT.address_result"} else {b"A.Abi.word"}
+        run template(&mut out.*,b"$3_reply => RT.decode_reply($0,$1,$2,$3_reply,$3_answer => ",&[state,ty,decoder,name])
       }
       run out.append(b"finish_continued(RT.frozen(e),")
-      run out.append(if m.writesAfter || m.hasTrailingLogs() {b"True{},"} else {b"False{},"})
+      run out.append(if m.writesAfter || (!m.branchPayment && m.hasTrailingLogs()) {b"True{},"} else {b"False{},"})
       run invoke(&mut out.*,m,true)
       run out.append(if m.typed && !m.raw {b"))"} else {b")"})
     }
@@ -330,13 +343,20 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     if m.mutates {
       run out.append(b")")
     }
+  } else if m.precompileTarget()==4 {
+    run template(&mut out.*,b"tenet_identity_response($0,s,",&[state])
+    run indexed(&mut out.*,b"x",m.precompileInput())
+    run out.append(b")")
+  } else if m.returnsBytes {
+    run out.append(b"F.Over{s,DABI.encode_blob(")
+    run invoke(&mut out.*,m,false)
+    run out.append(b")}")
   } else {
     run template(&mut out.*, b"RT.result($0,s,", &[state])
-    if m.returnsAddress {
-      run out.append(b"RT.wide(")
-    }
+    if m.returnsAddress {run out.append(b"RT.wide(")}
+    run out.append(m.resultScalar.toWord())
     run invoke(&mut out.*, m,false)
-    if m.returnsAddress {
+    if m.returnsAddress || m.resultScalar.nominal() || m.flagResult() {
       run out.append(b")")
     }
     run out.append(b")")
@@ -347,14 +367,36 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
   run out.append(b"\n")
 
   if m.receive {return}
-  // One eliminator per address avoids an exponential product of failure arms.
+  if m.dynamic() {
+    run template(&mut out.*,b"def decode_$0(args: Maybe<&2,List<&2,DABI.Value>>) -> TenetCall:\n  match args:\n    case Some{",&[name])
+    j=0
+    while j<m.args.length() {
+      run out.append(if m.flagArgument(j) {b"Con{DABI.TruthValue{"} else if m.argBytes.get(j) {b"Con{DABI.BlobValue{"} else if m.argAddresses.get(j) {b"Con{DABI.AccountValue{"} else {b"Con{DABI.ScalarValue{"})
+      run indexed(&mut out.*,b"x",j)
+      run out.append(b"},")
+      j=j+1
+    }
+    run out.append(b"Nil{}")
+    run endBraces(&mut out.*,j)
+    run template(&mut out.*,b"}: Invoke_$0{",&[name])
+    j=0
+    while j<m.args.length() {
+      if j!=0 {run out.append(b",")}
+      run out.append(m.argScalars.get(j).fromWord())
+      run indexed(&mut out.*,b"x",j)
+      if m.argScalars.get(j).nominal() {run out.append(b")")}
+      j=j+1
+    }
+    return run out.append(b"}\n    case other: UnknownCall{}\n")
+  }
+  // Narrow each constrained scalar in order to share failure arms.
   let mut stop = m.args.length()
   while stop > 0 {
     stop = stop - 1
-    if !m.argAddresses.get(stop) {
+    if !m.argAddresses.get(stop) && !m.flagArgument(stop) {
       continue
     }
-    run template(&mut out.*, b"def address_$0_", &[name])
+    run template(&mut out.*, b"def narrow_$0_", &[name])
     run number(&mut out.*, stop)
     run out.append(b"(")
     j = 0
@@ -365,9 +407,9 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
       run indexed(&mut out.*, b"x", j)
       run out.append(b": ")
       if j == stop {
-        run out.append(b"Maybe<&2,Word(160n)>")
+        run out.append(if m.flagArgument(j) {b"Maybe<&2,Bool>"} else {b"Maybe<&2,Word(160n)>"})
       } else {
-        run out.append(wordType(j < stop && m.argAddresses.get(j)))
+        run out.append(if j < stop && m.flagArgument(j) {b"Bool"} else {wordType(j < stop && m.argAddresses.get(j))})
       }
       j = j + 1
     }
@@ -377,39 +419,40 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     run decodedCall(&mut out.*, m, stop + 1, stop)
     run out.append(b"\n")
   }
-  run template(
-    &mut out.*,
-    b"def decode_$0(words: Maybe<&2,List<&2,Word(256n)>>) -> TenetCall:\n  match words:\n    case Some{",
-    &[name, state],
-  )
+  run template(&mut out.*,b"def decode_$0(words: Maybe<&2,List<&2,Word(256n)>>) -> TenetCall:\n  RT.unpack_words(TenetCall,words,xs0 => ",&[name])
+  // Decode the exact fixed-word spine. Each missing word and any leftover
+  // word select UnknownCall, as does a failed selector or address check.
   j = 0
   while j < m.args.length() {
-    run indexed(&mut out.*, b"Con{x", j)
-    run out.append(b",")
+    run indexed(&mut out.*, b"RT.next_word(TenetCall,xs", j)
+    run indexed(&mut out.*, b",x", j)
+    run indexed(&mut out.*, b" => xs", j + 1)
+    run out.append(b" => ")
     j = j + 1
   }
-  run out.append(b"Nil{}")
+  run indexed(&mut out.*, b"RT.end_words(TenetCall,xs", j)
+  run out.append(b",")
+  run decodedCall(&mut out.*, m, 0, m.args.length())
+  run out.append(b",UnknownCall{})")
   while j > 0 {
-    run out.append(b"}")
+    run out.append(b",UnknownCall{})")
     j = j - 1
   }
-  run out.append(b"}: ")
-  run decodedCall(&mut out.*, m, 0, m.args.length())
-  run out.append(b"\n    case other: UnknownCall{}\n")
+  run out.append(b",UnknownCall{})\n")
 }
 
 effect fn decodedCall(out: &mut Bytes, m: &Method, first: usize, unwrapped: usize) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
   let mut next = first
-  while next < m.args.length() && !m.argAddresses.get(next) {
+  while next < m.args.length() && !m.argAddresses.get(next) && !m.flagArgument(next) {
     next = next + 1
   }
   if next == m.args.length() {
     run out.append(b"Invoke_")
     run out.append(m.name.asSlice())
   } else {
-    run out.append(b"address_")
+    run out.append(b"narrow_")
     run out.append(m.name.asSlice())
     run indexed(&mut out.*, b"_", next)
   }
@@ -426,14 +469,16 @@ effect fn decodedCall(out: &mut Bytes, m: &Method, first: usize, unwrapped: usiz
       run out.append(b",")
     }
     if i == next {
-      run out.append(b"RT.address(")
+      run out.append(if m.flagArgument(i) {b"BABI.decode("} else {b"RT.address("})
     }
+    let fixed=next==m.args.length() && m.argScalars.get(i).nominal()
+    if fixed {run out.append(m.argScalars.get(i).fromWord())}
     if i == unwrapped {
       run out.append(b"a")
     } else {
       run indexed(&mut out.*, b"x", i)
     }
-    if i == next {
+    if fixed || i == next {
       run out.append(b")")
     }
     i = i + 1
@@ -450,17 +495,143 @@ effect fn decodedCall(out: &mut Bytes, m: &Method, first: usize, unwrapped: usiz
 pub effect fn book(c:&Contract) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   // Batch definitions contain encoded events. Declare their encoders before use.
   let mut encoders=Bytes.make()
-  if c.hasBatch() {run payloads(&mut encoders,c)}
+  if c.hasBatch() || c.hasComposed() || (c.fields.length()==0 && (c.init.guards.length()!=0 || c.init.emissions.length()!=0)) {run payloads(&mut encoders,c)}
   let mut model=run Views.book(c,encoders.asSlice())
-  if c.fields.length()!=0 {run append(&mut model,c)}
+  if c.fields.length()!=0 {run append(&mut model,c)} else if c.init.custom() {run constructor(&mut model,c)}
   return move model
+}
+
+pub effect fn initialLog(out:&mut Bytes,c:&Contract,emission:&Init.Emission,prefix:&[u8],decoded:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(prefix)
+  run out.append(b"raw_log(")
+  run out.append(prefix)
+  run out.append(c.events.asSlice()[emission.event].name.asSlice())
+  run out.append(b"{")
+  let mut i:usize=0
+  while i<emission.operands.length() {
+    if i!=0 {run out.append(b",")}
+    let f=&c.events.asSlice()[emission.event].fields.asSlice()[i]
+    run Init.typedValue(&mut out.*,&c.init,emission.operands.get(i).value,Scalar{kind:f.kind,address:f.address},decoded)
+    i=i+1
+  }
+  run out.append(b"})")
+}
+
+effect fn constructor(out:&mut Bytes,c:&Contract) -> () ! OutOfMemoryError ? &mut Allocator {
+  let name=c.name.asSlice()
+  run out.append(b"\ndef initial_state(")
+  run Init.params(&mut out.*,&c.init,true)
+  run out.append(b") -> ")
+  run out.append(name)
+  run out.append(b": ")
+  run out.append(name)
+  run out.append(b"{")
+  let mut f:usize=0
+  while f<c.fields.length() {
+    if f!=0 {run out.append(b",")}
+    run Records.openMember(c.groups.asSlice(),f,b"",&mut out.*)
+    let mut i=c.init.stores.length()
+    let mut found=false
+    while i>0 {
+      i=i-1
+      let store=c.init.stores.get(i).value
+      if store.field==f {
+        run Init.value(&mut out.*,&c.init,store,c.packing.get(f))
+        found=true
+        break}
+    }
+    if !found {run c.emitEmptyField(f,b"",&mut out.*)}
+    run Records.closeMember(c.groups.asSlice(),f,&mut out.*)
+    f=f+1
+  }
+  if c.init.args.length()==0 {
+    run template(&mut out.*,b"}\ndef initial_args(args: Maybe<&2,List<&2,Word(256n)>>,+payment: Word(256n),ok: Bool) -> C.Tx($0,F.Bytes):\n  RT.empty_args($0,args,ok,initial_state(payment))\ndef initialize(d: F.Bytes) -> C.Tx($0,F.Bytes):\n  RT.empty_constructor($0,d,$1,initial_state)\n",&[name,if c.init.payable {b"True{}"} else {b"False{}"}])
+    return
+  }
+  run out.append(b"}")
+  let guarded=c.init.guards.length()!=0
+  if guarded {
+    let guard=c.init.guards.get(0)
+    run template(&mut out.*,b"\ndef initial_guard(+lo: Word(256n),+hi: Word(256n),ok: F.Run<$0>) -> F.Run<$0>:\n  Bool.pick(F.Run<$0>,Cmp.is_le(Word.cmp(256n,lo,hi)),ok,F.Stop{error_bytes($1{lo,hi})})\n",&[name,c.errors.asSlice()[guard.error].name.asSlice()])
+  }
+  let typed=c.init.typed()
+  run template(&mut out.*,b"\ndef initial_args(args: Maybe<&2,List<&2,$0>>,+payment: Word(256n),ok: Bool) -> C.Tx($1,F.Bytes):\n  match args ok:\n    case Some{", &[if typed {b"DABI.Value"} else {b"Word(256n)"},name])
+  let mut i:usize=0
+  while i<c.init.args.length() {
+    let arg=c.init.types.get(i)
+    run out.append(b"Con{")
+    if typed {run out.append(if arg.address {b"DABI.AccountValue{"} else if arg.kind==ScalarKind.Flag {b"DABI.TruthValue{"} else {b"DABI.ScalarValue{"})}
+    if c.init.emissions.length()!=0 || (guarded && (c.init.guards.get(0).lo==i || c.init.guards.get(0).hi==i)) {run out.append(b"+")}
+    run indexed(&mut out.*,b"a",i)
+    if typed {run out.append(b"}")}
+    run out.append(b",")
+    i=i+1
+  }
+  run out.append(b"Nil{}")
+  run endBraces(&mut out.*,i)
+  run out.append(b"} True{}: e => s => b => k => ")
+  let mut logged:usize=0
+  let mut guardOpen=false
+  while logged<c.init.emissions.length() || (guarded && !guardOpen) {
+    if guarded && !guardOpen && (logged==c.init.emissions.length() || c.init.guards.get(0).start<c.init.emissions.asSlice()[logged].start) {
+      let g=c.init.guards.get(0)
+      run indexed(&mut out.*,b"initial_guard(a",g.lo)
+      run indexed(&mut out.*,b",a",g.hi)
+      run out.append(b",")
+      guardOpen=true
+    } else {
+      run out.append(b"F.Logged{")
+      run initialLog(&mut out.*,c,&c.init.emissions.asSlice()[logged],b"",true)
+      run out.append(b",")
+      logged=logged+1
+    }
+  }
+  run out.append(b"k(Nil{},initial_state(payment")
+  i=0
+  while i<c.init.args.length() {
+    let arg=c.init.types.get(i)
+    run out.append(b",")
+    if arg.kind.nominal() {run out.append(arg.kind.fromWord())}
+    run indexed(&mut out.*,b"a",i)
+    if arg.kind.nominal() {run out.append(b")")}
+    i=i+1
+  }
+  run out.append(b"),b)")
+  while logged>0 || guardOpen {
+    if guardOpen && (logged==0 || c.init.emissions.asSlice()[logged-1].start<c.init.guards.get(0).start) {
+      run out.append(b")")
+      guardOpen=false
+    } else {run out.append(b"}")
+      logged=logged-1}
+  }
+  run template(&mut out.*,b"\n    case other flag: e => s => b => k => F.Stop{Nil{}}\ndef initialize(d: F.Bytes) -> C.Tx($0,F.Bytes):\n  +e => s => b => k => initial_args(",&[name])
+  if typed {
+    run out.append(b"DABI.decode(")
+    i=0
+    while i<c.init.types.length() {
+      let arg=c.init.types.get(i)
+      run out.append(if arg.address {b"Con{DABI.Account{},"} else if arg.kind==ScalarKind.Flag {b"Con{DABI.Truth{},"} else {b"Con{DABI.Scalar{},"})
+      i=i+1
+    }
+    run out.append(b"Nil{}")
+    run endBraces(&mut out.*,i)
+    run out.append(b",d)")
+  } else {
+    run out.append(b"RT.words(")
+    run number(&mut out.*,c.init.args.length())
+    run out.append(b"n,d)")
+  }
+  run out.append(b",C.pay(e),")
+  run out.append(if c.init.payable {b"True{}"} else {b"RT.zero(C.pay(e))"})
+  run out.append(b")(e,s,b,k)\n")
 }
 
 effect fn append(out: &mut Bytes, c: &Contract) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
-  if !c.hasBatch() {run payloads(&mut out.*, c)}
+  if !c.hasBatch() && !c.hasComposed() {run payloads(&mut out.*, c)}
   run interpreter(&mut out.*, c)
+  if c.init.custom() {run constructor(&mut out.*,c)}
   let state = c.name.asSlice()
   run template(&mut out.*, b"\ndef empty_state() -> $0: $0{", &[state])
   let mut field: usize = 0
@@ -468,29 +639,23 @@ effect fn append(out: &mut Bytes, c: &Contract) -> ()
     if field != 0 {
       run out.append(b",")
     }
-    run out.append(
-      if c.maps.get(field) {
-        b"map_empty()"
-      } else {
-        b"Word.zero(256n)"
-      },
-    )
+    run Records.openMember(c.groups.asSlice(),field,b"",&mut out.*)
+    run c.emitEmptyField(field,b"",&mut out.*)
+    run Records.closeMember(c.groups.asSlice(),field,&mut out.*)
     field = field + 1
   }
   run out.append(b"}\n")
   field = 0
   while field < c.fields.length() {
+    let mut ty=Bytes.make()
+    run c.emitFieldType(field,b"",&mut ty)
     run template(
       &mut out.*,
       b"def field_$0(s: $1) -> $2:\n  match s:\n    case $1{",
       &[
         c.fields.asSlice()[field].asSlice(),
         state,
-        if c.maps.get(field) {
-          b"AddressMap"
-        } else {
-          b"Word(256n)"
-        },
+        ty.asSlice(),
       ],
     )
     let mut j: usize = 0
@@ -498,18 +663,42 @@ effect fn append(out: &mut Bytes, c: &Contract) -> ()
       if j != 0 {
         run out.append(b",")
       }
+      run Records.openMember(c.groups.asSlice(),j,b"",&mut out.*)
       run indexed(&mut out.*, b"x", j)
+      run Records.closeMember(c.groups.asSlice(),j,&mut out.*)
       j = j + 1
     }
     run indexed(&mut out.*, b"}: x", field)
     run out.append(b"\n")
     field = field + 1
   }
+  let mut group:usize=0
+  while group<c.groups.length() {
+    let target=&c.groups.asSlice()[group]
+    run template(&mut out.*,b"def field_$0(s: $1) -> $2:\n  match s:\n    case $1{",&[target.field.asSlice(),state,target.typeName.asSlice()])
+    let mut j:usize=0
+    while j<c.fields.length() {
+      if j!=0 {run out.append(b",")}
+      run indexed(&mut out.*,b"x",j)
+      let r=Records.start(c.groups.asSlice(),j)
+      j=j+if r<c.groups.length() {c.groups.asSlice()[r].count} else {1}
+    }
+    run indexed(&mut out.*,b"}: x",target.first)
+    run out.append(b"\n")
+    group=group+1
+  }
   if c.transientCount!=0 {
     run template(&mut out.*,b"def transient(+s: $0) -> List<&2,Word(256n)>:\n  ",&[state])
     field=0
     while field<c.fields.length() {
-      if c.transients.get(field) {run template(&mut out.*,b"Con{field_$0(s),",&[c.fields.asSlice()[field].asSlice()])}
+      if c.transients.get(field) {
+        let member=c.packing.get(field)
+        run out.append(b"Con{")
+        if member.width==20 {run out.append(b"RT.wide(")} else {run out.append(member.kind.toWord())}
+        run template(&mut out.*,b"field_$0(s)",&[c.fields.asSlice()[field].asSlice()])
+        if member.width==20 || member.kind!=ScalarKind.Word {run out.append(b")")}
+        run out.append(b",")
+      }
       field=field+1
     }
     run out.append(b"Nil{}")
@@ -537,7 +726,7 @@ effect fn append(out: &mut Bytes, c: &Contract) -> ()
       }
       run indexed(&mut out.*, b"x", j)
       run out.append(b": ")
-      run out.append(wordType(m.argAddresses.get(j)))
+      run out.append(m.paramType(j))
       j = j + 1
     }
     run out.append(b"}\n")
@@ -550,8 +739,8 @@ effect fn append(out: &mut Bytes, c: &Contract) -> ()
   }
   run template(
     &mut out.*,
-    b"def step(s: $0,e: C.Env$1,call: TenetCall) -> F.Run<$0>:\n  match call:\n    case UnknownCall{}: F.Stop{Nil{}}\n",
-    &[state,if c.usesBalance() {b",b: Word(256n)"} else {b""}],
+    b"def step(+s: $0,+e: C.Env$1,call: TenetCall) -> F.Run<$0>:\n  match call:\n    case UnknownCall{}: F.Stop{Nil{}}\n",
+    &[state,if c.usesBalance() {b",+b: Word(256n)"} else {b""}],
   )
   i = 0
   while i < c.methods.length() {
@@ -575,7 +764,7 @@ effect fn append(out: &mut Bytes, c: &Contract) -> ()
     i = i + 1
   }
   run out.append(
-    b"def dispatch(head: Maybe<&2,A.Decoded<4n>>) -> TenetCall:\n  match head:\n    case None{}: UnknownCall{}\n    case Some{A.ReadBytes{+id,+data}}:\n      ",
+    b"def dispatch(head: Maybe<&2,A.Decoded<4n>>) -> TenetCall:\n  RT.selector(TenetCall,head,+id => +data => ",
   )
   i = 0
   while i < c.methods.length() {
@@ -586,17 +775,42 @@ effect fn append(out: &mut Bytes, c: &Contract) -> ()
     run number(&mut out.*, u64.toUsize(m.selector))
     run out.append(b"),decode_")
     run out.append(m.name.asSlice())
-    run indexed(&mut out.*, b"(RT.words(", m.args.length())
-    run out.append(b"n,data)),")
+    if m.dynamic() {
+      run out.append(b"(DABI.decode(")
+      let mut k:usize=0
+      while k<m.args.length() {
+        run out.append(if m.flagArgument(k) {b"Con{DABI.Truth{},"} else if m.argBytes.get(k) {b"Con{DABI.Blob{},"} else if m.argAddresses.get(k) {b"Con{DABI.Account{},"} else {b"Con{DABI.Scalar{},"})
+        k=k+1
+      }
+      run out.append(b"Nil{}")
+      run endBraces(&mut out.*,k)
+      run out.append(b",data)),")
+    } else {
+      run indexed(&mut out.*, b"(RT.words(", m.args.length())
+      run out.append(b"n,data)),")
+    }
     i = i + 1
   }
   run out.append(b"UnknownCall{}")
   let receive=c.receiveIndex()<c.methods.length()
   run endCalls(&mut out.*,if receive {i-1} else {i})
+  run out.append(b",UnknownCall{})")
   if receive {run out.append(b"\ndef dispatch_input(data: F.Bytes) -> TenetCall:\n  match data:\n    case Nil{}: Invoke_receive{}\n    case Con{h,t}: dispatch(A.Abi.take(4n,Con{h,t}))\n")}
   run template(
     &mut out.*,
     b"\ndef entry(s: $0,b: Word(256n),e: C.Env,data: F.Bytes) -> F.Run<$0>: step(s,e$1,$2)\n",
     &[state,if c.usesBalance() {b",b"} else {b""},if receive {b"dispatch_input(data)"} else {b"dispatch(A.Abi.take(4n,data))"}],
   )
+  if c.hasPayments() {
+    let mut budget:usize=1
+    let mut m:usize=0
+    while m<c.methods.length() {
+      let steps=c.methods.asSlice()[m].observationBudget()
+      if steps>budget {budget=steps}
+      m=m+1
+    }
+    run template(&mut out.*,b"\ndef observed_entry(s: $0,b: Word(256n),e: C.Env,data: F.Bytes) -> F.Run<$0>: Replies.observed($0,",&[state])
+    run number(&mut out.*,budget)
+    run out.append(b"n,entry(s,b,e,data))\n")
+  }
 }

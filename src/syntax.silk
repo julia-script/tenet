@@ -6,7 +6,7 @@ import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.usize
 
-pub enum Form { Import, Definition, Type, Law, Invariant, Transition, Interface, Contract, State, Transient, Init, Entry, View, Receive, Event, Error, Statement }
+pub enum Form { Spec, Unsafe, Import, Definition, Type, Law, Invariant, Transition, Interface, Contract, State, Transient, Init, Entry, View, Receive, Record, Event, Error, Statement }
 pub struct Node {
   pub form: Form, pub parent: usize, pub indent: usize, pub start: usize, pub end: usize,
   pub line: usize, pub block: bool,
@@ -39,6 +39,13 @@ fn keyword(line: &[u8], word: &[u8]) -> bool {
 }
 
 fn classify(line: &[u8]) -> Form {
+  if keyword(line,b"@unsafe") || keyword(line,b"@spec") {
+    let spec=keyword(line,b"@spec")
+    let mut i:usize=if spec {5} else {7}
+    while i<line.length && (line[i]==32 || line[i]==9) {i=i+1}
+    if i==line.length {return if spec {Form.Spec} else {Form.Unsafe}}
+    if keyword(Slice.view(line,i,line.length-i),b"def") {return Form.Definition}
+  }
   if keyword(line, b"import") { return Form.Import }
   if keyword(line, b"def") { return Form.Definition }
   if keyword(line, b"type") { return Form.Type }
@@ -47,6 +54,7 @@ fn classify(line: &[u8]) -> Form {
   if keyword(line, b"transition") { return Form.Transition }
   if keyword(line,b"interface") {return Form.Interface}
   if keyword(line, b"contract") { return Form.Contract }
+  if keyword(line, b"record") { return Form.Record }
   if keyword(line, b"event") { return Form.Event }
   if keyword(line, b"error") { return Form.Error }
   if keyword(line, b"state") { return Form.State }
@@ -67,8 +75,8 @@ fn classify(line: &[u8]) -> Form {
 }
 
 fn top(form: Form) -> bool {
-  return form == Form.Import || form == Form.Definition || form == Form.Type || form == Form.Law ||
-    form == Form.Invariant || form == Form.Transition || form == Form.Interface || form == Form.Contract || form == Form.Event || form == Form.Error
+  return form == Form.Spec || form == Form.Unsafe || form == Form.Import || form == Form.Definition || form == Form.Type || form == Form.Law ||
+    form == Form.Invariant || form == Form.Transition || form == Form.Interface || form == Form.Contract || form == Form.Record || form == Form.Event || form == Form.Error
 }
 
 fn member(form: Form) -> bool {
@@ -82,15 +90,21 @@ effect fn report(ds: &mut List<Diagnostic>, code: u32, start: usize, end: usize)
 struct Open { close: u8, at: usize }
 impl Copy for Open {}
 
+fn needsBody(source:&[u8],node:Node) -> bool {
+  // A datatype can be empty, and an empty match eliminates an uninhabited
+  // datatype. Exhaustiveness belongs to the elaborator, which knows its type.
+  return node.block && node.form!=Form.Type && !keyword(Slice.view(source,node.start,node.end-node.start),b"match")
+}
+
 effect fn logicalLine(nodes: &mut List<Node>, path: &mut List<usize>, ds: &mut List<Diagnostic>, source: &[u8], start: usize, end: usize, line: usize, indent: usize) -> ()
   ! OutOfMemoryError ? &mut Allocator {
   let bytes = Slice.view(source, start, end - start)
   let form = classify(bytes)
-  let block = bytes[bytes.length - 1] == 58
+  let block = bytes[bytes.length - 1] == 58 || (bytes.length>=2 && bytes[bytes.length-2]==61 && bytes[bytes.length-1]==62)
   let mut parent = ROOT
   if nodes.length() > 0 {
     let last = nodes.get(nodes.length() - 1)
-    if last.block && indent <= last.indent { run report(&mut ds.*, 4, last.start, last.end) }
+    if needsBody(source,last) && indent <= last.indent { run report(&mut ds.*, 4, last.start, last.end) }
     let mut matched = indent == 0 || indent >= last.indent
     while path.length() > 0 {
       let index = path.get(path.length() - 1)
@@ -165,7 +179,8 @@ pub effect fn parse(source: &[u8], diagnostics: &mut List<Diagnostic>) -> Syntax
       pos = pos + 1
     }
     if quote != 0 { run report(&mut diagnostics.*, 9, first, pos) }
-    if first != ROOT && stack.length() == 0 {
+    let returns=first!=ROOT && end-first>=2 && source[end-2]==45 && source[end-1]==62
+    if first != ROOT && stack.length() == 0 && !returns {
       run logicalLine(&mut nodes, &mut path, &mut diagnostics.*, source, first, end, firstLine, indentation)
       first = ROOT
     }
@@ -173,13 +188,14 @@ pub effect fn parse(source: &[u8], diagnostics: &mut List<Diagnostic>) -> Syntax
     if pos < source.length && source[pos] == 10 { pos = pos + 1 }
     line = line + 1
   }
+  if first!=ROOT && stack.length()==0 {run report(&mut diagnostics.*,4,first,end)}
   if stack.length() != 0 {
     run report(&mut diagnostics.*, 8, stack.get(0).at, source.length)
     run logicalLine(&mut nodes, &mut path, &mut diagnostics.*, source, first, end, firstLine, indentation)
   }
   if nodes.length() > 0 {
     let last = nodes.get(nodes.length() - 1)
-    if last.block { run report(&mut diagnostics.*, 4, last.start, last.end) }
+    if needsBody(source,last) { run report(&mut diagnostics.*, 4, last.start, last.end) }
   }
   return Syntax { nodes: move nodes }
 }

@@ -1,0 +1,175 @@
+//! Specialize a checked definition at symbolic ABI inputs. The kernel reducer handles
+//! applications, let bindings, and case trees. Word primitives stay neutral until selection.
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import evm { AssemblyError, Instruction }
+import kernel { Book, NameId }
+import kernel_core as K { Core, CheckError }
+import pipeline as Pipeline
+import kernel_state as State
+import scalar { ScalarKind }
+import silk.collections.list { List }
+import kernel_words as Words
+import kernel_text as Text { FormatError }
+import views as Views { Contract, Method }
+import syntax { equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+fn white(ch:u8) -> bool {return ch==32 || ch==9}
+fn importedModule<'a>(imports:&'a [u8],alias:&[u8]) -> &'a [u8] {
+  let mut line:usize=0
+  while line<imports.length {
+    let mut end=line
+    while end<imports.length && imports[end]!=10 {end=end+1}
+    let mut i=line+6
+    while i<end && white(imports[i]) {i=i+1}
+    let mut stem=i
+    while i<end && !white(imports[i]) {
+      if imports[i]==47 {stem=i+1}
+      i=i+1
+    }
+    let stop=i
+    while i<end && white(imports[i]) {i=i+1}
+    if i+2<end && equal(Slice.view(imports,i,2),b"as") && white(imports[i+2]) {
+      i=i+2
+      while i<end && white(imports[i]) {i=i+1}
+      let start=i
+      while i<end && !white(imports[i]) && imports[i]!=35 {i=i+1}
+      if equal(Slice.view(imports,start,i-start),alias) && stop>=stem+5 && equal(Slice.view(imports,stop-5,5),b".bend") {
+        return Slice.view(imports,stem,stop-stem-5)
+      }
+    }
+    line=end+1
+  }
+  return b""
+}
+
+effect fn symbol(book:&Book,owner:&[u8],local:&[u8]) -> NameId ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut name=Bytes.make()
+  let mut j:usize=0
+  while j<owner.length {
+    if owner[j]==95 {run name.append(b"__")} else {run name.append(&[owner[j]])}
+    j=j+1
+  }
+  run name.append(b"_3a_")
+  j=0
+  while j<local.length {
+    if local[j]==95 {run name.append(b"__")} else {run name.append(&[local[j]])}
+    j=j+1
+  }
+  let id=Words.nameId(book,name.asSlice())
+  if id==K.NONE {fail CheckError.UnknownName}
+  return NameId{index:usize.toU32(id)}
+}
+
+effect fn lower(c:&mut Core,book:&Book,module:&[u8],imports:&[u8],method:&mut Method,site:usize) -> ()
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let helper=&method.helpers.asSlice()[site]
+  let mut dot:usize=0
+  while dot<helper.name.length() && helper.name.asSlice()[dot]!=46 {dot=dot+1}
+  let owner=if dot==helper.name.length() {module} else {importedModule(imports,Slice.view(helper.name.asSlice(),0,dot))}
+  if owner.length==0 {fail CheckError.UnknownName}
+  let start=if dot==helper.name.length() {0} else {dot+1}
+  let id=run symbol(book,owner,Slice.view(helper.name.asSlice(),start,helper.name.length()-start))
+  let program=run Pipeline.specialize(book,&mut c.*,id,helper.args.asSlice())
+  run method.helpers.asMutSlice()[site].owner.append(owner)
+  if !(run Views.installHelper(&mut method.*,site,&program)) {fail CheckError.Mismatch}
+}
+
+effect fn events(book:&Book,module:&[u8],contract:&Contract) -> List<State.Event> ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut result=List<State.Event>.make()
+  let mut i:usize=0
+  while i<contract.events.length() {
+    let event=&contract.events.asSlice()[i]
+    let id=run symbol(book,module,event.name.asSlice())
+    let mut indexed=List<bool>.make()
+    let mut supported=true
+    let mut j:usize=0
+    while j<event.fields.length() {
+      let field=&event.fields.asSlice()[j]
+      if field.address || field.kind!=ScalarKind.Word {supported=false}
+      run indexed.append(field.indexed)
+      j=j+1
+    }
+    run result.append(State.Event{tag:u32.toUsize(id.index),signature:event.signature,indexed:move indexed,supported:supported})
+    i=i+1
+  }
+  return move result
+}
+
+effect fn install(parts:&State.Phases,m:&mut Method) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let mut first=List<Instruction>.make()
+  let mut next=List<Instruction>.make()
+  run Pipeline.selectState(&parts.before,&mut first)
+  if parts.after.nodes.length()!=0 {run Pipeline.selectPart(&parts.after,&mut next,true)}
+  m.checkedWrites=move first
+  m.checkedResume=move next
+}
+
+pub effect fn compile(text:&[u8], module:&[u8], contract:&mut Contract) -> ()
+  ! CheckError | FormatError | OutOfMemoryError ? &mut Allocator {
+  let mut first:usize=0
+  let words=contract.wordStorage()
+  while first<contract.methods.length() {
+    let method=&contract.methods.asSlice()[first]
+    if method.helpers.length()!=0 || (words && method.simpleWrites()) {break}
+    first=first+1
+  }
+  if first==contract.methods.length() {return}
+  let mut offset:usize=0
+  let book=run Text.parse(text,&mut offset)
+  let mut c=run Words.prepare(&book)
+  let mut declarations=List<State.Event>.make()
+  while first<contract.methods.length() {
+    let imports=contract.imports.asSlice()
+    let planned=words && contract.methods.asSlice()[first].simpleWrites()
+    let sends=planned && contract.methods.asSlice()[first].sends
+    let logs=planned && contract.methods.asSlice()[first].emits
+    if (sends || logs) && declarations.length()==0 && contract.events.length()!=0 {
+      declarations=run events(&book,module,&contract.*)
+    }
+    let emitted=if logs && !sends {u32.toUsize((run symbol(&book,module,b"Emitted")).index)} else {K.NONE}
+    let continued=sends && contract.methods.asSlice()[first].resumes
+    let payment=if sends {
+      let wrapper=run symbol(&book,module,if continued {b"Continued"} else {b"Payment"})
+      u32.toUsize(wrapper.index)
+    } else {K.NONE}
+    let method=&mut contract.methods.asMutSlice()[first]
+    if method.helpers.length()!=0 {
+      let root=Views.viewRoot(&method.*)
+      let mut site:usize=0
+      while site<method.helpers.length() {
+        run lower(&mut c,&book,module,imports,&mut method.*,site)
+        site=site+1
+      }
+      run Views.finishHelpers(&mut method.*,root)
+    }
+    if planned {
+      let entry=run symbol(&book,module,method.name.asSlice())
+      let ctor=run symbol(&book,module,contract.name.asSlice())
+      let shape=State.ResultShape{emitted:emitted,payment:payment,mustMutate:method.changedBeforeSend,continued:continued,declarations:declarations.asSlice()}
+      let result=run Effect.result(Pipeline.lowerState(&book,&mut c,entry,ctor,contract.slots.asSlice(),contract.transients.asSlice(),
+                                                        method.args.length(),method.payable,move shape))
+      match move result {
+        Result<State.Phases,CheckError | OutOfMemoryError>.Success{value} => {
+          let selected=run Effect.result(install(&value,&mut method.*))
+          if let Result<(),AssemblyError | OutOfMemoryError>.Failure{error}=move selected {
+            match move error {
+              OutOfMemoryError e => {fail move e}
+              AssemblyError e => {if e!=AssemblyError.InvalidProgram {fail CheckError.Mismatch}}
+            }
+          }
+        }
+        Result<State.Phases,CheckError | OutOfMemoryError>.Failure{error} => match move error {
+          OutOfMemoryError e => {fail move e}
+          CheckError e => {if e!=CheckError.Mismatch && e!=CheckError.OutOfFuel {fail e}}
+        }
+      }
+    }
+    first=first+1
+  }
+}

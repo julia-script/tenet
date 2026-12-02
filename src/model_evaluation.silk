@@ -1,0 +1,339 @@
+//! Run the checked ABI entry on a closed state using the kernel reducer.
+//! EVM opcodes and compiler expression graphs are never consulted here.
+import kernel { Book, NameId }
+import kernel_core as K { Core, CheckError }
+import kernel_eval as Eval
+import kernel_words { nameId }
+import machine as VM { Context, Event, Reply }
+import frame_script as Script
+import silk.collections.slice { Slice }
+import word { Word }
+import silk.collections.list { List }
+import silk.num.u32
+import silk.num.u8
+import silk.num.usize
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub struct Call {
+  pub depth:usize, pub state:usize, pub resumedState:usize, pub query:bool, pub readOnly:bool, pub target:Word, pub value:Word, pub data:List<u8>,
+  pub balance:Word, pub returnedBalance:Word, pub accepted:bool, pub output:List<u8>, pub priorLogs:List<Event>
+}
+pub struct Outcome {
+  pub start:usize, pub caller:Word, pub depth:usize, pub reverted:bool, pub state:usize, pub output:List<u8>, pub balance:Word,
+  pub logs:List<Event>, pub calls:List<Call>, pub children:List<Outcome>, pub consumed:usize
+}
+pub struct Labels {
+  unit:usize, yes:usize, no:usize, wnil:usize, wcon:usize, nil:usize, cons:usize,
+  env:usize, over:usize, stop:usize, logged:usize, log:usize, yield:usize, ask:usize,
+  request:usize, query:usize, good:usize, bad:usize
+}
+pub fn labels(book:&Book) -> Labels {
+  return Labels{unit:nameId(book,b"()"),yes:nameId(book,b"True"),no:nameId(book,b"False"),
+    wnil:nameId(book,b"WNil"),wcon:nameId(book,b"WCon"),nil:nameId(book,b"Nil"),cons:nameId(book,b"Con"),
+    env:nameId(book,b"chain_3a_Env"),over:nameId(book,b"trace_3a_Over"),stop:nameId(book,b"trace_3a_Stop"),
+    logged:nameId(book,b"trace_3a_Logged"),log:nameId(book,b"trace_3a_Log"),yield:nameId(book,b"trace_3a_Yield"),
+    ask:nameId(book,b"trace_3a_Ask"),request:nameId(book,b"trace_3a_Request"),query:nameId(book,b"trace_3a_Query"),
+    good:nameId(book,b"trace_3a_Good"),bad:nameId(book,b"trace_3a_Bad")}
+}
+
+pub effect fn head(c:&mut Core,t:usize,budget:&mut usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run Eval.head(&mut c.*,Eval.Mode{closed:false,transparent:false,rigid:false},&mut budget.*,t)
+}
+
+pub effect fn data(c:&mut Core,l:&Labels,tag:usize,args:&[usize]) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if tag==K.NONE || l.unit==K.NONE {fail CheckError.UnknownName}
+  let mut tail=run c.put(K.LAB,1,l.unit,0,0)
+  let mut i=args.length
+  while i>0 {
+    i=i-1
+    tail=run c.put(K.TUP,1,args[i],tail,0)
+  }
+  let key=run c.put(K.LAB,1,tag,0,0)
+  return run c.put(K.TUP,1,key,tail,0)
+}
+pub effect fn encodeWord(c:&mut Core,l:&Labels,value:Word,width:usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut out=run data(&mut c.*,l,l.wnil,&[])
+  let yes=run data(&mut c.*,l,l.yes,&[])
+  let no=run data(&mut c.*,l,l.no,&[])
+  let mut n=width
+  while n>0 {
+    n=n-1
+    out=run data(&mut c.*,l,l.wcon,&[if value.bit(n) {yes} else {no},out])
+  }
+  return out
+}
+pub effect fn encodeBytes(c:&mut Core,l:&Labels,bytes:&[u8]) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut out=run data(&mut c.*,l,l.nil,&[])
+  let mut i=bytes.length
+  while i>0 {
+    i=i-1
+    let x=run encodeWord(&mut c.*,l,Word.fromU64(u8.toU64(bytes[i])),8)
+    out=run data(&mut c.*,l,l.cons,&[x,out])
+  }
+  return out
+}
+
+pub struct Tagged {pub tag:usize,pub fields:usize}
+pub effect fn tagged(c:&mut Core,t:usize,budget:&mut usize) -> Tagged
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let id=run head(&mut c.*,t,&mut budget.*)
+  let n=c.nodes.get(id)
+  if n.op!=K.TUP {fail CheckError.Mismatch}
+  let tag=run head(&mut c.*,n.a,&mut budget.*)
+  let label=c.nodes.get(tag)
+  if label.op!=K.LAB {fail CheckError.InvalidLabel}
+  return Tagged{tag:label.a,fields:n.b}
+}
+
+pub effect fn take(c:&mut Core,fields:&mut usize,budget:&mut usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let id=run head(&mut c.*,fields.*,&mut budget.*)
+  let n=c.nodes.get(id)
+  if n.op!=K.TUP {fail CheckError.Mismatch}
+  fields.*=n.b
+  return n.a
+}
+
+pub effect fn end(c:&mut Core,l:&Labels,fields:usize,budget:&mut usize) -> ()
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let id=run head(&mut c.*,fields,&mut budget.*)
+  let n=c.nodes.get(id)
+  if n.op!=K.LAB || n.a!=l.unit {fail CheckError.Mismatch}
+}
+
+effect fn decodeWord(c:&mut Core,l:&Labels,term:usize,width:usize,budget:&mut usize) -> Word
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut current=term
+  let mut out=Word.zero()
+  let mut bit:usize=0
+  while bit<width {
+    let mut node=run tagged(&mut c.*,current,&mut budget.*)
+    if node.tag!=l.wcon {fail CheckError.InvalidLabel}
+    let field=run take(&mut c.*,&mut node.fields,&mut budget.*)
+    let value=run tagged(&mut c.*,field,&mut budget.*)
+    run end(&mut c.*,l,value.fields,&mut budget.*)
+    if value.tag==l.yes {out=out.bitOr(Word.fromU64(1).shiftLeft(Word.fromU64(usize.toU64(bit))))}
+    else if value.tag!=l.no {fail CheckError.InvalidLabel}
+    current=run take(&mut c.*,&mut node.fields,&mut budget.*)
+    run end(&mut c.*,l,node.fields,&mut budget.*)
+    bit=bit+1
+  }
+  let nil=run tagged(&mut c.*,current,&mut budget.*)
+  if nil.tag!=l.wnil {fail CheckError.InvalidLabel}
+  run end(&mut c.*,l,nil.fields,&mut budget.*)
+  return out
+}
+
+effect fn next(c:&mut Core,l:&Labels,cursor:&mut usize,budget:&mut usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut node=run tagged(&mut c.*,cursor.*,&mut budget.*)
+  if node.tag==l.nil {
+    run end(&mut c.*,l,node.fields,&mut budget.*)
+    return K.NONE
+  }
+  if node.tag!=l.cons {fail CheckError.InvalidLabel}
+  let x=run take(&mut c.*,&mut node.fields,&mut budget.*)
+  cursor.*=run take(&mut c.*,&mut node.fields,&mut budget.*)
+  run end(&mut c.*,l,node.fields,&mut budget.*)
+  return x
+}
+
+effect fn decodeBytes(c:&mut Core,l:&Labels,term:usize,budget:&mut usize) -> List<u8>
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut out=List<u8>.make()
+  let mut cursor=term
+  while true {
+    let item=run next(&mut c.*,l,&mut cursor,&mut budget.*)
+    if item==K.NONE {return move out}
+    let x=run decodeWord(&mut c.*,l,item,8,&mut budget.*)
+    run out.append(x.lowByte(0))
+  }
+}
+
+effect fn decodeLog(c:&mut Core,l:&Labels,term:usize,address:Word,budget:&mut usize) -> Event
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut node=run tagged(&mut c.*,term,&mut budget.*)
+  if node.tag!=l.log {fail CheckError.InvalidLabel}
+  let mut cursor=run take(&mut c.*,&mut node.fields,&mut budget.*)
+  let payload=run take(&mut c.*,&mut node.fields,&mut budget.*)
+  run end(&mut c.*,l,node.fields,&mut budget.*)
+  let mut topics=List<Word>.make()
+  while true {
+    let item=run next(&mut c.*,l,&mut cursor,&mut budget.*)
+    if item==K.NONE {break}
+    if topics.length()==4 {fail CheckError.Mismatch}
+    let topic=run decodeWord(&mut c.*,l,item,256,&mut budget.*)
+    run topics.append(topic)
+  }
+  return Event{address:address,topics:move topics,data:run decodeBytes(&mut c.*,l,payload,&mut budget.*)}
+}
+
+pub effect fn apply(c:&mut Core,f:usize,args:&[usize]) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut term=f
+  let mut i:usize=0
+  while i<args.length {
+    term=run c.put(K.APP,1,term,args[i],0)
+    i=i+1
+  }
+  return term
+}
+
+effect fn copies(calls:&[Call]) -> List<Call> ! OutOfMemoryError ? &mut Allocator {
+  let mut copied=List<Call>.make()
+  let mut i:usize=0
+  while i<calls.length {
+    let a=&calls[i]
+    let mut copy=Call{depth:a.depth,state:a.state,resumedState:a.resumedState,query:a.query,readOnly:a.readOnly,target:a.target,value:a.value,data:List<u8>.make(),
+      balance:a.balance,returnedBalance:a.returnedBalance,accepted:a.accepted,output:List<u8>.make(),priorLogs:run VM.copyLogs(a.priorLogs.asSlice())}
+    run copy.data.appendBytes(a.data.asSlice())
+    run copy.output.appendBytes(a.output.asSlice())
+    run copied.append(move copy)
+    i=i+1
+  }
+  return move copied
+}
+
+// The frame balance has already been credited. The returned state and balance
+// describe a successful exit; the enclosing caller rolls back an incoming credit
+// when this frame reverts.
+pub effect fn evaluate(book:&Book,c:&mut Core,entry:NameId,state:usize,ctx:&Context,input:&[u8],replies:&[Reply<'_>]) -> Outcome
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut budget:usize=100000000
+  return run scheduled(book,&mut c.*,entry,state,ctx,input,replies,&[],&[],0,&mut budget)
+}
+
+pub effect fn scheduled(book:&Book,c:&mut Core,entry:NameId,state:usize,ctx:&Context,input:&[u8],replies:&[Reply<'_>],
+                        spans:&[Script.Answer],children:&[Script.Frame],depth:usize,budget:&mut usize) -> Outcome
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if depth>=1024 {fail CheckError.OutOfFuel}
+  let mut cursor:usize=0
+  let id=u32.toUsize(entry.index)
+  if id>=c.indices.length() || c.indices.get(id)==K.NONE {fail CheckError.UnknownName}
+  if ctx.address.byteLength()>20 || ctx.caller.byteLength()>20 || state>=c.nodes.length() || c.free.get(state)!=0 || (ctx.readOnly && ctx.value.byteLength()!=0) {fail CheckError.Mismatch}
+  let l=labels(book)
+  let from=run encodeWord(&mut c.*,&l,ctx.caller,160)
+  let value=run encodeWord(&mut c.*,&l,ctx.value,256)
+  let ts=run encodeWord(&mut c.*,&l,ctx.timestamp,256)
+  let height=run encodeWord(&mut c.*,&l,ctx.number,256)
+  let self=run encodeWord(&mut c.*,&l,ctx.address,160)
+  let chain=run encodeWord(&mut c.*,&l,ctx.chain,256)
+  let ro=run data(&mut c.*,&l,if ctx.readOnly {l.yes} else {l.no},&[])
+  let env=run data(&mut c.*,&l,l.env,&[from,value,ts,height,self,chain,ro])
+  let balance=run encodeWord(&mut c.*,&l,ctx.balance,256)
+  let calldata=run encodeBytes(&mut c.*,&l,input)
+  let def=run c.put(K.REF,1,id,0,0)
+  let mut tree=run apply(&mut c.*,def,&[state,balance,env,calldata])
+  let mut result=Outcome{start:state,caller:ctx.caller,depth:depth,reverted:false,state:state,balance:ctx.balance,output:List<u8>.make(),logs:List<Event>.make(),calls:List<Call>.make(),children:List<Outcome>.make(),consumed:0}
+  while true {
+    let mut node=run tagged(&mut c.*,tree,&mut budget.*)
+    let first=run take(&mut c.*,&mut node.fields,&mut budget.*)
+    if node.tag==l.stop || node.tag==l.over {
+      result.reverted=node.tag==l.stop
+      let payload=if result.reverted {first} else {run take(&mut c.*,&mut node.fields,&mut budget.*)}
+      run end(&mut c.*,&l,node.fields,&mut budget.*)
+      result.output=run decodeBytes(&mut c.*,&l,payload,&mut budget.*)
+      if result.reverted {
+        result.logs.clear()
+        result.balance=ctx.balance
+      } else {result.state=first}
+      if cursor!=children.length {fail CheckError.Mismatch}
+      return move result
+    }
+    if node.tag==l.logged {
+      let event=run decodeLog(&mut c.*,&l,first,ctx.address,&mut budget.*)
+      run result.logs.append(move event)
+      tree=run take(&mut c.*,&mut node.fields,&mut budget.*)
+      run end(&mut c.*,&l,node.fields,&mut budget.*)
+      continue
+    }
+    if node.tag!=l.ask && node.tag!=l.yield {fail CheckError.InvalidLabel}
+    let query=node.tag==l.ask
+    let r=run take(&mut c.*,&mut node.fields,&mut budget.*)
+    let resume=run take(&mut c.*,&mut node.fields,&mut budget.*)
+    run end(&mut c.*,&l,node.fields,&mut budget.*)
+    let mut request=run tagged(&mut c.*,r,&mut budget.*)
+    if request.tag!=(if query {l.query} else {l.request}) {fail CheckError.InvalidLabel}
+    let recipient=run take(&mut c.*,&mut request.fields,&mut budget.*)
+    let target=run decodeWord(&mut c.*,&l,recipient,160,&mut budget.*)
+    let payment=if query {Word.zero()} else {
+      let amount=run take(&mut c.*,&mut request.fields,&mut budget.*)
+      run decodeWord(&mut c.*,&l,amount,256,&mut budget.*)
+    }
+    let payload=run take(&mut c.*,&mut request.fields,&mut budget.*)
+    run end(&mut c.*,&l,request.fields,&mut budget.*)
+    let message=run decodeBytes(&mut c.*,&l,payload,&mut budget.*)
+    let i=result.consumed
+    let prior=result.balance
+    if prior.compare(payment)<0 {
+      let empty=run encodeBytes(&mut c.*,&l,b"")
+      let refused=run data(&mut c.*,&l,l.bad,&[empty])
+      let unchanged=run encodeWord(&mut c.*,&l,prior,256)
+      tree=run apply(&mut c.*,resume,&[first,unchanged,refused])
+      continue
+    }
+    if i>=replies.length {fail CheckError.Mismatch}
+    result.consumed=i+1
+    let answer=&replies[i]
+    let staticContext=query || ctx.readOnly
+    if (!answer.ok || staticContext) && answer.gift.byteLength()!=0 {fail CheckError.Mismatch}
+    let paid=prior.wrappingSub(payment)
+    let span=if i<spans.length {u32.toUsize(spans[i].inner)} else {0}
+    if span>children.length-cursor {fail CheckError.Mismatch}
+    let limit=cursor+span
+    let mut back=first
+    let mut balance=paid
+    let mut childLogs=List<Event>.make()
+    let mut childCalls=List<Call>.make()
+    while cursor<limit {
+      let spec=&children[cursor]
+      let available=limit-cursor-1
+      let n=Script.descendants(spec,available)
+      if n>available || spec.newTransaction || spec.timestamp.compare(ctx.timestamp)!=0 || spec.number.compare(ctx.number)!=0 {
+        fail CheckError.Mismatch
+      }
+      let credited=balance.wrappingAdd(spec.value)
+      if credited.compare(balance)<0 {fail CheckError.Mismatch}
+      let childCtx=Context{address:ctx.address,caller:spec.caller,value:spec.value,balance:credited,timestamp:ctx.timestamp,
+        number:ctx.number,chain:ctx.chain,readOnly:staticContext || spec.readOnly}
+      let mut answers=List<Reply>.make()
+      let mut k:usize=0
+      while k<spec.answers.length() {
+        let a=&spec.answers.asSlice()[k]
+        run answers.append(Reply{ok:a.ok,gift:a.gift,data:a.data.asSlice()})
+        k=k+1
+      }
+      let mut child=run scheduled(book,&mut c.*,entry,back,&childCtx,spec.calldata.asSlice(),answers.asSlice(),spec.answers.asSlice(),
+        Slice.view(children,cursor+1,n),depth+2,&mut budget.*)
+      if child.consumed!=answers.length() {fail CheckError.Mismatch}
+      if child.reverted {child.balance=balance} else {
+        balance=child.balance
+        back=child.state
+        run childLogs.appendList(move run VM.copyLogs(child.logs.asSlice()))
+      }
+      run childCalls.appendList(move run copies(child.calls.asSlice()))
+      run result.children.append(move child)
+      cursor=cursor+n+1
+    }
+    let ok=answer.ok
+    if ok {
+      result.balance=balance.wrappingAdd(answer.gift)
+      if result.balance.compare(balance)<0 {fail CheckError.Mismatch}
+    } else {back=first}
+    let bytes=answer.data
+    let replyBytes=run encodeBytes(&mut c.*,&l,bytes)
+    let reply=run data(&mut c.*,&l,if ok {l.good} else {l.bad},&[replyBytes])
+    let after=run encodeWord(&mut c.*,&l,result.balance,256)
+    tree=run apply(&mut c.*,resume,&[back,after,reply])
+    let mut output=List<u8>.make()
+    run output.appendSlice(bytes)
+    let logs=run VM.copyLogs(result.logs.asSlice())
+    run result.calls.append(Call{depth:depth,state:first,resumedState:back,query:query,readOnly:staticContext,target:target,value:payment,data:move message,
+      balance:prior.wrappingSub(payment),returnedBalance:result.balance,accepted:ok,output:move output,priorLogs:move logs})
+    run result.calls.appendList(move childCalls)
+    if ok {run result.logs.appendList(move childLogs)}
+  }
+}

@@ -1,0 +1,73 @@
+name: Check Tenet on macOS
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            silk_hash: e7211796ee2cb8128cd9c3464efa2a2b63ddbe90ac74024526dcd7960720b873
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            silk_hash: 5fecbf4cac9e73670521af8fd8ec2de04eeaa42d3250b188cb701e309801bd20
+    runs-on: ${{ matrix.runner }}
+    env:
+      TENET_BEND: ${{ github.workspace }}/upstream-bend
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/checkout@v4
+        with:
+          repository: bendlang/bend
+          ref: 6180be5b21c4af6895395b27ad3cde026909364e
+          path: upstream-bend
+      - name: Install Silk
+        working-directory: ${{ runner.temp }}
+        env:
+          SILK_HASH: ${{ matrix.silk_hash }}
+        run: |
+          version=0.1.0-dev.109+17bfab96ada9
+          archive="silk-$version-$TARGET"
+          curl -fLsS --retry 3 -o silk.tar.gz "https://github.com/silk-lang/silk/releases/download/v$version/$archive.tar.gz"
+          echo "$SILK_HASH  silk.tar.gz" | shasum -a 256 -c -
+          tar -xzf silk.tar.gz
+          echo "$PWD/$archive/bin" >> "$GITHUB_PATH"
+      - name: Build and test the native compiler
+        run: |
+          silk check
+          silk test --root src/tests.silk
+          silk build
+          echo "$PWD/build/$TARGET/dev" >> "$GITHUB_PATH"
+      - name: Build the original vault with only the Tenet executable
+        env:
+          TENET_BENDTT: /nonexistent/tenet-verifier
+        run: |
+          env -u TENET_BEND PATH=/nonexistent "$PWD/build/$TARGET/dev/tenet" build examples/vault/PROOF.tenet -o "$RUNNER_TEMP/native.json"
+          test "$(jq -c .manifest.kernels "$RUNNER_TEMP/native.json")" = '["silk"]'
+      - name: Build the bit-layout proof with an 8 MiB stack
+        env:
+          TENET_BENDTT: /nonexistent/tenet-verifier
+        run: |
+          ulimit -s 8192
+          tenet build examples/bit-layout/PROOF.tenet -o "$RUNNER_TEMP/bit-layout.json"
+          test "$(jq -c .manifest.kernels "$RUNNER_TEMP/bit-layout.json")" = '["silk"]'
+      - name: Verify the release with the published kernel
+        run: |
+          tenet build --release examples/vault/PROOF.tenet -o "$RUNNER_TEMP/release.json"
+          test "$(jq -c .manifest.kernels "$RUNNER_TEMP/release.json")" = '["silk","lean-bendtt"]'
+          test "$(jq -r .deployedBytecode "$RUNNER_TEMP/native.json")" = "$(jq -r .deployedBytecode "$RUNNER_TEMP/release.json")"
+      - name: Check the whole-trace proof
+        run: |
+          env -u TENET_BEND PATH=/nonexistent TENET_BENDTT=/nonexistent/tenet-verifier "$PWD/build/$TARGET/dev/tenet" prove --check-only examples/vault/TRACE.tenet
+          tenet prove --verdict examples/vault/TRACE.tenet
