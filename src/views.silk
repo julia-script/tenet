@@ -2,6 +2,7 @@
 //! expression tree supplies a transparent Bend definition and EVM instructions.
 import initializer as Init { Plan, Source, Store }
 import pipeline as Pipeline
+import kernel_words { Argument }
 import flat { Flat, Program, Operator, Fact }
 import silk.num.u32
 import frame_inputs as FrameInputs
@@ -30,15 +31,21 @@ impl Copy for Expr {}
 pub effect fn installHelper(m:&mut Method,index:usize,program:&Program) -> bool
   ! OutOfMemoryError ? &mut Allocator {
   let helper=&m.helpers.asSlice()[index]
-  if program.parameters!=helper.args.length() || program.nodes.length()==0 {return false}
+  let mut actuals=List<usize>.make()
+  let mut j:usize=0
+  while j<helper.args.length() {
+    if let Argument.Runtime{expression} = helper.args.get(j) {run actuals.append(expression)}
+    j=j+1
+  }
+  if program.parameters!=actuals.length() || program.nodes.length()==0 {return false}
   let mut ids=List<usize>.make()
   let mut i:usize=0
   while i<program.nodes.length() {
     let mut expr=Expr{op:Op.Zero,address:false,a:0,b:0,witness:Syntax.ROOT}
     match program.nodes.get(i) {
       Flat.Parameter{index:arg} => {
-        if u32.toUsize(arg)>=helper.args.length() {return false}
-        run ids.append(helper.args.get(u32.toUsize(arg)))
+        if u32.toUsize(arg)>=actuals.length() {return false}
+        run ids.append(actuals.get(u32.toUsize(arg)))
         i=i+1
         continue
       }
@@ -141,7 +148,7 @@ impl CallSite {
   }
 }
 struct Interface {name:Bytes, methods:List<Method>}
-pub struct Helper {pub name:Bytes,pub args:List<usize>,pub result:usize}
+pub struct Helper {pub name:Bytes,pub args:List<Argument>,pub result:usize}
 pub struct Method { literals:List<Word>,pub helpers:List<Helper>,pub lowered:bool,orderedGuards:bool,pub receive:bool,transfers:List<CallSite>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub returnsBytes32:bool,pub argBytes32:List<bool>, pub argBytes:List<bool>,pub returnsBytes:bool,pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
 struct Witness {sum:bool,name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
 struct Emission {event:usize,start:usize}
@@ -459,6 +466,27 @@ effect fn wordNumber(c:&mut Cursor<'_>,m:&mut Method) -> usize ! SourceError | O
   return index
 }
 
+// Natural literals end in n. Leave ordinary decimal/hex EVM literals and
+// helper expressions to the word parser unless this entire token is a Nat.
+effect fn naturalToken(c:&mut Cursor<'_>,value:&mut usize) -> bool ! SourceError {
+  ws(&mut c.*)
+  let start=c.at
+  let mut i=start
+  while i<c.text.length && c.text[i]>=48 && c.text[i]<=57 {i=i+1}
+  if i==start || i>=c.text.length || c.text[i]!=110 {return false}
+  let mut n:usize=0
+  let mut digit=start
+  while digit<i {
+    let d=u8.toUsize(c.text[digit]-48)
+    if n>(usize.MAX-d)/10 {fail SourceError.UnsupportedExpression}
+    n=10*n+d
+    digit=digit+1
+  }
+  c.at=i+1
+  value.*=n
+  return true
+}
+
 effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&List<bool>, depth: usize) -> usize
   ! OutOfMemoryError | SourceError ? &mut Allocator {
   if depth > 128 { fail SourceError.UnsupportedExpression }
@@ -573,12 +601,23 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     }
     run need(&mut c.*,b"(")
     node.op=Op.Helper
-    let mut args=List<usize>.make()
+    let mut args=List<Argument>.make()
     if !take(&mut c.*,b")") {
       while true {
-        let arg=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
-        if !m.unsignedExpr(arg) {fail SourceError.UnsupportedExpression}
-        run args.append(arg)
+        let start=c.at
+        let mut size:usize=0
+        if run naturalToken(&mut c.*,&mut size) {
+          run args.append(Argument.Natural{value:size})
+        } else if take(&mut c.*,b"Word") && take(&mut c.*,b"(") {
+          if !(run naturalToken(&mut c.*,&mut size)) {fail SourceError.UnsupportedExpression}
+          run need(&mut c.*,b")")
+          run args.append(Argument.WordType{width:size})
+        } else {
+          c.at=start
+          let arg=run expression(&mut c.*,&mut m.*,fields,maps,depth+1)
+          if !m.unsignedExpr(arg) {fail SourceError.UnsupportedExpression}
+          run args.append(Argument.Runtime{expression:arg})
+        }
         if take(&mut c.*,b")") {break}
         run need(&mut c.*,b",")
       }
@@ -1450,7 +1489,18 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
     let mut i:usize=0
     while i<helper.args.length() {
       if i!=0 {run out.append(b",")}
-      run term(view,helper.args.get(i),bindings,&mut out.*)
+      match helper.args.get(i) {
+        Argument.Runtime{expression} => {run term(view,expression,bindings,&mut out.*)}
+        Argument.Natural{value} => {
+          run number(&mut out.*,value)
+          run out.append(b"n")
+        }
+        Argument.WordType{width} => {
+          run out.append(b"Word(")
+          run number(&mut out.*,width)
+          run out.append(b"n)")
+        }
+      }
       i=i+1
     }
     return run out.append(b")")

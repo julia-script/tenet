@@ -196,6 +196,12 @@ def check_helpers(artifact):
     state.set_storage(account, 0, 17)
     expected = 17
     for x, y in [(7, 3), (0, 1), (modulus - 1, modulus - 1), (19, 1 << 255)]:
+        difference = invoke("rearranged(uint256,uint256)", [x, y], True)
+        assert int.from_bytes(difference, "big") == (x - y) % modulus
+        total = invoke("complement_sum(uint256,uint256)", [x, y], True)
+        assert int.from_bytes(total, "big") == (~x + y) % modulus
+        preserved = invoke("retained(uint256,uint256)", [x, y], True)
+        assert int.from_bytes(preserved, "big") == ~x % modulus
         masked = invoke("masked(uint256,uint256,uint256)", [x, y, 0xFEED], True)
         assert int.from_bytes(masked, "big") == ((x & ~y) ^ (0xFEED | y))
         result = invoke("adjusted_value(uint256,uint256)", [x, y], True)
@@ -997,6 +1003,10 @@ def main():
         check_helpers(json.loads(previous))
         source = project / "main.tenet"
         original = source.read_text()
+        for wrong in ("Ops.keep(Word(32n),x)", "Ops.keep(256n,x)", "Ops.keep(Word(256n))"):
+            source.write_text(original.replace("Ops.keep(Word(256n),x)", wrong))
+            run("build", success=False)
+            assert artifact.read_bytes() == previous
         source.write_text(original.replace("Word.sub(256n,x,doubled)", "Word.add(256n,x,doubled)"))
         run("build", success=False)
         assert artifact.read_bytes() == previous
