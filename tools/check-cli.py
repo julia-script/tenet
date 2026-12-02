@@ -1542,6 +1542,110 @@ def main():
         run("build", "--release")
         check_packed_fields(json.loads((project / "tenet-artifact.json").read_bytes()))
 
+        project = work / "trust"
+        shutil.copytree(ROOT / "examples/word-views", project)
+        proof = project / "PROOF.tenet"
+        laws = project / "LAWS.tenet"
+        sources = project / "oracles.tenet"
+        wrappers = project / "wrappers.tenet"
+        sources.write_text("""import Base
+def observations() -> IO(Unit):
+  import "./foreign.js"
+def audit() -> IO(Unit):
+  import "./audit.c"
+@unsafe
+def diverges() -> Empty: diverges()
+""")
+        wrappers.write_text("""import Base
+import ./oracles.tenet as O
+def nested() -> IO(Unit): O.observations()
+""")
+        # An unrelated imported escape is outside the checked roots.
+        clean = laws.read_text().replace("import Base", "import Base\nimport ./wrappers.tenet as W\nimport ./oracles.tenet as O")
+        laws.write_text(clean)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        accepted = artifact.read_bytes()
+        assert json.loads(accepted)["manifest"]["unsafe"] == []
+        law_text = clean + """
+law observations_agree:
+  {W.nested() == W.nested() : IO(Unit)}
+
+law independent_effect:
+  {O.audit() == O.audit() : IO(Unit)}
+
+law proof_uses_effect:
+  {0n == 0n : Nat}
+
+law native_handle:
+  for handle: File
+  {0n == 0n : Nat}
+"""
+        laws.write_text(law_text)
+        pf = proof.read_text().replace("import Base", "import Base\nimport ./wrappers.tenet as W") + """
+def witness(act: IO(Unit)) -> {0n == 0n : Nat}: {==}
+def Laws.observations_agree(): {==}
+def Laws.independent_effect(): {==}
+def Laws.proof_uses_effect(): witness(W.nested())
+def Laws.native_handle(handle): {==}
+"""
+        proof.write_text(pf)
+        for args in [("build",), ("build", "--release")]:
+            text = run(*args, success=False)
+            assert "--allow-unsafe" in text and "observations_agree" in text and "independent_effect" in text
+            assert artifact.read_bytes() == accepted
+        for args, kernels in [(("build", "--allow-unsafe"), ["silk"]),
+                               (("build", "--release", "--allow-unsafe"), ["silk", "lean-bendtt"])]:
+            run(*args)
+            accepted = artifact.read_bytes()
+            result = json.loads(accepted)
+            ids = [unquote(uri) for uri in result["sourceUris"]]
+            def index(name):
+                return next(i for i, path in enumerate(ids) if Path(path).name == name)
+            oracle, law = index("oracles.tenet"), index("LAWS.tenet")
+            assert result["manifest"]["kernels"] == kernels
+            assert result["manifest"]["unsafe"] == [
+                {"kind": "axiom", "module": "Base", "name": "File",
+                 "laws": [{"module": law, "name": "native_handle"}]},
+                {"kind": "foreign", "module": oracle, "name": "audit",
+                 "laws": [{"module": law, "name": "independent_effect"}]},
+                {"kind": "foreign", "module": oracle, "name": "observations",
+                 "laws": [{"module": law, "name": "observations_agree"}, {"module": law, "name": "proof_uses_effect"}]},
+            ]
+        contract = project / "math.tenet"
+        original_contract = contract.read_text()
+        contract.write_text(original_contract.replace("contract Math:", """@unsafe
+def trusted_value(x: Word(256n)) -> Word(256n): x
+contract Math:""") + """
+  view exposed(x: U256) -> U256:
+    trusted_value(x)
+""")
+        reason = run("build", success=False)
+        assert '"name":"trusted_value","laws":[]' in reason
+        assert "pinned exporter" in run("build", "--allow-unsafe", success=False)
+        assert artifact.read_bytes() == accepted
+        contract.write_text(original_contract)
+        # Neither option can publish an omitted core definition or an open proof.
+        laws.write_text(law_text + "\nlaw unsound:\n  {O.diverges() == O.diverges() : Empty}\n")
+        proof.write_text(pf + "\ndef Laws.unsound(): {==}\n")
+        assert "pinned exporter" in run("build", "--allow-unsafe", success=False)
+        assert artifact.read_bytes() == accepted
+        proof.write_text(pf)
+        run("build", "--allow-unsafe", success=False)
+        assert artifact.read_bytes() == accepted
+        run("prove", "--allow-unsafe", "PROOF.tenet", success=False)
+        # A direct prelude dependency has no project-local marker to trigger discovery.
+        laws.write_text((ROOT / "examples/word-views/LAWS.tenet").read_text() +
+                        '\nlaw builtin_effect:\n  {IO.print("") == IO.print("") : IO(Unit)}\n')
+        proof.write_text((ROOT / "examples/word-views/PROOF.tenet").read_text() +
+                         "\ndef Laws.builtin_effect(): {==}\n")
+        assert "--allow-unsafe" in run("build", success=False)
+        assert artifact.read_bytes() == accepted
+        run("build", "--allow-unsafe")
+        builtin, = json.loads(artifact.read_bytes())["manifest"]["unsafe"]
+        assert builtin["module"] == "Base" and builtin["kind"] == "foreign" and builtin["name"] == "IO.print"
+        assert [law["name"] for law in builtin["laws"]] == ["builtin_effect"]
+
         project = work / "typed-constructor"
         shutil.copytree(ROOT / "examples/typed-constructor", project)
         run("build")

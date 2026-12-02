@@ -98,6 +98,10 @@ The artifact includes `sourceMap` for the executable constructor and `deployedSo
 
 Configure an LSP client for `*.tenet` with the command `tenet lsp` and stdio transport. The server reports syntax diagnostics on unsaved edits and supplies a document outline for contracts, entries, views, types and laws. It uses full-document synchronization and UTF-16 positions. Run `tenet prove FILE` for proof diagnostics.
 
+A build rejects a public method, constructor or human law that reaches a foreign effect, a native axiom, or an `@unsafe` definition. `tenet build --allow-unsafe` permits a foreign declaration or axiom only when the pinned exporter supplies an opaque model and the selected kernels check the complete exported book. The foreign implementation does not execute during verification. The pinned exporter excludes reachable `@unsafe` definitions, including `def name?(...)`, and an unfilled law still fails. Both build flags can be combined as `tenet build --release --allow-unsafe`.
+
+Each entry in `manifest.unsafe` gives the declaration's kind, source module and name, followed by the human laws whose statements or proof bodies depend on it. Module numbers index `sourceUris`, and `Base` identifies the pinned prelude. An empty law list identifies a dependency reached solely through other build roots. Source hashes cover the annotated source, including declarations outside those roots.
+
 ## Proofs and EVM coverage
 
 | Implementation | Checked behavior |
