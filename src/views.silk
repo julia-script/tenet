@@ -13,13 +13,13 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { Field, Argument, Zero, One, Add, Sub, Mul }
+enum Op { Field, Argument, Local, Zero, One, Add, Sub, Mul }
 struct Expr { op: Op, a: usize, b: usize }
 impl Copy for Expr {}
-struct Store { slot: usize, expr: usize }
-impl Copy for Store {}
-pub struct Method { pub start: usize, pub end: usize, pub writes: bool, stores: List<Store>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
-pub struct Contract { pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
+struct Statement { local: bool, copyable: bool, slot: usize, expr: usize }
+impl Copy for Statement {}
+pub struct Method { pub start: usize, pub end: usize, pub writes: bool, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
+pub struct Contract { pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 struct Cursor<'a> { text: &'a [u8], at: usize }
 
@@ -42,6 +42,10 @@ fn take(c: &mut Cursor<'_>, token: &[u8]) -> bool {
 
 effect fn need(c: &mut Cursor<'_>, token: &[u8]) -> () ! SourceError {
   if !take(&mut c.*, token) { fail SourceError.ExpectedToken }
+  if alpha(token[token.length-1]) && c.at<c.text.length {
+    let next=c.text[c.at]
+    if alpha(next) || (next>=48 && next<=57) {fail SourceError.ExpectedToken}
+  }
 }
 
 fn alpha(c: u8) -> bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
@@ -60,7 +64,7 @@ effect fn end(c: &mut Cursor<'_>) -> () ! SourceError {
   if c.at != c.text.length { fail SourceError.ExpectedToken }
 }
 
-effect fn expression(c: &mut Cursor<'_>, args: &[Bytes], fields: &[Bytes], expr: &mut List<Expr>, depth: usize) -> usize
+effect fn expression(c: &mut Cursor<'_>, args: &[Bytes], locals: &[Bytes], fields: &[Bytes], expr: &mut List<Expr>, depth: usize) -> usize
   ! OutOfMemoryError | SourceError ? &mut Allocator {
   if depth > 128 { fail SourceError.UnsupportedExpression }
   let id = run ident(&mut c.*)
@@ -73,9 +77,9 @@ effect fn expression(c: &mut Cursor<'_>, args: &[Bytes], fields: &[Bytes], expr:
       else if Syntax.equal(name, b"mul_wrap") { Op.Mul } else { fail SourceError.UnsupportedExpression }
     run need(&mut c.*, b"(")
     if node.op != Op.One && node.op != Op.Zero {
-      node.a = run expression(&mut c.*, args, fields, &mut expr.*, depth + 1)
+      node.a = run expression(&mut c.*, args, locals, fields, &mut expr.*, depth + 1)
       run need(&mut c.*, b",")
-      node.b = run expression(&mut c.*, args, fields, &mut expr.*, depth + 1)
+      node.b = run expression(&mut c.*, args, locals, fields, &mut expr.*, depth + 1)
     }
     run need(&mut c.*, b")")
   } else if Syntax.equal(id.asSlice(), b"self") && take(&mut c.*, b".") {
@@ -85,7 +89,10 @@ effect fn expression(c: &mut Cursor<'_>, args: &[Bytes], fields: &[Bytes], expr:
   } else {
     let mut i: usize = 0
     while i < args.length && !Syntax.equal(args[i].asSlice(), id.asSlice()) { i = i + 1 }
-    if i == args.length { fail SourceError.UnsupportedExpression }
+    if i == args.length {
+      i = run fieldIndex(locals,id.asSlice())
+      node.op = Op.Local
+    }
     node.a = i
   }
   let index = expr.length()
@@ -141,7 +148,21 @@ effect fn parseHeader(header: &[u8], writes: bool) -> Method ! OutOfMemoryError 
   let mut i: usize = 0
   while i < 4 { selector = selector * 256 + u8.toU64(hash[i])
     i = i + 1 }
-  return Method { start: 0, end: 0, writes: writes, stores: List<Store>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
+  return Method { start: 0, end: 0, writes: writes, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
+}
+
+effect fn txBlock(text: &[u8], contract: &[u8]) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
+  let mut tx = Cursor {text:text,at:0}
+  run need(&mut tx,b"do")
+  run need(&mut tx,b"Tx")
+  run need(&mut tx,b"<")
+  let owner=run ident(&mut tx)
+  if !Syntax.equal(owner.asSlice(),contract) {fail SourceError.UnsupportedContract}
+  run need(&mut tx,b",")
+  run need(&mut tx,b"Unit")
+  run need(&mut tx,b">")
+  run need(&mut tx,b":")
+  run end(&mut tx)
 }
 
 pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError ? &mut Allocator {
@@ -152,6 +173,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
   let mut root = Syntax.ROOT
   let mut methods = List<Method>.make()
   let mut fields = List<Bytes>.make()
+  let mut explicitInit = false
   let mut state = Syntax.ROOT
   let mut i: usize = 0
   while i < tree.nodes.length() {
@@ -181,6 +203,26 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         j = j + 1
       }
       run fields.append(move field)
+    } else if n.form == Form.Init && n.parent == root && root != Syntax.ROOT && !explicitInit {
+      run need(&mut c,b"init")
+      run need(&mut c,b"(")
+      run need(&mut c,b")")
+      run need(&mut c,b":")
+      run end(&mut c)
+      if i+2 >= tree.nodes.length() {fail SourceError.UnsupportedContract}
+      let block=tree.nodes.get(i+1)
+      let body=tree.nodes.get(i+2)
+      if block.parent!=i || body.parent!=i+1 {fail SourceError.UnsupportedContract}
+      run txBlock(Slice.view(source,block.start,block.end-block.start),name.asSlice())
+      let mut ret=Cursor {text:Slice.view(source,body.start,body.end-body.start),at:0}
+      run need(&mut ret,b"return")
+      let unit=run ident(&mut ret)
+      if !Syntax.equal(unit.asSlice(),b"Unit") {fail SourceError.UnsupportedContract}
+      run need(&mut ret,b"{")
+      run need(&mut ret,b"}")
+      run end(&mut ret)
+      explicitInit=true
+      i=i+2
     } else if (n.form == Form.View || n.form == Form.Entry) && n.parent == root && root != Syntax.ROOT {
       let writes = n.form == Form.Entry
       let mut method = run parseHeader(text, writes)
@@ -197,17 +239,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         if i + 1 >= tree.nodes.length() { fail SourceError.UnsupportedContract }
         let block = tree.nodes.get(i + 1)
         if block.parent != i || block.form != Form.Statement { fail SourceError.UnsupportedContract }
-        let mut tx = Cursor { text: Slice.view(source, block.start, block.end - block.start), at: 0 }
-        run need(&mut tx, b"do")
-        run need(&mut tx, b"Tx")
-        run need(&mut tx, b"<")
-        let owner = run ident(&mut tx)
-        if !Syntax.equal(owner.asSlice(), name.asSlice()) { fail SourceError.UnsupportedContract }
-        run need(&mut tx, b",")
-        run need(&mut tx, b"Unit")
-        run need(&mut tx, b">")
-        run need(&mut tx, b":")
-        run end(&mut tx)
+        run txBlock(Slice.view(source,block.start,block.end-block.start),name.asSlice())
         i = i + 1
         parent = i
       }
@@ -217,15 +249,41 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
         if body.form != Form.Statement || body.block { fail SourceError.UnsupportedContract }
         let mut term = Cursor { text: Slice.view(source, body.start, body.end - body.start), at: 0 }
         let mut field: usize = 0
+        let mut local = false
+        let mut copyable = false
+        let mut binding = Bytes.make()
         if writes {
-          run need(&mut term, b"self")
-          run need(&mut term, b".")
-          let dest = run ident(&mut term)
-          field = run fieldIndex(fields.asSlice(), dest.asSlice())
-          run need(&mut term, b":=")
+          if fields.length()==0 {fail SourceError.UnsupportedContract}
+          copyable=take(&mut term,b"+")
+          let target=run ident(&mut term)
+          if Syntax.equal(target.asSlice(),b"self") {
+            if copyable {fail SourceError.ExpectedToken}
+            run need(&mut term,b".")
+            let dest=run ident(&mut term)
+            field=run fieldIndex(fields.asSlice(),dest.asSlice())
+            run need(&mut term,b":=")
+          } else {
+            local=true
+            let mut k:usize=0
+            while k<method.args.length() {
+              if Syntax.equal(method.args.asSlice()[k].asSlice(),target.asSlice()) {fail SourceError.DuplicateName}
+              k=k+1
+            }
+            k=0
+            while k<method.locals.length() {
+              if Syntax.equal(method.locals.asSlice()[k].asSlice(),target.asSlice()) {fail SourceError.DuplicateName}
+              k=k+1
+            }
+            binding=move target
+            field=method.locals.length()
+            run need(&mut term,b":")
+            run need(&mut term,b"U256")
+            run need(&mut term,b"<-")
+          }
         } else if method.expr.length() != 0 { fail SourceError.UnsupportedContract }
-        let expr = run expression(&mut term, method.args.asSlice(), fields.asSlice(), &mut method.expr, 0)
-        if writes { run method.stores.append(Store {slot: field, expr: expr}) }
+        let expr = run expression(&mut term,method.args.asSlice(),method.locals.asSlice(),fields.asSlice(),&mut method.expr,0)
+        if local {run method.locals.append(move binding)}
+        if writes {run method.statements.append(Statement {local:local,copyable:copyable,slot:field,expr:expr})}
         run end(&mut term)
       }
       method.end = tree.nodes.get(i).end
@@ -235,7 +293,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
     i = i + 1
   }
   if root == Syntax.ROOT || methods.length() == 0 { fail SourceError.UnsupportedContract }
-  return Contract { name: move name, methods: move methods, fields: move fields }
+  return Contract { explicitInit:explicitInit,name: move name, methods: move methods, fields: move fields }
 }
 
 effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -255,6 +313,7 @@ effect fn indexed(out: &mut Bytes, prefix: &[u8], index: usize) -> () ! OutOfMem
 effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
   let e = view.expr.get(index)
   if e.op == Op.Argument { return run indexed(&mut out.*, b"arg", e.a) }
+  if e.op == Op.Local { return run indexed(&mut out.*, b"local", e.a) }
   if e.op == Op.Field { return run indexed(&mut out.*, b"field", bindings.get(e.a)) }
   if e.op == Op.Zero { return run out.append(b"Word.zero(256n)") }
   if e.op == Op.One { return run out.append(b"Word.inc(256n, Word.zero(256n))") }
@@ -320,12 +379,14 @@ pub effect fn book(contract: &Contract) -> Bytes ! OutOfMemoryError ? &mut Alloc
     }
     if view.writes {
       j = 0
-      while j < view.stores.length() {
-        let store = view.stores.get(j)
-        run indexed(&mut out, b"+field", count + j)
+      while j < view.statements.length() {
+        let store = view.statements.get(j)
+        if store.local {
+          run indexed(&mut out,if store.copyable {b"+local"} else {b"local"},store.slot)
+        } else {run indexed(&mut out,b"+field",count+j)}
         run out.append(b" = ")
         run term(view, store.expr, &bindings, &mut out)
-        bindings.set(store.slot, count + j)
+        if !store.local {bindings.set(store.slot,count+j)}
         run out.append(b"\n      ")
         j = j + 1
       }
@@ -361,6 +422,10 @@ effect fn mark(code: &mut List<Instruction>, index: usize) -> () ! OutOfMemoryEr
 
 effect fn emit(view: &Method, index: usize, code: &mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
   let e = view.expr.get(index)
+  if e.op == Op.Local {
+    run push(&mut code.*,usize.toU64(32+32*e.a))
+    return run op(&mut code.*,Opcode.Mload)
+  }
   if e.op == Op.Field {
     run push(&mut code.*, usize.toU64(e.a))
     return run op(&mut code.*, Opcode.Sload)
@@ -408,11 +473,16 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
     run jumpIf(&mut code, reject)
     if view.writes {
       let mut j: usize = 0
-      while j < view.stores.length() {
-        let store = view.stores.get(j)
+      while j < view.statements.length() {
+        let store = view.statements.get(j)
         run emit(view, store.expr, &mut code)
-        run push(&mut code, usize.toU64(store.slot))
-        run op(&mut code, Opcode.Sstore)
+        if store.local {
+          run push(&mut code,usize.toU64(32+32*store.slot))
+          run op(&mut code,Opcode.Mstore)
+        } else {
+          run push(&mut code,usize.toU64(store.slot))
+          run op(&mut code,Opcode.Sstore)
+        }
         j = j + 1
       }
       run op(&mut code, Opcode.Stop)

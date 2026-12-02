@@ -58,7 +58,8 @@ def check_register(artifact):
     layout = artifact["storageLayout"]["storage"]
     assert [(item["label"], item["slot"], item["offset"]) for item in layout] == [
         ("value", "0", 0), ("previous", "1", 0)]
-    entry, current, previous = artifact["abi"]
+    constructor, entry, current, previous = artifact["abi"]
+    assert constructor == {"type": "constructor", "inputs": [], "stateMutability": "nonpayable"}
     assert entry["name"] == "advance" and entry["stateMutability"] == "nonpayable" and not entry["outputs"]
     assert current["stateMutability"] == previous["stateMutability"] == "view"
 
@@ -104,7 +105,7 @@ def check_maps(artifact, project):
             path = project / unquote(artifact["sourceUris"][idx])
             text = path.read_bytes()[start:start + size].decode()
             locations.add(text.split("(", 1)[0].split()[-1])
-    assert locations == {m["name"] for m in artifact["abi"]}
+    assert locations == {m["name"] for m in artifact["abi"] if m["type"] == "function"}
 
 
 def check_lsp(exe):
@@ -233,7 +234,13 @@ def main():
         check_maps(json.loads(image), project)
         check_register(json.loads(image))
         source = project / "register.tenet"
-        source.write_text(source.read_text().replace("self.previous := self.value", "self.previous := U256.zero()"))
+        original = source.read_text()
+        for before, after in [("+old:", "old:"), ("return Unit{}", "returnUnit{}"),
+                              ("return Unit{}", "self.value := U256.one()")]:
+            source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
+        source.write_text(original.replace("self.previous := old", "self.previous := self.value"))
         run("build", success=False)
         assert artifact.read_bytes() == image
     print("CLI passed proof, export, reproducible build, Cancun execution, and refusal checks")
