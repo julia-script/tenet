@@ -140,7 +140,7 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
   return ((u8.toUsize(digest[0]) * 256 + u8.toUsize(digest[1])) * 256 + u8.toUsize(digest[2])) * 256 + u8.toUsize(digest[3])
 }
 
-enum Kind { PackedSize, PackedOffset, BlobInput, BlobTemp, ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
+enum Kind { PackedSlot, PackedSize, PackedOffset, BlobInput, BlobTemp, ReplySize, Status, Answer, Returned, Constant, Input, Temp, Boolean, MappingSlot, Topic }
 struct Value { kind: Kind, n: usize }
 impl Copy for Value {}
 struct Transfer {to:Value,value:Value,logs:usize}
@@ -322,6 +322,37 @@ fn pushedWord(r:&mut Reader<'_>,word:&mut Word) -> bool {
   r.pc=r.pc+width
   word.*=Word.fromBytes(&bytes)
   return true
+}
+
+fn pushEquals(r:&mut Reader<'_>,expected:Word) -> bool {
+  let mut actual=Word.zero()
+  return pushedWord(&mut r.*,&mut actual) && actual.compare(expected)==0
+}
+
+// Follow the physical read/modify/write in the image. Match both masks,
+// direction and distance of the shift, and the destination slot independently.
+fn packedField(r:&mut Reader<'_>,c:&Contract,slot:usize,transient:bool,store:bool) -> usize {
+  let mut i:usize=0
+  while i<c.fields.length() {
+    let member=c.packing.get(i)
+    if c.slots.get(i)==slot && c.transients.get(i)==transient && member.width!=32 {
+      let mut at=Reader{code:r.code,pc:r.pc}
+      let matches=if store {
+        pushEquals(&mut at,member.positioned().bitNot()) && sequence(&mut at,b"\x16\x90") &&
+          (member.offset==0 || (immediate(&mut at)==8*member.offset && byte(&mut at,0x1b))) &&
+          pushEquals(&mut at,member.positioned()) && sequence(&mut at,b"\x16\x17") && immediate(&mut at)==slot &&
+          at.pc<at.code.length && ((transient && at.code[at.pc]==0x5d) || (!transient && at.code[at.pc]==0x55))
+      } else {
+        (member.offset==0 || (immediate(&mut at)==8*member.offset && byte(&mut at,0x1c))) &&
+          pushEquals(&mut at,member.mask()) && byte(&mut at,0x16) &&
+          (member.width!=1 || sequence(&mut at,b"\x15\x15"))
+      }
+      if matches {r.pc=at.pc
+        return i}
+    }
+    i=i+1
+  }
+  return INVALID
 }
 
 effect fn eventTopic(contract:&Contract,value:Word) -> usize ! OutOfMemoryError ? &mut Allocator {
@@ -910,7 +941,18 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       } else {
         let field=contract.lookupSlot(offset.n,op==0x5c)
         if field>=fieldCount || contract.maps.get(field) {return false}
-        stack.set(size-1,fields.get(field))
+        if contract.packing.get(field).width==32 {stack.set(size-1,fields.get(field))} else {
+          if size==1024 {return false}
+          let store=packedField(&mut r.*,contract,offset.n,op==0x5c,true)
+          if store!=INVALID {
+            if size<2 {return false}
+            stack.set(size-1,Value{kind:Kind.PackedSlot,n:store})
+          } else {
+            let read=packedField(&mut r.*,contract,offset.n,op==0x5c,false)
+            if read==INVALID {return false}
+            stack.set(size-1,fields.get(read))
+          }
+        }
       }
     } else if op == 0x55 || op==0x5d {
       mutates=true
@@ -930,9 +972,11 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
         if !(run mapOperation(&mut out.*,temp,fields.get(k.field),k.index,value,true)) {return false}
         fields.set(k.field,Value {kind:Kind.Temp,n:temp})
         temp=temp+1
+      } else if slot.kind==Kind.PackedSlot {
+        fields.set(slot.n,value)
       } else {
         let field=contract.lookupSlot(slot.n,op==0x5d)
-        if slot.kind!=Kind.Constant || field>=fieldCount || contract.maps.get(field) {return false}
+        if slot.kind!=Kind.Constant || field>=fieldCount || contract.maps.get(field) || contract.packing.get(field).width!=32 {return false}
         fields.set(field,value)
       }
       drop stack.pop()
@@ -1090,8 +1134,14 @@ effect fn deployment(c:&Contract,image:&[u8],runtime:&[u8],goals:&mut Bytes) -> 
       }
     }
     let slot=immediate(&mut r)
-    let field=c.lookupSlot(slot,false)
-    if field>=c.fields.length() || c.maps.get(field) || !byte(&mut r,0x55) || r.pc<=at {return false}
+    let mut field=c.lookupSlot(slot,false)
+    if field>=c.fields.length() || c.maps.get(field) {return false}
+    if c.packing.get(field).width!=32 {
+      if !byte(&mut r,0x54) {return false}
+      field=packedField(&mut r,c,slot,false,true)
+      if field==INVALID {return false}
+    }
+    if !byte(&mut r,0x55) || r.pc<=at {return false}
     fields.set(field,v)
   }
   if r.pc>=image.length {return false}

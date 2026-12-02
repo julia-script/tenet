@@ -9,6 +9,7 @@ import frame_inputs as FrameInputs
 import syntax as Syntax { Diagnostic, Form }
 import evm { Instruction, Label, Opcode, AssemblyError, assemble }
 import word { Word }
+import storage_codegen as PackedCode
 import storage_layout as Packed { StorageCursor }
 import decimal { number }
 import word_text { wordLiteral }
@@ -2220,7 +2221,8 @@ effect fn wordNode(contract:&Contract,m:&Method,index:usize,depth:usize,memo:&mu
     run p.add(Flat.Local{slot:usize.toU32(e.a)})
   } else if e.op==Op.Field {
     let slot=run p.add(Flat.Constant{value:Word.fromU64(usize.toU64(contract.slots.get(e.a)))})
-    run p.add(if contract.transients.get(e.a) {Flat.TransientLoad{slot:slot}} else {Flat.Load{slot:slot}})
+    let raw=run p.add(if contract.transients.get(e.a) {Flat.TransientLoad{slot:slot}} else {Flat.Load{slot:slot}})
+    run PackedCode.projectWord(&mut p.*,raw,contract.packing.get(e.a))
   } else if e.op==Op.Environment || e.op==Op.Caller || e.op==Op.CallValue {
     let fact=if e.op==Op.Caller {Fact.Caller} else if e.op==Op.CallValue {Fact.Value}
       else if e.a==0 {Fact.Balance} else if e.a==1 {Fact.Timestamp} else if e.a==2 {Fact.Number}
@@ -2337,7 +2339,8 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
   }
   if e.op == Op.Field {
     run push(&mut code.*, usize.toU64(contract.slots.get(e.a)))
-    return run op(&mut code.*, if contract.transients.get(e.a) {Opcode.Tload} else {Opcode.Sload})
+    run op(&mut code.*, if contract.transients.get(e.a) {Opcode.Tload} else {Opcode.Sload})
+    return run PackedCode.read(&mut code.*,contract.packing.get(e.a))
   }
   if e.op==Op.LocalLength || e.op==Op.BlobLocal {
     run push(&mut code.*,usize.toU64(64+32*e.a))
@@ -2863,9 +2866,12 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
           run push(&mut code,usize.toU64(64+32*store.slot))
           run op(&mut code,Opcode.Mstore)
         } else {
-          if store.key!=Syntax.ROOT {run mappingSlot(contract,view,store.key,store.slot,&mut code)}
-          else {run push(&mut code,usize.toU64(contract.slots.get(store.slot)))}
-          run op(&mut code,if contract.transients.get(store.slot) {Opcode.Tstore} else {Opcode.Sstore})
+          if store.key!=Syntax.ROOT {
+            run mappingSlot(contract,view,store.key,store.slot,&mut code)
+            run op(&mut code,Opcode.Sstore)
+          } else {
+            run PackedCode.store(&mut code,contract.slots.get(store.slot),contract.packing.get(store.slot),contract.transients.get(store.slot))
+          }
         }
         j = j + 1
       }

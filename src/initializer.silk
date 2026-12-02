@@ -1,7 +1,9 @@
 //! Constructor arguments are appended to initcode by the Solidity ABI. Their
 //! offsets depend on the complete image and cannot be read with CALLDATALOAD.
 import decimal { number }
-import evm { creationForViews, push }
+import evm { creationForViews, push, assemble, Instruction, AssemblyError }
+import storage_codegen as PackedCode
+import storage_layout { Member }
 import word { Word }
 import word_text { wordLiteral }
 import silk.collections.bytes { Bytes }
@@ -34,8 +36,8 @@ fn patch(out:&mut List<u8>,offset:usize,value:usize) -> () {
   out.set(offset+4,usize.toU8(value%256))
 }
 
-pub effect fn creation(plan:&Plan,slots:&List<usize>,runtime:&[u8]) -> List<u8>
-  ! OutOfMemoryError ? &mut Allocator {
+pub effect fn creation(plan:&Plan,slots:&List<usize>,packing:&List<Member>,runtime:&[u8]) -> List<u8>
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   if !plan.custom() {return run creationForViews(runtime)}
   let mut code=List<u8>.make()
   if !plan.payable {run code.appendBytes(b"\x34\x15\x60\x08\x57\x5f\x5f\xfd\x5b")}
@@ -59,8 +61,15 @@ pub effect fn creation(plan:&Plan,slots:&List<usize>,runtime:&[u8]) -> List<u8>
       Source.Literal => {run push(&mut code,item.literal)}
       Source.Payment => {run code.append(0x34)}
     }
-    run push4(&mut code,slots.get(item.field))
-    run code.append(0x55)
+    if packing.get(item.field).width==32 {
+      run push4(&mut code,slots.get(item.field))
+      run code.append(0x55)
+    } else {
+      let mut store=List<Instruction>.make()
+      run PackedCode.store(&mut store,slots.get(item.field),packing.get(item.field),false)
+      let bytes=run assemble(&store)
+      run code.appendBytes(bytes.asSlice())
+    }
     i=i+1
   }
   run push4(&mut code,runtime.length)

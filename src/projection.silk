@@ -5,6 +5,7 @@ import kernel_eval as Eval
 import kernel_words as Words
 import keccak { keccak256 }
 import word { Word }
+import storage_layout { Member }
 import silk.collections.list { List }
 import silk.core.option { Option }
 import machine { Slot }
@@ -13,6 +14,7 @@ import silk.num.u32
 import silk.num.usize
 
 pub struct Layout<'a> {
+  pub packing: &'a [Member],
   pub slots: &'a [usize],
   pub maps: &'a [bool],
   pub transients: &'a [bool],
@@ -75,6 +77,22 @@ effect fn store(cells: &mut List<Slot>, slot: Word, value: Word) -> ()
   if value.byteLength()!=0 { run cells.append(Slot { key: slot, value: value }) }
 }
 
+// Multiple logical fields may share the same physical EVM slot.
+pub effect fn storeMember(cells:&mut List<Slot>,slot:Word,member:Member,value:Word) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<cells.length() {
+    let current=cells.get(i)
+    if current.key.compare(slot)==0 {
+      let updated=member.write(current.value,value)
+      if updated.byteLength()==0 {drop cells.remove(i)} else {cells.set(i,Slot{key:slot,value:updated})}
+      return
+    }
+    i=i+1
+  }
+  run store(&mut cells.*,slot,member.write(Word.zero(),value))
+}
+
 struct Branch { node: usize, depth: usize, key: Word }
 
 effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: usize, unit: usize,
@@ -117,7 +135,7 @@ effect fn mapping(book: &Book, c: &mut Core, term: usize, slot: usize, unit: usi
 pub effect fn project(book: &Book, c: &mut Core, term: usize, constructor: NameId, layout: &Layout<'_>) -> State
   ! CheckError | OutOfMemoryError ? &mut Allocator {
   let count = layout.slots.length
-  if layout.maps.length != count || layout.transients.length != count || term >= c.nodes.length() ||
+  if layout.packing.length != count || layout.maps.length != count || layout.transients.length != count || term >= c.nodes.length() ||
      c.free.get(term) != 0 || u32.toUsize(constructor.index) >= book.names.length() { fail CheckError.Mismatch }
   let mut fuel: usize = 400000000
   let value = run unpack(&mut c.*, term, &mut fuel)
@@ -133,10 +151,17 @@ pub effect fn project(book: &Book, c: &mut Core, term: usize, constructor: NameI
       if layout.transients[i] { fail CheckError.Mismatch }
       run mapping(book, &mut c.*, member, slot, unit, &mut state.storage, &mut fuel)
     } else {
-      let word = run Words.readWord(&mut c.*, book, member, &mut fuel)
+      let part=layout.packing[i]
+      if part.width==0 || part.width>32 || part.offset>32-part.width {fail CheckError.Mismatch}
+      let word=if part.width==1 {
+        let flag=run unpack(&mut c.*,member,&mut fuel)
+        run end(&mut c.*,flag.fields,unit,&mut fuel)
+        if flag.tag==Words.nameId(book,b"True") {Word.fromU64(1)}
+        else if flag.tag==Words.nameId(book,b"False") {Word.zero()} else {fail CheckError.InvalidLabel}
+      } else {run Words.readWidth(&mut c.*,book,member,8*part.width,&mut fuel)}
       let key = Word.fromU64(usize.toU64(slot))
-      if layout.transients[i] { run store(&mut state.transient, key, word) }
-      else { run store(&mut state.storage, key, word) }
+      if layout.transients[i] {run storeMember(&mut state.transient,key,part,word)}
+      else {run storeMember(&mut state.storage,key,part,word)}
     }
     i = i+1
   }

@@ -48,7 +48,7 @@ pub effect fn checkProjection(text:&[u8],contract:&Contract,cases:&[ProjectionCa
   let mut offset:usize=0
   let book=run KernelText.parse(text,&mut offset)
   let mut core=run Core.read(&book)
-  let layout=Projection.Layout{slots:contract.slots.asSlice(),maps:contract.maps.asSlice(),transients:contract.transients.asSlice()}
+  let layout=Projection.Layout{packing:contract.packing.asSlice(),slots:contract.slots.asSlice(),maps:contract.maps.asSlice(),transients:contract.transients.asSlice()}
   let mut i:usize=0
   while i<cases.length {
     let id=Words.nameId(&book,cases[i].name)
@@ -560,8 +560,11 @@ effect fn testMethod(code: &[u8], contract: &Contract, index: usize, goals: &mut
           k=k+1
         }
       } else if value.byteLength()!=0 {
-        let slot=Slot{key:Word.fromU64(usize.toU64(contract.slots.get(j))),value:value}
-        if contract.transients.get(j) {run transient.append(slot)} else {run slots.append(slot)}
+        let key=Word.fromU64(usize.toU64(contract.slots.get(j)))
+        let part=contract.packing.get(j)
+        let scalar=if part.width==1 {Word.fromU64(usize.toU64((which+j)%2))} else {value}
+        if contract.transients.get(j) {run Projection.storeMember(&mut transient,key,part,scalar)}
+        else {run Projection.storeMember(&mut slots,key,part,scalar)}
       }
       j = j + 1
     }
@@ -927,25 +930,47 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
   run out.append(b"{\"storage\":[")
   let mut i:usize=0
   let mut first=true
+  let mut hasWord=false
+  let mut hasAddress=false
+  let mut hasBool=false
+  let hasMap=!transient && contract.hasMaps()
   while i < contract.fields.length() {
     if contract.transients.get(i)!=transient {i=i+1
       continue}
     if !first {run out.append(b",")}
     first=false
+    let member=contract.packing.get(i)
     run out.append(b"{\"label\":\"")
     run out.append(contract.fields.asSlice()[i].asSlice())
     run out.append(b"\",\"slot\":\"")
     run number(&mut out.*,contract.slots.get(i))
-    run out.append(if contract.maps.get(i) {b"\",\"offset\":0,\"type\":\"t_mapping(t_address,t_uint256)\"}"} else {b"\",\"offset\":0,\"type\":\"t_uint256\"}"})
-    i = i + 1
+    run out.append(b"\",\"offset\":")
+    run number(&mut out.*,member.offset)
+    let tag=if contract.maps.get(i) {hasWord=true
+      hasAddress=true
+      b"t_mapping(t_address,t_uint256)"}
+      else if member.width==20 {hasAddress=true
+        b"t_address"}
+      else if member.width==1 {hasBool=true
+        b"t_bool"}
+      else {hasWord=true
+        b"t_uint256"}
+    run out.append(b",\"type\":\"")
+    run out.append(tag)
+    run out.append(b"\"}")
+    i=i+1
   }
   run out.append(b"],\"types\":{")
-  if !first {
-    run out.append(b"\"t_uint256\":{\"encoding\":\"inplace\",\"label\":\"uint256\",\"numberOfBytes\":\"32\"}")
+  if hasWord {run out.append(b"\"t_uint256\":{\"encoding\":\"inplace\",\"label\":\"uint256\",\"numberOfBytes\":\"32\"}")}
+  if hasAddress {
+    if hasWord {run out.append(b",")}
+    run out.append(b"\"t_address\":{\"encoding\":\"inplace\",\"label\":\"address\",\"numberOfBytes\":\"20\"}")
   }
-  if !transient && contract.hasMaps() {
-    run out.append(b",\"t_address\":{\"encoding\":\"inplace\",\"label\":\"address\",\"numberOfBytes\":\"20\"},\"t_mapping(t_address,t_uint256)\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_uint256\",\"label\":\"mapping(address => uint256)\",\"numberOfBytes\":\"32\"}")
+  if hasBool {
+    if hasWord || hasAddress {run out.append(b",")}
+    run out.append(b"\"t_bool\":{\"encoding\":\"inplace\",\"label\":\"bool\",\"numberOfBytes\":\"1\"}")
   }
+  if hasMap {run out.append(b",\"t_mapping(t_address,t_uint256)\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_uint256\",\"label\":\"mapping(address => uint256)\",\"numberOfBytes\":\"32\"}")}
   run out.append(b"}}")
 }
 
@@ -953,7 +978,7 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   ! BackendError | VmError | AssemblyError | OutOfMemoryError ? &mut Allocator {
   let code = run runtime(contract)
   if code.length() > 24576 { fail BackendError.CodeTooLarge }
-  let init = run Init.creation(&contract.init,&contract.slots,code.asSlice())
+  let init = run Init.creation(&contract.init,&contract.slots,&contract.packing,code.asSlice())
   let length=init.length()+32*contract.init.args.length()
   if length>49152 {fail BackendError.CodeTooLarge}
   let mut image=Bytes.make()
