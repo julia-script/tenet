@@ -234,7 +234,24 @@ def check_constructor(artifact, payable):
             assert vm.apply_create_message(state, msg, tx).is_error
 
 
-def check_helpers(artifact):
+def check_bit_layout(artifact):
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    maximum = 2**256 - 1
+    words = [0, maximum, int("a5" * 32, 16), int("5a" * 32, 16)] + [1 << i for i in range(256)]
+    for x in words:
+        expected = {
+            "lower": x >> 2,
+            "raised": ((x & ~1) << 1 | 1) & maximum,
+            "rotated": (x & ~7) | (x & 3) << 1 | (x >> 2 & 1),
+            "selected": (x & 1) << 2 | 2 | (x >> 2 & 1),
+        }
+        for name, value in expected.items():
+            data = keccak(f"{name}(uint256)".encode())[:4] + x.to_bytes(32, "big")
+            result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
+            assert not result.is_error and int.from_bytes(result.output, "big") == value
+
+
+def check_helpers(artifact, low_bit_source=0):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     modulus = 1 << 256
 
@@ -253,7 +270,7 @@ def check_helpers(artifact):
         assert int.from_bytes(invoke("shifted(uint256,uint256,uint256)", [x, left, right], True), "big") == value
     alternating = int("55" * 32, 16)
     for word in (0, 1, 2, 3, 1 << 255, modulus - 1, alternating, alternating ^ (modulus - 1)):
-        assert int.from_bytes(invoke("low_bit(uint256)", [word], True), "big") == (word & 1)
+        assert int.from_bytes(invoke("low_bit(uint256)", [word], True), "big") == ((word >> low_bit_source) & 1)
         assert int.from_bytes(invoke("flagged_alternating(uint256)", [word], True), "big") == ((word & alternating) | 1)
     state.set_storage(account, 0, 17)
     expected = 17
@@ -2230,6 +2247,20 @@ def L.initialized(payment): {==}
         source.write_text(original.replace("self.second := end", "self.second := start"))
         run("build", success=False)
         assert artifact.read_bytes() == checked
+        project = work / "bit-layout"
+        shutil.copytree(ROOT / "examples/bit-layout", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        native = json.loads(artifact.read_bytes())
+        check_bit_layout(native)
+        run("build", "--release")
+        image = artifact.read_bytes()
+        assert json.loads(image)["deployedBytecode"] == native["deployedBytecode"]
+        source = project / "layouts.tenet"
+        source.write_text(source.read_text().replace("WCon{third,WCon{first,WCon{second,tail}}}",
+                                                     "WCon{second,WCon{first,WCon{third,tail}}}"))
+        run("build", success=False)
+        assert artifact.read_bytes() == image
         project = work / "helpers"
         shutil.copytree(ROOT / "examples/helpers", project)
         run("build", "--release")
@@ -2238,14 +2269,21 @@ def L.initialized(payment): {==}
         check_helpers(json.loads(previous))
         operators = project / "word_ops.tenet"
         checked_operators = operators.read_text()
-        # The lowering handles each output bit at its own position. Moving a
-        # different input bit into that position must fail before publication.
-        operators.write_text(checked_operators.replace("WCon{bit,rest}: WCon{bit,Word.zero(255n)}",
-                                                       "WCon{first,WCon{second,tail}}: WCon{second,Word.zero(255n)}"))
+        original_bit = "WCon{bit,rest}: WCon{bit,Word.zero(255n)}"
+        moved_bit = "WCon{first,WCon{second,tail}}: WCon{second,Word.zero(255n)}"
+        operators.write_text(checked_operators.replace(original_bit, moved_bit))
+        run("build")
+        check_helpers(json.loads(artifact.read_bytes()), low_bit_source=1)
+        moved_image = artifact.read_bytes()
+        # A bit that depends on two symbolic inputs is outside positional lowering.
+        combined = "WCon{first,WCon{second,tail}}: WCon{Bool.xor(first,second),Word.zero(255n)}"
+        operators.write_text(checked_operators.replace(original_bit, combined))
         run("prove", "--check-only", "PROOF.tenet")
         assert "could not be lowered" in run("build", success=False)
-        assert artifact.read_bytes() == previous
+        assert artifact.read_bytes() == moved_image
         operators.write_text(checked_operators)
+        run("build", "--release")
+        assert artifact.read_bytes() == previous
         source = project / "main.tenet"
         original = source.read_text()
         for wrong in ("Ops.keep(Word(32n),x)", "Ops.keep(256n,x)", "Ops.keep(Word(256n))"):

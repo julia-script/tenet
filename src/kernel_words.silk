@@ -265,7 +265,9 @@ effect fn positionalWord(c:&mut Core,book:&Book,term:usize,budget:&mut usize) ->
   let yes=run boolean(&mut c.*,book,true)
   let zero=nameId(book,b"Word.zero")
   let mut tail=run Eval.inst(&mut c.*,term,spine)
-  let mut retained=Word.zero()
+  // Bits with equal displacement share one EVM shift. Masks describe
+  // destinations, so disjoint groups may be combined with word OR.
+  let mut groups:[Word;511]=[Word.zero();511]
   let mut set=Word.zero()
   bit=0
   while true {
@@ -290,24 +292,51 @@ effect fn positionalWord(c:&mut Core,book:&Book,term:usize,budget:&mut usize) ->
     let b=run Eval.head(&mut c.*,mode,&mut budget.*,fields.a)
     let x=c.nodes.get(b)
     let mask=Word.fromU64(1).shiftLeft(Word.fromU64(usize.toU64(bit)))
-    if x.op==K.VAR && x.a==bit {retained=retained.bitOr(mask)}
+    if x.op==K.VAR && x.a<256 {
+      let delta=bit+255-x.a
+      groups[delta]=groups[delta].bitOr(mask)
+    }
     else if b==yes {set=set.bitOr(mask)} else if b!=no {fail CheckError.Mismatch}
     tail=rest.a
     bit=bit+1
   }
   let mut code=Program.make()
   code.destructuredWord=true
-  if retained.byteLength()==0 {drop run code.add(Flat.Constant{value:set})} else {
-    let input=run code.add(Flat.Parameter{index:0})
-    let mut result=input
-    if retained.compare(Word.zero().bitNot())!=0 {
-      let keep=run code.add(Flat.Constant{value:retained})
-      result=run code.apply(Operator.And,&[keep,input])
+  let input=run code.add(Flat.Parameter{index:0})
+  let all=Word.zero().bitNot()
+  let mut haveBits=false
+  let mut result=input
+  let mut delta:usize=0
+  while delta<511 {
+    let mask=groups[delta]
+    if mask.byteLength()!=0 {
+      let mut shifted=input
+      let mut reachable=all
+      if delta!=255 {
+        let left=delta>255
+        let distance=Word.fromU64(usize.toU64(if left {delta-255} else {255-delta}))
+        let amount=run code.add(Flat.Constant{value:distance})
+        shifted=run code.apply(if left {Operator.ShiftLeft} else {Operator.ShiftRight},&[input,amount])
+        reachable=if left {all.shiftLeft(distance)} else {all.shiftRight(distance)}
+      }
+      if mask.compare(reachable)!=0 {
+        let keep=run code.add(Flat.Constant{value:mask})
+        shifted=run code.apply(Operator.And,&[keep,shifted])
+      }
+      if haveBits {
+        result=run code.apply(Operator.Or,&[shifted,result])
+        code.mergedWordBits=code.mergedWordBits.bitOr(mask)
+      } else {
+        result=shifted
+        haveBits=true
+      }
     }
-    if set.byteLength()!=0 {
-      let ones=run code.add(Flat.Constant{value:set})
-      drop run code.apply(Operator.Or,&[ones,result])
-    }
+    delta=delta+1
+  }
+  if !haveBits {drop run code.add(Flat.Constant{value:set})}
+  else if set.byteLength()!=0 {
+    let ones=run code.add(Flat.Constant{value:set})
+    drop run code.apply(Operator.Or,&[ones,result])
   }
   return move code
 }
