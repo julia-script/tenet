@@ -92,7 +92,7 @@ def check_deposits(artifact):
     state, account, first, tx, vm, runtime = deploy_cancun(artifact)
     second = (0x123456).to_bytes(20, "big")
     manifest = artifact["manifest"]
-    assert manifest["validationScope"] == "straight-line-storage-events-v4"
+    assert manifest["validationScope"] == "checked-word-storage-events-v5"
     field, = artifact["storageLayout"]["storage"]
     assert field["slot"] == "0"
     mapping = artifact["storageLayout"]["types"][field["type"]]
@@ -117,6 +117,13 @@ def check_deposits(artifact):
             view = vm.apply_message(state, Message(500_000, account, first, 0, read, runtime, is_static=True), tx)
             assert not view.is_error and int.from_bytes(view.output, "big") == amount
         assert not state.get_storage(account, 0)
+    slot = int.from_bytes(keccak(first.rjust(32,b"\0") + bytes(32)),"big")
+    state.set_storage(account,slot,2**256-1)
+    before = state.get_balance(account),state.get_balance(first)
+    overflow = vm.apply_message(state,Message(500_000,account,first,1,keccak(b"deposit()")[:4],runtime),tx)
+    assert overflow.is_error and overflow.output == bytes.fromhex("4e487b71") + (17).to_bytes(32,"big")
+    assert not overflow.get_log_entries() and state.get_storage(account,slot) == 2**256-1
+    assert before == (state.get_balance(account),state.get_balance(first))
 
 
 def check_maps(artifact, project):
@@ -319,7 +326,7 @@ def main():
         source.write_text(original.replace("Tx.emit(Deposited{who, value})", "Tx.emit(Deposited{who, U256.one()})"))
         run("build",success=False)
         assert artifact.read_bytes()==image
-        source.write_text(original.replace("U256.add_wrap(self.credits[who], value)", "value"))
+        source.write_text(original.replace("Tx.fit(self.credits[who] +? value)", "U256.add_wrap(self.credits[who], value)"))
         run("build",success=False)
         assert artifact.read_bytes()==image
     print("CLI passed proof, export, reproducible build, Cancun execution, and refusal checks")
