@@ -28,6 +28,7 @@ def main():
         operands = "a,b" if more else "a"
         source.append(f"def tenetProbe{op}(+n: Nat,{args_decl}) -> Word(n): Word.{op}(n,{operands})")
     source.extend([
+        "def tenetProbeEmpty(x: Empty) -> Bool:\n  match x:",
         "def tenetProbeList(x: List<&2,Bool>) -> List<&2,Bool>: x",
         "def tenetProbeMaybe(x: Maybe<&2,Bool>) -> Maybe<&2,Bool>: x",
         "def tenetProbeFst(p: Bool & Bool) -> Bool: Pair.fst(Bool,Bool,p)",

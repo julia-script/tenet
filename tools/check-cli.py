@@ -2012,6 +2012,14 @@ def main():
         family.write_text(generic.replace("Next{Last{True{}}}", "Next{Last{0n}}"))
         run("prove", "--check-only", family.name, env=no_tools, success=False)
         family.write_text(generic)
+        vacant = project / "vacant.bend"
+        empty = ("import Base\ntype Vacant is Data:\ndef vac(x: Vacant) -> Bool:\n  match x:\n"
+                 "def absurd(x: Empty) -> Bool:\n  match x:\n")
+        vacant.write_text(empty)
+        run("prove", "--check-only", vacant.name, env=no_tools)
+        vacant.write_text(empty.replace("x: Vacant", "x: Bool"))
+        run("prove", "--check-only", vacant.name, env=no_tools, success=False)
+        vacant.write_text(empty)
         products = project / "products.bend"
         terms = (
             "import Base\n"
@@ -2076,6 +2084,7 @@ def main():
         run("prove", "--verdict", signed.name, env=verified_env)
         run("prove", "--verdict", methods.name, env=verified_env)
         run("prove", "--verdict", family.name, env=verified_env)
+        run("prove", "--verdict", vacant.name, env=verified_env)
         run("prove", "--verdict", products.name, env=verified_env)
         run("prove", "--verdict", rewrite.name, env=verified_env)
         run("prove", "--verdict", recursive.name, env=verified_env)

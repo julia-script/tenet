@@ -23,7 +23,7 @@ impl Copy for Field {}
 struct Ctor { parent:NameId, tag:NameId, fields:List<Field> }
 struct Family { name:NameId, arity:usize }
 impl Copy for Family {}
-struct State { families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
+struct State { emptyTypes:List<NameId>, families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
 struct Binding { name:Bytes, typeId:TermId, q:Quantity }
 union Local { Let { q:Quantity, value:TermId }, Rewrite { proof:TermId, motive:TermId } }
 impl Copy for Local {}
@@ -152,7 +152,7 @@ fn reservedBase(name:&[u8],constructorName:bool) -> bool {
   return false
 }
 fn baseName(name:&[u8]) -> bool {
-  return equal(name,b"Maybe") || equal(name,b"List") || equal(name,b"Pair") || equal(name,b"Exists") || equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
+  return equal(name,b"Empty") || equal(name,b"Maybe") || equal(name,b"List") || equal(name,b"Pair") || equal(name,b"Exists") || equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
 }
 fn baseMember(name:&[u8],member:&[u8]) -> bool {
   if equal(name,b"Pair") {return equal(member,b"fst") || equal(member,b"snd")}
@@ -635,7 +635,12 @@ effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&
     }
     dispatch=run add(&mut st.book,Term.Mat{label:tag,handler:handler,otherwise:dispatch})
   }
-  if !found {fail ElabError.Unsupported}
+  if !found {
+    let mut i:usize=0
+    while i<st.emptyTypes.length() && st.emptyTypes.get(i).index!=parents[column].index {i=i+1}
+    if i==st.emptyTypes.length() {fail ElabError.Unsupported}
+    if selected.length!=0 {fail ElabError.Invalid}
+  }
   return run add(&mut st.book,Term.Prj{handler:dispatch})
 }
 
@@ -860,7 +865,6 @@ effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabE
   drop params.pop()
   run need(&mut header,b":")
   run end(&mut header)
-  if start+1>=last {fail ElabError.Unsupported}
   let key=run qualified(&st.*,m.name.asSlice(),name.asSlice())
   let parent=run intern(&mut st.book,key.asSlice())
   let mut arms=run Bytes.copy(key.asSlice())
@@ -935,6 +939,7 @@ effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabE
   let familyType=run all(&mut st.book,&params,kind)
   let familyBody=run lambdas(&mut st.book,&params,params.length(),ty)
   run register(&mut st.*,key.asSlice(),familyType,familyBody,false)
+  if tags.length()==0 {run st.emptyTypes.append(parent)}
   if params.length()!=0 {run st.families.append(Family{name:parent,arity:params.length()})}
 }
 effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
@@ -1118,8 +1123,10 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
   let mut offset:usize=0
   let prelude=run Text.parse(Source.read("base/kernel/words.bendtt"),&mut offset)
   let baseCount=prelude.defs.length()
-  let mut state=State{families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
+  let mut state=State{emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
   run state.pending.appendRepeated(false,state.book.defs.length())
+  let vacuous=run intern(&mut state.book,b"Empty")
+  run state.emptyTypes.append(vacuous)
   let maybe=run intern(&mut state.book,b"Maybe")
   let list=run intern(&mut state.book,b"List")
   run state.families.append(Family{name:maybe,arity:2})
