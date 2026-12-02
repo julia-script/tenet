@@ -1,6 +1,6 @@
 # Tenet
 
-Tenet is a proof language for EVM contracts. The Silk compiler builds Cancun contracts with typed views and entries, packed storage, records, nested mappings, events, external calls, invariants and transitions. It checks the project’s proofs with BendTT and validates the emitted Cancun bytecode for this fragment before publishing an artifact. The original vault builds with its four human-written laws. Both checkers verify those laws against the generated ABI entry and its payment continuations. Independent tests compare 16 executions of the deployed runtime to that entry, including the account visible during a payment.
+Tenet is a proof language for EVM contracts. The Silk compiler builds Cancun contracts with typed views and entries, packed storage, records, nested mappings, events, external calls, invariants and transitions. A plain build checks the project’s proofs and bytecode refinement with the native Silk kernel. A release build also checks them with the pinned Lean-built BendTT executable. The original vault’s four human-written laws cover the generated ABI entry and its payment continuations. Independent tests compare 16 executions of the deployed runtime to that entry, including the account visible during a payment.
 
 ## Try the compiler
 
