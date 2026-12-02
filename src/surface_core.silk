@@ -129,6 +129,15 @@ fn owner<'a>(m:&'a Module,alias:&[u8]) -> &'a [u8] {
   }
   return b""
 }
+effect fn dotted(c:&mut Cursor<'_>,first:&[u8]) -> Bytes ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut path=run Bytes.copy(first)
+  while take(&mut c.*,b".") {
+    run path.append(b".")
+    let member=run symbolName(&mut c.*)
+    run path.append(member.asSlice())
+  }
+  return move path
+}
 fn baseName(name:&[u8]) -> bool {
   return equal(name,b"Pair") || equal(name,b"Exists") || equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
 }
@@ -146,16 +155,24 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
   if take(&mut c.*,b".") {
     let member=run symbolName(&mut c.*)
     let module=owner(m,name)
-    if module.length!=0 {return run qualified(st,module,member.asSlice())}
+    let path=run dotted(&mut c.*,member.asSlice())
+    if module.length!=0 {return run qualified(st,module,path.asSlice())}
+    if !baseName(name) {
+      let mut local=run Bytes.copy(name)
+      run local.append(b".")
+      run local.append(path.asSlice())
+      return run qualified(st,m.name.asSlice(),local.asSlice())
+    }
+    if path.length()!=member.length() {fail ElabError.Unsupported}
     if !baseMember(name,member.asSlice()) {fail ElabError.Unsupported}
-    let mut path=run Bytes.copy(name)
-    run path.append(b".")
+    let mut symbol=run Bytes.copy(name)
+    run symbol.append(b".")
     let mut i:usize=0
     while i<member.length() {
-      if member.asSlice()[i]==95 {run path.append(b"__")} else {run path.append(Slice.view(member.asSlice(),i,1))}
+      if member.asSlice()[i]==95 {run symbol.append(b"__")} else {run symbol.append(Slice.view(member.asSlice(),i,1))}
       i=i+1
     }
-    return move path
+    return move symbol
   }
   let local=run qualified(st,m.name.asSlice(),name)
   let id=lookupName(&st.book,local.asSlice())
@@ -797,7 +814,8 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
   }
   run keyword(&mut c,b"def")
   let symbol=run symbolName(&mut c)
-  if take(&mut c,b".") {
+  let continuation=c.at
+  if owner(m,symbol.asSlice()).length!=0 && take(&mut c,b".") {
     let name=run symbolName(&mut c)
     let module=owner(m,symbol.asSlice())
     if module.length==0 {fail ElabError.Unsupported}
@@ -831,7 +849,9 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
     return
   }
   if baseName(symbol.asSlice()) || owner(m,symbol.asSlice()).length!=0 {fail ElabError.Unsupported}
-  let key=run qualified(&st.*,m.name.asSlice(),symbol.asSlice())
+  c.at=continuation
+  let path=run dotted(&mut c,symbol.asSlice())
+  let key=run qualified(&st.*,m.name.asSlice(),path.asSlice())
   run need(&mut c,b"(")
   if !take(&mut c,b")") {
     while true {

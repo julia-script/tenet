@@ -1390,6 +1390,16 @@ def main():
         rewrite.write_text(rewrites.replace("%q : {a == _ : Bool}", "%q : {c == _ : Bool}"))
         run("prove", "--check-only", rewrite.name, env=no_tools, success=False)
         rewrite.write_text(rewrites)
+        namespaced = project / "box.bend"
+        namespaced.write_text(
+            "import Base\ntype Box is Data:\n  Stored{flag: Bool}\n"
+            "def Box.get(box: Box) -> Bool:\n  match box:\n    case Stored{flag}: flag\n"
+            "def Construct.box(x: Bool) -> Box: Stored{x}\n"
+        )
+        methods = project / "methods.bend"
+        methods.write_text("import Base\nimport ./box.bend as B\n"
+                           "def keeps() -> {B.Box.get(B.Construct.box(True{})) == True{} : Bool}: {==}\n")
+        run("prove", "--check-only", methods.name, env=no_tools)
         family = project / "family.bend"
         generic = (
             "import Base\n"
@@ -1454,6 +1464,7 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        run("prove", "--verdict", methods.name, env=verified_env)
         run("prove", "--verdict", family.name, env=verified_env)
         run("prove", "--verdict", products.name, env=verified_env)
         run("prove", "--verdict", rewrite.name, env=verified_env)
