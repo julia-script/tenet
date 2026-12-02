@@ -62,6 +62,10 @@ The [vault release](examples/vault) records the hashes of all four original decl
 
 The [guarded flash loan](examples/flash-loan) uses transient storage to lock before a transfer, then checks the returned balance before unlocking. Both kernels prove that a committed loan covers its starting balance in unbounded arithmetic, a held lock refuses entry, and every successful frame restores the incoming lock value. The Cancun test checks repayment, the custom underpayment error and rollback.
 
+A stateful entry can declare a fixed scalar result. In `entry increase(n: U256) -> U256:`, use `do Tx<Counter, U256>:` and finish with `return self.count`. A successful call commits its writes and returns the canonical 32-byte ABI result. Entries also support `Address`, `Bool`, `I256`, and `Bytes32` results. Checked guards return the declared custom error, and a static call that attempts a write fails. [Entry return example](examples/entry-results)
+
+A scalar view on a stateful contract can use `do Result:` with typed local bindings, `Tx.need` or `Tx.fit`, and a terminal `return`. It can read storage and return a custom error. The compiler rejects writes, events and external requests in these views. [Checked view example](examples/result-view)
+
 Constructor arguments accept `U256`, `Address`, `Bool`, `I256`, and `Bytes32` in any order. Deployment validates each encoded address and boolean before initializing storage, including unused arguments. Assign scalar constructor arguments directly to fields and record members of the same type. Use `Bytes32.to_word`, `I256.to_word`, or `Bool.to_word` when initializing a `U256` field from one of those types. [Constructor example and laws](examples/typed-constructor)
 
 Events and custom errors accept `U256`, `Address`, `Bool`, `I256`, and `Bytes32` fields. Event fields may be indexed, up to three per event. The payload uses canonical Solidity ABI words, including zero or one for booleans and two’s-complement bits for signed values. [Typed events and custom errors](examples/typed-events)

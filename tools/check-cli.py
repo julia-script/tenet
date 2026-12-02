@@ -1493,6 +1493,96 @@ def check_conditional_writes(artifact):
     skipped = transfer(snapshot,0,address)
     assert not skipped.is_error and not skipped.children and state.get_storage(account,2) == 42
 
+def check_entry_results(artifact):
+    reference = check_solc_layout(artifact, """
+        uint256 count; address owner; bool open; bytes32 digest; int256 delta;
+        error TooLarge(uint256 prior, uint256 delta);
+        function increase(uint256 n) external returns (uint256) {
+            uint256 prior = count; count = n;
+            if (type(uint256).max - prior < n) revert TooLarge(prior,n);
+            return count = prior + n;
+        }
+        function set_owner(address who) external returns (address) { return owner = who; }
+        function set_open(bool on) external returns (bool) { return open = on; }
+        function set_digest(bytes32 hash) external returns (bytes32) { return digest = hash; }
+        function set_delta(int256 value) external returns (int256) { return delta = value; }
+        function relay(address target, uint256 n) external returns (uint256) {
+            (bool ok, bytes memory data) = target.call(abi.encodeWithSignature("increase(uint256)",n));
+            if (!ok) assembly { revert(add(data,32),mload(data)) }
+            return abi.decode(data,(uint256));
+        }
+    """, bytecode=True)
+    expected = {"increase":"uint256", "set_owner":"address", "set_open":"bool", "set_digest":"bytes32", "set_delta":"int256"}
+    methods = {entry["name"]:entry for entry in artifact["abi"] if entry["type"] == "function"}
+    assert set(methods) == set(expected)
+    mask = (1 << 256) - 1
+    def word(n):
+        return (n & mask).to_bytes(32, "big")
+    for name, kind in expected.items():
+        assert methods[name]["outputs"] == [{"type":kind,"name":""}]
+        assert methods[name]["stateMutability"] == "nonpayable"
+    for image in [artifact] + ([reference] if reference else []):
+        state, account, sender, tx, vm, runtime = deploy_cancun(image, reject_trailing=image is artifact)
+        state.set_balance(sender, 10)
+        def invoke(name, data, static=False, value=0):
+            selector = keccak(f"{name}({expected[name]})".encode())[:4]
+            return vm.apply_message(state, Message(500_000, account, sender, value, selector+data, runtime, is_static=static), tx)
+        for method, n, slot in [("set_owner", 2**159 + 7, 1), ("set_open", 1, 1),
+                                ("set_open", 0, 1), ("set_digest", mask - 41, 2), ("set_delta", -17, 3)]:
+            original = state.get_storage(account,slot)
+            for invalid in [invoke(method,word(n),True), invoke(method,word(n)[:-1]), invoke(method,word(n),value=1)]:
+                assert invalid.is_error and not invalid.output and state.get_storage(account,slot)==original
+            result = invoke(method,word(n))
+            assert not result.is_error and result.output == word(n)
+            stored = n & mask if method != "set_open" else (original & ~(255 << 160)) | n << 160
+            assert state.get_storage(account,slot) == stored
+        for name, dirty in [("set_owner", 1<<160), ("set_open", 2)]:
+            unchanged = state.get_storage(account,1)
+            assert invoke(name,word(dirty)).is_error and state.get_storage(account,1)==unchanged
+        for n, total in [(6,6), (11,17), (mask-17,mask)]:
+            result = invoke("increase",word(n))
+            assert not result.is_error and result.output==word(total) and state.get_storage(account,0)==total
+        failure = invoke("increase",word(1))
+        assert failure.is_error and failure.output == keccak(b"TooLarge(uint256,uint256)")[:4] + word(mask) + word(1)
+        assert state.get_storage(account,0)==mask
+        if image is artifact and reference:
+            forwarder = (0xbeef).to_bytes(20,"big")
+            relay = bytes.fromhex(reference["deployedBytecode"][2:])
+            state.set_code(forwarder,relay)
+            state.set_storage(account,0,0)
+            selector = keccak(b"relay(address,uint256)")[:4]
+            def forwarded(n):
+                payload = selector + word(int.from_bytes(account,"big")) + word(n)
+                return vm.apply_message(state, Message(600_000,forwarder,sender,0,payload,relay),tx)
+            assert forwarded(23).output == word(23) and state.get_storage(account,0)==23
+            refusal = forwarded(mask)
+            assert refusal.is_error and refusal.output == keccak(b"TooLarge(uint256,uint256)")[:4] + word(23) + word(mask)
+            assert state.get_storage(account,0)==23
+
+
+def check_result_view(artifact):
+    reference = check_solc_layout(artifact, """
+        uint256 budget;
+        constructor(uint256 n) { budget = n; }
+        error Exceeds(uint256 request,uint256 available);
+        function remaining(uint256 n) external view returns (uint256) {
+            if (n>budget) revert Exceeds(n,budget);
+            return budget-n;
+        }
+    """, bytecode=True)
+    method, = [m for m in artifact["abi"] if m["type"]=="function"]
+    assert method["stateMutability"]=="view" and method["outputs"]==[{"type":"uint256","name":""}]
+    encode = lambda n: n.to_bytes(32,"big")
+    for image in [artifact] + ([reference] if reference else []):
+        state, account, sender, tx, vm, code = deploy_cancun(image, encode(31), reject_trailing=image is artifact)
+        for static in (True, False):
+            for n in (0, 17, 31, 32, 2**256-1):
+                data = keccak(b"remaining(uint256)")[:4] + encode(n)
+                result = vm.apply_message(state, Message(500_000,account,sender,0,data,code,is_static=static),tx)
+                expected = (keccak(b"Exceeds(uint256,uint256)")[:4] + encode(n) + encode(31)) if n>31 else encode(31-n)
+                assert result.is_error == (n>31) and result.output == expected and state.get_storage(account,0)==31
+
+
 def check_nominal_storage(artifact, transient=False):
     declarations = """
         bytes32 observed; int256 signed; bytes32 transient digest; int256 transient delta;
@@ -2782,6 +2872,44 @@ def main():
             router.write_text(source)
             run("build", success=False)
             assert image.read_bytes() == verified
+
+        project = work / "entry-results"
+        shutil.copytree(ROOT / "examples/entry-results", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        native = json.loads(artifact.read_bytes())
+        run("build", "--release")
+        previous = artifact.read_bytes()
+        checked = json.loads(previous)
+        assert native["bytecode"] == checked["bytecode"] and native["abi"] == checked["abi"]
+        check_entry_results(checked)
+        source = project / "book.tenet"
+        original = source.read_text()
+        for before, after in [("return self.owner", "return self.open"), ("self.owner := who\n      return self.owner",
+                                                                  "prior: Address <- self.owner\n      self.owner := who\n      return prior"),
+                              ("return self.digest", "return Bytes32.to_word(self.digest)"),
+                              ("do Tx<Book, I256>:", "do Tx<Book, U256>:"),
+                              ("return self.delta", "self.delta := value"),
+                              ("return self.open", "return self.open\n      self.open := False{}")]:
+            assert before in original
+            source.write_text(original.replace(before,after))
+            run("build", success=False)
+            assert artifact.read_bytes()==previous
+
+        project = work / "result-view"
+        shutil.copytree(ROOT / "examples/result-view",project)
+        run("build","--release")
+        artifact = project / "tenet-artifact.json"
+        previous = artifact.read_bytes()
+        check_result_view(json.loads(previous))
+        source = project / "limits.tenet"
+        original = source.read_text()
+        for after in ["self.budget := n\n      return self.budget",
+                      "return n\n      return self.budget", "return True{}",
+                      "Tx.send(Tx.caller(),n)\n      return self.budget"]:
+            source.write_text(original.replace("return U256.sub(available,n,ok)",after))
+            run("build",success=False)
+            assert artifact.read_bytes()==previous
 
         for fixture in ("nominal-storage", "nominal-transient"):
             project = work / fixture
