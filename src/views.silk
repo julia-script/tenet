@@ -1,6 +1,6 @@
 //! Straight-line contracts with word storage, nonpayable entries, and views. The same
 //! expression tree supplies a transparent Bend definition and EVM instructions.
-import scalar { Scalar, ScalarKind, abiType, wordType }
+import scalar { Scalar, ScalarKind, wordType }
 import initializer as Init { Plan, Source, Store }
 import records as Records
 import pipeline as Pipeline
@@ -189,7 +189,7 @@ pub struct Method {aliases:List<bool>,branches:List<WriteBranch>,pub branchCount
 struct Witness {sum:bool,name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
 struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
-pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool}
+pub struct EventField {pub name:Bytes,pub indexed:bool,pub address:bool,pub kind:ScalarKind}
 pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pub signature:Word}
 pub struct Contract { pub records:List<Records.Definition>,pub groups:List<Records.Group>,pub imports:Bytes,pub init:Init.Plan,helpers:Bytes,pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub packing:List<Packed.Member>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<u8>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
@@ -222,6 +222,15 @@ impl Method {
     if e.op==Op.TrueFlag || e.op==Op.FalseFlag || comparison(e.op) {return ScalarKind.Flag}
     if choice(e.op) {return self.scalarExpr(self.expr.get(e.witness).a)}
     return ScalarKind.Word
+  }
+  fn matchesField(self:&Self,i:usize,field:&EventField) -> bool {
+    let e=self.expr.get(i)
+    return e.op!=Op.BlobArg && e.op!=Op.BlobLocal && e.address==field.address && self.scalarExpr(i)==field.kind
+  }
+  fn errorAtom(self:&Self,i:usize) -> bool {
+    let e=self.expr.get(i)
+    if conversion(e.op) {return self.errorAtom(e.a)}
+    return sameAtom(e,e) || e.op==Op.TrueFlag || e.op==Op.FalseFlag
   }
   fn nominalExpr(self:&Self,i:usize) -> bool {return self.scalarExpr(i)!=ScalarKind.Word}
   fn boolExpr(self:&Self,i:usize) -> bool {return self.scalarExpr(i)==ScalarKind.Flag}
@@ -382,6 +391,14 @@ impl Contract {
   pub fn hasSigned(self:&Self) -> bool {return self.usesOperation(Op.FromSignedWord,Op.ToSignedWord) || self.usesOperation(Op.PickSignedLess,Op.PickSignedGreater) || self.usesOperation(Op.SignedLessBool,Op.SignedGreaterBool) || self.hasScalar(ScalarKind.Signed)}
   fn hasScalar(self:&Self,kind:ScalarKind) -> bool {
     let mut i:usize=0
+    while i<self.events.length()+self.errors.length() {
+      let e=if i<self.events.length() {&self.events.asSlice()[i]} else {&self.errors.asSlice()[i-self.events.length()]}
+      let mut j:usize=0
+      while j<e.fields.length() {if e.fields.asSlice()[j].kind==kind {return true}
+        j=j+1}
+      i=i+1
+    }
+    i=0
     while i<self.init.types.length() {
       if self.init.types.get(i).kind==kind {return true}
       i=i+1
@@ -962,8 +979,7 @@ effect fn needStatement(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&Li
   while i<decl.fields.length() {
     if i!=0 {run need(&mut c.*,b",")}
     let arg=run expression(&mut c.*,&mut m.*,fields,maps,0)
-    let atom=m.expr.get(arg)
-    if m.nominalExpr(arg) || !sameAtom(atom,atom) || atom.address!=decl.fields.asSlice()[i].address {fail SourceError.UnsupportedExpression}
+    if !m.errorAtom(arg) || !m.matchesField(arg,&decl.fields.asSlice()[i]) {fail SourceError.UnsupportedExpression}
     run m.errorArgs.append(arg)
     i=i+1
   }
@@ -1148,12 +1164,13 @@ effect fn eventHeader(text:&[u8],isError:bool) -> Event ! SourceError | OutOfMem
       }
       run need(&mut c,b":")
       let indexed=!isError && take(&mut c,b"indexed")
-      let address=run addressType(&mut c)
+      let kind=scalarType(&mut c)
+      let address=kind==ScalarKind.Word && (run addressType(&mut c))
       if indexed {topics=topics+1}
       if topics>4 {fail SourceError.UnsupportedContract}
       if fields.length()!=0 {run sig.append(b",")}
-      run sig.append(abiType(address))
-      run fields.append(EventField {name:move label,indexed:indexed,address:address})
+      run sig.append(kind.abi(address))
+      run fields.append(EventField {name:move label,indexed:indexed,address:address,kind:kind})
       if take(&mut c,b"}") {break}
       run need(&mut c,b",")
     }
@@ -1178,7 +1195,7 @@ effect fn emitStatement(c:&mut Cursor<'_>,m:&mut Method,fields:&[Bytes],maps:&Li
   while i<event.fields.length() {
     if i!=0 {run need(&mut c.*,b",")}
     let expr=run expression(&mut c.*,&mut m.*,fields,maps,0)
-    if m.nominalExpr(expr) || m.expr.get(expr).address!=event.fields.asSlice()[i].address {fail SourceError.UnsupportedExpression}
+    if !m.matchesField(expr,&event.fields.asSlice()[i]) {fail SourceError.UnsupportedExpression}
     run m.eventArgs.append(expr)
     i=i+1
   }
@@ -2136,7 +2153,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         if j!=0 {run out.append(b", ")}
         run out.append(f.name.asSlice())
         run out.append(b": ")
-        run out.append(wordType(f.address))
+        run out.append(f.kind.ty(f.address))
         j=j+1
       }
       run out.append(b"}\n")
@@ -2162,7 +2179,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
         let f=&err.fields.asSlice()[j]
         run out.append(f.name.asSlice())
         run out.append(b": ")
-        run out.append(wordType(f.address))
+        run out.append(f.kind.ty(f.address))
         j=j+1
       }
       run out.append(b"}\n")

@@ -15,8 +15,8 @@ import silk.core.result { Result }
 import validator
 import syntax as Syntax
 import helper_proofs as HelperProofs
-import scalar { abiType, Scalar, ScalarKind }
-import views { Contract, Method, runtime }
+import scalar { Scalar, ScalarKind }
+import views { Contract, EventField, Method, runtime }
 import machine as VM { Context, Slot, VmError }
 import pipeline as Pipeline { Outcome }
 import evm { AssemblyError }
@@ -228,6 +228,17 @@ effect fn stateLiteral(out: &mut Bytes, contract: &Contract, keys:&[Word],slots:
   run out.append(b"}")
 }
 
+effect fn fieldLiteral(out:&mut Bytes,field:&EventField,value:Word) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
+  if field.kind==ScalarKind.Flag {
+    if value.compare(Word.fromU64(1))>0 {fail BackendError.OutcomeMismatch}
+    return run out.append(if value.byteLength()==0 {b"False{}"} else {b"True{}"})
+  }
+  if field.address && value.byteLength()>20 {fail BackendError.OutcomeMismatch}
+  run out.append(field.kind.fromWord())
+  run wordLiteral(&mut out.*,value,if field.address {160} else {256})
+  if field.kind.nominal() {run out.append(b")")}
+}
+
 effect fn logLiteral(out:&mut Bytes,contract:&Contract,logs:&[VM.Event]) -> () ! BackendError | OutOfMemoryError ? &mut Allocator {
   let mut i:usize=0
   while i<logs.length {
@@ -256,9 +267,8 @@ effect fn logLiteral(out:&mut Bytes,contract:&Contract,logs:&[VM.Event]) -> () !
         pos=pos+32
         Word.fromBytes(&bytes)
       }
-      if field.address && value.byteLength()>20 {fail BackendError.OutcomeMismatch}
       if j!=0 {run out.append(b", ")}
-      run wordLiteral(&mut out.*,value,if field.address {160} else {256})
+      run fieldLiteral(&mut out.*,field,value)
       j=j+1
     }
     run out.append(b"}, ")
@@ -294,10 +304,8 @@ effect fn errorLiteral(out:&mut Bytes,contract:&Contract,data:&[u8]) -> () ! Bac
     let mut bytes:[u8;32]=[0;32]
     Slice.copyInto(&mut bytes,0,Slice.view(data,4+i*32,32))
     let w=Word.fromBytes(&bytes)
-    let addr=err.fields.asSlice()[i].address
-    if addr && w.byteLength()>20 {fail BackendError.OutcomeMismatch}
     if i!=0 {run out.append(b", ")}
-    run wordLiteral(&mut out.*,w,if addr {160} else {256})
+    run fieldLiteral(&mut out.*,&err.fields.asSlice()[i],w)
     i=i+1
   }
   run out.append(b"}}")
@@ -903,7 +911,7 @@ effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &
       run out.append(b"{\"name\":\"")
       run out.append(f.name.asSlice())
       run out.append(b"\",\"type\":\"")
-      run out.append(abiType(f.address))
+      run out.append(f.kind.abi(f.address))
       run out.append(b"\"}")
       i=i+1
     }
@@ -924,7 +932,7 @@ effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &
       run out.append(b"{\"name\":\"")
       run out.append(field.name.asSlice())
       run out.append(b"\",\"type\":\"")
-      run out.append(abiType(field.address))
+      run out.append(field.kind.abi(field.address))
       run out.append(if field.indexed {b"\",\"indexed\":true}"} else {b"\",\"indexed\":false}"})
       f=f+1
     }

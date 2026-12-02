@@ -320,6 +320,41 @@ def check_signed(artifact):
         assert result.is_error
 
 
+def check_typed_events(artifact):
+    from eth_abi import encode
+
+    kinds = ["bool", "int256", "bytes32"]
+    abi = {item.get("name"): item for item in artifact["abi"]}
+    for name, indexed in (("Indexed", True), ("Recorded", False)):
+        event = abi[name]
+        assert event["type"] == "event" and not event["anonymous"]
+        assert [f["type"] for f in event["inputs"]] == kinds
+        assert [f["indexed"] for f in event["inputs"]] == [indexed] * len(kinds)
+    assert abi["Refused"]["type"] == "error" and [f["type"] for f in abi["Refused"]["inputs"]] == kinds
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    def invoke(signature, payload):
+        return vm.apply_message(state, Message(500_000, account, sender, 0,
+                                keccak(signature.encode())[:4] + payload, runtime), tx)
+    indexed_topic, recorded_topic = (int.from_bytes(keccak((name+"(bool,int256,bytes32)").encode()), "big")
+                                     for name in ("Indexed","Recorded"))
+    for values in ((False, -(2**255), bytes(31)+b"\xff"), (True, -1, bytes(range(32))),
+                   (False, 0, bytes(32)), (True, 2**255-1, b"\xff"*32)):
+        payload = encode(kinds, values)
+        emitted = invoke("publish(bool,int256,bytes32)", payload)
+        fields = tuple(int.from_bytes(payload[i:i+32], "big") for i in range(0,len(payload),32))
+        assert not emitted.is_error and emitted.get_log_entries() == (
+            (account,(indexed_topic,*fields),b""), (account,(recorded_topic,),payload))
+        ok = invoke("require_one(uint256,bool,int256,bytes32)", encode(["uint256"],[3])+payload)
+        assert not ok.is_error and state.get_storage(account,0) == 1
+        failed = invoke("require_one(uint256,bool,int256,bytes32)", bytes(32)+payload)
+        assert failed.is_error and failed.output == keccak(b"Refused(bool,int256,bytes32)")[:4] + payload
+        assert not failed.get_log_entries() and state.get_storage(account,0) == 1
+    malformed = (2).to_bytes(32,"big") + bytes(64)
+    bad = invoke("publish(bool,int256,bytes32)", malformed)
+    assert bad.is_error and not bad.get_log_entries()
+    assert invoke("require_one(uint256,bool,int256,bytes32)", bytes(32)+malformed).output == b""
+
+
 def check_bool(artifact):
     from eth_abi import encode
 
@@ -1686,9 +1721,29 @@ def L.initialized(payment): {==}
             ("    flag\n", "    True{}\n"),
             ("    if flag:", "    if self.stored:"),
             ("      False{}", "      U256.zero()"),
-            ("contract Flags:", "event Enabled{flag: Bool}\n\ncontract Flags:"),
+            ("Bool.to_word(flag)", "Bytes32.to_word(flag)"),
         ]:
             source.write_text(original.replace(before, after))
+            run("build", success=False)
+            assert artifact.read_bytes() == image
+        project = work / "typed-events"
+        shutil.copytree(ROOT / "examples/typed-events", project)
+        run("build")
+        artifact = project / "tenet-artifact.json"
+        native = json.loads(artifact.read_bytes())
+        check_typed_events(native)
+        run("build", "--release")
+        image = artifact.read_bytes()
+        assert json.loads(image)["deployedBytecode"] == native["deployedBytecode"]
+        source = project / "observations.tenet"
+        original = source.read_text()
+        for old, new in (
+            ("Tx.emit(Indexed{enabled, delta, tag})", "Tx.emit(Indexed{Bool.to_word(enabled), delta, tag})"),
+            ("Tx.emit(Recorded{enabled, delta, tag})", "Tx.emit(Recorded{enabled, tag, delta})"),
+            ("Refused{enabled, delta, tag}", "Refused{enabled, tag, delta}"),
+            ("Refused{enabled, delta, tag}", "Refused{amount, delta, tag}"),
+        ):
+            source.write_text(original.replace(old,new))
             run("build", success=False)
             assert artifact.read_bytes() == image
         project = work / "bytes32"
@@ -1712,7 +1767,7 @@ def L.initialized(payment): {==}
             ("Bytes32.to_word(value), delta", "Bytes32.to_word(delta), delta"),
             ("Bytes32.from_word(self.seed)", "Bytes32.from_word(Tx.caller())"),
             ("view echo(value: Bytes32) -> Bytes32", "view echo(value: Bytes32) -> U256"),
-            ("contract Digest:", "event Announced{value: Bytes32}\n\ncontract Digest:"),
+            ("Bytes32.to_word(value), delta", "I256.to_word(value), delta"),
         ]:
             source.write_text(original.replace(before, after))
             run("build", success=False)

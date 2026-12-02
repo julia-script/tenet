@@ -54,6 +54,8 @@ The [guarded flash loan](examples/flash-loan) uses transient storage to lock bef
 
 Constructor arguments accept `U256`, `Address`, `Bool`, `I256`, and `Bytes32` in any order. Deployment validates each encoded address and boolean before initializing storage, including unused arguments. Assign typed addresses and flags to their matching fields. Use `Bytes32.to_word`, `I256.to_word`, or `Bool.to_word` when initializing a `U256` field from one of those types. [Constructor example and laws](examples/typed-constructor)
 
+Events and custom errors accept `U256`, `Address`, `Bool`, `I256`, and `Bytes32` fields. Event fields may be indexed, up to three per event. The payload uses canonical Solidity ABI words, including zero or one for booleans and two’s-complement bits for signed values. [Typed events and custom errors](examples/typed-events)
+
 Public methods accept Solidity `bool` parameters as `Bool`, and views can return `Bool`. The decoder accepts exactly 0 and 1, including in signatures with dynamic byte strings. Use `True{}`, `False{}`, `U256.lt`, and `U256.eq` in expressions, and use a boolean as the condition of a view's `if` expression. `Bool.to_word(flag)` produces its unsigned ABI word. [Boolean example and laws](examples/bool)
 
 A checked pure helper can construct a user-defined tagged value, pass it to another function, and match its constructor to compute a word. Helpers accept runtime Boolean choices alongside symbolic word fields. A word-returning view can pass a comparison directly to such a helper. The compiler verifies the bytecode for both constructor cases. [Tagged operation example](examples/tagged)

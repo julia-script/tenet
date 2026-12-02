@@ -7,8 +7,8 @@ import frame_inputs as FrameInputs
 import word { Word }
 import initializer as Init { Source, Store }
 import helper_proofs as HelperProofs
-import scalar { abiType, wordType, ScalarKind }
-import views { CallSite, Contract, Event, Method }
+import scalar { wordType, ScalarKind }
+import views { CallSite, Contract, Event, EventField, Method }
 import decimal { number }
 import word_text { wordLiteral }
 import syntax { equal }
@@ -191,6 +191,14 @@ effect fn printValue(out: &mut Bytes, v: Value) -> bool ! OutOfMemoryError ? &mu
   return true
 }
 
+effect fn printField(out:&mut Bytes,field:&EventField,value:Value) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if field.kind==ScalarKind.Flag {return run printBool(&mut out.*,value)}
+  run out.append(field.kind.fromWord())
+  if !(run printValue(&mut out.*,value)) {return false}
+  if field.kind.nominal() {run out.append(b")")}
+  return true
+}
+
 // Quantify over the actual ABI words. Wrap a nominal scalar only when
 // applying the original typed definition on the source side of the equality.
 effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, contract:&Contract,method:&Method,source:bool) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -292,7 +300,8 @@ effect fn digest(e:&Event) -> Word ! OutOfMemoryError ? &mut Allocator {
   let mut i:usize=0
   while i<e.fields.length() {
     if i!=0 {run sig.append(b",")}
-    run sig.append(abiType(e.fields.asSlice()[i].address))
+    let field=&e.fields.asSlice()[i]
+    run sig.append(field.kind.abi(field.address))
     i=i+1
   }
   run sig.append(b")")
@@ -307,13 +316,16 @@ effect fn customFailure(r:&mut Reader<'_>,contract:&Contract,m:&Method,locals:&L
   while r.pc<target {
     selector=immediate(&mut r.*)
     if selector==INVALID {return false}
+    let mut next=Reader{code:r.code,pc:r.pc}
+    if immediate(&mut next)==224 && byte(&mut next,0x1b) {break}
     if byte(&mut r.*,0x35) {
       if selector<4 || (selector-4)%32!=0 || (selector-4)/32>=m.args.length() {return false}
-      run args.append(Value {kind:Kind.Input,n:contract.fields.length()+(selector-4)/32})
+      let arg=(selector-4)/32
+      run args.append(Value {kind:if m.flagArgument(arg) {Kind.BoolInput} else {Kind.Input},n:contract.fields.length()+arg})
     } else if byte(&mut r.*,0x51) {
       if selector<64 || selector%32!=0 || selector/32-2>=locals.length() {return false}
       run args.append(locals.get(selector/32-2))
-    } else {break}
+    } else {run args.append(Value{kind:Kind.Constant,n:selector})}
   }
   if immediate(&mut r.*)!=224 || !byte(&mut r.*,0x1b) || immediate(&mut r.*)!=0 || !byte(&mut r.*,0x52) {return false}
   let mut id:usize=0
@@ -334,7 +346,7 @@ effect fn customFailure(r:&mut Reader<'_>,contract:&Contract,m:&Method,locals:&L
   while i<args.length() {
     if immediate(&mut r.*)!=4+32*i || !byte(&mut r.*,0x52) {return false}
     if i!=0 {run out.append(b", ")}
-    if !(run printValue(&mut out.*,args.get(args.length()-1-i))) {return false}
+    if !(run printField(&mut out.*,&err.fields.asSlice()[i],args.get(args.length()-1-i))) {return false}
     i=i+1
   }
   run out.append(if m.composed() {b"}\n  "} else {b"}}\n  "})
@@ -428,7 +440,7 @@ effect fn readLog(out:&mut Bytes,contract:&Contract,stack:&mut List<Value>,memor
       pos=pos+1
       x
     }
-    if !(run printValue(&mut out.*,v)) {return false}
+    if !(run printField(&mut out.*,&e.fields.asSlice()[i],v)) {return false}
     i=i+1
   }
   run out.append(b"}\n  ")
