@@ -1,0 +1,307 @@
+//! Concrete property checks on the closed types of user-declared predicates.
+//! A passing comparison supplies a state witness for each VM projection,
+//! including hashed slots. Balances, call targets, values, and bytes come
+//! from the VM receipt, and the kernel reduces the predicate itself.
+import kernel { Book }
+import kernel_core as K { Core, CheckError }
+import kernel_eval as Eval { Relation }
+import kernel_words { nameId }
+import model_evaluation as M
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import word { Word }
+import machine { ExternalCall }
+import silk.collections.list { List }
+import silk.collections.bytes { Bytes }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+pub struct PropertyError { pub name:Bytes, pub unsupported:bool }
+pub struct Declaration { pub module:usize,pub name:Bytes,pub transition:bool }
+pub struct Rules { pub invariants:List<usize>,pub transitions:List<usize> }
+impl Rules {
+  pub fn empty() -> Rules {return Rules{invariants:List<usize>.make(),transitions:List<usize>.make()}}
+  pub fn active(self:&Self) -> bool {return self.invariants.length()!=0 || self.transitions.length()!=0}
+}
+
+effect fn tag(book:&Book,c:&mut Core,l:&M.Labels,name:&[u8],args:&[usize]) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run M.data(&mut c.*,l,nameId(book,name),args)
+}
+effect fn reduced(c:&mut Core,t:usize,fuel:&mut usize) -> K.Node ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let id=run M.head(&mut c.*,t,&mut fuel.*)
+  return c.nodes.get(id)
+}
+effect fn body(c:&mut Core,sigma:K.Node,value:usize) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run Eval.inst(&mut c.*,sigma.b,value)
+}
+
+// Num is unbounded. A balance or a mapping subtotal must not wrap to a Word
+// while evaluating a law. Store its canonical low-order bits directly.
+effect fn bits(book:&Book,c:&mut Core,t:usize,fuel:&mut usize) -> List<u8>
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut out=List<u8>.make()
+  let mut n=run M.tagged(&mut c.*,t,&mut fuel.*)
+  if n.tag==nameId(book,b"numbers_3a_NZero") {return move out}
+  if n.tag!=nameId(book,b"numbers_3a_NPos") {fail CheckError.ExpectedType}
+  let one=nameId(book,b"numbers_3a_OneBit")
+  let even=nameId(book,b"numbers_3a_EvenBit")
+  let odd=nameId(book,b"numbers_3a_OddBit")
+  let mut at=run M.take(&mut c.*,&mut n.fields,&mut fuel.*)
+  while true {
+    n=run M.tagged(&mut c.*,at,&mut fuel.*)
+    if n.tag==one {run out.append(1)
+      return move out}
+    if n.tag!=even && n.tag!=odd {fail CheckError.ExpectedType}
+    run out.append(if n.tag==even {0} else {1})
+    at=run M.take(&mut c.*,&mut n.fields,&mut fuel.*)
+  }
+}
+
+effect fn gap(book:&Book,c:&mut Core,l:&M.Labels,fields:usize,fuel:&mut usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let first=run reduced(&mut c.*,fields,&mut fuel.*)
+  if first.op!=K.SIG {fail CheckError.ExpectedType}
+  let zero=run tag(book,&mut c.*,l,b"numbers_3a_NZero",&[])
+  let next=run body(&mut c.*,first,zero)
+  let proofFields=run reduced(&mut c.*,next,&mut fuel.*)
+  if proofFields.op!=K.SIG {fail CheckError.ExpectedType}
+  let equation=run reduced(&mut c.*,proofFields.a,&mut fuel.*)
+  if equation.op!=K.EQL {fail CheckError.ExpectedType}
+  let lo=run bits(book,&mut c.*,equation.a,&mut fuel.*)
+  let hi=run bits(book,&mut c.*,equation.b,&mut fuel.*)
+  if lo.length()>hi.length() {return K.NONE}
+  let mut digits=List<u8>.make()
+  let mut borrow:u8=0
+  let mut used:usize=0
+  let mut i:usize=0
+  while i<hi.length() {
+    let sub=borrow+(if i<lo.length() {lo.get(i)} else {0})
+    let bit=hi.get(i)
+    borrow=if bit<sub {1} else {0}
+    let out=(2+bit-sub)%2
+    run digits.append(out)
+    if out!=0 {used=i+1}
+    i=i+1
+  }
+  if borrow!=0 {return K.NONE}
+  let mut delta=zero
+  if used!=0 {
+    let mut p=run tag(book,&mut c.*,l,b"numbers_3a_OneBit",&[])
+    i=used-1
+    while i>0 {i=i-1
+      p=run tag(book,&mut c.*,l,if digits.get(i)==0 {b"numbers_3a_EvenBit"} else {b"numbers_3a_OddBit"},&[p])}
+    delta=run tag(book,&mut c.*,l,b"numbers_3a_NPos",&[p])
+  }
+  // Check the actual dependent equality with the chosen witness substituted.
+  let tail=run body(&mut c.*,first,delta)
+  let eqTail=run witness(book,&mut c.*,l,tail,&mut fuel.*)
+  if eqTail==K.NONE {return K.NONE}
+  return run c.put(K.TUP,first.q,delta,eqTail,0)
+}
+
+effect fn witness(book:&Book,c:&mut Core,l:&M.Labels,goal:usize,fuel:&mut usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run construct(book,&mut c.*,l,goal,&mut fuel.*,512)
+}
+
+effect fn construct(book:&Book,c:&mut Core,l:&M.Labels,goal:usize,fuel:&mut usize,depth:usize) -> usize
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  if depth==0 {fail CheckError.ExpectedType}
+  let n=run reduced(&mut c.*,goal,&mut fuel.*)
+  if n.op==K.EQL {
+    let same=run Eval.compare(&mut c.*,Eval.Mode{closed:false,transparent:false,rigid:false},&mut fuel.*,n.a,n.b,Relation.Equal)
+    return if same {c.reflexive} else {K.NONE}
+  }
+  if n.op==K.ENU {
+    if n.a==0 {return K.NONE}
+    let label=c.nodes.get(n.a).a
+    return run c.put(K.LAB,1,label,0,0)
+  }
+  if n.op!=K.SIG {fail CheckError.ExpectedType}
+  let domain=run reduced(&mut c.*,n.a,&mut fuel.*)
+  if domain.op==K.ENU {
+    let mut labels=domain.a
+    while labels!=0 {
+      let label=c.nodes.get(labels)
+      let value=run c.put(K.LAB,1,label.a,0,0)
+      let fields=run body(&mut c.*,n,value)
+      let tail=if label.a==nameId(book,b"debits_3a_Gap") {run gap(book,&mut c.*,l,fields,&mut fuel.*)} else {run construct(book,&mut c.*,l,fields,&mut fuel.*,depth-1)}
+      if tail!=K.NONE {return run c.put(K.TUP,n.q,value,tail,0)}
+      labels=label.b
+    }
+    return K.NONE
+  }
+  let value=run construct(book,&mut c.*,l,n.a,&mut fuel.*,depth-1)
+  if value==K.NONE {return K.NONE}
+  let right=run body(&mut c.*,n,value)
+  let other=run construct(book,&mut c.*,l,right,&mut fuel.*,depth-1)
+  if other==K.NONE {
+    // A single failed candidate cannot refute a dependent existential.
+    if c.free.get(n.b)!=0 {fail CheckError.ExpectedType}
+    return K.NONE
+  }
+  return run c.put(K.TUP,n.q,value,other,0)
+}
+
+effect fn prove(book:&Book,c:&mut Core,l:&M.Labels,goal:usize,samples:&[Word],fuel:&mut usize) -> bool
+  ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let n=run reduced(&mut c.*,goal,&mut fuel.*)
+  if n.op==K.SIG && c.free.get(n.b)==0 {
+    return (run prove(book,&mut c.*,l,n.a,samples,&mut fuel.*)) && (run prove(book,&mut c.*,l,n.b,samples,&mut fuel.*))
+  }
+  if n.op!=K.ALL {return (run witness(book,&mut c.*,l,goal,&mut fuel.*))!=K.NONE}
+  let domain=run reduced(&mut c.*,n.a,&mut fuel.*)
+  if domain.op==K.EQL {
+    let proof=run witness(book,&mut c.*,l,n.a,&mut fuel.*)
+    if proof==K.NONE {return true}
+    let tail=run body(&mut c.*,n,proof)
+    return run prove(book,&mut c.*,l,tail,samples,&mut fuel.*)
+  }
+  // Infer the actual width of a dependent Word by following WCon's tail type.
+  // Quantified addresses and 256-bit values may use named aliases in the book.
+  let mut width:usize=0
+  let mut ty=n.a
+  let mut choices=List<usize>.make()
+  let wcon=nameId(book,b"WCon")
+  let wnil=nameId(book,b"WNil")
+  while true {
+    let kind=run reduced(&mut c.*,ty,&mut fuel.*)
+    if width==0 && kind.op==K.ENU {
+      let mut labels=kind.a
+      while labels!=0 {
+        let alternative=c.nodes.get(labels)
+        let arg=run c.put(K.LAB,1,alternative.a,0,0)
+        run choices.append(arg)
+        labels=alternative.b
+      }
+      if choices.length()==0 {return true}
+      break
+    }
+    if kind.op!=K.SIG {fail CheckError.ExpectedType}
+    let labels=run reduced(&mut c.*,kind.a,&mut fuel.*)
+    if labels.op!=K.ENU {fail CheckError.ExpectedType}
+    if width==0 && c.has(labels.a,nameId(book,b"True")) && c.has(labels.a,nameId(book,b"False")) {
+      run choices.append(run tag(book,&mut c.*,l,b"False",&[]))
+      run choices.append(run tag(book,&mut c.*,l,b"True",&[]))
+      break
+    }
+    if width==0 && c.has(labels.a,nameId(book,b"Zero")) && c.has(labels.a,nameId(book,b"Succ")) {
+      let mut x=run tag(book,&mut c.*,l,b"Zero",&[])
+      let mut i:usize=0
+      while i<3 {run choices.append(x)
+        x=run tag(book,&mut c.*,l,b"Succ",&[x])
+        i=i+1}
+      break
+    }
+    if width==0 && c.has(labels.a,nameId(book,b"numbers_3a_NZero")) && c.has(labels.a,nameId(book,b"numbers_3a_NPos")) {
+      let one=run tag(book,&mut c.*,l,b"numbers_3a_OneBit",&[])
+      let two=run tag(book,&mut c.*,l,b"numbers_3a_EvenBit",&[one])
+      run choices.append(run tag(book,&mut c.*,l,b"numbers_3a_NZero",&[]))
+      run choices.append(run tag(book,&mut c.*,l,b"numbers_3a_NPos",&[one]))
+      run choices.append(run tag(book,&mut c.*,l,b"numbers_3a_NPos",&[two]))
+      break
+    }
+    if width==0 && c.has(labels.a,nameId(book,b"Unit")) {
+      run choices.append(run tag(book,&mut c.*,l,b"Unit",&[]))
+      break
+    }
+    if c.has(labels.a,wnil) {break}
+    if !c.has(labels.a,wcon) || width>=256 {fail CheckError.ExpectedType}
+    let label=run c.put(K.LAB,1,wcon,0,0)
+    let args=run body(&mut c.*,kind,label)
+    let fields=run reduced(&mut c.*,args,&mut fuel.*)
+    if fields.op!=K.SIG {fail CheckError.ExpectedType}
+    let no=run tag(book,&mut c.*,l,b"False",&[])
+    let after=run body(&mut c.*,fields,no)
+    let tail=run reduced(&mut c.*,after,&mut fuel.*)
+    if tail.op!=K.SIG {fail CheckError.ExpectedType}
+    ty=tail.a
+    width=width+1
+  }
+  let mut i:usize=0
+  if choices.length()==0 {
+    while i<samples.length {
+      run choices.append(run M.encodeWord(&mut c.*,l,samples[i],width))
+      i=i+1
+    }
+  }
+  i=0
+  while i<choices.length() {
+    let tail=run body(&mut c.*,n,choices.get(i))
+    if !(run prove(book,&mut c.*,l,tail,samples,&mut fuel.*)) {return false}
+    i=i+1
+  }
+  return true
+}
+
+pub effect fn check(book:&Book,c:&mut Core,l:&M.Labels,ids:&[usize],args:&[usize],samples:&[Word]) -> ()
+  ! PropertyError | CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut fuel:usize=400000000
+  let mut i:usize=0
+  while i<ids.length {
+    let ref=run c.put(K.REF,1,ids[i],0,0)
+    let property=run M.apply(&mut c.*,ref,args)
+    let verdict=run Effect.result(prove(book,&mut c.*,l,property,samples,&mut fuel))
+    let unsupported=match move verdict {
+      Result<bool,CheckError | OutOfMemoryError>.Success{value} => {
+        if value {i=i+1
+          continue}
+        false
+      }
+      Result<bool,CheckError | OutOfMemoryError>.Failure{error} => match move error {
+        CheckError why => {if why!=CheckError.ExpectedType {fail why}
+          true}
+        OutOfMemoryError oom => {fail move oom}
+      }
+    }
+    fail PropertyError{name:run Bytes.copy(book.names.asSlice()[ids[i]].asSlice()),unsupported:unsupported}
+  }
+}
+
+
+// A stretch starts at the entering state. A successful paying handoff begins
+// the next stretch at the callback's returned state. A refused payment retains
+// the preceding stretch start. A query resumes from the handed-off state.
+pub effect fn observe(book:&Book,c:&mut Core,rules:&Rules,model:&M.Outcome,balance:Word,observed:&[ExternalCall]) -> ()
+  ! PropertyError | CheckError | OutOfMemoryError ? &mut Allocator {
+  if !rules.active() {return}
+  let l=M.labels(book)
+  let caller=run M.encodeWord(&mut c.*,&l,model.caller,160)
+  let mut from=model.start
+  let mut i:usize=0
+  while i<observed.length {
+    let call=&observed[i]
+    if call.depth==model.depth {
+      let hand=&model.calls.asSlice()[i]
+      let samples=[model.caller,call.target,Word.zero(),Word.fromU64(1)]
+      let funds=run M.encodeWord(&mut c.*,&l,call.balance,256)
+      run check(book,&mut c.*,&l,rules.invariants.asSlice(),&[hand.state,funds],&samples)
+      if rules.transitions.length()!=0 {
+        let to=run M.encodeWord(&mut c.*,&l,call.target,160)
+        let data=run M.encodeBytes(&mut c.*,&l,call.data.asSlice())
+        let out=if hand.query {
+          let request=run tag(book,&mut c.*,&l,b"trace_3a_Query",&[to,data])
+          run tag(book,&mut c.*,&l,b"trace_3a_Asked",&[request])
+        } else {
+          let payment=run M.encodeWord(&mut c.*,&l,call.value,256)
+          let request=run tag(book,&mut c.*,&l,b"trace_3a_Request",&[to,payment,data])
+          run tag(book,&mut c.*,&l,b"trace_3a_Called",&[request])
+        }
+        run check(book,&mut c.*,&l,rules.transitions.asSlice(),&[caller,from,hand.state,out],&samples)
+      }
+      if call.accepted || hand.query {
+        from=hand.resumedState
+        let credited=run M.encodeWord(&mut c.*,&l,call.returnedBalance,256)
+        run check(book,&mut c.*,&l,rules.invariants.asSlice(),&[from,credited],&samples)
+      }
+    }
+    i=i+1
+  }
+  let samples=[model.caller,Word.zero(),Word.fromU64(1),Word.fromU64(0x401)]
+  let funds=run M.encodeWord(&mut c.*,&l,balance,256)
+  run check(book,&mut c.*,&l,rules.invariants.asSlice(),&[model.state,funds],&samples)
+  if !model.reverted && rules.transitions.length()!=0 {
+    let ended=run tag(book,&mut c.*,&l,b"trace_3a_Ended",&[])
+    run check(book,&mut c.*,&l,rules.transitions.asSlice(),&[caller,from,model.state,ended],&samples)
+  }
+}

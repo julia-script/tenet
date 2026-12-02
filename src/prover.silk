@@ -3,6 +3,7 @@
 import silk.build.source { Source }
 import pipeline as Pipeline
 import surface_core { ElabError }
+import model_properties { Declaration, PropertyError }
 import model_cases as ModelCases
 import core_words
 import kernel_stack as KernelStack
@@ -78,7 +79,7 @@ fn newline(c: u8) -> bool { return c == 10 || c == 13 }
 
 /// Only rewrite the path of a top-level local import. Pass every definition,
 /// claim, and proof body to Bend verbatim.
-struct Snapshots { contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
+struct Snapshots { properties:List<Declaration>, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
 
 effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Path) -> bool
   ! FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
@@ -162,7 +163,8 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
       run inputs.contracts.append(move contract)
       run inputs.indices.append(index)
     }
-    if safety {run structured.append(index)}
+    if safety {run structured.append(index)
+      run Laws.declarations(src,index,&mut inputs.properties)}
     run FileSystem.writeFile(&destination, copy.asSlice())
     index = index + 1
   }
@@ -270,7 +272,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
   run files.append(run Path.fromBytes(source.rawBytes()))
-  let mut inputs = Snapshots { contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
+  let mut inputs = Snapshots { properties:List<Declaration>.make(), contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
   let mut lawsIndex: usize = 0
   if !(run snapshot(&mut files, &mut inputs, scratch)) { return 1 }
   if ends(source.rawBytes(), b"/PROOF.tenet") {
@@ -340,10 +342,14 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
           return 1 }
       }
       let modelStack=KernelStack.acquire()
-      let observations=run Effect.result(ModelCases.check(nativeBookText.asSlice(),Slice.view(module.asSlice(),0,module.length()-5),&inputs.contracts.asSlice()[0],built.runtime.asSlice()))
+      let observations=run Effect.result(ModelCases.check(nativeBookText.asSlice(),Slice.view(module.asSlice(),0,module.length()-5),&inputs.contracts.asSlice()[0],built.runtime.asSlice(),inputs.properties.asSlice(),built.projections.asSlice(),built.initialBalance))
       KernelStack.restore(&modelStack)
-      if let Result<(),CheckError | FormatError | VmError | OutOfMemoryError>.Failure{error}=move observations {
+      if let Result<(),PropertyError | CheckError | FormatError | VmError | OutOfMemoryError>.Failure{error}=move observations {
         let diagnosis=match move error {
+          PropertyError problem => {
+            run write(problem.name.asSlice(),true)
+            if problem.unsupported {b" has a quantified domain or predicate without a concrete property checker"} else {b" rejected an observed bytecode state or transition"}
+          }
           CheckError reason => if reason==CheckError.OutOfFuel {b"closed ABI entry exhausted the kernel evaluation budget"} else if reason==CheckError.Mismatch {b"closed ABI entry disagrees with the bytecode frame"} else {b"closed ABI entry produced an invalid model observation"}
           FormatError reason => {drop reason
             b"could not read the closed ABI entry book"}

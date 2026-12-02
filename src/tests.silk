@@ -1,5 +1,6 @@
 import storage_layout { Member }
 import packed_tests as PackedTests
+import model_properties { PropertyError, Rules }
 import model_cases as ModelCases
 import case_tests as CaseTests
 import pipeline as Pipeline
@@ -578,4 +579,64 @@ effect fn compareCallbackBytes() -> () ! FormatError | CheckError | VmError | Ou
 test effect fn independentCallbackReceipt() -> () ! FormatError | CheckError | VmError | OutOfMemoryError | AssertionError<'static> {
   let mut allocator=Allocator.systemAllocatorProvider()
   run compareCallbackBytes() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+
+effect fn observedInvariant() -> () ! FormatError | CheckError | PropertyError | VmError | AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut offset:usize=0
+  let book=run KernelText.parse(b"tags : <(),State,Nil,Con,WNil,WCon,False,True,chain_3a_Env,trace_3a_Over,trace_3a_Ended> = .State\nentry : *(.Q2) = λs => λb => λe => λd => (.trace_3a_Over,(s,(d,())))\nzero : <()> = ()\nbalance_zero : *(.Q2) = λs => λb => {b == zero : *(.Q2)}\nzero_address : <()> = ()\ncreator_only : *(.Q2) = λwho => λs => λt => λo => {who == zero_address : *(.Q2)}", &mut offset)
+  let mut core=run Core.read(&book)
+  let unit=run core.put(Core.LAB,1,Words.nameId(&book,b"()"),0,0)
+  let state=run constructor(&book,&mut core,b"State",unit,&[])
+  let zero=run modelWord(&book,&mut core,unit,256,Word.zero())
+  let index=core.indices.get(Words.nameId(&book,b"zero"))
+  let mut def=core.defs.get(index)
+  def.body=zero
+  core.defs.set(index,def)
+  let address=run modelWord(&book,&mut core,unit,160,Word.zero())
+  let addressIndex=core.indices.get(Words.nameId(&book,b"zero_address"))
+  let mut addrDef=core.defs.get(addressIndex)
+  addrDef.body=address
+  core.defs.set(addressIndex,addrDef)
+  core.memoizeClosedHeads=true
+  let mut rules=Rules.empty()
+  run rules.invariants.append(Words.nameId(&book,b"balance_zero"))
+  let entry=NameId{index:usize.toU32(Words.nameId(&book,b"entry"))}
+  let ctor=NameId{index:usize.toU32(Words.nameId(&book,b"State"))}
+  let layout=Projection.Layout{groups:&[],packing:&[],slots:&[],maps:&[],transients:&[]}
+  let mut ctx=Context.empty()
+  let code=b"\x36\x5f\x5f\x37\x36\x5f\xf3"
+  drop run ModelCases.compareProperties(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[],&[],&[],&rules)
+  ctx.balance=Word.fromU64(1)
+  // The same model and deployed runtime still agree after a one-wei gift.
+  drop run ModelCases.compareFrame(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[])
+  match move run Effect.result(ModelCases.compareProperties(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[],&[],&[],&rules)) {
+    Result<ModelCases.Account,PropertyError | CheckError | VmError | OutOfMemoryError>.Success{..} => run Testing.expect(false,"matching VM and model outputs cannot discharge a violated property")
+    Result<ModelCases.Account,PropertyError | CheckError | VmError | OutOfMemoryError>.Failure{error} => match move error {
+      PropertyError why => run Testing.expect(!why.unsupported && same(why.name.asSlice(),b"balance_zero"),"report the concrete violated invariant")
+      CheckError why => {fail why}
+      VmError why => {fail why}
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+  rules.invariants.clear()
+  run rules.transitions.append(Words.nameId(&book,b"creator_only"))
+  drop run ModelCases.compareProperties(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[],&[],&[],&rules)
+  ctx.caller=Word.fromU64(2)
+  drop run ModelCases.compareFrame(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[])
+  match move run Effect.result(ModelCases.compareProperties(&book,&mut core,entry,state,ctor,&layout,code,&ctx,b"payload",&[],&[],&[],&rules)) {
+    Result<ModelCases.Account,PropertyError | CheckError | VmError | OutOfMemoryError>.Success{..} => run Testing.expect(false,"a matching committed frame can violate its transition predicate")
+    Result<ModelCases.Account,PropertyError | CheckError | VmError | OutOfMemoryError>.Failure{error} => match move error {
+      PropertyError why => run Testing.expect(!why.unsupported && same(why.name.asSlice(),b"creator_only"),"report the concrete violated transition")
+      CheckError why => {fail why}
+      VmError why => {fail why}
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+
+}
+
+test effect fn rejectedObservedInvariant() -> () ! FormatError | CheckError | PropertyError | VmError | AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run observedInvariant() |> Effect.provideMut<Allocator>(&mut allocator)
 }

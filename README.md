@@ -76,6 +76,8 @@ The [frame-context example](examples/frame-context) reads the credited account b
 
 The [indicator example](examples/indicator) builds from a structured invariant and transition. Its proof covers the constructor, forced ETH, all ABI calls, and the state before and after each successful stretch. Changing the stored word from zero to one makes the release build fail.
 
+During a build, declared `invariant` and `transition` predicates also run on concrete bytecode observations. Invariants cover creation, forced ETH, debited call and query handoffs, successful resumptions, and committed or rolled-back frame exits. Transitions cover each handoff and the final successful stretch, including callbacks. The checker uses the VM’s balance, call target, value and calldata. Each state witness must project to the observed persistent and transient slots. Equality and conjunction reduce in the kernel. Numeric bounds use an unbounded binary difference whose defining equality is checked. Quantified flags and small numeric and address samples exercise additional predicate arguments. An unsupported predicate or failing sample names the declaration and stops publication.
+
 ## Current language support
 
 - `tenet laws CONTRACT.tenet` prints the contract’s state, transient fields, and method signatures alongside its sibling `LAWS.tenet`. It also works on the [vault from the handoff](examples/vault).
