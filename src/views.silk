@@ -29,7 +29,7 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { TrueFlag, FalseFlag, BoolWord, LessBool, EqualBool, SignedLessBool, SignedGreaterBool, PickFlag, FromWord, ToWord, FromSignedWord, ToSignedWord, PickSignedLess, PickSignedGreater, Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, Identity, BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, MapKeys, Div, ProductLimit, CheckedMul, ProvenMul, ProvenDiv, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
+enum Op { TrueFlag, FalseFlag, BoolWord, LessBool, EqualBool, SignedLessBool, SignedGreaterBool, PickFlag, FromWord, ToWord, FromSignedWord, ToSignedWord, PickSignedLess, PickSignedGreater, Literal, PickLess, PickEqual, Alternatives, LocalLength, BlobLocal, Helper, Identity, BlobArg, BlobLength, Keccak, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, MapKeys, Div, ProductLimit, CheckedMul, ProvenMul, ProvenDiv, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul, And, Or, Xor, Not, ShiftLeft, ShiftRight }
 fn conversion(op:Op) -> bool {return op==Op.BoolWord || op==Op.FromWord || op==Op.ToWord || op==Op.FromSignedWord || op==Op.ToSignedWord}
 fn comparison(op:Op) -> bool {return op==Op.LessBool || op==Op.EqualBool || op==Op.SignedLessBool || op==Op.SignedGreaterBool}
 fn signedComparison(op:Op) -> bool {return op==Op.SignedLessBool || op==Op.SignedGreaterBool || signedChoice(op)}
@@ -217,6 +217,15 @@ impl Method {
   pub fn identityResult(self:&Self) -> bool {
     return !self.writes && self.returnsBytes && self.expr.length()!=0 && self.expr.get(self.expr.length()-1).op==Op.Identity
   }
+  pub fn hashesArgument(self:&Self,arg:usize) -> bool {
+    let mut i:usize=0
+    while i<self.expr.length() {
+      let e=self.expr.get(i)
+      if e.op==Op.Keccak && e.a==arg {return true}
+      i=i+1
+    }
+    return false
+  }
   pub fn dynamic(self:&Self) -> bool {
     let mut i:usize=0
     while i<self.argBytes.length() {if self.argBytes.get(i) {return true}
@@ -228,7 +237,7 @@ impl Method {
     if e.op==Op.Field {return self.fieldScalars.get(e.a).kind}
     if e.op==Op.Local {return self.localScalars.get(e.a)}
     if e.op==Op.Argument {return self.argScalars.get(e.a)}
-    if e.op==Op.FromWord {return ScalarKind.Bytes32}
+    if e.op==Op.FromWord || e.op==Op.Keccak {return ScalarKind.Bytes32}
     if e.op==Op.FromSignedWord {return ScalarKind.Signed}
     if e.op==Op.TrueFlag || e.op==Op.FalseFlag || comparison(e.op) {return ScalarKind.Flag}
     if choice(e.op) {return self.scalarExpr(self.expr.get(e.witness).a)}
@@ -401,7 +410,8 @@ impl Contract {
     }
     return self.usesOperation(Op.BoolWord,Op.PickFlag) || self.hasScalar(ScalarKind.Flag)
   }
-  pub fn hasBytes32(self:&Self) -> bool {return self.hasKey(Key.Bytes32) || self.usesOperation(Op.FromWord,Op.ToWord) || self.hasScalar(ScalarKind.Bytes32)}
+  pub fn usesKeccak(self:&Self) -> bool {return self.usesOperation(Op.Keccak,Op.Keccak)}
+  pub fn hasBytes32(self:&Self) -> bool {return self.usesKeccak() || self.hasKey(Key.Bytes32) || self.usesOperation(Op.FromWord,Op.ToWord) || self.hasScalar(ScalarKind.Bytes32)}
   pub fn hasSigned(self:&Self) -> bool {return self.usesOperation(Op.FromSignedWord,Op.ToSignedWord) || self.usesOperation(Op.PickSignedLess,Op.PickSignedGreater) || self.usesOperation(Op.SignedLessBool,Op.SignedGreaterBool) || self.hasScalar(ScalarKind.Signed)}
   fn hasScalar(self:&Self,kind:ScalarKind) -> bool {
     let mut i:usize=0
@@ -794,7 +804,8 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
       run m.expr.append(node)
       return index
     }
-    if Syntax.equal(fact.asSlice(),b"value") {node.op=Op.CallValue}
+    if Syntax.equal(fact.asSlice(),b"keccak") {node.op=Op.Keccak}
+    else if Syntax.equal(fact.asSlice(),b"value") {node.op=Op.CallValue}
     else if Syntax.equal(fact.asSlice(),b"caller") {
       node.op=Op.Caller
       node.address=true
@@ -816,6 +827,12 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
       node.address=i==FrameInputs.SELF
     }
     run need(&mut c.*,b"(")
+    if node.op==Op.Keccak {
+      let name=run ident(&mut c.*)
+      let arg=run blob(name.asSlice(),&m.*)
+      if arg.op!=Op.BlobArg {fail SourceError.UnsupportedExpression}
+      node.a=arg.a
+    }
     run need(&mut c.*,b")")
   } else if Syntax.equal(id.asSlice(), b"self") && take(&mut c.*, b".") {
     if m.sends && !m.branchPayment {m.resumes=true}
@@ -2118,6 +2135,10 @@ pub effect fn renderTerm(view:&Method,index:usize,bindings:&List<usize>,actuals:
     if e.op==Op.LocalLength {run out.append(b")")}
     return
   }
+  if e.op==Op.Keccak {
+    run indexed(&mut out.*,b"B32.from_word(TenetKeccak.digest(arg",e.a)
+    return run out.append(b"))")
+  }
   if e.op==Op.BlobLength {
     run indexed(&mut out.*,b"RT.byte_length(arg",e.a)
     return run out.append(b")")
@@ -2268,6 +2289,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
   run out.append(contract.imports.asSlice())
   if contract.hasSigned() {run out.append(b"import ./signed.bend as Signed\n")}
   if contract.hasBool() {run out.append(b"import ./boolean_abi.bend as BABI\n")}
+  if contract.usesKeccak() {run out.append(b"import ./keccak.bend as TenetKeccak\n")}
   if contract.hasBytes32() {run out.append(b"import ./bytes32.bend as B32\n")}
   if contract.hasDivision() {run out.append(b"import ./division.bend as TenetDivision\n")}
   if contract.hasShifts() {run out.append(b"import ./shifts.bend as TenetShifts\n")}
@@ -3143,12 +3165,28 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
     if e.op==Op.LocalLength {run op(&mut code.*,Opcode.Mload)}
     return
   }
-  if e.op==Op.BlobLength || e.op==Op.BlobArg || e.op==Op.Identity {
+  if e.op==Op.BlobLength || e.op==Op.BlobArg || e.op==Op.Keccak || e.op==Op.Identity {
     run push(&mut code.*,usize.toU64(4+32*e.a))
     run op(&mut code.*,Opcode.Calldataload)
     run push(&mut code.*,4)
     run op(&mut code.*,Opcode.Add)
     if e.op==Op.BlobLength {run op(&mut code.*,Opcode.Calldataload)}
+    if e.op==Op.Keccak {
+      // Preserve the length and fresh memory address for the hash after copying.
+      run code.append(Instruction.Dup{depth:1})
+      run op(&mut code.*,Opcode.Calldataload)
+      run code.append(Instruction.Swap{depth:1})
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Add)
+      run op(&mut code.*,Opcode.Msize)
+      run code.append(Instruction.Dup{depth:3})
+      run code.append(Instruction.Dup{depth:3})
+      run code.append(Instruction.Dup{depth:3})
+      run op(&mut code.*,Opcode.Calldatacopy)
+      run code.append(Instruction.Swap{depth:1})
+      run op(&mut code.*,Opcode.Pop)
+      run op(&mut code.*,Opcode.Keccak256)
+    }
     return
   }
   if e.op == Op.Argument {

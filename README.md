@@ -34,6 +34,8 @@ The [helper example](examples/helpers) calls local and imported pure definitions
 
 The [constructor example](examples/constructor) accepts ABI-encoded word arguments and ETH, then initializes persistent fields. The creation validator checks the appended argument length, the runtime copy, each store, and a universally quantified equality to the source initializer. Structured invariant proofs use that same initializer.
 
+The bytes example hashes an ABI `Bytes` argument with `Tx.keccak(data)` and returns a Solidity `bytes32`. Its checked model implements Ethereum’s Keccak-f[1600] permutation, 136-byte rate and 0x01 padding suffix. The artifact validator checks which calldata slice the bytecode copies and passes to `KECCAK256`. [Bytes example](examples/bytes) · [Keccak model](base/keccak.tenet)
+
 The [register example](examples/register) stores two words in consecutive Solidity slots. Its entry binds the original value, writes the new value, and then copies the saved value into the previous slot. A payable entry adds the call value to the register. Three universally quantified laws check these updates. Run `tenet build examples/register/PROOF.tenet -o /tmp/register.json` to build it.
 
 The [checked-add example](examples/checked-add) uses `Tx.need(U256.check_fits(a, b), error)` to obtain the evidence for `U256.add(a, b, fits)`. It proves the unbounded sum on success and the overflow condition and error arguments on rejection. Division accepts a live proof that the divisor is at least one. The alternative `Tx.fit(a /? b)` reverts with the handoff’s arithmetic panic code `0x11` when the divisor is zero.

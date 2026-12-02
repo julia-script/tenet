@@ -479,7 +479,7 @@ def check_bytes32(artifact):
 def check_bytes(artifact):
     from eth_abi import encode
 
-    assert artifact["manifest"]["validationScope"] == "canonical-bytes-abi-v12"
+    assert artifact["manifest"]["validationScope"] == "keccak-abi-bytes-v1"
 
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     def invoke(signature, payload, static=False):
@@ -495,6 +495,19 @@ def check_bytes(artifact):
         data = encode(["bytes","address","bytes"], [a,owner,b])
         assert not invoke("record(bytes,address,bytes)", data).is_error
         assert state.get_storage(account,0) == len(a)+n
+    vectors = {
+        b"": "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+        b"abc": "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45",
+    }
+    for data, digest in vectors.items():
+        result = invoke("digest(bytes)", encode(["bytes"], [data]), True)
+        assert not result.is_error and result.output.hex() == digest
+    for length in (31, 32, 33, 134, 135, 136, 137, 271, 272, 273):
+        data = bytes(i % 256 for i in range(length))
+        result = invoke("digest(bytes)", encode(["bytes"], [data]), True)
+        assert not result.is_error and result.output == keccak(data)
+    bad_padding = encode(["bytes"], [b"a"])[:-1] + b"\xff"
+    assert invoke("digest(bytes)", bad_padding, True).is_error
     data = encode(["bytes","address","bytes"], [b"one",owner,b"two"])
     def replace(offset, value):
         return data[:offset] + value.to_bytes(32,"big") + data[offset+32:]
@@ -502,6 +515,11 @@ def check_bytes(artifact):
                       replace(0, 2**256-1), replace(32, 2**160), replace(64,96),
                       replace(96, 2**256-1), data[:135]+b"\xff"+data[136:], data[:-1]+b"\xff"):
         assert invoke("record(bytes,address,bytes)",malformed).is_error and state.get_storage(account,0)==354
+    first, second = bytes(71), bytes(range(137))
+    args = encode(["bytes","bytes"], [first,second])
+    assert not invoke("remember(bytes,bytes)", args).is_error
+    assert state.get_storage(account,0) == int.from_bytes(keccak(second),"big")
+    assert invoke("remember(bytes,bytes)", args, True).is_error
     assert next(f for f in artifact["abi"] if f.get("name")=="echo")["outputs"][0]["type"]=="bytes"
 
 
@@ -2490,6 +2508,11 @@ def L.initialized(payment): {==}
         image = checked.read_bytes()
         check_bytes(json.loads(image))
         source = project / "packet.tenet"
+        original = source.read_text()
+        source.write_text(original.replace("Tx.keccak(data)", "Tx.keccak(self.count)"))
+        run("build", success=False)
+        assert checked.read_bytes() == image
+        source.write_text(original)
         source.write_text(source.read_text().replace("    second\n", "    first\n"))
         run("build", success=False)
         assert checked.read_bytes() == image
