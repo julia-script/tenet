@@ -67,6 +67,38 @@ def run_fixture(test, runner, directory):
     print(f'{len(test["post"]["Cancun"])} published Cancun MCOPY post-state roots matched')
 
 
+def check_transition(test, runner, directory, replayed):
+    import rlp
+
+    # The legacy transaction is already signed. Put its fields inside a block transaction list.
+    post = test["post"]["Cancun"][0]
+    signed = rlp.decode(unhex(post["txbytes"]))
+    env = dict(test["env"], withdrawals=[], parentBeaconBlockRoot="0x" + "00" * 32)
+    block = dict(alloc=test["pre"], env=env, txs="0x" + rlp.encode([signed]).hex())
+    path = directory / "transition.json"
+    sentinel = directory / "trace-keep.jsonl"
+    sentinel.write_text("keep")
+
+    def execute():
+        path.write_text(json.dumps(block))
+        return json.loads(subprocess.check_output([runner, "execute", path], cwd=directory))
+
+    output = execute()
+    result = output["result"]
+    assert result["stateRoot"] == post["hash"] and result["logsHash"] == post["logs"]
+    assert int(result["gasUsed"], 16) == replayed[0]["gasUsed"] and result["rejected"] == []
+    assert output["body"] == block["txs"] and len(result["receipts"]) == 1
+    # The same nonce cannot commit twice. Keep the first receipt and identify the rejected index.
+    block["txs"] = "0x" + rlp.encode([signed, signed]).hex()
+    repeated = execute()["result"]
+    assert repeated["stateRoot"] == post["hash"] and repeated["receipts"] == result["receipts"]
+    assert [r["index"] for r in repeated["rejected"]] == [1]
+    assert sentinel.read_text() == "keep"
+    path.write_text("{}")
+    invalid = subprocess.run([runner, "execute", path], capture_output=True)
+    assert invalid.returncode == 1 and not invalid.stdout and b"expected alloc" in invalid.stderr
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, help="local copy of the pinned MCOPY.json")
@@ -87,6 +119,7 @@ def main():
         fixture.write_bytes(raw)
         replayed = json.loads(subprocess.check_output([runner, "replay", fixture]))
         assert len(replayed) == 20 and all(r["passed"] and r["gasUsed"] > 0 for r in replayed)
+        check_transition(json.loads(raw)["MCOPY"], runner, directory, replayed)
         bad = json.loads(raw)
         bad["MCOPY"]["post"]["Cancun"] = bad["MCOPY"]["post"]["Cancun"][:1]
         bad["MCOPY"]["post"]["Cancun"][0]["logs"] = "0x" + "ff" * 32

@@ -27,6 +27,26 @@ def replay(path):
     return 0 if all(case["passed"] for case in results) else 1
 
 
+def execute(path):
+    from tempfile import TemporaryDirectory
+    from ethereum_spec_tools.evm_tools import main as run_evm
+
+    with open(path) as source, TemporaryDirectory(prefix="tenet-transition-") as scratch:
+        block = json.load(source)
+        if not isinstance(block, dict) or not {"alloc", "env", "txs"}.issubset(block):
+            raise ValueError("expected alloc, env and txs in the transition file")
+        chain_id = block.get("chainId", 1)
+        if isinstance(chain_id, str):
+            chain_id = int(chain_id, 0)
+        if type(chain_id) is not int or not 0 <= chain_id < 2**64:
+            raise ValueError("chainId must be an unsigned 64-bit integer")
+        source.seek(0)
+        return run_evm(["t8n", "--state.fork", "Cancun", "--state.chainid", str(chain_id),
+                        "--input.alloc", "stdin", "--input.env", "stdin", "--input.txs", "stdin",
+                        "--output.alloc", "stdout", "--output.result", "stdout", "--output.body", "stdout",
+                        "--output.basedir", scratch], in_file=source)
+
+
 def precompile(path):
     import resource
     from types import SimpleNamespace
@@ -65,7 +85,11 @@ def main():
         return 2
     if sys.argv[1] == "precompile":
         return precompile(sys.argv[2])
-    return replay(sys.argv[2])
+    try:
+        return execute(sys.argv[2]) if sys.argv[1] == "execute" else replay(sys.argv[2])
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        print(f"Invalid Cancun input: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
