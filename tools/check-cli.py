@@ -151,6 +151,8 @@ def check_batch(artifact):
 def check_bytes(artifact):
     from eth_abi import encode
 
+    assert artifact["manifest"]["validationScope"] == "canonical-bytes-abi-v12"
+
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     def invoke(signature, payload, static=False):
         return vm.apply_message(state, Message(1_000_000,account,sender,0,keccak(signature.encode())[:4]+payload,runtime,is_static=static),tx)

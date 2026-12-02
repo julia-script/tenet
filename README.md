@@ -92,7 +92,7 @@ The [revision 7 design](DESIGN.md) describes a broader contract language. An ent
 python3 tools/check-proofs.py --bend "$TENET_BEND"
 silk check
 silk test --root src/tests.silk
-python3 -m pip install py-evm==0.12.1b1 'eth-hash[pycryptodome]'
+python3 -m pip install py-evm==0.12.1b1 eth-abi==5.2.0 'eth-hash[pycryptodome]'
 python3 -m venv /tmp/tenet-cancun
 /tmp/tenet-cancun/bin/pip install ethereum-execution==2.20.0
 export TENET_PYTHON=/tmp/tenet-cancun/bin/python
