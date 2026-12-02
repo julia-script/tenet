@@ -52,6 +52,30 @@ fn guardSuccess(r:&mut Reader<'_>) -> bool {
   return byte(&mut r.*,0x57) && reject(&mut r.*) && target==r.pc && byte(&mut r.*,0x5b)
 }
 
+fn sequence(r:&mut Reader<'_>,ops:&[u8]) -> bool {
+  if ops.length>r.code.length-r.pc || !equal(Slice.view(r.code,r.pc,ops.length),ops) {return false}
+  r.pc=r.pc+ops.length
+  return true
+}
+fn branchTo(r:&mut Reader<'_>,dest:usize) -> bool {return immediate(&mut r.*)==dest && byte(&mut r.*,0x57)}
+
+fn dynamicHeader(r:&mut Reader<'_>,m:&Method,bad:usize) -> bool {
+  if immediate(&mut r.*)!=m.calldataSize() || !sequence(&mut r.*,b"\x5f\x52") {return false}
+  let mut i:usize=0
+  while i<m.args.length() {
+    if m.argBytes.get(i) {
+      if !sequence(&mut r.*,b"\x5f\x51\x60\x04\x90\x03") || immediate(&mut r.*)!=4+32*i ||
+         !sequence(&mut r.*,b"\x35\x14\x15") || !branchTo(&mut r.*,bad) {return false}
+      if !sequence(&mut r.*,b"\x36\x5f\x51\x60\x20\x01\x11") || !branchTo(&mut r.*,bad) {return false}
+      if !sequence(&mut r.*,b"\x5f\x51\x35\x60\x20\x52\x5f\x51\x60\x20\x01\x36\x03\x60\x20\x51\x11") || !branchTo(&mut r.*,bad) {return false}
+      if !sequence(&mut r.*,b"\x5f\x51\x60\x20\x01\x60\x20\x51\x01\x35\x60\x20\x51\x5f\x03\x60\x1f\x16\x60\x20\x03\x60\x08\x02\x1c") || !branchTo(&mut r.*,bad) {return false}
+      if !sequence(&mut r.*,b"\x60\x20\x51\x60\x1f\x01\x60\x1f\x19\x16\x5f\x51\x01\x60\x20\x01\x5f\x52") {return false}
+    }
+    i=i+1
+  }
+  return sequence(&mut r.*,b"\x5f\x51\x36\x14\x15") && branchTo(&mut r.*,bad)
+}
+
 fn constructor(image: &[u8], runtime: &[u8]) -> bool {
   let mut r = Reader { code: image, pc: 0 }
   if !byte(&mut r, 0x34) || !byte(&mut r, 0x15) { return false }
@@ -72,7 +96,7 @@ effect fn selector(method: &Method) -> usize ! OutOfMemoryError ? &mut Allocator
   let mut i: usize = 0
   while i < method.args.length() {
     if i != 0 { run signature.append(b",") }
-    run signature.append(abiType(method.argAddresses.get(i)))
+    run signature.append(method.paramABI(i))
     i = i + 1
   }
   run signature.append(b")")
@@ -124,7 +148,7 @@ effect fn params(out: &mut Bytes, start: usize, end: usize, typed: bool, contrac
       let selfSlot=envStart+FrameInputs.position(&method.environment,FrameInputs.SELF)
       let address=(arg && method.argAddresses.get(i-fields)) || (method.readsCaller && i==callerSlot) || (method.environment[FrameInputs.SELF] && i==selfSlot)
       run out.append(b": ")
-      run out.append(if i<fields && contract.maps.get(i) {b"V.AddressMap"} else {wordType(address)})
+      run out.append(if i<fields && contract.maps.get(i) {b"V.AddressMap"} else if arg {method.paramType(i-fields)} else {wordType(address)})
     }
     i = i + 1
   }
@@ -374,7 +398,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
     run out.append(contract.name.asSlice())
     run out.append(b">")} else if method.fallible {run out.append(b"V.Checked")} else if method.emits {run out.append(b"V.Emitted")} else if method.writes { run out.append(b"V.")
     run out.append(contract.name.asSlice()) }
-  else { run out.append(wordType(method.returnsAddress)) }
+  else { run out.append(method.resultType()) }
   run out.append(b":\n  ")
   let mut stack = List<Value>.make()
   let mut temp: usize = 0
@@ -749,7 +773,24 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
       if offset.kind != Kind.Constant { return false }
       if op == 0x35 {
         if offset.n < 4 || (offset.n - 4) % 32 != 0 || (offset.n - 4) / 32 >= method.args.length() { return false }
-        stack.set(size - 1, Value { kind: Kind.Input, n: fieldCount + (offset.n - 4) / 32 })
+        let arg=(offset.n-4)/32
+        if method.argBytes.get(arg) {
+          if !sequence(&mut r.*,b"\x60\x04\x01") {return false}
+          if byte(&mut r.*,0x35) {
+            run out.append(b"+v")
+            run number(&mut out.*,temp)
+            run out.append(b" = RT.byte_length(x")
+            run number(&mut out.*,fieldCount+arg)
+            run out.append(b")\n  ")
+            stack.set(size-1,Value{kind:Kind.Temp,n:temp})
+            temp=temp+1
+          } else {
+            if !method.returnsBytes || method.writes || size!=1 || !sequence(&mut r.*,b"\x80\x35\x60\x1f\x01\x60\x1f\x19\x16\x60\x20\x01\x80\x60\x20\x01\x91\x60\x20\x37\x60\x20\x5f\x52\x5f\xf3") {return false}
+            run out.append(b"x")
+            run number(&mut out.*,fieldCount+arg)
+            finished=true
+          }
+        } else {stack.set(size - 1, Value { kind: Kind.Input, n: fieldCount + arg })}
       } else {
         let field=contract.lookupSlot(offset.n,op==0x5c)
         if field>=fieldCount || contract.maps.get(field) {return false}
@@ -862,7 +903,7 @@ effect fn methodBody(r: &mut Reader<'_>, contract: &Contract, method: &Method, i
     run out.append(contract.name.asSlice())
     run out.append(b">")} else if method.fallible {run out.append(b"V.Checked")} else if method.emits {run out.append(b"V.Emitted")} else if method.writes { run out.append(b"V.")
     run out.append(contract.name.asSlice()) }
-  else { run out.append(wordType(method.returnsAddress)) }
+  else { run out.append(method.resultType()) }
   run out.append(b"}:\n  {==}\n")
   return true
 }
@@ -917,8 +958,7 @@ pub effect fn verify(contract: &Contract, init: &[u8], runtime: &[u8], out: &mut
     if mixed && !method.payable {
       if !byte(&mut r,0x34) || immediate(&mut r)!=bad || !byte(&mut r,0x57) {return false}
     }
-    if !byte(&mut r,0x36) {return false}
-    if immediate(&mut r) != method.calldataSize() || !byte(&mut r, 0x14) ||
+    if method.dynamic() {if !dynamicHeader(&mut r,method,bad) {return false}} else if !byte(&mut r,0x36) || immediate(&mut r) != method.calldataSize() || !byte(&mut r, 0x14) ||
        !byte(&mut r, 0x15) || immediate(&mut r) != bad || !byte(&mut r, 0x57) { return false }
     let mut arg:usize=0
     while arg<method.args.length() {

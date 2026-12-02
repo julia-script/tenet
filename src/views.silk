@@ -16,7 +16,7 @@ import silk.num.u8
 import silk.num.usize
 
 pub enum SourceError { UnsupportedContract, ExpectedIdentifier, ExpectedToken, UnsupportedExpression, DuplicateName, SelectorCollision }
-enum Op { ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
+enum Op { BlobArg, BlobLength, ReplyWord, ReplySize, ReplyChoice, ReturnedBalance, Environment, Field, MapGet, ProvenAdd, ProvenSub, Argument, Local, Caller, CallValue, Zero, One, Add, Sub, Mul }
 struct Expr { witness:usize, address:bool, op: Op, a: usize, b: usize }
 impl Copy for Expr {}
 struct Statement { send:bool,witness:usize, guarded:bool, emission:usize, key:usize, local: bool, copyable: bool, slot: usize, expr: usize }
@@ -32,7 +32,7 @@ impl CallSite {
   }
 }
 struct Interface {name:Bytes, methods:List<Method>}
-pub struct Method { orderedGuards:bool,pub receive:bool,transfers:List<CallSite>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
+pub struct Method { orderedGuards:bool,pub receive:bool,transfers:List<CallSite>,pub raw:bool,matched:bool,armName:Bytes,pub postCheck:bool,pub typed:bool,pub query:bool,pub replyAddress:bool,pub unit:bool,pub returnsUnit:bool,pub foreignSelector:u64,foreignArgs:List<usize>,pub replySlot:usize, pub start: usize, pub end: usize, pub writes: bool,pub sends:bool,pub resumes:bool,pub writesAfter:bool,pub changedBeforeSend:bool,recipient:usize,payment:usize,cut:usize, pub fallible:bool, pub emits:bool,pub mutates:bool, pub payable: bool, pub readsCaller:bool,pub environment:[bool;5], pub returnsAddress:bool, pub argBytes:List<bool>,pub returnsBytes:bool,pub argAddresses:List<bool>,witnesses:List<Witness>,errorArgs:List<usize>,emissions:List<Emission>,eventArgs:List<usize>,localAddresses:List<bool>, statements: List<Statement>, locals: List<Bytes>, pub name: Bytes, pub args: List<Bytes>, copyable: List<bool>, pub signature: Bytes, pub selector: u64, expr: List<Expr> }
 struct Witness {sum:bool,name:Bytes,lo:usize,hi:usize,error:usize,arguments:usize,copyable:bool}
 struct Emission {event:usize,start:usize}
 impl Copy for Emission {}
@@ -41,6 +41,15 @@ pub struct Event {pub name:Bytes,pub fields:List<EventField>,pub topics:usize,pu
 pub struct Contract { pub transientCount:usize,pub transients:List<bool>,pub slots:List<usize>,pub errors:List<Event>,pub events:List<Event>, pub maps:List<bool>, pub explicitInit: bool, pub name: Bytes, pub methods: List<Method>, pub fields: List<Bytes> }
 
 impl Method {
+  pub fn dynamic(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.argBytes.length() {if self.argBytes.get(i) {return true}
+      i=i+1}
+    return false
+  }
+  pub fn paramType(self:&Self,i:usize) -> &'static [u8] {return if self.argBytes.get(i) {b"F.Bytes"} else {wordType(self.argAddresses.get(i))}}
+  pub fn paramABI(self:&Self,i:usize) -> &'static [u8] {return if self.argBytes.get(i) {b"bytes"} else {abiType(self.argAddresses.get(i))}}
+  pub fn resultType(self:&Self) -> &'static [u8] {return if self.returnsBytes {b"F.Bytes"} else {wordType(self.returnsAddress)}}
   pub fn calldataSize(self:&Self) -> usize {return if self.receive {0} else {4+32*self.args.length()}}
   pub fn observationBudget(self:&Self) -> usize {return 1+self.transferCount()+self.emissions.length()}
   pub fn transferCount(self:&Self) -> usize {return self.transfers.length()}
@@ -85,6 +94,15 @@ impl Contract {
     let mut i:usize=0
     while i<self.methods.length() {if self.methods.asSlice()[i].postCheck {return true}
       i=i+1}
+    return false
+  }
+  pub fn hasBytes(self:&Self) -> bool {
+    let mut i:usize=0
+    while i<self.methods.length() {
+      let m=&self.methods.asSlice()[i]
+      if m.dynamic() || m.returnsBytes {return true}
+      i=i+1
+    }
     return false
   }
   pub fn hasComposed(self:&Self) -> bool {
@@ -212,6 +230,15 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
     run need(&mut c.*,b")")
     node.op=if decode {Op.ReplyWord} else {Op.ReplySize}
     node.witness=m.transfers.length()-1
+  } else if Syntax.equal(id.asSlice(),b"Bytes") {
+    run need(&mut c.*,b".")
+    run need(&mut c.*,b"length")
+    run need(&mut c.*,b"(")
+    let name=run ident(&mut c.*)
+    node.a=run fieldIndex(m.args.asSlice(),name.asSlice())
+    if !m.argBytes.get(node.a) {fail SourceError.UnsupportedExpression}
+    node.op=Op.BlobLength
+    run need(&mut c.*,b")")
   } else if Syntax.equal(id.asSlice(), b"U256") && take(&mut c.*, b".") {
     let op = run ident(&mut c.*)
     let name = op.asSlice()
@@ -288,6 +315,9 @@ effect fn expression(c: &mut Cursor<'_>, m:&mut Method, fields: &[Bytes], maps:&
       }
       node.op = Op.Local
       node.address=m.localAddresses.get(i)
+    } else if m.argBytes.get(i) {
+      if depth!=0 || m.writes || !m.returnsBytes {fail SourceError.UnsupportedExpression}
+      node.op=Op.BlobArg
     } else {node.address=m.argAddresses.get(i)}
     node.a = i
   }
@@ -395,6 +425,7 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
   let mut args = List<Bytes>.make()
   let mut copies = List<bool>.make()
   let mut argAddresses=List<bool>.make()
+  let mut argBytes=List<bool>.make()
   if !take(&mut c, b")") {
     if receive {fail SourceError.UnsupportedContract}
     while true {
@@ -406,10 +437,12 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
         i = i + 1
       }
       run need(&mut c, b":")
-      let address=run addressType(&mut c)
+      let blob=take(&mut c,b"Bytes")
+      let address=!blob && (run addressType(&mut c))
+      run argBytes.append(blob)
       run argAddresses.append(address)
       if args.length() != 0 { run signature.append(b",") }
-      run signature.append(abiType(address))
+      run signature.append(if blob {b"bytes"} else {abiType(address)})
       run args.append(move argument)
       if take(&mut c, b")") { break }
       run need(&mut c, b",")
@@ -417,13 +450,16 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
   }
   run signature.append(b")")
   let mut returnsAddress=false
+  let mut returnsBytes=false
   let mut unit=writes
   if signatureOnly && take(&mut c,b"->") {
     unit=take(&mut c,b"Unit")
-    if !unit {returnsAddress=run addressType(&mut c)}
+    if !unit {returnsBytes=take(&mut c,b"Bytes")
+      if !returnsBytes {returnsAddress=run addressType(&mut c)}}
   } else if !writes {
     run need(&mut c,b"->")
-    returnsAddress=run addressType(&mut c)
+    returnsBytes=take(&mut c,b"Bytes")
+    if !returnsBytes {returnsAddress=run addressType(&mut c)}
   }
   if !signatureOnly {run need(&mut c,b":")}
   run end(&mut c)
@@ -432,7 +468,7 @@ effect fn parseHeader(header: &[u8], writes: bool,signatureOnly:bool) -> Method 
   let mut i: usize = 0
   while i < 4 { selector = selector * 256 + u8.toU64(hash[i])
     i = i + 1 }
-  return Method { orderedGuards:false,receive:receive,transfers:List<CallSite>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable || receive, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
+  return Method { orderedGuards:false,receive:receive,transfers:List<CallSite>.make(),raw:false,matched:false,armName:Bytes.make(),postCheck:false,typed:false,query:false,replyAddress:false,unit:false,returnsUnit:unit,foreignSelector:0,replySlot:0,foreignArgs:List<usize>.make(),changedBeforeSend:false,sends:false,resumes:false,writesAfter:false,recipient:0,payment:0,cut:0,fallible:false,mutates:false,emits:false,witnesses:List<Witness>.make(),errorArgs:List<usize>.make(),emissions:List<Emission>.make(),eventArgs:List<usize>.make(), readsCaller:false,environment:[false;5],returnsAddress:returnsAddress,argBytes:move argBytes,returnsBytes:returnsBytes,argAddresses:move argAddresses,localAddresses:List<bool>.make(), start: 0, end: 0, writes: writes, payable: payable || receive, statements: List<Statement>.make(), locals: List<Bytes>.make(), name: move name, args: move args, copyable: move copies, expr: List<Expr>.make(), signature: move signature, selector: selector }
 }
 
 effect fn txBlock(text: &[u8], contract: &[u8]) -> () ! OutOfMemoryError | SourceError ? &mut Allocator {
@@ -539,6 +575,7 @@ effect fn foreign(c:&mut Cursor<'_>,m:&mut Method,interfaces:&List<Interface>,fi
   while i<signatures.length() && !Syntax.equal(signatures.asSlice()[i].name.asSlice(),name.asSlice()) {i=i+1}
   if i==signatures.length() {fail SourceError.UnsupportedExpression}
   let sig=&signatures.asSlice()[i]
+  if sig.dynamic() || sig.returnsBytes {fail SourceError.UnsupportedExpression}
   if (query && sig.writes) || (!m.raw && (unit!=sig.returnsUnit || address!=sig.returnsAddress)) {fail SourceError.UnsupportedExpression}
   run need(&mut c.*,b"(")
   i=0
@@ -917,6 +954,7 @@ pub effect fn parse(source: &[u8]) -> Contract ! SourceError | OutOfMemoryError 
           term.at=start
           run expression(&mut term,&mut method,fields.asSlice(),&maps,0)
         }
+        if !writes && method.returnsBytes!=(method.expr.get(expr).op==Op.BlobArg) {fail SourceError.UnsupportedExpression}
         if address!=method.expr.get(expr).address {fail SourceError.UnsupportedExpression}
         if local {run method.locals.append(move binding)
           run method.localAddresses.append(address)}
@@ -981,7 +1019,11 @@ effect fn term(view: &Method, index: usize, bindings: &List<usize>, out: &mut By
   if e.op == Op.ReturnedBalance {run out.append(b"returnedBalance")
     if view.composed() {run number(&mut out.*,e.witness)}
     return}
-  if e.op == Op.Argument { return run indexed(&mut out.*, b"arg", e.a) }
+  if e.op==Op.BlobLength {
+    run indexed(&mut out.*,b"RT.byte_length(arg",e.a)
+    return run out.append(b")")
+  }
+  if e.op == Op.BlobArg || e.op == Op.Argument { return run indexed(&mut out.*, b"arg", e.a) }
   if e.op==Op.Environment {return run out.append(FrameInputs.input(e.a).parameter)}
   if e.op == Op.Caller {return run out.append(b"frameCaller")}
   if e.op == Op.CallValue {return run out.append(if view.payable {b"callValue"} else {b"Word.zero(256n)"})}
@@ -1092,7 +1134,8 @@ effect fn flowCall(out:&mut Bytes,c:&Contract,m:&Method,bindings:&mut List<usize
 
 pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   let mut out = run Bytes.copy(b"import Base\n")
-  if contract.fields.length()!=0 {run out.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\nimport ./chain.bend as C\nimport ./abi.bend as A\n")}
+  if contract.hasBytes() {run out.append(b"import ./dynamic_abi.bend as DABI\n")}
+  if contract.fields.length()!=0 || contract.hasBytes() {run out.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\nimport ./chain.bend as C\nimport ./abi.bend as A\n")}
   if contract.hasChecks() {run out.append(b"import ./checked_words.bend as CheckedWords\n")}
   if contract.hasMaps() {
     run out.append(b"import ./map_words.bend as Maps\n")
@@ -1258,7 +1301,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
       if view.copyable.get(j) { run out.append(b"+") }
       run indexed(&mut out, b"arg", j)
       run out.append(b": ")
-      run out.append(wordType(view.argAddresses.get(j)))
+      run out.append(view.paramType(j))
       j = j + 1
     }
     if view.payable {
@@ -1293,7 +1336,7 @@ pub effect fn book(contract: &Contract, encoders:&[u8]) -> Bytes ! OutOfMemoryEr
     run out.append(b") -> ")
     if view.composed() {run out.append(b"F.Run<")
       run out.append(contract.name.asSlice())
-      run out.append(b">")} else if view.fallible {run out.append(b"Checked")} else if view.emits {run out.append(b"Emitted")} else if view.writes {run out.append(contract.name.asSlice())} else {run out.append(wordType(view.returnsAddress))}
+      run out.append(b">")} else if view.fallible {run out.append(b"Checked")} else if view.emits {run out.append(b"Emitted")} else if view.writes {run out.append(contract.name.asSlice())} else {run out.append(view.resultType())}
     run out.append(b":\n  ")
     let mut bindings = List<usize>.make()
     if count != 0 {
@@ -1662,6 +1705,14 @@ effect fn emit(contract:&Contract,view: &Method, index: usize, code: &mut List<I
     run push(&mut code.*, usize.toU64(contract.slots.get(e.a)))
     return run op(&mut code.*, if contract.transients.get(e.a) {Opcode.Tload} else {Opcode.Sload})
   }
+  if e.op==Op.BlobLength || e.op==Op.BlobArg {
+    run push(&mut code.*,usize.toU64(4+32*e.a))
+    run op(&mut code.*,Opcode.Calldataload)
+    run push(&mut code.*,4)
+    run op(&mut code.*,Opcode.Add)
+    if e.op==Op.BlobLength {run op(&mut code.*,Opcode.Calldataload)}
+    return
+  }
   if e.op == Op.Argument {
     run push(&mut code.*, usize.toU64(4 + e.a * 32))
     return run op(&mut code.*, Opcode.Calldataload)
@@ -1747,6 +1798,125 @@ effect fn guardBound(contract:&Contract,m:&Method,w:&Witness,err:&Event,target:u
   run mark(&mut code.*,target)
 }
 
+// Validate canonical ABI tails before any entry instruction. Scratch words 0 and 32
+// hold the absolute cursor and the current size. Locals start at byte 64.
+effect fn dynamicHead(m:&Method,reject:usize,code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  run push(&mut code.*,usize.toU64(m.calldataSize()))
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mstore)
+  let mut i:usize=0
+  while i<m.args.length() {
+    if m.argBytes.get(i) {
+      // expected relative tail offset
+      run push(&mut code.*,0)
+      run op(&mut code.*,Opcode.Mload)
+      run push(&mut code.*,4)
+      run code.append(Instruction.Swap{depth:1})
+      run op(&mut code.*,Opcode.Sub)
+      run push(&mut code.*,usize.toU64(4+32*i))
+      run op(&mut code.*,Opcode.Calldataload)
+      // reject aliasing or gaps
+      run op(&mut code.*,Opcode.Eq)
+      run op(&mut code.*,Opcode.Iszero)
+      run jumpIf(&mut code.*,reject)
+      // the length word must fit
+      run op(&mut code.*,Opcode.Calldatasize)
+      run push(&mut code.*,0)
+      run op(&mut code.*,Opcode.Mload)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Add)
+      run op(&mut code.*,Opcode.Gt)
+      run jumpIf(&mut code.*,reject)
+      // remember the payload size
+      run push(&mut code.*,0)
+      run op(&mut code.*,Opcode.Mload)
+      run op(&mut code.*,Opcode.Calldataload)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Mstore)
+      // the payload must fit without modular overflow
+      run push(&mut code.*,0)
+      run op(&mut code.*,Opcode.Mload)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Add)
+      run op(&mut code.*,Opcode.Calldatasize)
+      run op(&mut code.*,Opcode.Sub)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Mload)
+      run op(&mut code.*,Opcode.Gt)
+      run jumpIf(&mut code.*,reject)
+      // read bytes immediately after the payload
+      run push(&mut code.*,0)
+      run op(&mut code.*,Opcode.Mload)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Add)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Mload)
+      run op(&mut code.*,Opcode.Add)
+      run op(&mut code.*,Opcode.Calldataload)
+      // only the leading padding bytes must be zero
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Mload)
+      run push(&mut code.*,0)
+      run op(&mut code.*,Opcode.Sub)
+      run push(&mut code.*,31)
+      run op(&mut code.*,Opcode.And)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Sub)
+      run push(&mut code.*,8)
+      run op(&mut code.*,Opcode.Mul)
+      run op(&mut code.*,Opcode.Shr)
+      run jumpIf(&mut code.*,reject)
+      // advance the cursor to the next tail
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Mload)
+      run push(&mut code.*,31)
+      run op(&mut code.*,Opcode.Add)
+      run push(&mut code.*,31)
+      run op(&mut code.*,Opcode.Not)
+      run op(&mut code.*,Opcode.And)
+      run push(&mut code.*,0)
+      run op(&mut code.*,Opcode.Mload)
+      run op(&mut code.*,Opcode.Add)
+      run push(&mut code.*,32)
+      run op(&mut code.*,Opcode.Add)
+      run push(&mut code.*,0)
+      run op(&mut code.*,Opcode.Mstore)
+    }
+    i=i+1
+  }
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mload)
+  run op(&mut code.*,Opcode.Calldatasize)
+  run op(&mut code.*,Opcode.Eq)
+  run op(&mut code.*,Opcode.Iszero)
+  run jumpIf(&mut code.*,reject)
+}
+
+// The selected argument already has canonical length, data, and padding in
+// calldata. Reuse that tail with the offset required for a single bytes result.
+effect fn returnBlob(code:&mut List<Instruction>) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Dup{depth:1})
+  run op(&mut code.*,Opcode.Calldataload)
+  run push(&mut code.*,31)
+  run op(&mut code.*,Opcode.Add)
+  run push(&mut code.*,31)
+  run op(&mut code.*,Opcode.Not)
+  run op(&mut code.*,Opcode.And)
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Add)
+  run code.append(Instruction.Dup{depth:1})
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Add)
+  run code.append(Instruction.Swap{depth:2})
+  run push(&mut code.*,32)
+  run op(&mut code.*,Opcode.Calldatacopy)
+  run push(&mut code.*,32)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Mstore)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Return)
+}
+
 pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let mut code = List<Instruction>.make()
   let reject = contract.methods.length()
@@ -1789,11 +1959,13 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
       run op(&mut code,Opcode.Callvalue)
       run jumpIf(&mut code,reject)
     }
-    run op(&mut code, Opcode.Calldatasize)
-    run push(&mut code, usize.toU64(view.calldataSize()))
-    run op(&mut code, Opcode.Eq)
-    run op(&mut code, Opcode.Iszero)
-    run jumpIf(&mut code, reject)
+    if view.dynamic() {run dynamicHead(view,reject,&mut code)} else {
+      run op(&mut code, Opcode.Calldatasize)
+      run push(&mut code, usize.toU64(view.calldataSize()))
+      run op(&mut code, Opcode.Eq)
+      run op(&mut code, Opcode.Iszero)
+      run jumpIf(&mut code, reject)
+    }
     let mut arg:usize=0
     while arg<view.args.length() {
       if view.argAddresses.get(arg) {
@@ -1912,6 +2084,11 @@ pub effect fn runtime(contract: &Contract) -> List<u8> ! AssemblyError | OutOfMe
       run op(&mut code, Opcode.Stop)
     } else {
       run emit(contract,view, view.expr.length() - 1, &mut code)
+      if view.returnsBytes {
+        run returnBlob(&mut code)
+        i=i+1
+        continue
+      }
       run push(&mut code, 0)
       run op(&mut code, Opcode.Mstore)
       run push(&mut code, 32)

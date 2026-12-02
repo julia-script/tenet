@@ -33,6 +33,8 @@ The [vault release](examples/vault) records the hashes of all four original decl
 
 The [guarded flash loan](examples/flash-loan) uses transient storage to lock before a transfer, then checks the returned balance before unlocking. Both kernels prove that a committed loan covers its starting balance in unbounded arithmetic, a held lock refuses entry, and every successful frame restores the incoming lock value. The Cancun test checks repayment, the custom underpayment error and rollback.
 
+The [byte-string example](examples/bytes) accepts multiple Solidity ABI `bytes` arguments alongside scalar fields and returns a dynamic byte string. The decoder checks offsets, declared lengths, zero padding, and the exact end of the last tail.
+
 The [raw reply example](examples/raw-replies) uses `Tx.try_call` and `Tx.try_send`. A word-valued match must handle both `Good{data}` and `Bad{reason}`. A successful call with malformed output stays in the good arm. `Bytes.word_or` decodes an exact ABI word or returns a supplied fallback, and `Bytes.length` measures either payload. An unaffordable payment takes the bad arm before any foreign code runs.
 
 The [interface example](examples/interfaces) defines the external contract’s argument and reply types. `Tx.ask` uses a static call and accepts view signatures. `Tx.call` forwards the specified payment. The compiler checks the selector, canonical word and address arguments, exact reply length and address padding. An unsuccessful call propagates its revert bytes. The example proves that the consumer stores the returned quote.

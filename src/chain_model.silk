@@ -47,6 +47,11 @@ effect fn endCalls(out: &mut Bytes, n: usize) -> ()
   }
 }
 
+effect fn endBraces(out:&mut Bytes,n:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i=n
+  while i>0 {run out.append(b"}")
+    i=i-1}
+}
 effect fn arm(out: &mut Bytes, e: &Event) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
@@ -285,7 +290,7 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
   while j < m.args.length() {
     run indexed(&mut out.*, if m.resumes {b",+x"} else {b",x"}, j)
     run out.append(b": ")
-    run out.append(wordType(m.argAddresses.get(j)))
+    run out.append(m.paramType(j))
     j = j + 1
   }
   run template(&mut out.*, b") -> F.Run<$0>:\n  ", &[state])
@@ -331,6 +336,10 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
     if m.mutates {
       run out.append(b")")
     }
+  } else if m.returnsBytes {
+    run out.append(b"F.Over{s,DABI.encode_blob(")
+    run invoke(&mut out.*,m,false)
+    run out.append(b")}")
   } else {
     run template(&mut out.*, b"RT.result($0,s,", &[state])
     if m.returnsAddress {
@@ -348,6 +357,26 @@ effect fn method(out: &mut Bytes, c: &Contract, m: &Method) -> ()
   run out.append(b"\n")
 
   if m.receive {return}
+  if m.dynamic() {
+    run template(&mut out.*,b"def decode_$0(args: Maybe<&2,List<&2,DABI.Value>>) -> TenetCall:\n  match args:\n    case Some{",&[name])
+    j=0
+    while j<m.args.length() {
+      run out.append(if m.argBytes.get(j) {b"Con{DABI.BlobValue{"} else if m.argAddresses.get(j) {b"Con{DABI.AccountValue{"} else {b"Con{DABI.ScalarValue{"})
+      run indexed(&mut out.*,b"x",j)
+      run out.append(b"},")
+      j=j+1
+    }
+    run out.append(b"Nil{}")
+    run endBraces(&mut out.*,j)
+    run template(&mut out.*,b"}: Invoke_$0{",&[name])
+    j=0
+    while j<m.args.length() {
+      if j!=0 {run out.append(b",")}
+      run indexed(&mut out.*,b"x",j)
+      j=j+1
+    }
+    return run out.append(b"}\n    case other: UnknownCall{}\n")
+  }
   // One eliminator per address avoids an exponential product of failure arms.
   let mut stop = m.args.length()
   while stop > 0 {
@@ -538,7 +567,7 @@ effect fn append(out: &mut Bytes, c: &Contract) -> ()
       }
       run indexed(&mut out.*, b"x", j)
       run out.append(b": ")
-      run out.append(wordType(m.argAddresses.get(j)))
+      run out.append(m.paramType(j))
       j = j + 1
     }
     run out.append(b"}\n")
@@ -587,8 +616,20 @@ effect fn append(out: &mut Bytes, c: &Contract) -> ()
     run number(&mut out.*, u64.toUsize(m.selector))
     run out.append(b"),decode_")
     run out.append(m.name.asSlice())
-    run indexed(&mut out.*, b"(RT.words(", m.args.length())
-    run out.append(b"n,data)),")
+    if m.dynamic() {
+      run out.append(b"(DABI.decode(")
+      let mut k:usize=0
+      while k<m.args.length() {
+        run out.append(if m.argBytes.get(k) {b"Con{DABI.Blob{},"} else if m.argAddresses.get(k) {b"Con{DABI.Account{},"} else {b"Con{DABI.Scalar{},"})
+        k=k+1
+      }
+      run out.append(b"Nil{}")
+      run endBraces(&mut out.*,k)
+      run out.append(b",data)),")
+    } else {
+      run indexed(&mut out.*, b"(RT.words(", m.args.length())
+      run out.append(b"n,data)),")
+    }
     i = i + 1
   }
   run out.append(b"UnknownCall{}")

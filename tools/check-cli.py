@@ -148,6 +148,33 @@ def check_batch(artifact):
     assert call(static=True).is_error and balances() == (10, 4, 4) and state.get_storage(account, 0) == 91
 
 
+def check_bytes(artifact):
+    from eth_abi import encode
+
+    state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
+    def invoke(signature, payload, static=False):
+        return vm.apply_message(state, Message(1_000_000,account,sender,0,keccak(signature.encode())[:4]+payload,runtime,is_static=static),tx)
+    owner = (0xf00d).to_bytes(20,"big")
+    for n in (0, 1, 31, 32, 33, 63, 64, 65, 257):
+        a, b = bytes(range(97)), bytes(i % 256 for i in range(n))
+        both = encode(["bytes","bytes"], [a,b])
+        echoed = invoke("echo(bytes,bytes)", both, True)
+        assert not echoed.is_error and echoed.output == encode(["bytes"], [b])
+        size = invoke("size(bytes)", encode(["bytes"], [b]), True)
+        assert not size.is_error and int.from_bytes(size.output,"big") == n
+        data = encode(["bytes","address","bytes"], [a,owner,b])
+        assert not invoke("record(bytes,address,bytes)", data).is_error
+        assert state.get_storage(account,0) == len(a)+n
+    data = encode(["bytes","address","bytes"], [b"one",owner,b"two"])
+    def replace(offset, value):
+        return data[:offset] + value.to_bytes(32,"big") + data[offset+32:]
+    for malformed in (data[:-1], data+bytes(32), replace(0, 32), replace(0, 97),
+                      replace(0, 2**256-1), replace(32, 2**160), replace(64,96),
+                      replace(96, 2**256-1), data[:135]+b"\xff"+data[136:], data[:-1]+b"\xff"):
+        assert invoke("record(bytes,address,bytes)",malformed).is_error and state.get_storage(account,0)==354
+    assert next(f for f in artifact["abi"] if f.get("name")=="echo")["outputs"][0]["type"]=="bytes"
+
+
 def check_composed(artifact):
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     oracle, recipient = [(0xcc00 + n).to_bytes(20, "big") for n in range(2)]
@@ -717,6 +744,16 @@ def main():
         source = project / "lender.tenet"
         source.write_text(source.read_text().replace("U256.LE(before, after)", "U256.LE(before, before)")
                           .replace("U256.check_le(before, after)", "U256.check_le(before, before)"))
+        run("build", success=False)
+        assert checked.read_bytes() == image
+        project = work / "bytes"
+        shutil.copytree(ROOT / "examples/bytes", project)
+        run("build", "--release")
+        checked = project / "tenet-artifact.json"
+        image = checked.read_bytes()
+        check_bytes(json.loads(image))
+        source = project / "packet.tenet"
+        source.write_text(source.read_text().replace("    second\n", "    first\n"))
         run("build", success=False)
         assert checked.read_bytes() == image
         project = work / "composed-calls"
