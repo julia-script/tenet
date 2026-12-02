@@ -1,5 +1,6 @@
 import Base
 import ./numbers.bend as N
+import ./debits.bend as D
 
 def Bytes() -> Data:
   List<&2, Word(8n)>
@@ -25,7 +26,7 @@ def Request.pay(r: Request) -> N.U256:
     case Request{to, pay, data}: pay
 
 def CanPay(r: Request, bal: N.U256) -> Data:
-  {Cmp.is_le(Word.cmp(256n, Request.pay(r), bal)) == True{} : Bool}
+  D.WordLE(Request.pay(r), bal)
 
 type Run<-S: Data> is Type:
   Over{state: S, data: Bytes}

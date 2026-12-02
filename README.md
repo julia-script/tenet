@@ -1,6 +1,6 @@
 # Tenet
 
-Tenet is a proof language for EVM contracts. This bootstrap compiler, written in Silk, builds **contracts with U256 storage, views, straight-line updates, and plain laws**. It checks the project’s proofs with BendTT and validates the emitted Cancun bytecode for this fragment before publishing an artifact. The stateful vault in the design is available as source for inspection, a hand-assembled backend fixture, and a collection of formal models.
+Tenet is a proof language for EVM contracts. This bootstrap compiler, written in Silk, builds **contracts with U256 storage, views, straight-line updates, and plain laws**. It checks the project’s proofs with BendTT and validates the emitted Cancun bytecode for this fragment before publishing an artifact. The stateful vault in the design is available as source for inspection, a hand-assembled backend fixture, and a Bend model whose ABI entry satisfies its four safety laws.
 
 ## Try the compiler
 
@@ -43,14 +43,17 @@ Configure an LSP client for `*.tenet` with the command `tenet lsp` and stdio tra
 | --- | --- |
 | [Binary arithmetic](base/numbers.bend) and [algebra](base/algebra.bend) | Canonical binary naturals, checked U256 addition with live fit evidence, a word-to-number bridge, binary addition commutativity and associativity, and concrete max-word boundaries |
 | [Storage trie](base/storage.bend) and [sum theorem](base/sums.bend) | Sparse depth-indexed lookup, replacement and deletion. For any update, the new sum plus the old value equals the old sum plus the new value |
+| [Binary subtraction and order](base/debits.bend), [cancellation](base/cancel.bend), and [vault accounting](base/accounts.bend) | Live subtraction evidence relates the EVM word result to unbounded binary arithmetic. Exact deposit and withdrawal totals and unchanged balances for other keys follow from the trie update theorem |
 | [ABI word reader](base/abi.bend) | Big-endian decoding of an exact 32-byte value, with truncation and trailing-byte rejection |
 | [Frame proofs](base/trace.bend) | Generic `Keeps` and `Moves` over bounded balances, typed replies, logs, and affine invariant evidence. `Frame.sound` proves the successful return postcondition and `moves_trace` proves the transition at every observed stretch, given admissible callback replies |
 | [Nested-call proofs](base/chain.bend) and [deployment example](base/deployment.bend) | Given local contract proofs, `sound` and `deployed` establish the invariant and transient-state restoration at every reachable committed account. The execution model allows bounded gifts, reverted transactions and nested calls. The example proves a constructor sets a persistent bit that stays set across every valid finite batch |
+| [Whole-trace invariants](base/observations.bend) | After deployment, the invariant holds at every selectable account, return, read-only observation, and debited callback state in any finite nested execution prefix, including a frame that later reverts |
+| [Vault method proofs](base/vault.bend) and [byte ABI](base/vault_abi.bend) | Both checkers verify solvency, total liabilities, protection of other callers’ deposits, and coverage of outgoing payments for the Bend model. Its strict ABI handles selectors, address padding, indexed logs, panic and custom error data, and static calls |
 | [Guard rule](base/guard.bend) and [flash loan](base/flash.bend) | A caller retains an affine guard across valid nested transactions. The loan model locks before paying, refuses reentry while locked, and proves that a successful continuation unlocks with the same reserves and at least the starting balance. The full one-wei repayment path and an underpayment rejection are checked |
 | [Silk backend](src/evm.silk) and [interpreter](src/machine.silk) | Four-limb words, Ethereum Keccak-256, fixed-point label layout, creation code, stack and memory, persistent and transient storage, logs, scripted calls, and revert restoration. The interpreter distinguishes unsupported instructions and host limits from EVM outcomes |
 | [Hand-assembled vault](src/vault.silk) | The native interpreter checks the state visible at a payment. An independent Cancun VM checks deployment, deposits, withdrawals, indexed logs, strict calldata, mapping slots, custom errors, overflow, and rollback |
 
-The [revision 7 design](DESIGN.md) is the original handoff. The four laws for the stateful vault, transition proofs over every nested trace, a full Cancun interpreter, the native kernel checker, and general effectful lowering and translation validation for those effects remain open. The hand-assembled vault exercises the backend independently of the source compiler.
+The [revision 7 design](DESIGN.md) is the original handoff. Connecting the original vault source and its four laws to general effectful compilation, transition proofs over every nested trace, the full Cancun interpreter, the native kernel checker, and translation validation for calls and logs remain open. The hand-assembled vault exercises the backend independently of the source compiler.
 
 ### Reproduce the checks
 
