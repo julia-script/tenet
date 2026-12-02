@@ -1390,6 +1390,14 @@ def main():
         rewrite.write_text(rewrites.replace("%q : {a == _ : Bool}", "%q : {c == _ : Bool}"))
         run("prove", "--check-only", rewrite.name, env=no_tools, success=False)
         rewrite.write_text(rewrites)
+        flags = project / "native-flags.bend"
+        flags.write_text(
+            "import Base\nimport Tenet.BoolABI as B\n"
+            "def yes() -> {B.decode(B.word(True{})) == Some{True{}} : Maybe<&2,Bool>}: {==}\n"
+            "def reject() -> {B.decode(WCon{False{},WCon{True{},Word.zero(254n)}}) == None{} : Maybe<&2,Bool>}: {==}\n"
+            "def items(v: Bool) -> List<&2,Bool>: Con{v,Nil{}}\n"
+        )
+        run("prove", "--check-only", flags.name, env=no_tools)
         signed = project / "native-signed.bend"
         signed.write_text("import Base\nimport Tenet.I256 as I\n"
                           "def same(x: Word(256n)) -> {I.to_word(I.from_word(x)) == x : Word(256n)}: {==}\n")
@@ -1468,6 +1476,7 @@ def main():
 
         kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
         verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
+        run("prove", "--verdict", flags.name, env=verified_env)
         run("prove", "--verdict", signed.name, env=verified_env)
         run("prove", "--verdict", methods.name, env=verified_env)
         run("prove", "--verdict", family.name, env=verified_env)
