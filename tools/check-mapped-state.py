@@ -72,6 +72,54 @@ def observe(code):
     return receipts
 
 
+def check_sparse_reads(tool, folder, env):
+    fields = ", ".join(f"who{i}: Address" for i in range(31))
+    wide = f"""import Base
+
+contract Wide:
+  state:
+    book: Map<Address, Map<Address,U256>>
+  view peek({fields}) -> U256: self.book[who1][who0]
+"""
+    callback = """import Base
+
+event Seen{value: U256}
+
+contract Saved:
+  state:
+    book: Map<Address, Map<Address,U256>>
+  entry check(+who: Address, +other: Address, value: U256):
+    do Tx<Saved,Unit>:
+      prior: U256 <- self.book[who][other]
+      self.book[who][other] := value
+      Tx.send(who, U256.zero())
+      Tx.emit(Seen{prior})
+"""
+    for name, source in (("wide", wide), ("saved", callback),
+                         ("resumed", callback.replace("Seen{prior}", "Seen{self.book[who][other]}"))):
+        path = folder / f"{name}.tenet"
+        path.write_text(source)
+        book, image = path.with_suffix(".bendtt"), path.with_suffix(".json")
+        subprocess.run([tool, "prove", "--verdict", path, "-o", book], env=env, check=True)
+        lowered = subprocess.run([tool, "lower-book", book, "-o", image], env=env, capture_output=True)
+        if name == "resumed":
+            assert lowered.returncode and b"unsupported entry or initializer" in lowered.stderr, lowered.stderr
+            continue
+        lowered.check_returncode()
+        if name == "saved":
+            obj = json.loads(image.read_bytes())
+            candidate = [bytes.fromhex(obj[key][2:]) for key in ("bytecode", "deployedBytecode")]
+            ABI["VERIFY"](tool, book, folder, *candidate, True)
+            # The two address arguments share a type. Swapping them still typechecks.
+            old = "((map__words_3a_get ((map__words_3a_get__row _v0) _v1)) _v2)"
+            new = "((map__words_3a_get ((map__words_3a_get__row _v0) _v2)) _v1)"
+            original = book.read_text()
+            assert original.count(old) == 1
+            book.write_text(original.replace(old, new))
+            rejected = subprocess.run([tool, "lower-book", book, "-o", image], env=env, capture_output=True)
+            assert rejected.returncode and b"unauthenticated library semantics" in rejected.stderr, rejected.stderr
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tenet", required=True, type=Path)
@@ -99,6 +147,7 @@ def main():
         assert observe(runtime) == expected
         book = folder / "checked.bendtt"
         subprocess.run([tool, "prove", "--verdict", src, "-o", book], env=env, check=True)
+        check_sparse_reads(tool, folder, env)
         # A type-correct source substitution swaps the two address keys of one write.
         src.write_text(src.read_text().replace("self.allowances[src][dst] := prior",
                                                "self.allowances[dst][src] := prior"))
