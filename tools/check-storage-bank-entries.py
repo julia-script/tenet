@@ -11,8 +11,19 @@ import tempfile
 
 TOOLS = Path(__file__).resolve().parent
 SCHEMAS = [
+    ("bytes32", "digest.tenet", "Digest", ["slot:0:256"]),
+    ("signed", "order.tenet", "Order", ["slot:0:256"]),
+    ("nominal-transient", "main.tenet", "Scratch",
+     ["slot:0:256:Bytes32", "slot:1:256:I256", "transient:0:256:Bytes32", "transient:1:256:I256"]),
     ("transient", "scratch.tenet", "Scratch", ["transient:0:256", "slot:0:256"]),
 ]
+
+SOURCE_HASHES = {
+    "transient": "fb393cd3a356bc465851858255ceba9dea6d558faf11beca59e0a4b784bf5b8b",
+    "nominal-transient": "7e4843fbdf1e395bd2771b6e74e85ee45f476da09e124c21c66e56841d458977",
+    "bytes32": "6a28ac0bb0deaeffc4758d3d1dbbc0d89f116a52fb6715c1b56a5cb2fdf9d1f8",
+    "signed": "6581af9d35189ec80fcde660cf714ded5ecccd3a93b3c45a2512d14e20887b79",
+}
 
 
 def main():
@@ -26,6 +37,8 @@ def main():
     roots = 0
     for project, filename, state, schema in SCHEMAS:
         source = TOOLS.parent / "examples" / project / filename
+        if hashlib.sha256(source.read_bytes()).hexdigest() != SOURCE_HASHES[project]:
+            raise ValueError(f"{project} differs from its original frozen source")
         for folder in [args.anchors, args.anchors / "generated"]:
             index = json.loads((folder / "index.json").read_text())[project]
             corpus = folder / (project + ".json.gz")
@@ -54,6 +67,13 @@ def main():
         bad = subprocess.run([tenet, "kernel", book], text=True, capture_output=True)
         if bad.returncode != 1 or "native type check rejected BankLeak" not in bad.stderr:
             raise ValueError("stale transient value unexpectedly survived a transaction boundary")
+        original = (TOOLS.parent / "examples/nominal-transient/main.tenet").read_text()
+        wrong = Path(temp) / "swapped.tenet"
+        wrong.write_text(original.replace("self.digest := hash", "self.digest := amount", 1)
+                         .replace("self.delta := amount", "self.delta := hash", 1))
+        rejected = subprocess.run([tenet, "prove", "--check-only", wrong], capture_output=True, text=True)
+        if rejected.returncode != 1 or "native type check rejected action.capture" not in rejected.stderr:
+            raise ValueError("exchange of nominal signed and fixed-bytes operands must fail type checking")
     print(f"Verified {len(SCHEMAS)} of the 48 frozen projects in this storage slice across {roots} original and generated roots.")
 
 

@@ -137,6 +137,10 @@ def check_scalar_projection(specs, fields, mapping, base_slots, constants):
         raise ValueError("each scalar field needs an explicit reference source")
     occupied = list(base_slots.values()) + list(constants)
     for spec in specs.values():
+        if "type" in spec:
+            if spec["type"] not in ("I256", "Bytes32") or spec["bits"] != 256:
+                raise ValueError("invalid nominal scalar storage type")
+            spec = {key: value for key, value in spec.items() if key != "type"}
         if not 1 <= spec["bits"] <= 256:
             raise ValueError("invalid scalar projection width")
         if set(spec) == {"transient", "bits"} and spec["transient"] >= 0:
@@ -163,10 +167,10 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
             values.append(data("None"))
             continue
         spec = (scalar_specs or {}).get(str(i), {"slot": i, "bits": 256})
+        scalar_type = spec.get("type")
         if "transient" in spec:
-            values.append(data("access_3a_TransientSlot", word(transient.pop(spec["transient"], 0), spec["bits"])))
-            continue
-        if set(spec) == {"slot", "bits"}:
+            value = transient.pop(spec["transient"], 0)
+        elif "slot" in spec:
             value = slots.pop(spec["slot"], 0)
         elif set(spec) == {"immutableOffsets", "bits"}:
             offsets = spec["immutableOffsets"]
@@ -178,7 +182,10 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
             value = copies.pop()
         else:
             raise ValueError(f"unknown scalar projection for field {i}")
-        values.append(word(value, spec["bits"]))
+        encoded = word(value, spec["bits"])
+        if scalar_type:
+            encoded = data({"I256": "signed_3a_Signed", "Bytes32": "bytes32_3a_Bytes32"}[scalar_type], encoded)
+        values.append(data("access_3a_TransientSlot", encoded) if "transient" in spec else encoded)
     if transient:
         raise ValueError("unaccounted reference transient storage")
     for index, value in sorted(slots.items()):
@@ -341,7 +348,7 @@ def main():
                       help="require every CALL to deliver exactly 2300 gas and expose the fixed policy in its checked request")
     args.add_argument("--mapping", action="append", default=[], metavar="FIELD:DEPTH[:PHYSICAL_SLOT]",
                       help="logical field number and nesting depth; an optional physical mapping slot locates reference state")
-    args.add_argument("--scalar", action="append", default=[], metavar="FIELD:BANK:SLOT:BITS",
+    args.add_argument("--scalar", action="append", default=[], metavar="FIELD:BANK:SLOT:BITS[:TYPE]",
                       help="physical reference layout for scalar fields in persistent or transient storage")
     args.add_argument("--constant-slot", action="append", default=[], metavar="SLOT:VALUE",
                       help="verify a stored reference constant represented by a source view")
@@ -372,10 +379,14 @@ def main():
             raise ValueError("explicit field layout conflicts with the recorded scalar projection")
         specs = {}
         for specification in config.scalar:
-            field, bank, slot, bits = specification.split(":")
+            field, bank, slot, bits, *nominal = specification.split(":")
+            if len(nominal) > 1:
+                raise ValueError("unexpected fields in scalar layout")
             if field in specs or bank not in ("slot", "transient"):
                 raise ValueError("duplicate field or unsupported storage bank")
             specs[field] = {bank: int(slot, 0), "bits": int(bits)}
+            if nominal:
+                specs[field]["type"] = nominal[0]
         corpus["projectedScalars"] = specs
     check_scalar_projection(corpus.get("projectedScalars"), config.fields, mapping, base_slots, constants)
     paths = mapping_paths(corpus, mapping, base_slots)
