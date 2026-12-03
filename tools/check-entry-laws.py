@@ -108,6 +108,37 @@ def main():
             result = subprocess.run([binary, "prove", "--check-only", proof], env=env,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             assert result.returncode != 0, result.stdout
+        table = """import Base
+import ./math.tenet as T
+cases nonpayable(ctx):
+  ctx.value != 0 => Reverted{0x}
+for view,answer in [
+  (T.Math.double(x),Abi.word(U256.add_wrap(x,x))),
+  (T.Math.difference(x,y),Abi.word(U256.sub_wrap(x,y)))]:
+  ensures view:
+    begins Call{ctx}
+    from s,balance
+    cases:
+      nonpayable(ctx)
+      otherwise => Returned{answer,[],s}
+"""
+        laws.write_text(table)
+        subprocess.run([binary, "prove", "--verdict", proof, "-o", output], env=env, check=True)
+        assert output.read_text() == book
+        for old, new in [
+            ("ensures view:", "ensures answer:"),
+            ("for view,answer", "for view,view"),
+            ("from s,balance", "from answer,balance"),
+            ("Math.difference(x,y),Abi.word(U256.sub_wrap(x,y))", "Math.double(x),Abi.word(U256.add_wrap(x,x))"),
+            ("(T.Math.difference", "(Unknown.Math.difference"),
+            ("U256.sub_wrap(x,y)", "U256.sub_wrap(y,x)"),
+            ("Returned{answer", "Returned{undeclared"),
+        ]:
+            assert table.count(old) == 1
+            laws.write_text(table.replace(old, new))
+            rejected = subprocess.run([binary, "prove", "--check-only", proof], env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            assert rejected.returncode == 1, rejected.stdout
         laws.write_text(original_laws)
         for old, new, file, expected in [
             ("U256.add_wrap(x, x)", "U256.sub_wrap(x, x)", contract, "ensures.double"),
