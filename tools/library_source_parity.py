@@ -7,6 +7,8 @@ MODULES = [
     ("numbers.bend", "Numbers", "N"),
     ("boolean_abi.tenet", "BoolABI", "B"),
     ("map_words.tenet", "Maps", "M"),
+    ("storage.bend", "Storage", "S"),
+    ("abi.bend", "ABI", "A"),
 ]
 
 
@@ -23,7 +25,14 @@ def probes(module, alias):
 
     for kind, name, body in source_declarations:
         if kind == "type":
-            yield name, f"(x: {alias}.{name}) -> {alias}.{name}: x"
+            parameters = re.match(r"^type [\w.]+(?:<([^>]*)>)? is", body)[1]
+            ty = f"{alias}.{name}"
+            prefix = ""
+            if parameters:
+                arguments = [x.split(":")[0].strip().lstrip("-+") for x in parameters.split(",")]
+                ty += "<" + ",".join(arguments) + ">"
+                prefix = parameters + ","
+            yield name, f"({prefix}x: {ty}) -> {ty}: x"
             continue
         # The public signatures of these modules use named parameters and
         # first-order result types. Cut the body at its outermost colon.
@@ -75,6 +84,8 @@ def check(root, directory, tenet, frontend, native_env, run, definitions):
     wrappers.extend([
         "def amount() -> {N.Num.low(N.U256.num(N.U256.one())) == True{} : Bool}: {==}",
         "def flag() -> {B.decode(B.word(False{})) == Some{False{}} : Maybe<&2,Bool>}: {==}",
+        "def missing() -> {S.child(Unit,False{},Some{S.OnlyRight{Unit{}}}) == None{} : Maybe<&2,Unit>}: {==}",
+        "def short() -> {A.Abi.word(Nil{}) == None{} : Maybe<&2,N.U256>}: {==}",
         "def erased() -> {M.get_word(1n,M.put_word(1n,None{},Word.zero(1n),Word.zero(256n)),"
         "Word.zero(1n)) == Word.zero(256n) : Word(256n)}: {==}",
     ])
@@ -97,8 +108,8 @@ def check(root, directory, tenet, frontend, native_env, run, definitions):
     run([tenet, "kernel", combined], directory)
     run(["bun", root / "runtime/verifier.mjs", combined], directory)
     for source in [native, reference]:
-        source.write_text(source.read_text().replace("N.U256.one()", "N.U256.max()").replace(
-            "== True{} : Bool", "== False{} : Bool"))
+        source.write_text(source.read_text().replace(
+            "Some{S.OnlyRight{Unit{}}}) == None{}", "Some{S.OnlyRight{Unit{}}}) == Some{Unit{}}"))
     run([tenet, "prove", "--check-only", native], directory, native_env, False)
     run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
     print(f"{len(symbols)} open Tenet library definitions agree in both kernels")
