@@ -1,7 +1,7 @@
 """Describe checked, project-independent BendTT template bodies and their static parameters."""
 import re
 
-TEMPLATES = [("observations", "deployed"), ("affine_segments", "deployed")]
+TEMPLATES = [("affine_segments", "deployed")]
 TOKENS = r"[A-Za-z_][A-Za-z0-9_.]*"
 
 

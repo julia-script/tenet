@@ -14,54 +14,6 @@ SOURCE_MODULES = ("reply_bounds", "trace", "word_map", "surface", "accounts", "w
 BASE_SHA256 = "88187bc8e1154f7db5687acf91d93394371470155417732a02aef5c5b8313d18"
 
 
-def library_templates():
-    """Authenticate the source-level forwarders of template arguments to checked core helpers."""
-    rows = []
-    for module, ext, public in [
-        ("chain", "bend", "Valid"), ("segments", "bend", "At"), ("segments", "bend", "Ready"),
-        ("observations", "bend", "Located"), ("segments", "bend", "MoveRule"), ("runtime", "tenet", "construct_clear"),
-        ("runtime", "tenet", "initial_clear"), ("runtime", "tenet", "initial"),
-    ]:
-        source = (ROOT / "base" / f"{module}.{ext}").read_text()
-
-        def definition(name):
-            match = re.search(r"^def " + name + r"\((.+?)(?:\n\n|\Z)", source, re.M | re.S)
-            if not match:
-                raise SystemExit(f"missing forwarding definition {module}.{name}")
-            header, _, body = match[1].partition(":\n")
-            binders = []
-            start, depth = 0, 0
-            for i, ch in enumerate(header):
-                if depth == 0 and ch in ",)":
-                    binders.append(header[start:i].strip())
-                    start = i + 1
-                    if ch == ")":
-                        return binders, header[start:], body
-                elif ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-            raise SystemExit(f"malformed forwarding signature {module}.{name}")
-
-        binders, result, body = definition(public)
-        helper = public + "_body"
-        helper_binders, helper_result, _ = definition(helper)
-        names = [re.fullmatch(r"([~+\-]?)([A-Za-z_][A-Za-z0-9_]*):.+", x.strip(), re.S)
-                 for x in binders]
-        if any(x is None for x in names):
-            raise SystemExit(f"unsupported forwarding signature {module}.{public}")
-        count = sum(x[1] == "~" for x in names)
-        if (not 0 < count < 10 or any(x[1] != "~" for x in names[:count])
-                or len(helper_binders) != len(binders)
-                or any(h not in ([v.replace("~","-",1),v[1:]] if v.startswith("~") else [v])
-                       for h,v in zip(helper_binders,binders)) or helper_result != result
-                or body.strip() != f"{helper}({','.join(x[2] for x in names)})"):
-            raise SystemExit(f"{module}.{public} must forward its full signature and all arguments to {helper}")
-        prefix = module + "_3a_"
-        rows.append((prefix + public.replace("_", "__"), prefix + helper.replace("_", "__"), count))
-    return rows
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bend", required=True, type=Path)
@@ -95,10 +47,9 @@ def main():
     ])
     library_shapes = []
     public_names = []
-    templates = library_templates()
     instances = []
 
-    def export(roots, stateful=False, public_modules=(), extra_symbols=()):
+    def export(roots, stateful=False, public_modules=()):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
             if stateful:
@@ -121,12 +72,12 @@ def main():
         blocks = text.strip().split("\n\n")
         if stateful:
             names = {block.split(" : ", 1)[0].removeprefix("opaque "): block for block in blocks}
-            prefixes = tuple(module.replace("_", "__") + "_3a_" for module in public_modules)
+            # The native frontend builds these two modules' own generic and
+            # concrete bodies. Retain only specializations still called by
+            # another archived library root.
+            prefixes = tuple(module.replace("_", "__") + "_3a_" for module in public_modules
+                             if module not in ("chain", "observations", "runtime", "segments"))
             live = {name for name in names if name.startswith(("tenetProbe", *prefixes)) and "_3a_tenetSlot" not in name}
-            for symbol in extra_symbols:
-                if symbol not in names:
-                    raise SystemExit(f"missing checked template body {symbol}")
-                live.add(symbol)
             pending = list(live)
             while pending:
                 body = names[pending.pop()].split(" : ", 1)[1]
@@ -191,8 +142,7 @@ def main():
                      "storage", "sums", "surface", "shifts", "boolean_abi", "reply_bounds"]
     proof_imports = [f"import ./{name}.bend as Library{i}" for i, name in enumerate(proof_modules)]
     proof = export([frame_roots[0], *proof_imports, *frame_roots[1:]], stateful=True,
-                   public_modules=proof_modules+["numbers", "abi", "chain", "trace", "runtime"],
-                   extra_symbols=[h for _, h, _ in templates])
+                   public_modules=proof_modules+["numbers", "abi", "chain", "trace", "runtime"])
     proof_versions = fingerprints(frame_modules+proof_modules)
     # The core dependency slice omits unused Base declarations. The surface
     # parser still reserves their names, with separate tables for constructors
@@ -209,19 +159,16 @@ def main():
         raise SystemExit("word dependency slice contains terms that were not compiled from Base source")
     source_prefixes = tuple(module.replace("_", "__") + "_3a_" for module in SOURCE_MODULES)
     ordinary = set()
-    for filename in ("chain.bend", "observations.bend", "runtime.tenet"):
+    for filename in ("chain.bend", "observations.bend", "runtime.tenet", "segments.bend"):
         module = Path(filename).stem
         source = (ROOT / "base" / filename).read_text()
         for kind, name, body in foundation_source.declarations(source):
-            if re.match(r"def [\w.]+\(\s*~", body):
-                continue
             key = module + "_3a_" + name.replace("_", "__")
             ordinary.add(key)
             if kind == "type":
                 ordinary.add(key + ".arms")
     for filename, content in (
         ("library-instances.txt", "\n".join(instances) + "\n"),
-        ("library-templates.txt", "".join(f"{public} {helper} {count}\n" for public, helper, count in templates)),
         ("library.bendtt", proof), ("library-sources.txt", proof_versions),
         ("library-patterns.txt", "\n".join(library_shapes) + "\n"),
         ("library-names.txt", "\n".join(public_names) + "\n"), ("base-names.txt", symbols),

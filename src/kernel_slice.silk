@@ -2,27 +2,54 @@
 //! body references. Only the authenticated, previously elaborated library
 //! prefix is eligible for removal. References use names, so declaration order
 //! and term identities survive filtering.
-import kernel { Book, Def, Quantity, Term, TermId }
+import kernel { Book, Def, NameId, Quantity, Term, TermId }
 import silk.core.ownership { Copy }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
 import silk.num.usize
 
-pub effect fn dependencies(book:&mut Book,library:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+pub struct SourceEdge {pub owner:NameId,pub term:TermId}
+impl Copy for SourceEdge {}
+
+struct Edge {term:TermId,next:usize}
+impl Copy for Edge {}
+
+effect fn declaration(book:&Book,ix:usize,heads:&List<usize>,edges:&List<Edge>,terms:&mut List<TermId>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let d=book.defs.get(ix)
+  run terms.append(d.annotation)
+  run terms.append(d.body)
+  let mut edge=heads.get(u32.toUsize(d.name.index))
+  while edge!=usize.MAX {
+    let e=edges.get(edge)
+    run terms.append(e.term)
+    edge=e.next
+  }
+}
+
+pub effect fn dependencies(book:&mut Book,library:usize,source:&[SourceEdge]) -> () ! OutOfMemoryError ? &mut Allocator {
   let mut indices=List<usize>.make()
   run indices.appendRepeated(usize.MAX,book.names.length())
   let mut keep=List<bool>.make()
   run keep.appendRepeated(false,book.defs.length())
   let mut terms=List<TermId>.make()
+  let mut heads=List<usize>.make()
+  run heads.appendRepeated(usize.MAX,book.names.length())
+  let mut edges=List<Edge>.make()
   let mut i:usize=0
+  while i<source.length {
+    let name=u32.toUsize(source[i].owner.index)
+    run edges.append(Edge{term:source[i].term,next:heads.get(name)})
+    heads.set(name,i)
+    i=i+1
+  }
+  i=0
   while i<book.defs.length() {
     let def=&book.defs.asSlice()[i]
     indices.set(u32.toUsize(def.name.index),i)
     if i>=library {
       keep.set(i,true)
-      run terms.append(def.annotation)
-      run terms.append(def.body)
+      run declaration(&book.*,i,&heads,&edges,&mut terms)
     }
     i=i+1
   }
@@ -40,8 +67,7 @@ pub effect fn dependencies(book:&mut Book,library:usize) -> () ! OutOfMemoryErro
         let d=indices.get(u32.toUsize(name.index))
         if d!=usize.MAX && !keep.get(d) {
           keep.set(d,true)
-          run terms.append(book.defs.asSlice()[d].annotation)
-          run terms.append(book.defs.asSlice()[d].body)
+          run declaration(&book.*,d,&heads,&edges,&mut terms)
         }
       }
       _ => {run children(term,&mut terms,false)}

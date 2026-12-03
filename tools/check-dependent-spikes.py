@@ -38,6 +38,7 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         d = Path(work)
         for source, replacing, replacement, blame in [
+            (ROOT / "tools/fixtures/tuple-assignments.bend", "use(v,w)", "use(v,v)", "choose"),
             (ROOT / "spike/transition.bend", "LE.succ(a1, b1, h)", "match h:", "LE.succ"),
             (ROOT / "spike/chain.bend", "Both{LE.gift(g, owed, bal, inv), same}", "Both{same, inv}", "gift__good"),
             (ROOT / "tools/fixtures/pattern-shadow.bend", "Box{x} Box{x}: x", "Box{x} Box{y}: x", "is__inner"),
@@ -78,10 +79,12 @@ def main():
         run([tenet, "prove", "--verdict", source, "-o", native], d)
         run([*frontend, source, "-o", reference], d)
         run([*pinned, reference], d)
-        roots = {"swap__one", "swap__two", "kept__constant", "used__nested"}
+        roots = {"swap__one", "swap__two", "kept__constant", "used__nested", "evidence", "selected__unit"}
         assert all(roots <= definitions(path).keys() for path in (native, reference))
-        for before, after in [("first(b,a,k)", "first(a,b,k)"),
-                              ("first(n,4n,k)", "first(4n,n,k)")]:
+        for before, after in [("keep_selected(True{},Unit{})", "keep_selected(False{},Unit{})"),
+                              ("first(b,a,k)", "first(a,b,k)"),
+                              ("first(n,4n,k)", "first(4n,n,k)"),
+                              ("preserve(7n,7n,{==})", "preserve(7n,6n,{==})")]:
             negative.write_text(source.read_text().replace(before, after))
             run([tenet, "prove", "--check-only", negative], d, offline, "SOME PROOFS FAIL")
             run([*frontend, negative, "--check-only"], d, rejected="SOME PROOFS FAIL")
