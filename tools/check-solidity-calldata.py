@@ -32,17 +32,18 @@ contract Vault {
 """
 
 
-def compile_reference(solc):
-    request = {"language": "Solidity", "sources": {"Vault.sol": {"content": SOLIDITY}},
+def compile_reference(solc, name, source):
+    request = {"language": "Solidity", "sources": {"Vault.sol": {"content": source}},
                "settings": {"evmVersion": "cancun",
-                            "outputSelection": {"*": {"*": ["evm.deployedBytecode.object"]}}}}
+                            "outputSelection": {"*": {"*": ["evm.deployedBytecode.object", "storageLayout"]}}}}
     with tempfile.TemporaryFile(mode="w+") as stream:
         subprocess.run([solc, "--standard-json"], input=json.dumps(request), text=True,
                        stdout=stream, check=True)
         stream.seek(0)
         output = stream.read()
     result = json.loads(output[output.index("{"):])
-    return bytes.fromhex(result["contracts"]["Vault.sol"]["Vault"]["evm"]["deployedBytecode"]["object"])
+    contract = result["contracts"]["Vault.sol"][name]
+    return bytes.fromhex(contract["evm"]["deployedBytecode"]["object"]), contract["storageLayout"]
 
 
 def compile_checked(tool, directory, source):
@@ -110,7 +111,7 @@ def main():
         d = Path(tmp)
         exact = compile_checked(tool, d / "exact", source)
         modern = compile_checked(tool, d / "solidity", source.replace("contract Vault:", "@abi(solidity)\ncontract Vault:"))
-        count = compare(modern[2], compile_reference(args.solc.resolve()))
+        count = compare(modern[2], compile_reference(args.solc.resolve(), "Vault", SOLIDITY)[0])
         for a, b in ((exact, modern), (modern, exact)):
             VERIFY(tool, a[0], d, *a[1:], True)
             VERIFY(tool, a[0], d, *b[1:], False)
