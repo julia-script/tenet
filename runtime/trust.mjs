@@ -105,10 +105,10 @@ function diagnostic(B, err, seen) {
   return Error(lines.join("\n"));
 }
 
-function checked(B, book, seen) {
+function checked(B, book, seen, inspectMissing = false) {
   try { B.book_valid(book); }
   catch (error) { throw diagnostic(B, error, seen); }
-  if (book.hols) throw Error("unfilled proof in the source book");
+  if (book.hols && !inspectMissing) throw Error("unfilled proof in the source book");
 }
 
 function exportComplete(Safe, book) {
@@ -118,14 +118,14 @@ function exportComplete(Safe, book) {
 
 // Validation adds checked bodies and specialized template instances to the book.
 // Always start from the same parsed source terms, with fresh validation state.
-function validate(B, parsed, seen, ordinary = new Set()) {
+function validate(B, parsed, seen, ordinary = new Set(), inspectMissing = false) {
   const book = B.book_nil();
   book.order = [...parsed.order];
   book.ctrs = parsed.ctrs;
   for (const [key, decl] of Object.entries(parsed.tlds)) {
     book.tlds[key] = decl.$ === "Def" ? {...decl, u: ordinary.has(key) ? false : decl.u} : decl;
   }
-  checked(B, book, seen);
+  checked(B, book, seen, inspectMissing);
   return book;
 }
 
@@ -144,7 +144,20 @@ async function check() {
     exportComplete(Safe, parsed);
     return;
   }
-  let book = validate(B, parsed, seen);
+  let book = validate(B, parsed, seen, new Set(), mode === "facts");
+  // The bootstrap frontend still supplies the resolved book on syntax the
+  // native frontend cannot read. Silk makes the policy and export decisions.
+  if (mode === "materialize") {
+    const {ordinary, prune} = JSON.parse(readFileSync("trust-actions.json", "utf8"));
+    if (ordinary.length) {
+      try { book = validate(B, parsed, seen, new Set(ordinary)); }
+      catch (error) { throw Error("ordinary validation of @unsafe bodies failed: " + error.message); }
+    }
+    for (const key of prune) delete book.tlds[key];
+    book.order = book.order.filter(key => Object.hasOwn(book.tlds, key));
+    exportComplete(Safe, book);
+    return;
+  }
   const origins = new Map();
   for (const [template, instances] of Object.entries(book.tmps)) {
     for (const key of instances.values()) origins.set(key, template);
@@ -215,6 +228,30 @@ async function check() {
       }
     }
   }
+  for (const [key, decl] of Object.entries(book.tlds)) {
+    if (decl.l && !decl.b) roots.add(key);
+    if (entry === "./comparison.bend" && !key.includes(":") && !decl.b) roots.add(key);
+  }
+
+  if (mode === "facts") {
+    const keys = Object.keys(book.tlds).sort();
+    const ids = new Map(keys.map((key,i) => [key,i]));
+    const rows = keys.map(key => {
+      const decl = book.tlds[key], sep = key.indexOf(":");
+      const ns = sep < 0 ? "" : key.slice(0, sep);
+      const kind = decl.l && !decl.b && !decl.i && parsed.tlds[key]?.v === null
+        ? "unfilled law" : (promises.get(key) ?? "");
+      return {
+        key, name: key.slice(sep + 1), module: decl.b ? "Base" : (namespaces.get(ns) ?? ns),
+        kind, root: roots.has(key), deployed: deployed.has(key), law: human.has(key),
+        spec: specOnly.has(key), base: !!decl.b, impure: !!kind && (kind !== "unsafe" || decl.i !== undefined),
+        concrete: kind === "unsafe" && namespaces.has(ns) && !decl.b && parsed.tlds[key]?.v != null,
+        refs: [...edges.get(key)].filter(ref => ids.has(ref)).map(ref => ids.get(ref))
+      };
+    });
+    writeFileSync("trust-graph.json", JSON.stringify(rows));
+    return;
+  }
   const live = closure(deployed, edges);
   for (const name of specOnly) {
     if (!live.has(name)) continue;
@@ -222,11 +259,6 @@ async function check() {
     const methods = [...deployed].filter(key => callers.has(key));
     throw Error("deployed definition " + methods.join(", ") + " reaches @spec " + name);
   }
-  for (const [key, decl] of Object.entries(book.tlds)) {
-    if (decl.l && !decl.b) roots.add(key);
-    if (entry === "./comparison.bend" && !key.includes(":") && !decl.b) roots.add(key);
-  }
-
   const reached = closure(roots, edges), affected = closure(promises.keys(), users);
   const report = [];
   for (const [key, kind] of [...promises].sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0)) {
