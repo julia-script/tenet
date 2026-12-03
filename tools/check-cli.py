@@ -3199,8 +3199,9 @@ def main():
         run("prove", "--verdict", ROOT / "tools/fixtures/trace-instances.tenet", "-o", "trace.bendtt", env=verified_env)
         trace_defs = {block.split(" : ", 1)[0].removeprefix("opaque ")
                       for block in (project / "trace.bendtt").read_text().strip().split("\n\n")}
-        for row in (ROOT / "base/kernel/library-instances.txt").read_text().splitlines():
-            assert trace_defs.isdisjoint(row.split("|")[2].split())
+        invariants = {name for name in trace_defs if re.fullmatch(r"observations_3a_deployed_7e_\d+\.arg2", name)}
+        assert len(invariants) == 2, invariants
+        assert all(".stage" not in name and "tenetSlot" not in name for name in trace_defs)
         run("prove", "--verdict", ROOT / "examples/templates/PROOF.tenet", "-o", "templates.bendtt", env=verdict_only)
         exported = (project / "templates.bendtt").read_text()
         assert ".parameter0" in exported and ".arg0" in exported and ".generic0" in exported

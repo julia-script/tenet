@@ -21,7 +21,7 @@ def run(command, directory, env=None, success=True):
 
 def definitions(book):
     result = {}
-    for definition in book.strip().split("\n\n"):
+    for definition in filter(None, book.strip().split("\n\n")):
         name, remainder = definition.split(" : ", 1)
         result[name] = remainder.rsplit(" =\n", 1)
     return result
@@ -61,15 +61,15 @@ def main():
             if "\n" not in body:
                 symbols.append(symbol + ".efq")
         else:
-            header = body.split(":\n", 1)[0]
-            params = re.search(r"\((.*)\) ->", header)[1]
-            args = ",".join(arg.split(":")[0].strip().lstrip("+-") for arg in params.split(","))
-            probes.append(header.replace("def " + name + "(", f"def probe{i}(") + f": {name}({args})")
+            header, arguments = library_source_parity.function_signature(body[len("def " + name):])
+            probes.append(f"def probe{i}" + header + f": {name}({','.join(arguments)})")
             wrapper_probes[symbol] = f"probe{i}"
     probes.extend([
         "def sub() -> {Nat.sub(4n,2n) == 2n : Nat}: {==}",
         "def underflow() -> {Nat.sub(1n,3n) == 0n : Nat}: {==}",
         "def mul() -> {Nat.mul(3n,3n) == 9n : Nat}: {==}",
+        "def literal() -> {U32.is_eq(4294967295,0) == False{} : Bool}: {==}",
+        "def size() -> {List.length(&2,Bool,Con{True{},Nil{}}) == 1n : Nat}: {==}",
     ])
     native_env = {k: v for k, v in os.environ.items() if k != "TENET_BEND"}
     native_env["PATH"] = "/nonexistent"
@@ -126,6 +126,8 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
              "    case 1n+p 0n: Nat.add(p,p)\n    case 1n+p 1n+q: Nat.sub(p,q)"),
             ("def bad(n: Nat,b: Bool) -> Nat:\n  match n:\n    case 0n: 0n\n"
              "    case 1n+p:\n      match b:\n        case False{}: Nat.add(p,p)\n        case True{}: p"),
+            ("def bad(n: Nat,w: Word(n)) -> Bool:\n  match n w:\n"
+             "    case 0n WCon{h,t}: True{}\n    case 1n+p WCon{h,t}: False{}"),
             "def Nat.sub(n: Nat,m: Nat) -> Nat: n",
         ]:
             source.write_text("import Base\n" + negative + "\n")
@@ -152,15 +154,25 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
         source.write_text(trace.replace(original, bad))
         run(["bun", frontend / "main.ts", source, "--check-only"], directory, success=False)
         print(f"{len(roots)} original frame declarations and the Frame.sound negative checked")
-        modules = {"trace": "Frame", "numbers": "Numbers", "chain": "Chain"}
+        modules = {"trace": "Frame", "numbers": "Numbers", "chain": "Chain",
+                   "abi": "ABI", "boolean_abi": "BoolABI", "segments": "Segments"}
         for module, templates, old, new in [
+            ("affine_segments", ("below", "later", "enter", "resume", "failed", "answered", "initial", "at", "deployed"),
+             "      seen(can)\n", "      Unit{}\n"),
             ("chain", ("sound", "deployed"), "move_good(S, T, I, tr, t0, s, b, t, v, h, ok)",
              "Unit{}"),
             ("observations", ("every", "deployed"), "move_inv(S,I,st,b,t,v,seen,ok)",
              "Unit{}"),
+            ("runtime", ("keeps__gate", "moves__gate"),
+             "case True{}: h\n    case False{}: Unit{}\n\ndef moves_gate",
+             "case True{}: Unit{}\n    case False{}: Unit{}\n\ndef moves_gate"),
+            ("segments", ("at", "deployed"),
+             "h => same => at(S,T,I,tr,R,entry,gifts,keeps,moves,share,p,mid,mb,C.Batch{},clear,e,args,mid,h)",
+             "h => same => Unit{}"),
         ]:
-            original = (ROOT / f"base/{module}.bend").read_text()
-            native_source = re.sub(r"\./(trace|numbers|chain)\.bend",
+            extension = "tenet" if module == "runtime" else "bend"
+            original = (ROOT / f"base/{module}.{extension}").read_text()
+            native_source = re.sub(r"\./(trace|numbers|chain|abi|boolean_abi|segments)\.bend",
                                    lambda m: "Tenet." + modules[m[1]], original)
             source.write_text(native_source)
             run([tenet, "prove", "--check-only", source], directory, native_env)
@@ -171,13 +183,18 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
             for template in templates:
                 assert any(re.fullmatch(re.escape(template) + r"_7e_\d+\.generic0", key)
                            for key in checked), template
-            assert old in native_source
+            assert native_source.count(old) == 1
             source.write_text(native_source.replace(old, new, 1))
             diagnostic = run([tenet, "prove", "--check-only", source], directory, native_env, False)
             assert "native type check rejected" in diagnostic, diagnostic
+            if module in ("affine_segments", "chain", "observations"):
+                assert re.search(r"native type check rejected " + templates[0] + r"_7e_\d+\.generic0",
+                                 diagnostic), diagnostic
             reference = directory / "wrong-obligation.bend"
             reference.write_text(original.replace(old, new, 1))
-            run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
+            report = run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
+            if module in ("affine_segments", "chain", "observations"):
+                assert "Location: " + templates[0] + "\n" in report and "- observed : Unit" in report, report
             print(f"{module}: both kernels checked every original declaration and closed generic")
     print(f"{len(declarations)} upstream source declarations, {len(symbols)} kernel definitions, both kernels agree")
     for path in sorted((ROOT / "base/kernel").glob("*.bendtt")):

@@ -8,12 +8,22 @@ import subprocess
 import tempfile
 
 
-def check(binary, root, mode, valid, rejected=None):
+def check(binary, root, mode, valid, rejected=None, roots=()):
     env = os.environ.copy()
     env.pop("TENET_BEND", None)
     if mode == "--check-only":
         env["PATH"] = "/nonexistent"
-    result = subprocess.run([binary, "prove", mode, root], env=env, capture_output=True, text=True)
+    with tempfile.TemporaryDirectory(prefix="tenet-checked-theorems-") as output:
+        command = [binary, "prove", mode, root]
+        book = Path(output) / "checked.bendtt"
+        if roots:
+            command.extend(["-o", book])
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        if roots and result.returncode == 0:
+            names = {line.split(" :", 1)[0] for line in book.read_text().splitlines() if " :" in line}
+            for theorem in roots:
+                if theorem not in names:
+                    raise RuntimeError(f"missing generated theorem {theorem}")
     diagnostic = result.stdout + result.stderr
     if valid:
         if result.returncode or "ALL PROOFS CHECK" not in diagnostic:
@@ -41,6 +51,8 @@ def main():
             ("contract", "do Tx<Box,Unit>: return Unit{}", "do Tx<Box,Unit>:\n      self.value := 1"),
             ("LAWS", "first.value == last.value", "Word.inc(256n,first.value) == last.value"),
             ("LAWS", "to last: V.Box", "to first: V.Box"),
+            ("PROOF", "tick_data(),Span.Here{}", "tick_data(),Span.AfterLog{Span.Here{}}"),
+            ("PROOF", "V.Box.read.value(V.empty_state()) == zero()", "V.Box.read.value(V.empty_state()) == N.U256.one()"),
             ("PROOF", "def L.Box.gift(): s => b => g => fit => h => h", ""),
         ]
 
@@ -74,10 +86,14 @@ def main():
              "C.Frame{U.run(V.Seed,RT.init(V.Seed,args),e,V.empty_state(),N.U256.add_wrap(pre,C.pay(e)))}"),
             ("PROOF", "{V.Seed.read.mask(mid) == Word.not(256n,Word.zero(256n))", "{V.Seed.read.mask(mid) == Word.zero(256n)"),
         ])
-    print("Both kernels accepted Box and Seed proofs. Eleven invalid variants were rejected.")
+    print("Both kernels accepted Box and Seed proofs. Thirteen invalid variants were rejected.")
     vault = Path(__file__).resolve().parents[1] / "examples/vault/UNIFORM_PROOF.tenet"
     check(binary, vault, "--check-only", True)
-    check(binary, vault, "--verdict", True)
+    check(binary, vault, "--verdict", True, roots=(
+        "module1_3a_execution.observations",
+        "module1_3a_execution.stretches.only__you__withdraw",
+        "module1_3a_execution.stretches.pays__its__caller",
+    ))
     with tempfile.TemporaryDirectory(prefix="tenet-vault-accounting-") as temp:
         case = Path(temp)
         for source in (vault, vault.with_name("LAWS.tenet"), vault.with_name("vault.tenet")):
