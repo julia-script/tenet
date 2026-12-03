@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
+from execution_manifest import verify_executions
 from refinement_anchors import read, replay
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +39,15 @@ def main():
             assert manifest["backend"] == "checked-book"
             assert manifest["kernels"] == ["silk", "lean-bendtt"] and manifest["unsafe"] == []
             assert manifest["lawsFileSha256"] == hashlib.sha256((src / "LAWS.tenet").read_bytes()).hexdigest()
+            book = project / "project.bendtt"
+            subprocess.run([tool, "prove", "--verdict", "PROOF.tenet", "-o", book],
+                           cwd=project, env=env, check=True, timeout=300)
+            invariant_laws = {"indicator": ["dark"], "guarded-init": ["bounded"], "vault": ["solvent", "owed__is__sum"]}
+            transition_laws = {"indicator": ["stable"], "guarded-init": [], "vault": ["only__you__withdraw", "pays__its__caller"]}
+            expected = {"execution.observations": ("observations", invariant_laws[name])}
+            for transition in transition_laws[name]:
+                expected["execution.stretches." + transition] = ("transitions", [transition])
+            verify_executions(artifact, book.read_bytes(), [(project / uri).read_bytes() for uri in artifact["sourceUris"]], expected)
             images = [bytes.fromhex(artifact[field][2:]) for field in ("bytecode", "deployedBytecode")]
             if name == "guarded-init":
                 cohorts = CAP["cap_cohorts"](anchors)
