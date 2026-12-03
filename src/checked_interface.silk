@@ -1,0 +1,171 @@
+//! ABI and storage declarations for the checked-book backend. Statement bodies
+//! are elaborated once by the source frontend; they do not determine layout.
+import contract_syntax as CS { ContractError, Span }
+import contract_events as Events
+import contract_errors as Errors
+import syntax as S { Form, Diagnostic, equal }
+import decimal { number }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u64
+import silk.num.usize
+
+pub struct Method {pub name:Bytes,pub selector:u32,pub payable:bool,pub params:usize,pub addresses:u64,pub unit:bool,pub start:usize}
+pub struct Interface {pub name:Bytes,pub methods:List<Method>,pub maps:List<bool>,pub abi:Bytes,pub layout:Bytes}
+
+effect fn separator(out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  if out.length()!=0 {run out.append(b",")}
+}
+effect fn field(out:&mut Bytes,name:&[u8],ty:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  // Both names are parser-checked identifiers or compiler-provided ABI types.
+  run out.append(b"{\"name\":\"")
+  run out.append(name)
+  run out.append(b"\",\"type\":\"")
+  run out.append(ty)
+  run out.append(b"\"")
+}
+
+effect fn namedEvents(out:&mut Bytes,src:&[u8],tree:&S.Syntax,at:&mut Span) -> ()
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let errors=run Errors.declarations(src,tree,&mut at.*)
+  let events=run Events.declarations(src,tree,&mut at.*)
+  let mut i:usize=0
+  while i<errors.length() {
+    let e=&errors.asSlice()[i]
+    run separator(&mut out.*)
+    run out.append(b"{\"type\":\"error\",\"name\":\"")
+    run out.append(CS.bytes(src,e.name))
+    run out.append(b"\",\"inputs\":[")
+    let mut j:usize=0
+    while j<e.fields.length() {
+      if j!=0 {run out.append(b",")}
+      run field(&mut out.*,CS.bytes(src,e.fields.get(j)),b"uint256")
+      run out.append(b"}")
+      j=j+1
+    }
+    run out.append(b"]}")
+    i=i+1
+  }
+  i=0
+  while i<events.length() {
+    let e=&events.asSlice()[i]
+    run separator(&mut out.*)
+    run out.append(b"{\"type\":\"event\",\"anonymous\":false,\"name\":\"")
+    run out.append(CS.bytes(src,e.name))
+    run out.append(b"\",\"inputs\":[")
+    let mut j:usize=0
+    while j<e.fields.length() {
+      let item=e.fields.get(j)
+      if j!=0 {run out.append(b",")}
+      run field(&mut out.*,CS.bytes(src,item.name),if item.address {b"address"} else {b"uint256"})
+      run out.append(if item.indexed {b",\"indexed\":true}"} else {b",\"indexed\":false}"})
+      j=j+1
+    }
+    run out.append(b"]}")
+    i=i+1
+  }
+}
+
+effect fn members(iface:&mut Interface,src:&[u8],schema:&CS.Contract,tree:&S.Syntax,at:&mut Span) -> ()
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<schema.members.length() {
+    let member=&schema.members.asSlice()[i]
+    let row=tree.nodes.get(member.node)
+    at.*=Span{start:row.start,end:row.end}
+    let init=member.form==Form.Init
+    if member.form==Form.Receive || (init && (member.payable || member.args.length()!=0)) {fail ContractError.Unsupported}
+    run separator(&mut iface.abi)
+    if init {run iface.abi.append(b"{\"type\":\"constructor\"")}
+    else {
+      run iface.abi.append(b"{\"type\":\"function\",\"name\":\"")
+      run iface.abi.append(CS.bytes(src,member.name))
+      run iface.abi.append(b"\"")
+    }
+    run iface.abi.append(b",\"stateMutability\":\"")
+    run iface.abi.append(if member.payable {b"payable"} else if member.form==Form.View {b"view"} else {b"nonpayable"})
+    run iface.abi.append(b"\",\"inputs\":[")
+    let mut mask:u64=0
+    let mut j:usize=0
+    while j<member.args.length() {
+      let arg=member.args.get(j)
+      let ty=CS.bytes(src,arg.typeName)
+      let address=equal(ty,b"Address")
+      if j>=64 || (!address && !equal(ty,b"U256")) {fail ContractError.Unsupported}
+      if address {mask=u64.bitOr(mask,u64.shiftLeft(1,usize.toU64(j)))}
+      if j!=0 {run iface.abi.append(b",")}
+      run field(&mut iface.abi,CS.bytes(src,arg.name),if address {b"address"} else {b"uint256"})
+      run iface.abi.append(b"}")
+      j=j+1
+    }
+    run iface.abi.append(b"]")
+    if !init {
+      let result=CS.bytes(src,member.result)
+      let unit=result.length==0 || equal(result,b"Unit")
+      if !unit && !equal(result,b"U256") {fail ContractError.Unsupported}
+      run iface.abi.append(if unit {b",\"outputs\":[]"} else {b",\"outputs\":[{\"name\":\"\",\"type\":\"uint256\"}]"})
+      let mut selector:u32=0
+      j=0
+      while j<4 {selector=selector*256+u8.toU32(member.selector[j])
+        j=j+1}
+      run iface.methods.append(Method{name:run Bytes.copy(CS.bytes(src,member.name)),selector:selector,payable:member.payable,params:member.args.length(),addresses:mask,unit:unit,start:row.start})
+    }
+    run iface.abi.append(b"}")
+    i=i+1
+  }
+}
+
+effect fn storage(iface:&mut Interface,src:&[u8],schema:&CS.Contract,at:&mut Span) -> ()
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut hasMap=false
+  run iface.layout.append(b"{\"storage\":[")
+  let mut i:usize=0
+  while i<schema.fields.length() {
+    let f=schema.fields.get(i)
+    at.*=f.typeName
+    let map=f.outer==160 && f.inner==0
+    if !map && !equal(CS.bytes(src,f.typeName),b"U256") {fail ContractError.Unsupported}
+    run iface.maps.append(map)
+    hasMap=hasMap || map
+    if i!=0 {run iface.layout.append(b",")}
+    run iface.layout.append(b"{\"label\":\"")
+    run iface.layout.append(CS.bytes(src,f.name))
+    run iface.layout.append(b"\",\"slot\":\"")
+    run number(&mut iface.layout,i)
+    run iface.layout.append(b"\",\"offset\":0,\"type\":\"")
+    run iface.layout.append(if map {b"t_mapping(t_address,t_uint256)"} else {b"t_uint256"})
+    run iface.layout.append(b"\"}")
+    i=i+1
+  }
+  run iface.layout.append(b"],\"types\":{")
+  if i!=0 {run iface.layout.append(b"\"t_uint256\":{\"encoding\":\"inplace\",\"label\":\"uint256\",\"numberOfBytes\":\"32\"}")}
+  if hasMap {
+    run iface.layout.append(b",\"t_address\":{\"encoding\":\"inplace\",\"label\":\"address\",\"numberOfBytes\":\"20\"}")
+    run iface.layout.append(b",\"t_mapping(t_address,t_uint256)\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_uint256\",\"label\":\"mapping(address => uint256)\",\"numberOfBytes\":\"32\"}")
+  }
+  run iface.layout.append(b"}}")
+}
+
+pub effect fn parse(src:&[u8],at:&mut Span) -> Interface ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut diagnostics=List<Diagnostic>.make()
+  let tree=run S.parse(src,&mut diagnostics)
+  if diagnostics.length()!=0 {let first=diagnostics.get(0)
+    at.*=Span{start:first.start,end:first.end}
+    fail ContractError.Syntax}
+  let mut node:usize=0
+  while node<tree.nodes.length() && tree.nodes.get(node).form!=Form.Contract {node=node+1}
+  if node==tree.nodes.length() {fail ContractError.Unknown}
+  let schema=run CS.parse(src,&tree,node,&mut at.*)
+  let mut j=CS.after(&tree,node)
+  while j<tree.nodes.length() {
+    if tree.nodes.get(j).form==Form.Contract {fail ContractError.Duplicate}
+    j=j+1
+  }
+  let mut iface=Interface{name:run Bytes.copy(CS.bytes(src,schema.name)),methods:List<Method>.make(),maps:List<bool>.make(),abi:Bytes.make(),layout:Bytes.make()}
+  run namedEvents(&mut iface.abi,src,&tree,&mut at.*)
+  run members(&mut iface,src,&schema,&tree,&mut at.*)
+  run storage(&mut iface,src,&schema,&mut at.*)
+  return move iface
+}

@@ -10,6 +10,8 @@ import silk.json.scanner { JsonError }
 import silk.json.value { Json }
 import model_properties { Declaration, PropertyError }
 import model_cases as ModelCases
+import checked_interface as Declared
+import contract_syntax { ContractError, Span }
 import checked_artifact as CheckedArtifact
 import uniform_semantics as CheckedModel
 import uniform_validator as ImageValidator
@@ -102,7 +104,7 @@ fn contains(text:&[u8],part:&[u8]) -> bool {
   return false
 }
 
-struct Snapshots { uniformEntries:bool, properties:List<Declaration>, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
+struct Snapshots { uniformEntries:bool, interfaces:List<Declared.Interface>, properties:List<Declaration>, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
 
 struct ProofContract {index:usize, source:Bytes, domains:List<Domain>}
 
@@ -236,6 +238,27 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
   let mut proof:usize=0
   while proof<proofContracts.length() {
     let item=&proofContracts.asSlice()[proof]
+    if sourceEntries {
+      let mut site=Span{start:0,end:0}
+      let iface=match move run Effect.result(Declared.parse(item.source.asSlice(),&mut site)) {
+        Result<Declared.Interface,ContractError | OutOfMemoryError>.Success{value} => move value
+        Result<Declared.Interface,ContractError | OutOfMemoryError>.Failure{error} => {
+          match move error {OutOfMemoryError oom => {fail move oom}
+            _ => {run CheckedArtifact.sourceLocation(files.asSlice()[item.index].rawBytes(),item.source.asSlice(),site.start)
+              run write(b": unsupported contract interface\n",true)
+              return false}}
+        }
+      }
+      run prelude.stage(scratch,true,true,true)
+      let mut rootName=run name(item.index)
+      run rootName.append(b".roots")
+      let rootFile=run Path.joinBytes(scratch,rootName.asSlice())
+      run FileSystem.writeFile(&rootFile,b"observed_entry\nobserved_init\nstep\nentry\ninit\n")
+      run inputs.interfaces.append(move iface)
+      run inputs.indices.append(item.index)
+      proof=proof+1
+      continue
+    }
     let mut contract=match move run Effect.result(Views.parseWithDomains(item.source.asSlice(),item.domains.asSlice())) {
       Result<Contract,SourceError | OutOfMemoryError>.Success{value} => move value
       Result<Contract,SourceError | OutOfMemoryError>.Failure{error} => {drop error
@@ -249,31 +272,25 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
     let source=run FileSystem.readFile(&path)
     contract.imports=run Views.importsOf(source.asSlice())
     if build {
-      if sourceEntries {run prelude.stage(scratch,true,true,true)}
-      else {run prelude.stage(scratch,contract.hasMaps(),contract.hasChecks(),contract.needsRuntime())}
+      run prelude.stage(scratch,contract.hasMaps(),contract.hasChecks(),contract.needsRuntime())
     }
     if build {
       let mut roots=Bytes.make()
-      if sourceEntries {run roots.append(b"observed_entry\nobserved_init\nstep\nentry\ninit\n")}
-      else {
-        let mut m:usize=0
-        while m<contract.methods.length() {
-          run roots.append(contract.methods.asSlice()[m].name.asSlice())
-          run roots.append(b"\n")
-          m=m+1
-        }
-        if contract.fields.length()!=0 {run roots.append(b"entry\n")}
-        if contract.init.custom() {run roots.append(b"initial_state\ninitialize\n")}
+      let mut m:usize=0
+      while m<contract.methods.length() {
+        run roots.append(contract.methods.asSlice()[m].name.asSlice())
+        run roots.append(b"\n")
+        m=m+1
       }
+      if contract.fields.length()!=0 {run roots.append(b"entry\n")}
+      if contract.init.custom() {run roots.append(b"initial_state\ninitialize\n")}
       let mut rootName=run Bytes.copy(staged.asSlice())
       run rootName.append(b".roots")
       let rootFile=run Path.joinBytes(scratch,rootName.asSlice())
       run FileSystem.writeFile(&rootFile,roots.asSlice())
     }
-    if !sourceEntries {
-      let model=run chain_model.book(&contract)
-      run FileSystem.writeFile(&path,model.asSlice())
-    }
+    let model=run chain_model.book(&contract)
+    run FileSystem.writeFile(&path,model.asSlice())
     run inputs.contracts.append(move contract)
     run inputs.indices.append(item.index)
     proof=proof+1
@@ -389,7 +406,7 @@ effect fn lawReport(scratch:&Path,dir:&Path,laws:&Path,contract:&Path,output:&Op
   ! FileError | HostInputError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files=List<Path>.make()
   run files.append(run Path.fromBytes(laws.rawBytes()))
-  let mut inputs=Snapshots { uniformEntries:true, properties:List<Declaration>.make(),contracts:List<Contract>.make(),indices:List<usize>.make(),hashes:List<[u8;32]>.make(),laws:Bytes.make() }
+  let mut inputs=Snapshots { uniformEntries:true, interfaces:List<Declared.Interface>.make(), properties:List<Declaration>.make(),contracts:List<Contract>.make(),indices:List<usize>.make(),hashes:List<[u8;32]>.make(),laws:Bytes.make() }
   if !(run snapshot(&mut files,&mut inputs,scratch,false)) {return 1}
   let mut present=false
   let mut f:usize=0
@@ -508,7 +525,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
   run files.append(run Path.fromBytes(source.rawBytes()))
-  let mut inputs = Snapshots { uniformEntries:false, properties:List<Declaration>.make(), contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
+  let mut inputs = Snapshots { uniformEntries:false, interfaces:List<Declared.Interface>.make(), properties:List<Declaration>.make(), contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
   let mut lawsIndex: usize = 0
   if !(run snapshot(&mut files, &mut inputs, scratch,build)) { return 1 }
   if ends(source.rawBytes(), b"/PROOF.tenet") {
@@ -527,7 +544,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
     if !imported { run write(b"SOME PROOFS FAIL\nPROOF.tenet must import its sibling LAWS.tenet\n", true)
       return 1 }
   }
-  if build && inputs.contracts.length() != 1 {
+  if build && inputs.indices.length() != 1 {
     run write(b"build requires exactly one supported contract in the proof import graph\n", true)
     return 1
   }
@@ -537,7 +554,8 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
     let mut i:usize=0
     while i<inputs.properties.length() {
       let property=&inputs.properties.asSlice()[i]
-      run Trust.structured(&mut trustState,property.module,inputs.contracts.asSlice()[0].name.asSlice(),property.name.asSlice(),property.transition)
+      let contractName=if inputs.uniformEntries {inputs.interfaces.asSlice()[0].name.asSlice()} else {inputs.contracts.asSlice()[0].name.asSlice()}
+      run Trust.structured(&mut trustState,property.module,contractName,property.name.asSlice(),property.transition)
       i=i+1
     }
     let mut lawSpans=run Bytes.copy(b"[")
@@ -568,7 +586,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
         let index=inputs.indices.get(0)
         let mut prefix=run Bytes.copy(Slice.view(module.asSlice(),0,module.length()-5))
         run prefix.append(b"_3a_")
-        let source=&inputs.contracts.asSlice()[0]
+        let source=&inputs.interfaces.asSlice()[0]
         let mut savedName=run Bytes.copy(module.asSlice())
         run savedName.append(b".source")
         let savedPath=run Path.joinBytes(scratch,savedName.asSlice())
