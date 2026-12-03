@@ -1,0 +1,98 @@
+import Base
+import ./weth.tenet as W
+import Tenet.Frame as F
+import Tenet.Chain as C
+import Tenet.Maps as M
+import Tenet.Numbers as N
+import Tenet.Runtime as R
+import Tenet.Uniform as U
+import Tenet.ReplyBounds as B
+
+def zero() -> N.U256: Word.zero(256n)
+def one() -> N.U256: Word.inc(256n,zero())
+def who() -> F.Address: Word.inc(160n,Word.zero(160n))
+def env(value: N.U256,ro: Bool) -> C.Env: C.Env{who(),value,zero(),zero(),Word.zero(160n),zero(),ro}
+def raw(v: N.U256) -> F.Bytes: R.prefix(773487949,R.bytes(v,Nil{}))
+def start() -> W.WrappedEther: W.WrappedEther{M.put(M.empty(),who(),one()),None{}}
+def paid() -> W.WrappedEther: W.empty_state()
+def recorded(s: W.WrappedEther,b: N.U256,e: C.Env,d: F.Bytes) -> F.Run<W.WrappedEther>: W.observed_entry(s,b,e,d)
+def funded() -> F.Run<W.WrappedEther>: recorded(start(),one(),env(zero(),False{}),raw(one()))
+def stepped() -> F.Run<W.WrappedEther>:
+  C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{one()}),env(zero(),False{}),start(),one())
+def entry_step() -> {funded() == stepped() : F.Run<W.WrappedEther>}: {==}
+def decoded() -> {W.decode(raw(one())) == Some{W.Call.withdraw{one()}} : Maybe<&2,W.Call>}: {==}
+
+type PaidBoundary is Data:
+  Handoff{state: W.WrappedEther, request: F.Request}
+
+def first(tree: F.Run<W.WrappedEther>) -> Maybe<&2,PaidBoundary>:
+  match tree:
+    case F.Yield{s,request,k}: Some{Handoff{s,request}}
+    case F.Stop{x}: None{}
+    case F.Over{s,x}: None{}
+    case F.Logged{log,rest}: None{}
+    case F.Ask{s,q,k}: None{}
+def handoff() -> {first(funded()) == Some{Handoff{paid(),F.Stipend{who(),one(),Nil{}}}} : Maybe<&2,PaidBoundary>}: {==}
+
+def resume(tree: F.Run<W.WrappedEther>,back: W.WrappedEther,b: N.U256,reply: F.Reply) -> F.Run<W.WrappedEther>:
+  match tree:
+    case F.Yield{s,request,k}: k(back,b,reply)
+    case F.Stop{x}: F.Stop{x}
+    case F.Over{s,x}: F.Over{s,x}
+    case F.Logged{log,rest}: F.Logged{log,rest}
+    case F.Ask{s,q,k}: F.Ask{s,q,k}
+# Decode the independent Keccak256("Withdrawal(address,uint256)") topic in eight uint32 limbs.
+def join(n: Nat,-m: Nat,lo: Word(n),hi: Word(m)) -> Word(Nat.add(n,m)):
+  match n:
+    case 0n: hi
+    case 1n+p:
+      match lo:
+        case WCon{bit,tail}: WCon{bit,join(p,m,tail,hi)}
+
+def topic() -> N.U256:
+  join(32n,224n,R.bits(4110949221),join(32n,192n,R.bits(1919461723),
+    join(32n,160n,R.bits(3649876927),join(32n,128n,R.bits(819464391),
+      join(32n,96n,R.bits(952018717),join(32n,64n,R.bits(198627552),
+        join(32n,32n,R.bits(368092891),R.bits(2144293676))))))))
+
+def note(a: F.Address,v: N.U256) -> F.Log:
+  sig = topic()
+  F.Log{Con{sig,Con{R.wide(a),Nil{}}},R.bytes(v,Nil{})}
+def bounded(ok: Bool,r: F.Reply,a: F.Address,v: N.U256,e: C.Env,back: W.WrappedEther,b: N.U256) -> F.Run<W.WrappedEther>:
+  B.choose(W.WrappedEther,ok,r,ack => W.reply.withdraw(v,a,one(),Unit{},Unit{},ack)(e,back,b,x => s => balance => F.Over{s,x}))
+
+# The compiled entry exposes its own checked handler. Reentry may change both
+# the logical state and ether balance before this handler sees the response.
+def release(+back: W.WrappedEther,+b: N.U256,+r: F.Reply) ->
+    {resume(stepped(),back,b,r) == bounded(B.acceptable(B.limit(),r),r,who(),one(),env(zero(),False{}),back,b) : F.Run<W.WrappedEther>}:
+  {==}
+
+def expected(ok: Bool,r: F.Reply,a: F.Address,v: N.U256,s: W.WrappedEther) -> F.Run<W.WrappedEther>:
+  match ok r:
+    case False{} any: F.Stop{Nil{}}
+    case True{} F.Bad{reason}: F.Stop{reason}
+    case True{} F.Good{data}: F.Logged{note(a,v),F.Over{s,Nil{}}}
+
+def bounded_exit(+ok: Bool,+r: F.Reply,+a: F.Address,+v: N.U256,+s: W.WrappedEther,b: N.U256) ->
+    {bounded(ok,r,a,v,env(zero(),False{}),s,b) == expected(ok,r,a,v,s) : F.Run<W.WrappedEther>}:
+  match ok r:
+    case False{} any: {==}
+    case True{} F.Bad{reason}: {==}
+    case True{} F.Good{data}: {==}
+
+def withdraw_exit(+s: W.WrappedEther,+b: N.U256,+r: F.Reply) ->
+    {resume(funded(),s,b,r) == expected(B.acceptable(B.limit(),r),r,who(),one(),s) : F.Run<W.WrappedEther>}:
+  %Equal.sym(F.Run<W.WrappedEther>,funded(),stepped(),entry_step()) : {resume(_,s,b,r) == expected(B.acceptable(B.limit(),r),r,who(),one(),s) : F.Run<W.WrappedEther>}
+  Equal.trans(F.Run<W.WrappedEther>,resume(stepped(),s,b,r),bounded(B.acceptable(B.limit(),r),r,who(),one(),env(zero(),False{}),s,b),
+    expected(B.acceptable(B.limit(),r),r,who(),one(),s),release(s,b,r),bounded_exit(B.acceptable(B.limit(),r),r,who(),one(),s,b))
+def supply_data() -> F.Bytes: R.prefix(404098525,Nil{})
+def supply(+s: W.WrappedEther,+b: N.U256,a: F.Address,time: N.U256,number: N.U256,self: F.Address,chain: N.U256,ro: Bool) ->
+    {recorded(s,b,C.Env{a,zero(),time,number,self,chain,ro},supply_data()) == F.Over{s,R.bytes(b,Nil{})} : F.Run<W.WrappedEther>}:
+  {==}
+
+def call_rejected(s: W.WrappedEther,b: N.U256) -> {recorded(s,b,env(one(),False{}),raw(one())) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}: {==}
+# Insufficient ether with sufficient book credit provides an unreachable
+# counterexample to a handoff law that forgets its solvency hypothesis.
+def short_credit() -> {recorded(paid(),one(),env(zero(),False{}),raw(one())) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}: {==}
+def dry_balance() -> {recorded(start(),zero(),env(zero(),False{}),raw(one())) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}: {==}
+def static_withdraw() -> {recorded(start(),one(),env(zero(),True{}),raw(one())) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}: {==}
