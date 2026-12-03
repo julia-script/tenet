@@ -30,7 +30,7 @@ def verify_executions(artifact, book, sources, expected):
             }
             assert law_hash in artifact["manifest"]["laws"]
             assert section.startswith({"observations": b"invariant ", "transitions": b"transition ",
-                                       "receipts": b"ensures "}[family])
+                                       "receipts": b"ensures ", "guard": b"guard "}[family])
             declaration = definitions[law["name"]]
             assert law["statement"] == declaration[0]
             if family != "receipts":
@@ -58,5 +58,7 @@ def verify_executions(artifact, book, sources, expected):
             assert "numbers_3a_U256.Fits" in params["fits"] and "numbers_3a_U256.Fits" in params["canEnter"]
             if family == "transitions":
                 assert args["transitionRule"]["value"].endswith(".moves." + selected[0])
+            elif family == "guard":
+                assert args["guardRule"]["value"].endswith(".guards." + selected[0])
             else:
                 assert "view.checked" in args["receiptRule"]["value"]
