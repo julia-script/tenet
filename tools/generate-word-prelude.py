@@ -7,8 +7,10 @@ import re
 import subprocess
 import tempfile
 import library_instances
+import foundation_source
 
 ROOT = Path(__file__).resolve().parents[1]
+SOURCE_MODULES = ("trace", "surface", "debits", "sums", "cancel", "algebra", "abi", "storage", "numbers", "boolean_abi", "map_words")
 BASE_SHA256 = "88187bc8e1154f7db5687acf91d93394371470155417732a02aef5c5b8313d18"
 
 
@@ -68,6 +70,8 @@ def main():
     frontend = args.bend.resolve() / "bend2"
     if hashlib.sha256((frontend / "base.bend").read_bytes()).hexdigest() != BASE_SHA256:
         raise SystemExit("unexpected Bend Base revision")
+    foundation = (ROOT / "base/foundation.tenet").read_text()
+    foundation_source.check(foundation, (frontend / "base.bend").read_text())
     source = ["import Base", "def tenetProbeUnit(x: Unit) -> Unit: x",
               "def tenetProbeBool(x: Bool) -> Bool: x",
               "def tenetProbeZero(+n: Nat) -> Word(n): Word.zero(n)"]
@@ -154,7 +158,6 @@ def main():
             pending.extend(re.findall(r"^import \./([^./]+)\.bend as", body.decode(), re.MULTILINE))
         return "".join(f"{digest} {name}.bend\n" for name, digest in sorted(fingerprints.items()))
     frame_modules = ["runtime", "trace", "abi", "chain", "numbers"]
-    fingerprint_text = fingerprints(frame_modules)
     result = export(source)
     imports = ["import ./runtime.bend as R", "import ./abi.bend as A", "import ./trace.bend as F",
                "import ./chain.bend as C", "import ./boolean_abi.bend as BooleanABI"]
@@ -184,7 +187,6 @@ def main():
         "def tenetProbeNext(-T: Data,h: List<&2,Word(256n)>,k: Word(256n) -> List<&2,Word(256n)> -> T,v: T) -> T: R.next_word(T,h,k,v)",
         "def tenetProbeEnd(-T: Data,h: List<&2,Word(256n)>,yes: T,no: T) -> T: R.end_words(T,h,yes,no)",
     ]
-    entry = export(frame_roots, stateful=True, extra_symbols=[h for _, h, _ in templates if h.startswith("runtime_3a_")])
     proof_modules = ["segments", "observations", "affine_segments", "algebra", "cancel", "debits", "checked_words", "word_exact", "word_map",
                      "storage", "sums", "surface", "shifts", "boolean_abi", "reply_bounds"]
     proof_imports = [f"import ./{name}.bend as Library{i}" for i, name in enumerate(proof_modules)]
@@ -203,14 +205,21 @@ def main():
         "for(const name of Object.keys(table).sort()) console.log(tag+' '+name);",
         str(frontend / "bend.ts"), str(frontend / "base.bend"),
     ], text=True)
+    if foundation_source.remaining(result, foundation).strip():
+        raise SystemExit("word dependency slice contains terms that were not compiled from Base source")
+    source_prefixes = tuple(module.replace("_", "__") + "_3a_" for module in SOURCE_MODULES)
     for filename, content in (
-        ("words.bendtt", result), ("stateful.bendtt", entry), ("stateful-sources.txt", fingerprint_text),
         ("library-instances.txt", "\n".join(instances) + "\n"),
         ("library-templates.txt", "".join(f"{public} {helper} {count}\n" for public, helper, count in templates)),
         ("library.bendtt", proof), ("library-sources.txt", proof_versions),
         ("library-patterns.txt", "\n".join(library_shapes) + "\n"),
         ("library-names.txt", "\n".join(public_names) + "\n"), ("base-names.txt", symbols),
     ):
+        if filename.endswith(".bendtt"):
+            content = foundation_source.remaining(content, foundation)
+            content = "\n\n".join(b for b in content.strip().split("\n\n") if not b.startswith(source_prefixes)) + "\n"
+        if filename in ("library-names.txt", "library-patterns.txt"):
+            content = "".join(line for line in content.splitlines(keepends=True) if not line.startswith(source_prefixes))
         target = ROOT / "base/kernel" / filename
         if args.check:
             if target.read_text() != content:
