@@ -38,7 +38,7 @@ struct Instance { template:NameId, key:Bytes, name:NameId }
 union StaticArgument { Outer {position:usize}, Closed {term:TermId} }
 impl Copy for StaticArgument {}
 struct ForwardCall {owner:NameId,callee:NameId,template:Template,placeholder:NameId,arguments:List<StaticArgument>}
-struct State { activeDef:u32, calls:List<ForwardCall>, instantiating:usize, forwards:List<NameId>, seeking:bool, publicNames:List<bool>, templates:List<Template>, instances:List<Instance>,activeTemplate:u32, emptyTypes:List<NameId>, families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
+struct State { wrappers:List<NameId>,headerStatic:usize,activeDef:u32, calls:List<ForwardCall>, instantiating:usize, forwards:List<NameId>, seeking:bool, publicNames:List<bool>, templates:List<Template>, instances:List<Instance>,activeTemplate:u32, emptyTypes:List<NameId>, families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
 struct Binding { name:Bytes, typeId:TermId, q:Quantity }
 union Local { Let { q:Quantity, value:TermId }, Rewrite { proof:TermId, motive:TermId } }
 impl Copy for Local {}
@@ -904,6 +904,59 @@ effect fn concreteInstance(st:&mut State,template:Template,spec:Stage,values:&[T
   return NameId{index:names.get(lookupName(&st.book,spec.root))}
 }
 
+fn ordinaryWrapper(st:&State,name:NameId) -> bool {
+  let mut i:usize=0
+  while i<st.wrappers.length() {if st.wrappers.get(i).index==name.index {return true}
+    i=i+1}
+  return false
+}
+
+// Eta expansion of a higher-order argument preserves its original variable.
+fn forwardedVariable(b:&Book,value:TermId,index:usize,depth:usize) -> bool {
+  if depth>=64 {return false}
+  let mut term=value
+  let mut binders:usize=0
+  while let Term.Lam{quantity:_,body}=get(b,term) {term=body
+    binders=binders+1}
+  let mut i:usize=0
+  while i<binders {
+    if let Term.App{quantity:_,function,argument}=get(b,term) {
+      if !forwardedVariable(b,argument,i,depth+1) {return false}
+      term=function
+    } else {return false}
+    i=i+1
+  }
+  if let Term.Var{index:actual}=get(b,term) {return u32.toUsize(actual)==index+binders}
+  return false
+}
+
+// A source wrapper that forwards its complete parameter list to an ordinary
+// definition with an erased prefix can also be checked at its ordinary
+// telescope. Retain that entire definition and body in the kernel book.
+fn erasedForward(st:&State,term:TermId,count:usize,arity:usize) -> bool {
+  let mut body=term
+  let mut n:usize=0
+  while let Term.Lam{quantity:_,body:next}=get(&st.book,body) {body=next
+    n=n+1}
+  if n!=arity {return false}
+  while n>0 {
+    n=n-1
+    if let Term.App{quantity,function,argument}=get(&st.book,body) {
+      if !forwardedVariable(&st.book,argument,arity-1-n,0) {return false}
+      if n<count && quantity!=Quantity.Erased {return false}
+      body=function
+    } else {return false}
+  }
+  if let Term.Ref{name}=get(&st.book,body) {
+    if definition(&st.book,name)==usize.MAX {return false}
+    let mut k:usize=0
+    while k<st.templates.length() {if st.templates.get(k).name.index==name.index {return false}
+      k=k+1}
+    return true
+  }
+  return false
+}
+
 effect fn templateCall(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,decl:usize,template:Template) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   run need(&mut c.*,b"(")
@@ -927,7 +980,8 @@ effect fn templateCall(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List
       let position=scope.length()-u32.toUsize(index)-1
       let mut k:usize=0
       while k<st.templates.length() && st.templates.get(k).name.index!=st.activeTemplate {k=k+1}
-      if k==st.templates.length() || position>=st.templates.get(k).count {fail ElabError.Unsupported}
+      let prefix=if k<st.templates.length() {st.templates.get(k).count} else {st.headerStatic}
+      if position>=prefix {fail ElabError.Unsupported}
       run args.append(StaticArgument.Outer{position:position})
       open=true
     } else {
@@ -935,7 +989,22 @@ effect fn templateCall(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List
     }
     i=i+1
   }
+  if open && ordinaryWrapper(&st.*,template.name) {
+    let mut head=run add(&mut st.book,Term.Ref{name:template.name})
+    let mut ty=st.book.defs.get(decl).annotation
+    i=0
+    while i<values.length() {
+      if let Term.All{quantity,domain,codomain}=get(&st.book,ty) {
+        let argument=run functionArgument(&mut st.book,&scope.*,values.get(i),domain)
+        head=run add(&mut st.book,Term.App{quantity:quantity,function:head,argument:argument})
+        ty=codomain
+      } else {fail ElabError.Invalid}
+      i=i+1
+    }
+    return run remainingArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,head,ty)
+  }
   if open {
+    if st.activeTemplate==u32.MAX {fail ElabError.Unsupported}
     let source=st.book.defs.get(decl)
     if source.name.index!=template.name.index {fail ElabError.Unsupported}
     let marker=run instanceName(&st.*,template.name,b".forward",st.calls.length())
@@ -3340,6 +3409,7 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
         let binding=&mut scope.asMutSlice()[count]
         binding.q=Quantity.Erased
         count=count+1
+        st.headerStatic=count
       }
       if take(&mut c,b")") {break}
       run need(&mut c,b",")
@@ -3349,6 +3419,7 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
   let result=run typeExpr(&mut st.*,m,&mut c,&mut scope,0)
   run need(&mut c,b":")
   let ty=run all(&mut st.book,&scope,result)
+  st.headerStatic=0
   // Make this signature available while elaborating recursive calls. The
   // live checker verifies descent on the resulting constructor case tree.
   let mut own=st.book.defs.length()
@@ -3372,6 +3443,7 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
   let value=run body(&mut st.*,m,&mut c,&mut scope,i+1,last,result)
   st.activeDef=u32.MAX
   st.activeTemplate=u32.MAX
+  if count!=0 && erasedForward(&st.*,value,count,scope.length()) {run st.wrappers.append(st.book.defs.get(own).name)}
   let current=&mut st.book.defs.asMutSlice()[own]
   current.body=value
   if own+1<st.book.defs.length() {run afterInstances(&mut st.*,own)}
@@ -3612,10 +3684,13 @@ effect fn sourceModule(st:&mut State,name:&[u8],src:&[u8]) -> () ! ElabError | O
       let mut header=Cursor{text:line(&module,i),at:0}
       run keyword(&mut header,b"def")
       let first=run symbolName(&mut header)
-      drop run dotted(&mut header,first.asSlice())
+      let path=run dotted(&mut header,first.asSlice())
       run need(&mut header,b"(")
-      if take(&mut header,b"~") {i=end
-        continue}
+      if take(&mut header,b"~") {
+        let key=run qualified(&st.*,name,path.asSlice())
+        if libraryTemplate(key.asSlice()).count==0 {i=end
+          continue}
+      }
     }
     if form==Form.Import {
       let mut c=Cursor{text:line(&module,i),at:0}
@@ -3697,7 +3772,7 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context) -> B
     run Text.parse(Source.read("base/kernel/library.bendtt"),&mut offset)
   } else {Book.make()}
   let baseCount=prelude.defs.length()
-  let mut state=State{activeDef:u32.MAX,calls:List<ForwardCall>.make(),instantiating:0,forwards:List<NameId>.make(),seeking:false,publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
+  let mut state=State{wrappers:List<NameId>.make(),headerStatic:0,activeDef:u32.MAX,calls:List<ForwardCall>.make(),instantiating:0,forwards:List<NameId>.make(),seeking:false,publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
   if stateful {run sourceNames(&mut state)}
   run state.pending.appendRepeated(false,state.book.defs.length())
   if stateful {run basePattern(&mut state,b"U32",b"U32",1)}
@@ -3753,12 +3828,14 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context) -> B
     while j<state.instances.length() && state.instances.asSlice()[j].template.index!=template.name.index {j=j+1}
     let d=definition(&state.book,template.name)
     if ctx.build {run ctx.bodies.append(Trust.Body{name:template.name,term:state.book.defs.asSlice()[d].body})}
-    if j==state.instances.length() {drop run makeInstance(&mut state,d,template,&[],true)}
+    if j==state.instances.length() && !ordinaryWrapper(&state,template.name) {drop run makeInstance(&mut state,d,template,&[],true)}
   }
   k=0
   while k<state.templates.length() {
     let template=state.templates.get(k)
     let d=definition(&state.book,template.name)
+    if ordinaryWrapper(&state,template.name) {k=k+1
+      continue}
     let typeLevel=run label(&mut state.book,b"Q1")
     let ty=run add(&mut state.book,Term.Kind{quantity:typeLevel})
     let signature=&mut state.book.defs.asMutSlice()[d]
