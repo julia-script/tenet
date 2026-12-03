@@ -2,7 +2,7 @@
 //! possible input. Successful exits must match a checked scalar expression or
 //! install exactly the validated runtime. No emitter offsets are trusted.
 import uniform_semantics { Contract }
-import validation_words as W { Arena, Bounds, Inputs, Refusal }
+import validation_words as W { Arena, Bounds, Inputs, Refusal, Store }
 import word { Word }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
@@ -68,14 +68,17 @@ effect fn destinations(code:&[u8]) -> List<bool> ! OutOfMemoryError ? &mut Alloc
 }
 
 effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
-               method:usize,accepts:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+               method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
   let mut arena=Arena.make()
   let zero=run arena.natural(0)
+  let mut desired=Store.empty()
+  let mut actual=Store.empty()
   let mut expected=zero
   if !creating && accepts {
     let m=&contract.methods.asSlice()[method]
-    expected=run arena.expected(&m.value,u32.toUsize(m.result),inputs)
+    expected=run arena.expected(&m.value,m.result,inputs,&mut desired)
   }
+  let staticFailure=readOnly && desired.writes.length()!=0
   let mut memory=List<Byte>.make()
   let mut stack=List<usize>.make()
   let mut seen=List<bool>.make()
@@ -116,7 +119,7 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
       let x=run pop(&mut stack)
       run stack.append(run arena.op(0x14,x,zero,inputs))
     } else if op==0x34 || op==0x36 || op==0x38 {
-      run stack.append(run arena.atom(if op==0x34 {W.VALUE} else if op==0x36 {W.SIZE} else {W.IMAGE_SIZE},0))
+      run stack.append(run arena.input(if op==0x34 {W.VALUE} else if op==0x36 {W.SIZE} else {W.IMAGE_SIZE},inputs))
     } else if op==0x35 {
       let offset=run arena.literal(run pop(&mut stack))
       // Outside calldata the EVM returns zero. An unconstrained DATA(offset)
@@ -149,6 +152,16 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
             i=i+1}
         }
       }
+    } else if op==0x54 || op==0x55 || op==0x5c || op==0x5d {
+      if creating {fail Refusal.Unsupported}
+      let slot=run arena.slot(run pop(&mut stack))
+      let temporary=op==0x5c || op==0x5d
+      if op==0x54 || op==0x5c {run stack.append(run arena.read(&actual,temporary,slot))}
+      else {
+        let word=run pop(&mut stack)
+        if readOnly {return accepts && staticFailure}
+        run actual.write(temporary,slot,word)
+      }
     } else if op==0x56 || op==0x57 {
       let destination=run pop(&mut stack)
       if op==0x56 || (run arena.truth(run pop(&mut stack),inputs)) {
@@ -157,12 +170,16 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
         pc=target
       }
     } else if op==0x5b {}
-    else if op==0xf3 || op==0xfd {
+    else if op==0 {
+      return !creating && accepts && !staticFailure && expected==W.OTHER && (run arena.sameStore(&desired,&actual))
+    } else if op==0xf3 || op==0xfd {
       let offset=run arena.literal(run pop(&mut stack))
       let count=run arena.literal(run pop(&mut stack))
       if op==0xfd {return !accepts && count==0}
-      if !accepts {return false}
-      if count!=(if creating {runtime.length} else {32}) {return false}
+      if !accepts || staticFailure || !(run arena.sameStore(&desired,&actual)) {return false}
+      let required:usize=if creating {runtime.length} else if expected==W.OTHER {0} else {32}
+      if count!=required {return false}
+      if !creating && required==0 {return true}
       run space(&mut memory,offset,count,zero)
       if !creating {return (run memoryWord(&mut arena,&memory,offset))==expected}
       let mut i:usize=0
@@ -223,7 +240,7 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
       let size=creation.length+extra
       let inputs=Inputs{selector:W.OTHER,selectors:selectors.asSlice(),size:bounds(0,0),funded:paid!=0,
         imageSize:bounds(size,if extra==0 {size} else {usize.MAX})}
-      if !(run path(contract,creation,initJumps.asSlice(),runtime,true,0,extra==0 && paid==0,&inputs,&mut work)) {return false}
+      if !(run path(contract,creation,initJumps.asSlice(),runtime,true,0,extra==0 && paid==0,false,&inputs,&mut work)) {return false}
       extra=extra+1
     }
     let mut method:usize=0
@@ -235,7 +252,8 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
         let high=if cut+1<cuts.length() {cuts.get(cut+1)-1} else {usize.MAX}
         let inputs=Inputs{selector:selector,selectors:selectors.asSlice(),size:bounds(low,high),funded:paid!=0,imageSize:bounds(runtime.length,runtime.length)}
         let accept=method<selectors.length() && low==4+32*contract.methods.asSlice()[method].value.parameters && low==high && (paid==0 || contract.methods.asSlice()[method].payable)
-        if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,&inputs,&mut work)) {return false}
+        if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,false,&inputs,&mut work)) {return false}
+        if paid==0 && !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,true,&inputs,&mut work)) {return false}
         cut=cut+1
       }
       method=method+1

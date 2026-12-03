@@ -7,7 +7,8 @@ import silk.num.u32
 import silk.num.u64
 import silk.num.usize
 import word { Word }
-import flat { Flat, Program, Operator }
+import flat { Flat, Program, Operator, Fact }
+import uniform_semantics { EMPTY_RESULT }
 
 pub enum Refusal { Unsupported }
 pub const CONSTANT:u8=0xf0
@@ -16,6 +17,8 @@ pub const SIZE:u8=0xf2
 pub const VALUE:u8=0xf3
 pub const SELECTOR:u8=0xf4
 pub const IMAGE_SIZE:u8=0xf5
+const INITIAL_STORAGE:u8=0xf6
+const INITIAL_TRANSIENT:u8=0xf7
 pub const OTHER:usize=usize.MAX
 pub struct Node {pub op:u8,pub value:Word,pub a:usize,pub b:usize}
 impl Copy for Node {}
@@ -23,6 +26,26 @@ pub struct Bounds {pub low:Word,pub high:Word}
 impl Copy for Bounds {}
 pub struct Inputs<'a> {
   pub size:Bounds,pub imageSize:Bounds,pub funded:bool,pub selector:usize,pub selectors:&'a [u32],
+}
+pub struct Assignment {pub temporary:bool,pub slot:Word,pub value:usize}
+impl Copy for Assignment {}
+pub struct Store {pub writes:List<Assignment>}
+impl Store {
+  pub fn empty() -> Store {return Store{writes:List<Assignment>.make()}}
+  fn index(self:&Self,temporary:bool,slot:Word) -> usize {
+    let mut i:usize=0
+    while i<self.writes.length() {
+      let item=self.writes.get(i)
+      if item.temporary==temporary && item.slot.compare(slot)==0 {break}
+      i=i+1
+    }
+    return i
+  }
+  pub effect fn write(self:&mut Self,temporary:bool,slot:Word,value:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+    let i=self.index(temporary,slot)
+    let item=Assignment{temporary:temporary,slot:slot,value:value}
+    if i==self.writes.length() {run self.writes.append(item)} else {self.writes.set(i,item)}
+  }
 }
 pub struct Arena {pub nodes:List<Node>}
 impl Arena {
@@ -47,6 +70,32 @@ impl Arena {
   }
   pub effect fn atom(self:&mut Self,op:u8,n:usize) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
     return run self.node(op,Word.zero(),n,0)
+  }
+  pub effect fn slot(self:&Self,id:usize) -> Word ! Refusal {
+    let n=self.nodes.get(id)
+    if n.op!=CONSTANT {fail Refusal.Unsupported}
+    return n.value
+  }
+  pub effect fn read(self:&mut Self,store:&Store,temporary:bool,key:Word) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
+    let at=store.index(temporary,key)
+    if at<store.writes.length() {return store.writes.get(at).value}
+    return run self.node(if temporary {INITIAL_TRANSIENT} else {INITIAL_STORAGE},key,0,0)
+  }
+  pub effect fn sameStore(self:&mut Self,x:&Store,y:&Store) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+    let mut i:usize=0
+    while i<x.writes.length()+y.writes.length() {
+      let item=if i<x.writes.length() {x.writes.get(i)} else {y.writes.get(i-x.writes.length())}
+      let left=run self.read(x,item.temporary,item.slot)
+      let right=run self.read(y,item.temporary,item.slot)
+      if left!=right {return false}
+      i=i+1
+    }
+    return true
+  }
+  pub effect fn input(self:&mut Self,op:u8,inputs:&Inputs<'_>) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
+    let id=run self.atom(op,0)
+    let interval=self.bounds(id,inputs)
+    return if interval.low.compare(interval.high)==0 {run self.value(interval.low)} else {id}
   }
   pub effect fn literal(self:&Self,id:usize) -> usize ! Refusal {
     let n=self.nodes.get(id)
@@ -116,9 +165,9 @@ impl Arena {
     let swap=(opcode==0x01 || opcode==0x02 || opcode==0x14 || opcode==0x16 || opcode==0x17 || opcode==0x18) && right<left
     return run self.node(opcode,Word.zero(),if swap {right} else {left},if swap {left} else {right})
   }
-  pub effect fn expected(self:&mut Self,p:&Program,result:usize,inputs:&Inputs<'_>) -> usize
+  pub effect fn expected(self:&mut Self,p:&Program,result:u32,inputs:&Inputs<'_>,store:&mut Store) -> usize
     ! Refusal | OutOfMemoryError ? &mut Allocator {
-    if p.nodes.length()>8192 || result>=p.nodes.length() {fail Refusal.Unsupported}
+    if p.nodes.length()>8192 || (result!=EMPTY_RESULT && u32.toUsize(result)>=p.nodes.length()) {fail Refusal.Unsupported}
     let mut ids=List<usize>.make()
     let mut i:usize=0
     while i<p.nodes.length() {
@@ -129,32 +178,55 @@ impl Arena {
           if k>=p.parameters {fail Refusal.Unsupported}
           run self.atom(DATA,4+32*k)
         }
+        Flat.Environment{fact} => {
+          if fact!=Fact.Value {fail Refusal.Unsupported}
+          run self.input(VALUE,inputs)
+        }
+        Flat.Load{slot} => {
+          let key=run self.slot(run previous(&ids,slot))
+          run self.read(&store.*,false,key)
+        }
+        Flat.TransientLoad{slot} => {
+          let key=run self.slot(run previous(&ids,slot))
+          run self.read(&store.*,true,key)
+        }
+        Flat.Store{slot,value} => {
+          run store.write(false,run self.slot(run previous(&ids,slot)),run previous(&ids,value))
+          OTHER
+        }
+        Flat.TransientStore{slot,value} => {
+          run store.write(true,run self.slot(run previous(&ids,slot)),run previous(&ids,value))
+          OTHER
+        }
         Flat.Primitive{operator,arguments,count} => {
           let at=u32.toUsize(arguments)
           let unary=operator==Operator.IsZero
           let arity:usize=if unary {1} else {2}
           if u32.toUsize(count)!=arity || at>p.operands.length() || u32.toUsize(count)>p.operands.length()-at {fail Refusal.Unsupported}
-          let x=u32.toUsize(p.operands.get(at))
-          if x>=i {fail Refusal.Unsupported}
+          let x=run previous(&ids,p.operands.get(at))
           let mut y=run self.natural(0)
           if !unary {
-            let k=u32.toUsize(p.operands.get(at+1))
-            if k>=i {fail Refusal.Unsupported}
-            y=ids.get(k)
+            y=run previous(&ids,p.operands.get(at+1))
           }
           let opcode:u8=match operator {
             Operator.Add => 1 Operator.Mul => 2 Operator.Sub => 3 Operator.Less => 0x10 Operator.Greater => 0x11
             Operator.Equal => 0x14 Operator.IsZero => 0x14 Operator.And => 0x16 Operator.Or => 0x17 Operator.Xor => 0x18
             Operator.ShiftLeft => 0x1b Operator.ShiftRight => 0x1c _ => {fail Refusal.Unsupported}
           }
-          run self.op(opcode,ids.get(x),y,inputs)
+          run self.op(opcode,x,y,inputs)
         }
         _ => {fail Refusal.Unsupported}
       }
       run ids.append(id)
       i=i+1
     }
-    return ids.get(result)
+    return if result==EMPTY_RESULT {OTHER} else {run previous(&ids,result)}
   }
 }
 fn flag(value:bool) -> Word {return Word.fromU64(if value {1} else {0})}
+
+effect fn previous(ids:&List<usize>,index:u32) -> usize ! Refusal {
+  let i=u32.toUsize(index)
+  if i>=ids.length() || ids.get(i)==OTHER {fail Refusal.Unsupported}
+  return ids.get(i)
+}
