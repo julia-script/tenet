@@ -54,6 +54,27 @@ def main():
             if run.returncode == 0 or expected not in run.stdout:
                 raise ValueError(f"unexpected result for {old}: {run.stdout}")
 
+        fixture = ROOT / "tools/fixtures/uniform-execution"
+        for name in ("PROOF.tenet", "math.tenet", "LAWS.tenet"):
+            shutil.copyfile(fixture / name, project / name)
+        subprocess.run([binary, "prove", "--verdict", proof, "-o", output], env=env, check=True)
+        valid_output = output.read_bytes()
+        for root in ("observations", "stretches"):
+            assert f"module1_3a_execution.{root} :".encode() in valid_output
+        client = proof.read_text()
+        for old, new in [
+            ("== L.Returned{V.empty_state(),RT.bytes(zero(),Nil{})}", "== L.Reverted{Nil{}}"),
+            ("{Nil{} == Nil{} :", "{Nil{} == Con{F.Log{Nil{},Nil{}},Nil{}} :"),
+            ("raw(),L.Here{}", "raw(),L.AfterLog{L.Here{}}"),
+        ]:
+            assert client.count(old) == 1
+            proof.write_text(client.replace(old, new))
+            result = subprocess.run([binary, "prove", "--verdict", proof, "-o", output], env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if result.returncode != 1 or "native type check rejected checked__result" not in result.stdout:
+                raise ValueError(f"wrong whole-execution claim {new!r}: {result.stdout}")
+            assert output.read_bytes() == valid_output
+
 
 if __name__ == "__main__":
     main()
