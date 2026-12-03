@@ -189,7 +189,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let handoff=&handoffs.asSlice()[calls]
       let req=handoff.request
       let optional=req.kind==CallKind.Optional
-      if (readOnly && !query && !optional) || query!=(req.kind==CallKind.Query) {return false}
+      if (readOnly && !query && !optional) || query!=(req.kind==CallKind.Query || req.kind==CallKind.PrefixQuery) {return false}
       reply=replies[calls]
       lastKind=req.kind
       let gas=run pop(&mut stack)
@@ -249,11 +249,11 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let source=run pop(&mut stack)
       let count=run pop(&mut stack)
       if source!=zero || calls==0 || reply.size==ReplySize.Oversize {fail Refusal.Unsupported}
-      let prefix=lastKind==CallKind.Optional && reply.success && (reply.size==ReplySize.Word || reply.size==ReplySize.Long) && count==(run arena.natural(32))
+      let prefix=(lastKind==CallKind.Optional || lastKind==CallKind.PrefixQuery) && reply.success && (reply.size==ReplySize.Word || reply.size==ReplySize.Long) && count==(run arena.natural(32))
       if !prefix && count!=replyLength {fail Refusal.Unsupported}
       if prefix || (lastKind==CallKind.Query && reply.success && reply.size==ReplySize.Word) {
         run space(&mut memory,destination,32,zero)
-        let value=if prefix {if reply.nonzero {run arena.atom(W.NONZERO_WORD,calls-1)} else {zero}}
+        let value=if prefix && lastKind==CallKind.Optional {if reply.nonzero {run arena.atom(W.NONZERO_WORD,calls-1)} else {zero}}
           else {run arena.node(W.REPLY_WORD,Word.zero(),if reply.dirty {1} else {0},calls-1)}
         let mut j:usize=0
         while j<32 {
@@ -367,23 +367,25 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
   return false
 }
 
+enum Foreign { Absent, Send, Word, Address, Optional, Prefix }
+
 // One execution partition per first failing guard, plus the all-successful
 // partition. Later guards impose no conditions on an earlier failure.
 effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
                method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
-  let mut classes:[u8;8]=[0;8]
+  let mut classes:[Foreign;8]=[Foreign.Absent;8]
   let mut count:usize=0
   if accepts && !creating {
     let program=&contract.methods.asSlice()[method].value
     let mut i:usize=0
     while i<program.nodes.length() {
-      let kind:u8=match program.nodes.get(i) {
-        Flat.Send{..} => 1
-        Flat.StaticQuery{addressResult,..} => if addressResult {3} else {2}
-        Flat.OptionalWordCall{..} => 4
-        _ => 0
+      let kind=match program.nodes.get(i) {
+        Flat.Send{..} => Foreign.Send
+        Flat.StaticQuery{addressResult,prefix,..} => if prefix {Foreign.Prefix} else if addressResult {Foreign.Address} else {Foreign.Word}
+        Flat.OptionalWordCall{..} => Foreign.Optional
+        _ => Foreign.Absent
       }
-      if kind!=0 {
+      if kind!=Foreign.Absent {
         if count>=8 {fail Refusal.Unsupported}
         classes[count]=kind
         count=count+1
@@ -400,12 +402,18 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
     while n<count {
       let index=counters[n]
       let kind=classes[n]
-      let reply=if kind==4 {W.optionalReply(index)} else if kind==1 {W.replyClass(index)} else {W.queryReply(index)}
+      let reply=match kind {
+        Foreign.Optional => W.optionalReply(index)
+        Foreign.Prefix => W.prefixReply(index)
+        Foreign.Send => W.replyClass(index)
+        _ => W.queryReply(index)
+      }
       replies[n]=reply
       n=n+1
       if !reply.success || reply.size==ReplySize.Oversize {break}
-      if (kind==2 || kind==3) && (reply.size!=ReplySize.Word || (kind==3 && reply.dirty)) {break}
-      if kind==4 && reply.size!=ReplySize.Empty && (reply.size==ReplySize.Short || !reply.nonzero) {break}
+      if (kind==Foreign.Word || kind==Foreign.Address) && (reply.size!=ReplySize.Word || (kind==Foreign.Address && reply.dirty)) {break}
+      if kind==Foreign.Prefix && reply.size!=ReplySize.Word && reply.size!=ReplySize.Long {break}
+      if kind==Foreign.Optional && reply.size!=ReplySize.Empty && (reply.size==ReplySize.Short || !reply.nonzero) {break}
     }
     let selected=Slice.view(&replies,0,n)
     if accepts {
@@ -422,7 +430,7 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
     let mut more=false
     while n>0 {n=n-1
       counters[n]=counters[n]+1
-      let choices:usize=if classes[n]==4 {14} else if classes[n]==1 {6} else {12}
+      let choices:usize=if classes[n]==Foreign.Optional || classes[n]==Foreign.Prefix {14} else if classes[n]==Foreign.Send {6} else {12}
       if counters[n]<choices {more=true
         break}
       counters[n]=0

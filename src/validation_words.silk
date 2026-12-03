@@ -51,6 +51,11 @@ pub fn queryReply(index:usize) -> Reply {
   let k=index%6
   return Reply{success:index<6,dirty:k==3,nonzero:false,size:if k==0 {ReplySize.Empty} else if k==1 {ReplySize.Short} else if k<4 {ReplySize.Word} else if k==4 {ReplySize.Long} else {ReplySize.Oversize}}
 }
+// A prefix decoder additionally admits a long word in either address range.
+pub fn prefixReply(index:usize) -> Reply {
+  let k=index%7
+  return Reply{success:index<7,dirty:k==3 || k==5,nonzero:false,size:if k==0 {ReplySize.Empty} else if k==1 {ReplySize.Short} else if k<4 {ReplySize.Word} else if k<6 {ReplySize.Long} else {ReplySize.Oversize}}
+}
 pub fn optionalReply(index:usize) -> Reply {
   let k=index%7
   return Reply{success:index<7,dirty:false,nonzero:k==3 || k==5,size:if k==0 {ReplySize.Empty} else if k==1 {ReplySize.Short} else if k<4 {ReplySize.Word} else if k<6 {ReplySize.Long} else {ReplySize.Oversize}}
@@ -59,7 +64,7 @@ pub struct Assignment {pub temporary:bool,pub slot:usize,pub value:usize}
 impl Copy for Assignment {}
 pub struct Condition {pub id:usize,pub nonzero:bool}
 impl Copy for Condition {}
-pub enum CallKind { Available, Stipend, Query, Optional }
+pub enum CallKind { Available, Stipend, Query, PrefixQuery, Optional }
 pub struct Request {
   pub kind:CallKind,pub target:usize,pub amount:usize,pub selector:u32,
   pub selfArgument:bool,pub argument:usize,pub quantity:usize,
@@ -381,20 +386,25 @@ impl Arena {
             store.generation=store.generation+1}
           OTHER
         }
-        Flat.StaticQuery{target,selector,selfArgument,addressResult} => {
+        Flat.StaticQuery{target,selector,selfArgument,addressResult,prefix} => {
           let call=handoffs.length()
           if call>=replies.length || inputs.creating {fail Refusal.Unsupported}
           let reply=replies[call]
           if reply.size==ReplySize.Bounded {fail Refusal.Unsupported}
-          run store.suspend(&mut handoffs.*,Request{kind:CallKind.Query,target:run previous(&ids,target),amount:run self.natural(0),
+          run store.suspend(&mut handoffs.*,Request{kind:if prefix {CallKind.PrefixQuery} else {CallKind.Query},target:run previous(&ids,target),amount:run self.natural(0),
             selector:selector,selfArgument:selfArgument,argument:OTHER,quantity:OTHER})
-          if !reply.success || reply.size!=ReplySize.Word || (addressResult && reply.dirty) {
+          if !reply.success || (reply.size!=ReplySize.Word && !(prefix && reply.size==ReplySize.Long)) || (!prefix && addressResult && reply.dirty) {
             store.rejected=true
             store.callRejected=true
             store.bubble=!reply.success && reply.size!=ReplySize.Empty && reply.size!=ReplySize.Oversize
             return OTHER
           }
-          run self.node(REPLY_WORD,Word.zero(),if reply.dirty {1} else {0},call)
+          let word=run self.node(REPLY_WORD,Word.zero(),if reply.dirty {1} else {0},call)
+          if prefix && addressResult {
+            let mask=Word.fromU64(1).shiftLeft(Word.fromU64(160)).wrappingSub(Word.fromU64(1))
+            let low=run self.value(mask)
+            run self.op(0x16,word,low,inputs)
+          } else {word}
         }
         Flat.Send{target,amount,stipend} => {
           let call=handoffs.length()
