@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Replay each captured root frame from its frozen prestate on a fresh Cancun VM."""
+import argparse
+import gzip
+import json
+from pathlib import Path
+
+from anchor_observations import Corpus, digest, restore
+from eth.vm.message import Message
+from eth.vm.transaction_context import BaseTransactionContext
+
+
+def semantic(frame):
+    # Exact gas forwarding depends on the access list warmed by earlier fixture
+    # calls. Resource exhaustion is still an observed terminal status.
+    return {key: ([semantic(child) for child in value] if key == "children" else value)
+            for key, value in frame.items() if key != "gas"}
+
+
+def replay(path, metadata=None, observer=Corpus, check_extra=None):
+    content = gzip.decompress(path.read_bytes())
+    if metadata and metadata["sha256"] != digest(content):
+        raise ValueError(f"{path} disagrees with the corpus index")
+    data = json.loads(content)
+    if metadata and metadata["root_cases"] != len(data["cases"]):
+        raise ValueError(f"{path} has an unexpected root case count")
+    artifact = {key: "0x" + data["blobs"][data[digest]]
+                for key, digest in (("bytecode", "creation"), ("deployedBytecode", "runtime"))}
+    oracle = observer(data["project"], artifact)
+    vm = oracle.vm()
+    for i, expected in enumerate(data["cases"]):
+        env = expected["environment"]
+        state = restore(vm, data, expected["before"], env)
+        account = bytes.fromhex(expected["address"])
+        create = expected["kind"] == "create"
+        msg = Message(gas=expected["gas"], to=b"" if create else account,
+                      sender=bytes.fromhex(expected["sender"]), value=int(expected["value"], 16),
+                      data=bytes.fromhex(data["blobs"][expected["data"]]),
+                      code=bytes.fromhex(data["blobs"][expected["code"]]),
+                      code_address=bytes.fromhex(expected["code_address"]) or None,
+                      create_address=account if create else None, is_static=expected["static"],
+                      should_transfer_value=expected["transfer_value"])
+        tx = BaseTransactionContext(env["gas_price"], bytes.fromhex(env["origin"]))
+        computation = state.computation_class
+        call = computation.apply_create_message if create else computation.apply_message
+        call(state, msg, tx)
+        actual = oracle.data["cases"].pop()
+        if semantic(expected) != semantic(actual):
+            changed = [key for key in semantic(expected) if semantic(expected)[key] != semantic(actual).get(key)]
+            raise RuntimeError(f"{path.name} frame {i} differs in {', '.join(changed)}")
+        if check_extra is not None:
+            check_extra(data, i, actual, oracle)
+    return len(data["cases"])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", type=Path, help="replay every file listed in this frozen corpus")
+    parser.add_argument("fixtures", nargs="*", type=Path)
+    args = parser.parse_args()
+    if bool(args.suite) == bool(args.fixtures):
+        parser.error("specify a suite or individual fixture files")
+    if args.suite:
+        index = json.loads((args.suite / "index.json").read_text())
+        expected = {name + ".json.gz" for name in index}
+        if expected != {p.name for p in args.suite.glob("*.json.gz")} or not expected:
+            raise ValueError("fixture inventory disagrees with index.json")
+        fixtures = [(args.suite / (name + ".json.gz"), stats) for name, stats in index.items()]
+    else:
+        fixtures = [(path,None) for path in args.fixtures]
+    for path, stats in fixtures:
+        print(path.name, replay(path, stats), "root frames reproduced", flush=True)
