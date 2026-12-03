@@ -6,7 +6,6 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +13,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from refinement_anchors import replay
+from execution_manifest import verify_executions
 from eth.vm.message import Message
 from eth_hash.auto import keccak
 
@@ -94,20 +94,36 @@ def main():
     assert len(corpus["cases"]) == 30 and sum(len(c["children"]) for c in corpus["cases"]) == 4
     storage = project_storage(corpus)
     tool = args.tenet.resolve()
+    receipts = runpy.run_path(str(HERE / "check-receipts.py"))
+    verifier = subprocess.check_output([tool, "verifier", "--install"], text=True).strip()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        (root / "weth.tenet").write_bytes(frozen)
-        for name in ("solvency", "withdraw", "stretch", "guarded"):
-            shutil.copyfile(HERE / f"{name}.tenet", root / f"{name}.tenet")
-        (root / "LAWS.tenet").write_text("import Base\nimport Tenet.Uniform as U\nimport ./weth.tenet as W\nimport ./guarded.tenet as G\n")
+        receipts["stage_project"](root, *receipts["sources"]())
+        assert (root / "weth.tenet").read_bytes() == frozen
+        laws = (root / "LAWS.tenet").read_bytes()
+        assert hashlib.sha256(laws).hexdigest() == "6326c4065df091f43548ad69d43ac477256f4faf33849844f859ae4f5b579a69"
         proof = root / "PROOF.tenet"
-        proof.write_text("import Base\nimport ./LAWS.tenet as L\n")
         book, output = root / "weth.bendtt", root / "release.json"
-        subprocess.run([tool, "build", "--release", proof, "-o", output], check=True)
-        subprocess.run([tool, "prove", "--verdict", proof, "-o", book], check=True)
+        env = {"PATH": "/nonexistent", "HOME": directory, "TENET_BENDTT": verifier}
+        native = root / "native.json"
+        subprocess.run([tool, "build", proof, "-o", native], cwd=root,
+                       env=dict(env, TENET_BENDTT="/absent/bendtt", TENET_BEND="/absent/bend"), check=True, timeout=600)
+        subprocess.run([tool, "build", "--release", proof, "-o", output], cwd=root, env=env, check=True, timeout=1200)
+        subprocess.run([tool, "prove", "--verdict", proof, "-o", book], cwd=root, env=env, check=True, timeout=1200)
         artifact = json.loads(output.read_bytes())
         assert artifact["manifest"]["kernels"] == ["silk", "lean-bendtt"]
-        assert hashlib.sha256(book.read_bytes()).hexdigest() == artifact["manifest"]["checkedBookSha256"]
+        fast = json.loads(native.read_bytes())
+        assert fast["manifest"]["kernels"] == ["silk"]
+        fast["manifest"]["kernels"] = artifact["manifest"]["kernels"]
+        assert fast == artifact
+        assert artifact["manifest"]["lawsFileSha256"] == hashlib.sha256(laws).hexdigest()
+        assert artifact["manifest"]["unsafe"] == []
+        methods = ("name", "symbol", "decimals", "totalSupply", "balanceOf", "allowance", "receive", "fallback", "deposit",
+                   "withdraw.open", "withdraw.resume", "approve", "transfer", "transferFrom")
+        verify_executions(artifact, book.read_bytes(), [(root / name).read_bytes() for name in artifact["sourceUris"]], {
+            "execution.observations": ("observations", ["solvent"]),
+            "execution.stretches": ("receipts", ["ensures." + method for method in methods]),
+        }, receipt_table="receipts.local")
         creation, runtime = (bytes.fromhex(artifact[key][2:]) for key in ("bytecode", "deployedBytecode"))
         assert creation.endswith(runtime)
         def differences(cases, candidate):
