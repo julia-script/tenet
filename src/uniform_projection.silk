@@ -7,7 +7,7 @@ import kernel_eval as Eval { Relation }
 import kernel_words as W
 import kernel_text { FormatError }
 import refinement_base { authentic }
-import uniform_map_reads { MapReads }
+import uniform_map_reads { MapKey, MapReads }
 import flat { Flat, Program, Operator, Fact }
 import word { Word }
 import uniform_semantics { Fork,CalldataSize, Contract, Method, EMPTY_RESULT, isAddress, emptyInitializer }
@@ -274,18 +274,22 @@ effect fn shape(c:&mut Core,b:&Book,state:usize,emptyState:&[u8],clearName:&[u8]
   return move r
 }
 
-effect fn mapIndex(c:&mut Core,term:usize,symbols:&[Symbol],fuel:&mut usize) -> usize ! Error ? &mut Allocator {
+effect fn mapIndex(c:&mut Core,b:&Book,term:usize,symbols:&[Symbol],fuel:&mut usize) -> usize ! Error ? &mut Allocator {
   let who=run whnf(&mut c.*,term,&mut fuel.*)
+  if c.free.get(who)==0 {
+    let literal=run W.readWidth(&mut c.*,b,who,160,&mut fuel.*)
+    if literal.byteLength()==0 {return 1}
+    fail ProjectionError.Unsupported
+  }
   let address=run asNode(&c.*,who,K.VAR)
   if address.a>=symbols.length || !symbols[address.a].address || symbols[address.a].keyIndex==usize.MAX {fail ProjectionError.Unsupported}
   return symbols[address.a].keyIndex
 }
 
-effect fn entryIndex(c:&mut Core,call:&Call,depth:usize,cells:&mut MapReads,symbols:&[Symbol],fuel:&mut usize) -> usize ! Error ? &mut Allocator {
-  let outer=run mapIndex(&mut c.*,call.args[1],symbols,&mut fuel.*)
-  if depth==1 {return outer}
-  let inner=run mapIndex(&mut c.*,call.args[2],symbols,&mut fuel.*)
-  return outer*cells.addresses.length()+inner
+effect fn entryIndex(c:&mut Core,b:&Book,call:&Call,depth:usize,symbols:&[Symbol],fuel:&mut usize) -> MapKey ! Error ? &mut Allocator {
+  let outer=run mapIndex(&mut c.*,b,call.args[1],symbols,&mut fuel.*)
+  let inner=if depth==1 {usize.MAX} else {run mapIndex(&mut c.*,b,call.args[2],symbols,&mut fuel.*)}
+  return MapKey{outer:outer,inner:inner}
 }
 
 fn addressMask() -> Word {
@@ -334,13 +338,13 @@ effect fn arithmetic(c:&mut Core,b:&Book,t:usize,symbols:&[Symbol],cells:&mut Ma
     if flat || nested {
       let levels:usize=if flat {1} else {2}
       let access=run spine(&c.*,term,levels+1)
-      let index=run entryIndex(&mut c.*,&access,levels,&mut cells.*,symbols,&mut fuel.*)
+      let index=run entryIndex(&mut c.*,b,&access,levels,symbols,&mut fuel.*)
       let table=run whnf(&mut c.*,access.args[0],&mut fuel.*)
       let mut version=cells.snapshots.length()
       while version>0 {
         version=version-1
         let snapshot=cells.snapshots.get(version)
-        if snapshot.depth==levels && (run same(&mut c.*,table,snapshot.term,&mut fuel.*)) {
+        if snapshot.depth==levels && index.available(snapshot.available) && (run same(&mut c.*,table,snapshot.term,&mut fuel.*)) {
           let captured=run cells.read(&mut p.*,version,index)
           if captured==u32.MAX {fail ProjectionError.Unsupported}
           return captured
@@ -348,7 +352,7 @@ effect fn arithmetic(c:&mut Core,b:&Book,t:usize,symbols:&[Symbol],cells:&mut Ma
       }
       // A pure local put can be read before its map has ever occupied storage.
       let update=run application(&c.*,b,table,if flat {b"map__words_3a_put"} else {b"map__words_3a_nested__put"},levels+2)
-      if (run entryIndex(&mut c.*,&update,levels,&mut cells.*,symbols,&mut fuel.*))!=index {fail ProjectionError.Unsupported}
+      if !index.equal(run entryIndex(&mut c.*,b,&update,levels,symbols,&mut fuel.*)) {fail ProjectionError.Unsupported}
       return run arithmetic(&mut c.*,b,update.args[levels+1],symbols,&mut cells.*,width,depth+1,&mut fuel.*,&mut p.*)
     }
   }
@@ -725,8 +729,19 @@ effect fn snapshot(c:&mut Core,r:&Record,keys:&List<u32>,first:usize,symbols:&mu
       let low=run p.add(Flat.Constant{value:mask(bits)})
       id=run p.apply(Operator.And,&[id,low])
     }
-    if level!=0 {run cells.capture(&mut p.*,field,keys.get(i),level)}
-    run bind(&mut symbols.*,first+i,Symbol{id:id,mapping:level!=0,address:isAddress(r.addresses,i),caller:false,bits:bits,keyIndex:usize.MAX})
+    let address=isAddress(r.addresses,i)
+    let keyIndex=if address {cells.addresses.length()} else {usize.MAX}
+    if address {run cells.addresses.append(id)}
+    run bind(&mut symbols.*,first+i,Symbol{id:id,mapping:level!=0,address:address,caller:false,bits:bits,keyIndex:keyIndex})
+    i=i+1
+  }
+  run captureMaps(r,keys,&slots.*,&mut cells.*,&mut p.*)
+}
+effect fn captureMaps(r:&Record,keys:&List<u32>,slots:&List<usize>,cells:&mut MapReads,p:&mut Program) -> () ! Error ? &mut Allocator {
+  let mut i:usize=0
+  while i<r.count {
+    let depth=r.levels.get(i)
+    if depth!=0 {run cells.capture(&mut p.*,slots.get(i),keys.get(i),depth)}
     i=i+1
   }
 }
@@ -760,6 +775,8 @@ effect fn specializePass(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,ar
   program.parameters=arity
   let mut symbols=List<Symbol>.make()
   run cells.addresses.append(run program.add(Flat.Environment{fact:Fact.Caller}))
+  run cells.addresses.append(run program.add(Flat.Constant{value:Word.fromU64(0)}))
+  run cells.addresses.append(run program.add(Flat.Environment{fact:Fact.SelfAddress}))
   i=0
   while i<arity {
     let input=run program.add(Flat.Parameter{index:usize.toU32(i)})
@@ -795,6 +812,7 @@ effect fn specializePass(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,ar
   run symbols.append(Symbol{id:run program.add(Flat.Environment{fact:Fact.Value}),mapping:false,address:false,caller:false,bits:256,keyIndex:usize.MAX})
   run symbols.append(Symbol{id:run program.add(Flat.Environment{fact:Fact.Caller}),mapping:false,address:true,caller:true,bits:160,keyIndex:0})
   run bind(&mut symbols,base+3,Symbol{id:run program.add(Flat.Environment{fact:Fact.Timestamp}),mapping:false,address:false,caller:false,bits:256,keyIndex:usize.MAX})
+  run bind(&mut symbols,base+5,Symbol{id:cells.addresses.get(2),mapping:false,address:true,caller:false,bits:160,keyIndex:2})
   let mut fresh=base+32
   let envTag=run c.put(K.LAB,1,W.nameId(b,b"chain_3a_Env"),0,0)
   let env=run data(&mut c.*,envTag,r.unit,envFields.asSlice())
@@ -960,7 +978,14 @@ effect fn specializePass(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,ar
       }
       let id=run program.add(Flat.StaticQuery{target:symbols.get(receiver.a).id,selector:usize.toU32(u64.toUsize(bytes4.limbs[0])),selfArgument:selfArgument,addressResult:addressResult,prefix:prefixReply})
       let neutral=run c.put(K.VAR,1,fresh,0,0)
-      run bind(&mut symbols,fresh,Symbol{id:id,mapping:false,address:addressResult,caller:false,bits:if addressResult {160} else {256},keyIndex:usize.MAX})
+      let keyIndex=if addressResult {cells.addresses.length()} else {usize.MAX}
+      if addressResult {
+        run cells.addresses.append(id)
+        // A STATICCALL cannot write storage. The current logical map versions
+        // can now be observed at this newly available address.
+        run captureMaps(r,&keys,&slots,&mut cells.*,&mut program)
+      }
+      run bind(&mut symbols,fresh,Symbol{id:id,mapping:false,address:addressResult,caller:false,bits:if addressResult {160} else {256},keyIndex:keyIndex})
       fresh=fresh+1
       tx=run apply(&mut c.*,step.args[7],&[neutral,record,bal])
       writes=writes+1
@@ -1141,8 +1166,9 @@ effect fn specializePass(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,ar
         let target=run whnf(&mut c.*,next.get(change),&mut fuel.*)
         let update=run application(&c.*,b,target,if levels==1 {b"map__words_3a_put"} else {b"map__words_3a_nested__put"},levels+2)
         if !(run same(&mut c.*,update.args[0],slots.get(change),&mut fuel.*)) {fail ProjectionError.Unsupported}
-        let index=run entryIndex(&mut c.*,&update,levels,&mut cells.*,symbols.asSlice(),&mut fuel.*)
+        let index=run entryIndex(&mut c.*,b,&update,levels,symbols.asSlice(),&mut fuel.*)
         physical=run cells.slot(&mut program,keys.get(change),levels,index)
+        if physical==u32.MAX {fail ProjectionError.Unsupported}
         update.args[levels+1]
       } else {run fieldWord(&mut c.*,r,change,next.get(change),&mut fuel.*)}
       let fieldWidth=run W.natural(&mut c.*,b,r.bits.get(change),&mut fuel.*)
