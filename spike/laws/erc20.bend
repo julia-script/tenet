@@ -1,5 +1,5 @@
 import Base
-import ../certificate/uniform.bend as U
+import ../../base/uniform.bend as U
 import ../../base/stretch.bend as L
 import ./premises.bend as P
 import ../../base/chain.bend as C

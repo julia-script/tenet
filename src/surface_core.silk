@@ -8,7 +8,7 @@ import contract_syntax as CS { Span, ContractError }
 import kernel_terms { lookupName, intern, add, label, pair, constructor }
 import trust_native as Trust { Mark }
 import kernel_instance as InstanceCore
-import kernel { SourceOrigin, Book, Def, Emission, NameId, Quantity, Term, TermId }
+import kernel { LawDeclaration, ExecutionFamily, ExecutionTheorem, SourceOrigin, Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_live as Usage { LiveError }
 import kernel_slice as KernelSlice
 import kernel_text as Text { FormatError }
@@ -3958,6 +3958,17 @@ effect fn bindPredicate(scope:&mut List<Binding>,name:&[u8],ty:TermId,quantity:Q
 }
 // State and outcome roles come from the declaration, independent of the
 // spelling of a quantified variable or an import alias.
+fn lawOrdinal(m:&Module,index:usize) -> usize {
+  let mut total:usize=0
+  let mut i:usize=0
+  while i<index {
+    let n=m.tree.nodes.get(i)
+    if n.parent==S.ROOT && (n.form==Form.Law || n.form==Form.Ensures || n.form==Form.Invariant || n.form==Form.Transition) {total=total+1}
+    i=i+1
+  }
+  return total
+}
+
 effect fn structuredPredicate(st:&mut State,m:&Module,modules:&[Module],i:usize,last:usize) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let transition=m.tree.nodes.get(i).form==Form.Transition
@@ -4042,6 +4053,7 @@ effect fn structuredPredicate(st:&mut State,m:&Module,modules:&[Module],i:usize,
   let span=m.tree.nodes.get(i)
   let declared=run intern(&mut st.book,key.asSlice())
   let moduleName=run intern(&mut st.book,m.name.asSlice())
+  run st.book.lawDeclarations.append(LawDeclaration{name:declared,module:moduleName,ordinal:lawOrdinal(m,i)})
   run st.book.origins.append(SourceOrigin{name:declared,module:moduleName,start:span.start,end:m.tree.nodes.get(last-1).end})
 }
 effect fn structuredRule(st:&mut State,ctx:&mut Trust.Context,m:&Module,name:&[u8],ty:TermId,at:usize) -> ()
@@ -4068,6 +4080,7 @@ effect fn finishStructured(st:&mut State,ctx:&mut Trust.Context,m:&Module,module
   let typeKind=run add(&mut st.book,Term.Kind{quantity:q})
   let old=run Terms.variable(&mut st.book,1)
   let value=run Terms.variable(&mut st.book,0)
+  let mut invariants=List<NameId>.make()
   let mut joined=event
   let mut found=false
   let mut i=last+1
@@ -4079,6 +4092,7 @@ effect fn finishStructured(st:&mut State,ctx:&mut Trust.Context,m:&Module,module
       run keyword(&mut row,b"invariant")
       let predicate=run symbolName(&mut row)
       let key=run qualified(&st.*,m.name.asSlice(),predicate.asSlice())
+      run invariants.append(run intern(&mut st.book,key.asSlice()))
       let part=run Terms.call(&mut st.book,key.asSlice(),&[old,value],0)
       joined=if found {run typePair(&mut st.book,b"Pair",part,joined)} else {part}
       found=true
@@ -4125,8 +4139,8 @@ effect fn finishStructured(st:&mut State,ctx:&mut Trust.Context,m:&Module,module
   let lastNode=m.tree.nodes.get(last)
   let facts=Execution{state:state,protected:event,invariant:invariant,projection:tr,entry:entry,
     gifts:premises.get(1),steps:premises.get(2),clear:unit,empty:empty,init:init,initialized:premises.get(0)}
-  // Execution theorems require filled laws. Open-law inspection exposes the rule types alone.
-  if derive {run observeTheorem(&mut st.*,facts,laws.asSlice(),module,Span{start:lastNode.start,end:lastNode.end})}
+  // Open-law inspection exposes the rule types before their proofs are filled.
+  if derive {run observeTheorem(&mut st.*,facts,move invariants,laws.asSlice(),module,Span{start:lastNode.start,end:lastNode.end})}
   i=0
   while i<=last {
     if m.tree.nodes.get(i).form==Form.Transition {
@@ -4150,7 +4164,11 @@ effect fn finishStructured(st:&mut State,ctx:&mut Trust.Context,m:&Module,module
       let publicName=run qualified(&st.*,b"",name.asSlice())
       let title=run Uniform.symbol(b"execution.stretches.",publicName.asSlice())
       let node=m.tree.nodes.get(i)
-      if derive {run stretchTheorem(&mut st.*,facts,b"relational__stretches_3a_deployed",moveLaw,local,laws.asSlice(),title.asSlice(),module,Span{start:node.start,end:node.end})}
+      if derive {
+        let mut selected=List<NameId>.make()
+        run selected.append(run intern(&mut st.book,key.asSlice()))
+        run stretchTheorem(&mut st.*,facts,ExecutionFamily.Transition,move selected,b"relational__stretches_3a_deployed",moveLaw,local,laws.asSlice(),title.asSlice(),module,Span{start:node.start,end:node.end})
+      }
     }
     i=i+1
   }
@@ -4184,7 +4202,7 @@ effect fn lawInstance(st:&mut State,key:&[u8],values:&[TermId]) -> NameId ! Elab
   let decl=definition(&st.book,template.name)
   return run closedInstance(&mut st.*,decl,template,values)
 }
-effect fn publishTheorem(st:&mut State,prefix:&[u8],suffix:&[u8],theorem:NameId,module:NameId,span:Span) -> ()
+effect fn publishTheorem(st:&mut State,prefix:&[u8],suffix:&[u8],theorem:NameId,family:ExecutionFamily,laws:List<NameId>,module:NameId,span:Span) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let result=run Uniform.symbol(prefix,suffix)
   let name=run intern(&mut st.book,result.asSlice())
@@ -4192,19 +4210,20 @@ effect fn publishTheorem(st:&mut State,prefix:&[u8],suffix:&[u8],theorem:NameId,
   let signature=st.book.defs.asSlice()[definition(&st.book,theorem)].annotation
   run register(&mut st.*,result.asSlice(),signature,proof,false)
   run st.book.origins.append(SourceOrigin{name:name,module:module,start:span.start,end:span.end})
+  run st.book.executions.append(ExecutionTheorem{name:name,instance:theorem,family:family,laws:move laws})
 }
 struct Execution {
   state:TermId, protected:TermId, invariant:TermId, projection:TermId,
   entry:TermId, gifts:TermId, steps:TermId, clear:TermId, empty:TermId, init:TermId, initialized:TermId
 }
 impl Copy for Execution {}
-effect fn observeTheorem(st:&mut State,f:Execution,prefix:&[u8],module:NameId,span:Span) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+effect fn observeTheorem(st:&mut State,f:Execution,laws:List<NameId>,prefix:&[u8],module:NameId,span:Span) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
   let id=run lawInstance(&mut st.*,b"deep__observations_3a_deployed",&[f.state,f.protected,f.invariant,f.projection,f.entry,f.gifts,f.steps,f.clear,f.empty,f.init,f.initialized])
-  run publishTheorem(&mut st.*,prefix,b"execution.observations",id,module,span)
+  run publishTheorem(&mut st.*,prefix,b"execution.observations",id,ExecutionFamily.Observation,move laws,module,span)
 }
-effect fn stretchTheorem(st:&mut State,f:Execution,theory:&[u8],law:TermId,local:TermId,prefix:&[u8],title:&[u8],module:NameId,span:Span) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+effect fn stretchTheorem(st:&mut State,f:Execution,family:ExecutionFamily,laws:List<NameId>,theory:&[u8],law:TermId,local:TermId,prefix:&[u8],title:&[u8],module:NameId,span:Span) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
   let id=run lawInstance(&mut st.*,theory,&[f.state,f.protected,f.invariant,f.projection,law,f.entry,f.gifts,f.steps,local,f.clear,f.empty,f.init,f.initialized])
-  run publishTheorem(&mut st.*,prefix,title,id,module,span)
+  run publishTheorem(&mut st.*,prefix,title,id,family,move laws,module,span)
 }
 effect fn frameTheorems(st:&mut State,v:EntryLaws.ViewTable,prefix:&[u8],module:NameId,span:Span,includeObservations:bool) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
@@ -4231,8 +4250,8 @@ effect fn frameTheorems(st:&mut State,v:EntryLaws.ViewTable,prefix:&[u8],module:
   let initialized=run Terms.call(&mut st.book,b"runtime_3a_initial__body",&[v.state,inv,v.empty,start],2)
   let facts=Execution{state:v.state,protected:unit,invariant:inv,projection:projection,entry:v.entry,
     gifts:gifts,steps:steps,clear:clear,empty:v.empty,init:v.init,initialized:initialized}
-  if includeObservations {run observeTheorem(&mut st.*,facts,prefix,module,span)}
-  run stretchTheorem(&mut st.*,facts,b"stretch_3a_deployed",law,local,prefix,b"execution.stretches",module,span)
+  if includeObservations {run observeTheorem(&mut st.*,facts,List<NameId>.make(),prefix,module,span)}
+  run stretchTheorem(&mut st.*,facts,ExecutionFamily.Receipt,move v.laws,b"stretch_3a_deployed",law,local,prefix,b"execution.stretches",module,span)
 }
 effect fn finishEntries(st:&mut State,m:&Module,modules:&[Module],node:usize,at:&mut Span) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
@@ -4409,6 +4428,7 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
             let key=state.book.names.asSlice()[u32.toUsize(o.name.index)].asSlice()
             let local=Slice.view(key,prefix.length(),key.length-prefix.length())
             if local.length>8 && equal(Slice.view(local,0,8),b"ensures.") {
+              run state.book.lawDeclarations.append(LawDeclaration{name:o.name,module:owner,ordinal:lawOrdinal(mod,i)})
               if ctx.build {run ctx.marks.append(Trust.SourceName{key:run Bytes.copy(key),name:run Bytes.copy(local),module:run Bytes.copy(mod.name.asSlice()),markType:Mark.Human})}
               if inspect {
                 let def=state.book.defs.get(firstDef+j)
@@ -4494,7 +4514,7 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
     let d=definition(&state.book,template.name)
     if inspect && d==usize.MAX {k=k+1
       continue}
-    if ctx.build {run ctx.bodies.append(Trust.Body{name:template.name,term:state.book.defs.asSlice()[d].body})}
+    if stateful || ctx.build {run ctx.bodies.append(Trust.Body{name:template.name,term:state.book.defs.asSlice()[d].body})}
     if j==state.instances.length() && !ordinaryWrapper(&state,template.name) {drop run makeInstance(&mut state,d,template,&[],true)}
   }
   k=0
@@ -4510,7 +4530,9 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
     signature.annotation=ty
     k=k+1
   }
-  if ctx.build {
+  // Prove and build export identical source dependency closures. Trust policy
+  // still runs only in build, after checking the same declarations.
+  if stateful || ctx.build {
     // A forwarded static call is a private marker until its concrete
     // parameters are known. Its source dependency is the callee template,
     // together with each supplied closed expression.
