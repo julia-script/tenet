@@ -23,3 +23,15 @@ python tools/erc20/record.py --solc ../erc20-solc/node_modules/.bin/solcjs \
   --anchor-tools ../erc20-input/tools --output /tmp/openzeppelin.json.gz
 cmp tools/erc20/openzeppelin.json.gz /tmp/openzeppelin.json.gz
 ```
+
+## Release bytecode
+
+The runtime gate builds the complete frozen contract on an empty executable path with both kernels. The artifact is 3,938 bytes of creation code and 3,815 bytes of runtime at the first verified revision. Its source storage layout is admin at slot 0, supply at 1, balances at 2 and nested allowances at 3. The independent OpenZeppelin adapter stores its owner immutably in code, keeps supply at slot 2 and stores its two short metadata strings. The comparison checks those values and both mappings under the respective layouts at every recorded state boundary.
+
+All 40 frozen Cancun receipts and all 30 pinned OpenZeppelin behavior tests passed locally. Exchanging the equal-typed balance and needed amount in the checked custom error changes a recorded receipt and fails symbolic validation against the original book. The additional solc address-slot test preloads high padding bits, then checks both complete storage words after reads, successful writes, dirty ABI inputs and static failures. Stored addresses can be read, written and compared within this domain. The current map-key projection accepts arguments and the caller. The release gate uses an empty law module to isolate execution and refinement. The complete frozen inventory of ERC-20 laws has its own proof gate.
+
+```sh
+python tools/erc20/check_runtime.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../erc20-input/spike/s2/contracts/erc20/token.tenet --output /tmp/erc20-release.json
+tools/test-s2-contracts --suite erc20 --artifact /tmp/erc20-release.json
+```
