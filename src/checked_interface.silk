@@ -14,7 +14,7 @@ import silk.num.usize
 
 pub struct Method {pub name:Bytes,pub selector:u32,pub payable:bool,pub params:usize,pub addresses:u64,pub unit:bool,pub start:usize}
 pub struct Constructor {pub params:usize,pub payable:bool,pub addresses:u64,pub start:usize}
-pub struct Interface {pub constructor:Constructor,pub name:Bytes,pub methods:List<Method>,pub maps:List<bool>,pub abi:Bytes,pub layout:Bytes}
+pub struct Interface {pub constructor:Constructor,pub name:Bytes,pub methods:List<Method>,pub mapDepths:List<usize>,pub abi:Bytes,pub layout:Bytes}
 
 effect fn separator(out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
   if out.length()!=0 {run out.append(b",")}
@@ -123,22 +123,25 @@ effect fn members(iface:&mut Interface,src:&[u8],schema:&CS.Contract,tree:&S.Syn
 effect fn storage(iface:&mut Interface,src:&[u8],schema:&CS.Contract,at:&mut Span) -> ()
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut hasMap=false
+  let mut hasNested=false
   run iface.layout.append(b"{\"storage\":[")
   let mut i:usize=0
   while i<schema.fields.length() {
     let f=schema.fields.get(i)
     at.*=f.typeName
-    let map=f.outer==160 && f.inner==0
-    if !map && !equal(CS.bytes(src,f.typeName),b"U256") {fail ContractError.Unsupported}
-    run iface.maps.append(map)
-    hasMap=hasMap || map
+    if f.outer!=0 && f.outer!=160 || f.inner!=0 && f.inner!=160 {fail ContractError.Unsupported}
+    let depth:usize=if f.inner!=0 {2} else if f.outer!=0 {1} else {0}
+    if depth==0 && !equal(CS.bytes(src,f.typeName),b"U256") {fail ContractError.Unsupported}
+    run iface.mapDepths.append(depth)
+    hasMap=hasMap || depth!=0
+    hasNested=hasNested || depth==2
     if i!=0 {run iface.layout.append(b",")}
     run iface.layout.append(b"{\"label\":\"")
     run iface.layout.append(CS.bytes(src,f.name))
     run iface.layout.append(b"\",\"slot\":\"")
     run number(&mut iface.layout,i)
     run iface.layout.append(b"\",\"offset\":0,\"type\":\"")
-    run iface.layout.append(if map {b"t_mapping(t_address,t_uint256)"} else {b"t_uint256"})
+    run iface.layout.append(if depth==2 {b"t_mapping(t_address,t_mapping(t_address,t_uint256))"} else if depth==1 {b"t_mapping(t_address,t_uint256)"} else {b"t_uint256"})
     run iface.layout.append(b"\"}")
     i=i+1
   }
@@ -147,6 +150,9 @@ effect fn storage(iface:&mut Interface,src:&[u8],schema:&CS.Contract,at:&mut Spa
   if hasMap {
     run iface.layout.append(b",\"t_address\":{\"encoding\":\"inplace\",\"label\":\"address\",\"numberOfBytes\":\"20\"}")
     run iface.layout.append(b",\"t_mapping(t_address,t_uint256)\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_uint256\",\"label\":\"mapping(address => uint256)\",\"numberOfBytes\":\"32\"}")
+  }
+  if hasNested {
+    run iface.layout.append(b",\"t_mapping(t_address,t_mapping(t_address,t_uint256))\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_mapping(t_address,t_uint256)\",\"label\":\"mapping(address => mapping(address => uint256))\",\"numberOfBytes\":\"32\"}")
   }
   run iface.layout.append(b"}}")
 }
@@ -166,7 +172,7 @@ pub effect fn parse(src:&[u8],at:&mut Span) -> Interface ! ContractError | OutOf
     if tree.nodes.get(j).form==Form.Contract {fail ContractError.Duplicate}
     j=j+1
   }
-  let mut iface=Interface{constructor:Constructor{params:0,payable:false,addresses:0,start:tree.nodes.get(node).start},name:run Bytes.copy(CS.bytes(src,schema.name)),methods:List<Method>.make(),maps:List<bool>.make(),abi:Bytes.make(),layout:Bytes.make()}
+  let mut iface=Interface{constructor:Constructor{params:0,payable:false,addresses:0,start:tree.nodes.get(node).start},name:run Bytes.copy(CS.bytes(src,schema.name)),methods:List<Method>.make(),mapDepths:List<usize>.make(),abi:Bytes.make(),layout:Bytes.make()}
   run namedEvents(&mut iface.abi,src,&tree,&mut at.*)
   run members(&mut iface,src,&schema,&tree,&mut at.*)
   run storage(&mut iface,src,&schema,&mut at.*)
