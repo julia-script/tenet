@@ -177,6 +177,9 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
     if module.length!=0 {
       let key=run qualified(st,module,path.asSlice())
       let index=lookupName(&st.book,key.asSlice())
+      // Shipped modules expose exactly the declarations in their loaded
+      // source. A spelling for a private specialization has no fallback.
+      if index==usize.MAX && !authored(module,st.root.asSlice()) {fail ElabError.Invalid}
       if index<st.publicNames.length() && !st.publicNames.get(index) {fail ElabError.Invalid}
       return move key
     }
@@ -4173,7 +4176,7 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
 // The ordinary compiler still rejects the first unfilled law.
 pub struct Claim { pub title:Bytes, pub statement:TermId }
 pub struct LawInspection {
-  pub obligations:List<Claim>, pub base:List<bool>, pub digest:[u8;32],
+  pub obligations:List<Claim>, pub base:List<bool>, pub sourceBase:bool, pub digest:[u8;32],
 }
 impl LawInspection {
   effect fn record(self:&mut LawInspection,b:&Book,claim:Def) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -4181,7 +4184,7 @@ impl LawInspection {
     run self.obligations.append(Claim{title:move title,statement:claim.annotation})
   }
   pub fn make() -> LawInspection {
-    return LawInspection{obligations:List<Claim>.make(),base:List<bool>.make(),digest:[0;32]}
+    return LawInspection{obligations:List<Claim>.make(),base:List<bool>.make(),sourceBase:false,digest:[0;32]}
   }
 }
 pub effect fn inspectLaws(dir:&Path,root:&[u8],info:&mut LawInspection) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
@@ -4200,8 +4203,24 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
   let mut state=State{getters:List<Getter>.make(),reserved:run BaseNames.read(),wrappers:List<NameId>.make(),headerStatic:0,activeDef:u32.MAX,calls:List<ForwardCall>.make(),instantiating:0,forwards:List<NameId>.make(),seeking:false,publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:Book.make(),baseCount:0,pending:List<bool>.make(),root:run Bytes.copy(root)}
   let imported=run foundation(&mut state,&modules,root)
   if inspect {
-    let sourceBase=run Export.encode(&state.book)
-    info.digest=Sha256.hash(sourceBase.asSlice())
+    // A source library may introduce project-specific template instances
+    // later. Omit only pre-project names and fingerprint their immutable
+    // inputs in dependency order. The full exported book is still checked.
+    let mut digest=Sha256.make()
+    digest.update(b"Tenet Base sources v1\x00")
+    digest.update(&Sha256.hash(Source.read("base/upstream/base.bend")))
+    digest.update(&Sha256.hash(Source.read("base/foundation.tenet")))
+    let mut library:usize=0
+    while library<modules.length() {
+      let m=&modules.asSlice()[library]
+      if !authored(m.name.asSlice(),root) {
+        digest.update(&Sha256.hash(m.name.asSlice()))
+        digest.update(&Sha256.hash(m.source.asSlice()))
+      }
+      library=library+1
+    }
+    info.sourceBase=true
+    info.digest=(move digest).finish()
     run info.base.appendRepeated(false,state.book.names.length())
     let mut d:usize=0
     while d<state.baseCount {info.base.set(u32.toUsize(state.book.defs.get(d).name.index),true)
