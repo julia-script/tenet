@@ -16,7 +16,16 @@ runtime_3a_bytes Word.add Word.sub uniform_3a_write uniform_3a_emit runtime_3a_w
 access_3a_require__le access_3a_fit checked__words_3a_add checked__words_3a_sub runtime_3a_prefix runtime_3a_panic""".split()
 if "--available-send" in sys.argv:
     sys.argv.remove("--available-send")
-    roots.append("uniform_3a_send")
+    roots += """uniform_3a_send uniform_3a_try__send__stipend uniform_3a_guard Cmp.is__le Word.cmp
+                map__words_3a_NestedTable dispatch_3a_load__word""".split()
+if "--typed-query" in sys.argv:
+    sys.argv.remove("--typed-query")
+    roots += """uniform_3a_ask abi_3a_Abi.word runtime_3a_address__result access_3a_v1__word access_3a_v1__address
+                numbers_3a_Word.low numbers_3a_Word.num trace_3a_Address""".split()
+if "--optional-result" in sys.argv:
+    sys.argv.remove("--optional-result")
+    roots += """Bool.and checked__words_3a_div shifts_3a_left Word.mul uniform_3a_try__call Cmp.is__eq Cmp.is__ge Bool.not
+                runtime_3a_byte__length access_3a_prefix__word dispatch_3a_encode__blob access_3a_reply__case access_3a_fit__or""".split()
 records = {}
 variants = {}
 declarations = [
