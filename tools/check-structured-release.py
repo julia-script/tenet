@@ -24,7 +24,7 @@ def main():
     tool, anchors = args.tenet.resolve(), args.anchors.resolve()
     kernel = subprocess.check_output([tool, "verifier", "--install"], text=True).strip()
     with tempfile.TemporaryDirectory() as tmp:
-        for name, filename in (("guarded-init", "cap.tenet"), ("indicator", "indicator.tenet"), ("vault", "vault.tenet"), ("register", "register.tenet")):
+        for name, filename in (("guarded-init", "cap.tenet"), ("indicator", "indicator.tenet"), ("vault", "vault.tenet"), ("register", "register.tenet"), ("constructor", "main.tenet")):
             src = ROOT / "examples" / name
             project = Path(tmp) / name
             project.mkdir()
@@ -48,15 +48,17 @@ def main():
             book = project / "project.bendtt"
             subprocess.run([tool, "prove", "--verdict", "PROOF.tenet", "-o", book],
                            cwd=project, env=env, check=True, timeout=300)
-            invariant_laws = {"register": [], "indicator": ["dark"], "guarded-init": ["bounded"], "vault": ["solvent", "owed__is__sum"]}
-            transition_laws = {"register": [], "indicator": ["stable"], "guarded-init": [], "vault": ["only__you__withdraw", "pays__its__caller"]}
+            invariant_laws = {"constructor": [], "register": [], "indicator": ["dark"], "guarded-init": ["bounded"], "vault": ["solvent", "owed__is__sum"]}
+            transition_laws = {"constructor": [], "register": [], "indicator": ["stable"], "guarded-init": [], "vault": ["only__you__withdraw", "pays__its__caller"]}
             expected = {"execution.observations": ("observations", invariant_laws[name])}
             if name == "register":
                 expected["execution.stretches"] = ("receipts", ["ensures." + method for method in ("advance", "credit", "current", "last")])
+            if name == "constructor":
+                expected["execution.stretches"] = ("receipts", ["ensures.read"])
             for transition in transition_laws[name]:
                 expected["execution.stretches." + transition] = ("transitions", [transition])
             verify_executions(artifact, book.read_bytes(), [(project / uri).read_bytes() for uri in artifact["sourceUris"]], expected,
-                              receipt_table="terminal.checked" if name == "register" else "view.checked")
+                              receipt_table="terminal.checked" if name in {"register", "constructor"} else "view.checked")
             images = [bytes.fromhex(artifact[field][2:]) for field in ("bytecode", "deployedBytecode")]
             if name == "guarded-init":
                 cohorts = CAP["cap_cohorts"](anchors)

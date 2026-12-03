@@ -1,4 +1,5 @@
 //! Resolve terminal receipt cases against the public entries and storage record.
+import contract_actions as Actions
 import contract_syntax as CS { Contract, ContractError, Cursor, Span }
 import entry_laws as Entry { Claims }
 import uniform_contract as Uniform { Origin, symbol }
@@ -10,10 +11,23 @@ import silk.collections.slice { Slice }
 import silk.num.usize
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
-pub fn applies(contract:&Contract) -> bool {
+pub fn applies(contract:&Contract,source:&[u8],tree:&Syntax) -> bool {
   let mut i:usize=0
   while i<contract.members.length() {
     if contract.members.asSlice()[i].form==Form.Entry {return true}
+    i=i+1
+  }
+  i=0
+  while i<tree.nodes.length() {
+    if tree.nodes.get(i).form==Form.Ensures {
+      let mut cursor=CS.row(source,tree,i)
+      // The initializer name is reserved. Scan only this declaration's head.
+      while cursor.at<cursor.end && source[cursor.at]!=40 {
+        if CS.take(&mut cursor,b".") {
+          if CS.take(&mut cursor,b"init") && CS.take(&mut cursor,b"(") {return true}
+        } else {cursor.at=cursor.at+1}
+      }
+    }
     i=i+1
   }
   return false
@@ -38,6 +52,7 @@ effect fn prior(b:&mut Book,scope:&Scope<'_>,i:usize) -> TermId ! OutOfMemoryErr
 }
 effect fn word(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
   if depth>=64 {fail ContractError.Unsupported}
+  if CS.take(&mut c.*,b"0x") {return run Actions.hex(&mut b.*,&mut c.*)}
   let key=CS.bytes(c.source,run CS.ident(&mut c.*))
   if equal(key,scope.state) {
     run CS.need(&mut c.*,b".")
@@ -101,7 +116,8 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
   while i<contract.members.length() && !equal(key,CS.bytes(source,contract.members.asSlice()[i].name)) {i=i+1}
   if i==contract.members.length() {fail ContractError.Unknown}
   let method=&contract.members.asSlice()[i]
-  if method.form!=Form.View && method.form!=Form.Entry {fail ContractError.Unsupported}
+  let creating=method.form==Form.Init
+  if method.form!=Form.View && method.form!=Form.Entry && !creating {fail ContractError.Unsupported}
   run CS.need(&mut head,b"(")
   let count=method.args.length()
   let mut names=List<Span>.make()
@@ -208,13 +224,17 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
   drop run Uniform.define(&mut b.*,answerName.asSlice(),answerTy,answerBody,span,&mut origins.*)
   let lawPrefix=run symbol(law,b"ensures.")
   let lawName=run symbol(lawPrefix.asSlice(),key)
-  let selectedPrefix=run symbol(prefix,b"Call.")
-  let selectedName=run symbol(selectedPrefix.asSlice(),key)
-  let selected=run constructor(&mut b.*,selectedName.asSlice(),args.asSlice())
-  let callType=run Entry.named(&mut b.*,prefix,b"Call")
-  let methodFn=run Entry.named(&mut b.*,prefix,b"method")
+  let tagName=if creating {run symbol(prefix,b"InitArgs.Build")} else {
+    let selectedPrefix=run symbol(prefix,b"Call.")
+    run symbol(selectedPrefix.asSlice(),key)
+  }
+  let selected=run constructor(&mut b.*,tagName.asSlice(),args.asSlice())
+  let callType=run Entry.named(&mut b.*,prefix,if creating {b"InitArgs"} else {b"Call"})
+  let methodFn=run Entry.named(&mut b.*,prefix,if creating {b"init__method"} else {b"method"})
   let answers=run call(&mut b.*,answerName.asSlice(),args.asSlice(),0)
-  let mut ty=run call(&mut b.*,b"terminal__receipts_3a_row",&[st,callType,methodFn,selected,answers],3)
+  let empty=run Entry.named(&mut b.*,prefix,b"empty__state")
+  let mut ty=if creating {run call(&mut b.*,b"terminal__receipts_3a_CreateRow",&[st,callType,empty,methodFn,selected,answers],2)}
+    else {run call(&mut b.*,b"terminal__receipts_3a_row",&[st,callType,methodFn,selected,answers],3)}
   i=0
   while i<count {ty=run arrow(&mut b.*,Quantity.Copyable,u,ty)
     i=i+1}
@@ -223,10 +243,14 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
   let placeholder=run add(&mut b.*,Term.Rfl)
   needed.*=b.defs.length()
   drop run Uniform.define(&mut b.*,rowName.asSlice(),ty,placeholder,span,&mut origins.*)
-  let decoder=run Entry.named(&mut b.*,prefix,b"decode")
+  let decoder=run Entry.named(&mut b.*,prefix,if creating {b"init__decode"} else {b"decode"})
   let witness=run call(&mut b.*,rowName.asSlice(),args.asSlice(),0)
-  let mut raw=run call(&mut b.*,b"terminal__receipts_3a_Bound",&[st,callType,decoder,methodFn,selected,answers],2)
-  let mut checked=run call(&mut b.*,b"terminal__receipts_3a_establish",&[st,callType,decoder,methodFn,selected,answers,witness],6)
+  let mut raw=if creating {
+    let init=run Entry.named(&mut b.*,prefix,b"init")
+    run call(&mut b.*,b"terminal__receipts_3a_Created",&[st,callType,empty,init,decoder,selected,answers],2)
+  } else {run call(&mut b.*,b"terminal__receipts_3a_Bound",&[st,callType,decoder,methodFn,selected,answers],2)}
+  let mut checked=if creating {run call(&mut b.*,b"terminal__receipts_3a_created__from",&[st,callType,empty,decoder,methodFn,selected,answers,witness],7)}
+    else {run call(&mut b.*,b"terminal__receipts_3a_establish",&[st,callType,decoder,methodFn,selected,answers,witness],6)}
   i=0
   while i<count {
     raw=run arrow(&mut b.*,Quantity.Copyable,u,raw)
