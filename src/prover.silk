@@ -10,6 +10,10 @@ import silk.json.scanner { JsonError }
 import silk.json.value { Json }
 import model_properties { Declaration, PropertyError }
 import model_cases as ModelCases
+import checked_artifact as CheckedArtifact
+import uniform_semantics as CheckedModel
+import uniform_validator as ImageValidator
+import uniform_projection { ProjectionError }
 import core_words
 import kernel_stack as KernelStack
 import law_core as LawCore
@@ -210,38 +214,9 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
         run FileSystem.writeFile(&declarations,specs.asSlice())
       }
     }
-    if isContract && !build {
-      run prelude.stage(scratch,true,true,true)
-      if index!=0 {run proofContracts.append(ProofContract{index:index,source:run Bytes.copy(src),domains:move domains})}
-    } else if isContract {
-      let mut contract = match move run Effect.result(Views.parseWithDomains(src,domains.asSlice())) {
-        Result<Contract, SourceError | OutOfMemoryError>.Success { value } => move value
-        Result<Contract, SourceError | OutOfMemoryError>.Failure { error } => { drop error
-          run write(b"unsupported contract syntax in ", true)
-          run write(file.rawBytes(), true)
-          run write(b"\n", true)
-          return false }
-      }
-      run prelude.stage(scratch,contract.hasMaps(),contract.hasChecks(),contract.needsRuntime())
-      if build {
-        let mut roots=Bytes.make()
-        let mut m:usize=0
-        while m<contract.methods.length() {
-          run roots.append(contract.methods.asSlice()[m].name.asSlice())
-          run roots.append(b"\n")
-          m=m+1
-        }
-        if contract.fields.length()!=0 {run roots.append(b"entry\n")}
-        if contract.init.custom() {run roots.append(b"initial_state\ninitialize\n")}
-        let mut rootName=run Bytes.copy(filename.asSlice())
-        run rootName.append(b".roots")
-        let rootFile=run Path.joinBytes(scratch,rootName.asSlice())
-        run FileSystem.writeFile(&rootFile,roots.asSlice())
-      }
-      contract.imports=run Views.importsOf(copy.asSlice())
-      copy=run chain_model.book(&contract)
-      run inputs.contracts.append(move contract)
-      run inputs.indices.append(index)
+    if isContract {
+      if !build {run prelude.stage(scratch,true,true,true)}
+      if build || index!=0 {run proofContracts.append(ProofContract{index:index,source:run Bytes.copy(src),domains:move domains})}
     }
     if safety {run structured.append(index)
       run Laws.declarations(src,index,&mut inputs.properties)}
@@ -250,8 +225,8 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
   }
   // Keep the rewritten local imports and original declarations until the full
   // graph is known. An entry-scoped law always checks the actual uniform entry.
+  inputs.uniformEntries=sourceEntries
   if !build && sourceEntries {
-    inputs.uniformEntries=true
     let mut i:usize=0
     while i<proofContracts.length() {run inputs.indices.append(proofContracts.asSlice()[i].index)
       i=i+1}
@@ -272,12 +247,37 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
     let path=run Path.joinBytes(scratch,staged.asSlice())
     let source=run FileSystem.readFile(&path)
     contract.imports=run Views.importsOf(source.asSlice())
-    let model=run chain_model.book(&contract)
-    run FileSystem.writeFile(&path,model.asSlice())
+    if build {
+      if sourceEntries {run prelude.stage(scratch,true,true,true)}
+      else {run prelude.stage(scratch,contract.hasMaps(),contract.hasChecks(),contract.needsRuntime())}
+    }
+    if build {
+      let mut roots=Bytes.make()
+      if sourceEntries {run roots.append(b"observed_entry\nobserved_init\nstep\nentry\ninit\n")}
+      else {
+        let mut m:usize=0
+        while m<contract.methods.length() {
+          run roots.append(contract.methods.asSlice()[m].name.asSlice())
+          run roots.append(b"\n")
+          m=m+1
+        }
+        if contract.fields.length()!=0 {run roots.append(b"entry\n")}
+        if contract.init.custom() {run roots.append(b"initial_state\ninitialize\n")}
+      }
+      let mut rootName=run Bytes.copy(staged.asSlice())
+      run rootName.append(b".roots")
+      let rootFile=run Path.joinBytes(scratch,rootName.asSlice())
+      run FileSystem.writeFile(&rootFile,roots.asSlice())
+    }
+    if !sourceEntries {
+      let model=run chain_model.book(&contract)
+      run FileSystem.writeFile(&path,model.asSlice())
+    }
     run inputs.contracts.append(move contract)
     run inputs.indices.append(item.index)
     proof=proof+1
   }
+  if sourceEntries {return true}
   if inputs.contracts.length()==1 && inputs.contracts.asSlice()[0].transientCount!=0 {
     let parent=match move run files.asSlice()[0].parent() {
       Option<Path>.Some{value} => move value
@@ -563,6 +563,43 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   if let Option<Path>.Some { value: path } = &output.* {
     if build {
       let module = run name(inputs.indices.get(0))
+      if inputs.uniformEntries {
+        let index=inputs.indices.get(0)
+        let mut prefix=run Bytes.copy(Slice.view(module.asSlice(),0,module.length()-5))
+        run prefix.append(b"_3a_")
+        let source=&inputs.contracts.asSlice()[0]
+        let mut savedName=run Bytes.copy(module.asSlice())
+        run savedName.append(b".source")
+        let savedPath=run Path.joinBytes(scratch,savedName.asSlice())
+        let original=run FileSystem.readFile(&savedPath)
+        let checked=match move run Effect.result(CheckedArtifact.deploy(nativeBookText.asSlice(),prefix.asSlice(),source,&files.asSlice()[index],original.asSlice())) {
+          Result<CheckedModel.Contract,FormatError | CheckError | ProjectionError | WriterError | OutOfMemoryError>.Success{value} => move value
+          Result<CheckedModel.Contract,FormatError | CheckError | ProjectionError | WriterError | OutOfMemoryError>.Failure{error} => {
+            match move error {OutOfMemoryError oom => {fail move oom}
+              WriterError why => {fail move why}
+              _ => {run write(b"unsupported checked contract representation\n",true)
+                return 1}}
+          }
+        }
+        if let Option<CandidateImage>.Some {value:image} = &candidate.* {
+          if !(run ImageValidator.verify(&checked,image.creation.asSlice(),image.runtimeCode.asSlice())) {run write(b"candidate bytecode refinement rejected\n",true)
+            return 1}
+          run write(b"candidate refinement checked\n",false)
+          return 0
+        }
+        let uris=run sourceUris(&files)
+        let trust=run FileSystem.readFile(&reportPath)
+        return match move run Effect.result(CheckedArtifact.publish(&path,&checked,source,nativeBookText.asSlice(),uris.asSlice(),&inputs.hashes,&inputs.hashes.asSlice()[lawsIndex],inputs.laws.asSlice(),trust.asSlice(),verdict)) {
+          Result<i32,AssemblyError | AtomicWriteError | WriterError | OutOfMemoryError>.Success{value} => value
+          Result<i32,AssemblyError | AtomicWriteError | WriterError | OutOfMemoryError>.Failure{error} => match move error {
+            AssemblyError _ => {run write(b"could not assemble checked contract\n",true)
+              1}
+            AtomicWriteError e => {fail move e}
+            WriterError e => {fail move e}
+            OutOfMemoryError e => {fail move e}
+          }
+        }
+      }
       let stack=KernelStack.acquire()
       let lowering=run Effect.result(core_words.compile(nativeBookText.asSlice(),Slice.view(module.asSlice(),0,module.length()-5),&mut inputs.contracts.asMutSlice()[0]))
       KernelStack.restore(&stack)
