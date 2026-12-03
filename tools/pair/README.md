@@ -80,3 +80,15 @@ python tools/pair/sqrt.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
   --solc /tmp/uniswap-math/node_modules/.bin/solcjs \
   --math /tmp/uniswap-math/node_modules/@uniswap/v2-core/contracts/libraries/Math.sol
 ```
+
+## Protocol fee
+
+The original private `mintFee` action returns its typed boolean to its caller through the active frame. The replay compiles the authenticated Solidity v1.0.1 Pair and its nine imports with a public wrapper that calls the original private function. Twelve Cancun executions compare returned bytes, balances, all 13 persistent fields, emitted LP transfers and the outbound fee-recipient query. Seven additional calls to the published Pair's normal mint entry independently compare its protocol transfer logs. Cases include disabling fees and clearing the invariant, zero and decreasing root growth, rounding down, fee minting, a numerator overflow, static write protection, malformed replies and Solidity ABI v1 trailing data. A wrong private-result binding and all five individual copyable-marker reversions fail verification.
+
+```sh
+git worktree add --detach ../pair-fee-input a08e1d9a7af265468a7151155ba4cfc81ee18c87
+python tools/pair/fee.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-fee-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-fee-input/tools \
+  --solc /tmp/uniswap-math/node_modules/.bin/solcjs \
+  --contracts /tmp/uniswap-math/node_modules/@uniswap/v2-core/contracts
+```
