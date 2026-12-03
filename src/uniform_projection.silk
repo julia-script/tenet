@@ -11,8 +11,12 @@ import flat { Flat, Program, Operator, Fact }
 import word { Word }
 import uniform_semantics { Contract, Method, EMPTY_RESULT, isAddress }
 import silk.collections.list { List }
+import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
+import syntax { equal }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
 import silk.num.u64
 import silk.num.usize
 
@@ -136,9 +140,9 @@ effect fn fields(c:&mut Core,r:&Record,v:usize,fuel:&mut usize) -> List<usize> !
 }
 // Each full word or address mapping reserves one consecutive declaration slot.
 // Check the entire state family as well as its empty value.
-effect fn shape(c:&mut Core,b:&Book,state:usize,fuel:&mut usize) -> Record ! Error ? &mut Allocator {
+effect fn shape(c:&mut Core,b:&Book,state:usize,emptyState:&[u8],fuel:&mut usize) -> Record ! Error ? &mut Allocator {
   let unit=run c.put(K.LAB,1,W.nameId(b,b"()"),0,0)
-  let fresh=run asNode(&c.*,run body(&c.*,b,b"empty__state"),K.TUP)
+  let fresh=run asNode(&c.*,run body(&c.*,b,emptyState),K.TUP)
   let tag=run asNode(&c.*,fresh.a,K.LAB)
   if tag.a!=(run asNode(&c.*,state,K.REF)).a {fail ProjectionError.Unsupported}
   let outer=run whnf(&mut c.*,state,&mut fuel.*)
@@ -169,7 +173,7 @@ effect fn shape(c:&mut Core,b:&Book,state:usize,fuel:&mut usize) -> Record ! Err
     ty=n.b
   }
   let r=Record{state:state,tag:fresh.a,unit:unit,count:count,width:w,maps:move maps}
-  let first=run body(&c.*,b,b"empty__state")
+  let first=run body(&c.*,b,emptyState)
   let initial=run fields(&mut c.*,&r,first,&mut fuel.*)
   let mut i:usize=0
   while i<count {
@@ -399,22 +403,70 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
   }
 }
 
+// Staged proof graphs qualify imported module names as moduleN_3a_name.
+// Refuse ambiguous standalone books. A build supplies the source module it staged.
+fn modulePrefix(name:&[u8],suffix:&[u8]) -> usize {
+  if equal(name,suffix) {return 0}
+  if name.length<=suffix.length+10 || !equal(Slice.view(name,0,6),b"module") {return usize.MAX}
+  let mut i:usize=6
+  while i<name.length && name[i]>=48 && name[i]<=57 {i=i+1}
+  if i==6 || name.length!=i+4+suffix.length || !equal(Slice.view(name,i,4),b"_3a_") ||
+    !equal(Slice.view(name,i+4,suffix.length),suffix) {return usize.MAX}
+  return i+4
+}
+effect fn qualified(prefix:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut full=run Bytes.copy(prefix)
+  run full.append(name)
+  return move full
+}
 pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Allocator {
+  let mut index:usize=0
+  let mut owner=usize.MAX
+  let mut length:usize=0
+  while index<book.defs.length() {
+    let id=u32.toUsize(book.defs.get(index).name.index)
+    let size=modulePrefix(book.names.asSlice()[id].asSlice(),b"observed__entry")
+    if size!=usize.MAX {
+      if owner!=usize.MAX {fail ProjectionError.Unsupported}
+      owner=id
+      length=size
+    }
+    index=index+1
+  }
+  if owner==usize.MAX {fail ProjectionError.Unsupported}
+  return run projectFor(book,Slice.view(book.names.asSlice()[owner].asSlice(),0,length))
+}
+/// The selector is recorded once the authenticated decoder identifies an entry.
+pub struct Site {pub method:bool,pub selector:u32}
+pub effect fn projectFor(book:&Book,prefix:&[u8]) -> Contract ! Error | FormatError ? &mut Allocator {
+  let mut site=Site{method:false,selector:0}
+  return run projectAt(book,prefix,&mut site)
+}
+pub effect fn projectAt(book:&Book,prefix:&[u8],site:&mut Site) -> Contract ! Error | FormatError ? &mut Allocator {
+  let key_entry=run qualified(prefix,b"entry")
+  let key_init=run qualified(prefix,b"init")
+  let key_decode=run qualified(prefix,b"decode")
+  let key_step=run qualified(prefix,b"step")
+  let key_method=run qualified(prefix,b"method")
+  let key_empty_state=run qualified(prefix,b"empty__state")
+  let key_observed_entry=run qualified(prefix,b"observed__entry")
+  let key_observed_init=run qualified(prefix,b"observed__init")
+
   if !(run authentic(book)) {fail ProjectionError.Unauthenticated}
   let mut c=run K.read(book)
   run stop(&mut c,book,b"runtime_3a_bytes")
   if W.nameId(book,b"Word.add")!=K.NONE {run stop(&mut c,book,b"Word.add")}
   if W.nameId(book,b"Word.sub")!=K.NONE {run stop(&mut c,book,b"Word.sub")}
   let mut fuel:usize=2000000
-  let entry=run application(&c,book,(run asNode(&c,run body(&c,book,b"entry"),K.LAM)).a,b"uniform_3a_entry",5)
+  let entry=run application(&c,book,(run asNode(&c,run body(&c,book,key_entry.asSlice()),K.LAM)).a,b"uniform_3a_entry",5)
   let state=entry.args[0]
-  let record=run shape(&mut c,book,state,&mut fuel)
+  let record=run shape(&mut c,book,state,key_empty_state.asSlice(),&mut fuel)
   if W.nameId(book,b"uniform_3a_write")!=K.NONE {run stop(&mut c,book,b"uniform_3a_write")}
   if W.nameId(book,b"uniform_3a_emit")!=K.NONE {run stop(&mut c,book,b"uniform_3a_emit")}
   if W.nameId(book,b"runtime_3a_wide")!=K.NONE {run stop(&mut c,book,b"runtime_3a_wide")}
   if W.nameId(book,b"map__words_3a_get")!=K.NONE {run stop(&mut c,book,b"map__words_3a_get")}
   if W.nameId(book,b"map__words_3a_put")!=K.NONE {run stop(&mut c,book,b"map__words_3a_put")}
-  let initializer=run body(&c,book,b"init")
+  let initializer=run body(&c,book,key_init.asSlice())
   if c.nodes.get(initializer).op==K.LAM {
     let ctor=run application(&c,book,c.nodes.get(initializer).a,b"uniform_3a_entry",5)
     if ctor.args[0]!=state || !variable(&c,ctor.args[4],0) {fail ProjectionError.Unsupported}
@@ -435,15 +487,15 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
       i=i+1
     }
   } else if (run application(&c,book,initializer,b"runtime_3a_init",1)).args[0]!=state {fail ProjectionError.Unsupported}
-  run observation(&c,book,b"observed__entry",b"entry",state)
-  run observation(&c,book,b"observed__init",b"init",state)
-  if entry.args[0]!=state || !named(&c,book,entry.args[2],K.REF,b"decode") ||
-    !named(&c,book,entry.args[3],K.REF,b"method") || !variable(&c,entry.args[4],0) {fail ProjectionError.Unsupported}
+  run observation(&c,book,key_observed_entry.asSlice(),key_entry.asSlice(),state)
+  run observation(&c,book,key_observed_init.asSlice(),key_init.asSlice(),state)
+  if entry.args[0]!=state || !named(&c,book,entry.args[2],K.REF,key_decode.asSlice()) ||
+    !named(&c,book,entry.args[3],K.REF,key_method.asSlice()) || !variable(&c,entry.args[4],0) {fail ProjectionError.Unsupported}
   let call=entry.args[1]
-  let stepBody=run asNode(&c,run body(&c,book,b"step"),K.LAM)
+  let stepBody=run asNode(&c,run body(&c,book,key_step.asSlice()),K.LAM)
   let step=run application(&c,book,stepBody.a,b"uniform_3a_step",4)
   if step.args[0]!=state || step.args[1]!=call || step.args[2]!=entry.args[3] || !variable(&c,step.args[3],0) {fail ProjectionError.Unsupported}
-  let decode=run application(&c,book,(run asNode(&c,run body(&c,book,b"decode"),K.LAM)).a,b"dispatch_3a_selected",3)
+  let decode=run application(&c,book,(run asNode(&c,run body(&c,book,key_decode.asSlice()),K.LAM)).a,b"dispatch_3a_selected",3)
   if decode.args[0]!=call || !variable(&c,decode.args[1],0) {fail ProjectionError.Unsupported}
   let mut arms=(run asNode(&c,(run asNode(&c,decode.args[2],K.LAM)).a,K.LAM)).a
   let mut contract=Contract{methods:List<Method>.make()}
@@ -452,6 +504,7 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
     if arm.args[0]!=call || !variable(&c,arm.args[1],1) {fail ProjectionError.Unsupported}
     let selectorWord=run W.readWidth(&mut c,book,arm.args[2],32,&mut fuel)
     let selector=usize.toU32(u64.toUsize(selectorWord.limbs[0]))
+    site.*=Site{method:true,selector:selector}
     let mut i:usize=0
     while i<contract.methods.length() {
       if contract.methods.asSlice()[i].selector==selector {fail ProjectionError.Unsupported}
@@ -481,7 +534,7 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
       i=i+1
     }
     if !named(&c,book,parameters,K.LAB,b"()") {fail ProjectionError.Unsupported}
-    let selected=run body(&c,book,b"method")
+    let selected=run body(&c,book,key_method.asSlice())
     run contract.methods.append(run specialize(&mut c,book,&record,selected,decoded.a,arity,addresses,selector,&mut fuel))
     arms=arm.args[4]
   }
