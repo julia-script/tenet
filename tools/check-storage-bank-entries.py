@@ -11,6 +11,8 @@ import tempfile
 
 TOOLS = Path(__file__).resolve().parent
 SCHEMAS = [
+    ("word-keys", "keys.tenet", "KeyBooks", ["256", "256", "160:256", "256:160"]),
+    ("signed-map-keys", "sides.tenet", "Sides", ["256:1", "1:256"]),
     ("bytes32", "digest.tenet", "Digest", ["slot:0:256"]),
     ("signed", "order.tenet", "Order", ["slot:0:256"]),
     ("nominal-transient", "main.tenet", "Scratch",
@@ -19,6 +21,8 @@ SCHEMAS = [
 ]
 
 SOURCE_HASHES = {
+    "signed-map-keys": "290deaba1a968e05b9d9730b002aacee1c80ce9596ede8995b5e458658234ba3",
+    "word-keys": "f06bf3b77fdc0e1fc65ea070b894747c5c4f934903ee67c348ad970fa2aac7f1",
     "transient": "fb393cd3a356bc465851858255ceba9dea6d558faf11beca59e0a4b784bf5b8b",
     "nominal-transient": "7e4843fbdf1e395bd2771b6e74e85ee45f476da09e124c21c66e56841d458977",
     "bytes32": "6a28ac0bb0deaeffc4758d3d1dbbc0d89f116a52fb6715c1b56a5cb2fdf9d1f8",
@@ -45,7 +49,13 @@ def main():
             if hashlib.sha256(gzip.decompress(corpus.read_bytes())).hexdigest() != index["sha256"]:
                 raise ValueError(f"incorrect frozen {project} corpus in {folder}")
             roots += index["root_cases"]
-            layout = [arg for i, item in enumerate(schema) for arg in ("--scalar", f"{i}:{item}")]
+            layout = []
+            for i, item in enumerate(schema):
+                parts = item.split(":")
+                if parts[0].isdigit():
+                    layout.extend(["--mapping", f"{i}:{len(parts)}", "--keys", f"{i}:{item}"])
+                else:
+                    layout.extend(["--scalar", f"{i}:{item}"])
             subprocess.run([sys.executable, TOOLS / "check-uniform-anchors.py", "--tenet", tenet,
                             "--corpus", corpus, "--source", source, "--state", state,
                             "--fields", str(len(schema)), "--check-negative", *layout], check=True)
@@ -74,6 +84,15 @@ def main():
         rejected = subprocess.run([tenet, "prove", "--check-only", wrong], capture_output=True, text=True)
         if rejected.returncode != 1 or "native type check rejected action.capture" not in rejected.stderr:
             raise ValueError("exchange of nominal signed and fixed-bytes operands must fail type checking")
+        for name, old, new, action in [
+            ("word-keys/keys.tenet", "self.digests[digest]", "self.digests[index]", "mark"),
+            ("signed-map-keys/sides.tenet", "self.numbers[index][side]", "self.numbers[side][index]", "put"),
+        ]:
+            text = (TOOLS.parent / "examples" / name).read_text()
+            wrong.write_text(text.replace(old, new, 1))
+            rejected = subprocess.run([tenet, "prove", "--check-only", wrong], capture_output=True, text=True)
+            if rejected.returncode != 1 or f"native type check rejected action.{action}" not in rejected.stderr:
+                raise ValueError(f"wrong key representation in {action} was accepted")
     print(f"Verified {len(SCHEMAS)} of the 48 frozen projects in this storage slice across {roots} original and generated roots.")
 
 

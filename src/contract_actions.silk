@@ -1,5 +1,6 @@
 //! Elaborate each source statement using the uniform read, write and bind
 //! operations. Locals are de Bruijn binders in source order.
+import map_keys { Key }
 import contract_abi as ABI
 import contract_branches as Branch
 import contract_events as Events { Decl }
@@ -16,7 +17,7 @@ import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
-pub struct Lens {pub name:Span,pub read:TermId,pub write:TermId,pub valueType:TermId,pub outer:usize,pub inner:usize}
+pub struct Lens {pub name:Span,pub read:TermId,pub write:TermId,pub valueType:TermId,pub outer:usize,pub inner:usize,pub outerKey:Key,pub innerKey:Key}
 impl Copy for Lens {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
 impl Copy for Step {}
@@ -83,7 +84,16 @@ effect fn mapKeys(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Sp
   let mut i:usize=0
   while i<2 && widths[i]!=0 {
     run CS.need(&mut c.*,b"[")
-    run args.append(run expression(&mut b.*,&mut c.*,ctx,locals,2,depth+1))
+    let value=run expression(&mut b.*,&mut c.*,ctx,locals,2,depth+1)
+    let key=if i==0 {f.outerKey} else {f.innerKey}
+    let raw=match key {
+      Key.Flag => {let nil=run constructor(&mut b.*,b"WNil",&[])
+        run constructor(&mut b.*,b"WCon",&[value,nil])}
+      Key.Signed => run ABI.toWord(&mut b.*,b"I256",value)
+      Key.Bytes32 => run ABI.toWord(&mut b.*,b"Bytes32",value)
+      _ => value
+    }
+    run args.append(raw)
     run CS.need(&mut c.*,b"]")
     i=i+1
   }
@@ -92,6 +102,16 @@ effect fn mapKeys(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Sp
 effect fn mapAccess(b:&mut Book,f:Lens,keys:&List<TermId>,state:TermId,value:TermId,write:bool) -> TermId
   ! OutOfMemoryError ? &mut Allocator {
   let table=run apply(&mut b.*,f.read,&[state],0)
+  if f.outer!=160 || (f.inner!=0 && f.inner!=160) {
+    let n=run nat(&mut b.*,f.outer)
+    if f.inner==0 {
+      return if write {run call(&mut b.*,b"map__words_3a_put__word",&[n,table,keys.get(0),value],0)}
+        else {run call(&mut b.*,b"map__words_3a_get__word",&[n,table,keys.get(0)],0)}
+    }
+    let m=run nat(&mut b.*,f.inner)
+    return if write {run call(&mut b.*,b"map__words_3a_put__pair",&[n,m,table,keys.get(0),keys.get(1),value],0)}
+      else {run call(&mut b.*,b"map__words_3a_get__pair",&[n,m,table,keys.get(0),keys.get(1)],0)}
+  }
   if f.inner==0 {
     return if write {run call(&mut b.*,b"map__words_3a_put",&[table,keys.get(0),value],0)}
       else {run call(&mut b.*,b"map__words_3a_get",&[table,keys.get(0)],0)}

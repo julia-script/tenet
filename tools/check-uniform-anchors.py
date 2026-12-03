@@ -35,6 +35,14 @@ def word(n, width):
     return tail
 
 
+@lru_cache(maxsize=8)
+def natural(value):
+    term = data("Zero")
+    for _ in range(value):
+        term = data("Succ", term)
+    return term
+
+
 class BytePool:
     """Keep large return buffers below the textual kernel parser's nesting bound."""
     def __init__(self):
@@ -92,7 +100,7 @@ def state(corpus, key, address):
     return accounts.get(address, {})
 
 
-def mapping_paths(corpus, mapping, base_slots=None):
+def mapping_paths(corpus, mapping, base_slots=None, key_widths=None):
     if not mapping:
         return {}
     from eth_hash.auto import keccak
@@ -116,15 +124,21 @@ def mapping_paths(corpus, mapping, base_slots=None):
         if slot(key, base) != int(digest, 16):
             raise ValueError("invalid recorded Keccak mapping preimage")
         candidates.add(key)
-    keys = sorted(k for k in candidates if k < 2**160)
     paths = {}
     for base, depth in mapping.items():
-        for k in keys:
+        widths = (key_widths or {}).get(base, [160] * depth)
+        # Old original fixtures preserve the slot hash without a Keccak
+        # preimage. Include adjacent words for source keys such as index+1.
+        # A proposed logical path is usable only if its exact digest matches.
+        keys = candidates
+        if 256 in widths:
+            keys = candidates | {(k+1) % 2**256 for k in candidates}
+        for k in sorted(k for k in keys if k.bit_length() <= widths[0]):
             outer = slot(k, base if base_slots is None else base_slots.get(base, base))
             if depth == 1:
                 paths[outer] = (base, k)
             else:
-                for inner in keys:
+                for inner in sorted(x for x in keys if x.bit_length() <= widths[1]):
                     paths[slot(inner, outer)] = (base, k, inner)
     return paths
 
@@ -153,7 +167,7 @@ def check_scalar_projection(specs, fields, mapping, base_slots, constants):
         raise ValueError("overlapping physical fields in the reference projection")
 
 
-def source_state(name, fields, account, mapping, paths, layout=None, constants=None, scalar_specs=None, code=b""):
+def source_state(name, fields, account, mapping, paths, layout=None, constants=None, scalar_specs=None, code=b"", key_widths=None):
     if layout is not None and not mapping and not scalar_specs:
         return data(name, *(word(value, bits) for value, bits in scalar_fields(layout, fields, account)))
     slots = {int(k, 16): int(v, 16) for k, v in account.get("storage", {}).items() if int(v, 16)}
@@ -192,11 +206,17 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
         if index not in paths:
             raise ValueError(f"missing declared mapping preimage for storage slot {index:#x}")
         base, *keys = paths[index]
-        action = "map__words_3a_put" if len(keys) == 1 else "map__words_3a_nested__put"
-        args = [values[base]] + [word(k, 160) for k in keys] + [word(value, 256)]
+        widths = (key_widths or {}).get(base, [160] * len(keys))
+        words = [word(k, n) for k, n in zip(keys, widths)]
+        args = [values[base], *words, word(value, 256)]
         if len(keys) == 2:
             args[0] = "+" + args[0]
             args[1] = "+" + args[1]
+        if all(n == 160 for n in widths):
+            action = "map__words_3a_put" if len(keys) == 1 else "map__words_3a_nested__put"
+        else:
+            action = "map__words_3a_put__word" if len(keys) == 1 else "map__words_3a_put__pair"
+            args = ["+" + natural(n) for n in widths] + args
         values[base] = applications(action, *args)
     return data(name, *values)
 
@@ -244,7 +264,7 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     def typed(account):
         code = blob(corpus, account["code"]) if corpus.get("projectedScalars") and account.get("code") else b""
         return source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"),
-                            constants, corpus.get("projectedScalars"), code)
+                            constants, corpus.get("projectedScalars"), code, corpus.get("keyWidths"))
 
     initial = "empty__state" if create else typed(entered)
     expected_state = typed(after)
@@ -348,6 +368,8 @@ def main():
                       help="require every CALL to deliver exactly 2300 gas and expose the fixed policy in its checked request")
     args.add_argument("--mapping", action="append", default=[], metavar="FIELD:DEPTH[:PHYSICAL_SLOT]",
                       help="logical field number and nesting depth; an optional physical mapping slot locates reference state")
+    args.add_argument("--keys", action="append", default=[], metavar="FIELD:WIDTH[:WIDTH]",
+                      help="trie key widths, in Solidity storage hashing order")
     args.add_argument("--scalar", action="append", default=[], metavar="FIELD:BANK:SLOT:BITS[:TYPE]",
                       help="physical reference layout for scalar fields in persistent or transient storage")
     args.add_argument("--constant-slot", action="append", default=[], metavar="SLOT:VALUE",
@@ -389,7 +411,14 @@ def main():
                 specs[field]["type"] = nominal[0]
         corpus["projectedScalars"] = specs
     check_scalar_projection(corpus.get("projectedScalars"), config.fields, mapping, base_slots, constants)
-    paths = mapping_paths(corpus, mapping, base_slots)
+    widths = {}
+    for spec in config.keys:
+        field, *parts = [int(item) for item in spec.split(":")]
+        if field in widths or len(parts) != mapping.get(field) or any(n not in (1, 160, 256) for n in parts):
+            raise ValueError("incorrect trie key widths for the specified mapping")
+        widths[field] = parts
+    corpus["keyWidths"] = widths
+    paths = mapping_paths(corpus, mapping, base_slots, widths)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"

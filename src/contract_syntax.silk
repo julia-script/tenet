@@ -1,4 +1,5 @@
 //! Structured contract declarations retain offsets into their original file.
+import map_keys { Key }
 import contract_abi as ABI
 import syntax { Form, Syntax, equal }
 import keccak { keccak256 }
@@ -42,7 +43,7 @@ pub effect fn ident(c:&mut Cursor<'_>) -> Span ! ContractError {
   while c.at<c.end && (letter(c.source[c.at]) || (c.source[c.at]>=48 && c.source[c.at]<=57)) {c.at=c.at+1}
   return Span{start:start,end:c.at}
 }
-pub struct Parameter { pub name:Span, pub typeName:Span, pub quantity:Quantity, pub outer:usize, pub inner:usize, pub transient:bool }
+pub struct Parameter { pub name:Span, pub typeName:Span, pub quantity:Quantity, pub outer:usize, pub inner:usize, pub outerKey:Key, pub innerKey:Key, pub transient:bool }
 impl Copy for Parameter {}
 pub struct Member { pub node:usize, pub limit:usize, pub form:Form, pub name:Span, pub payable:bool,
   pub args:List<Parameter>, pub result:Span, pub inlineBody:Span, pub selector:[u8;4] }
@@ -51,10 +52,13 @@ pub fn row<'a>(source:&'a [u8],tree:&Syntax,i:usize) -> Cursor<'a> {
   let n=tree.nodes.get(i)
   return Cursor{source:source,at:n.start,end:n.end}
 }
-effect fn keyWidth(c:&mut Cursor<'_>) -> usize ! ContractError {
-  let key=run ident(&mut c.*)
-  let name=bytes(c.source,key)
-  if equal(name,b"Address") {return 160}
+effect fn mapKey(c:&mut Cursor<'_>) -> Key ! ContractError {
+  let name=bytes(c.source,run ident(&mut c.*))
+  if equal(name,b"Address") {return Key.Address}
+  if equal(name,b"U256") {return Key.U256}
+  if equal(name,b"Bytes32") {return Key.Bytes32}
+  if equal(name,b"I256") {return Key.Signed}
+  if equal(name,b"Bool") {return Key.Flag}
   fail ContractError.Unsupported
 }
 effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>,storage:bool) -> Parameter ! ContractError {
@@ -69,13 +73,17 @@ effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>,storage:bool) -> Pa
   let mut typeName=run ident(&mut c.*)
   let mut outer:usize=0
   let mut inner:usize=0
+  let mut outerKey=Key.Address
+  let mut innerKey=Key.Address
   if storage && equal(bytes(c.source,typeName),b"Map") {
     run need(&mut c.*,b"<")
-    outer=run keyWidth(&mut c.*)
+    outerKey=run mapKey(&mut c.*)
+    outer=outerKey.width()
     run need(&mut c.*,b",")
     if take(&mut c.*,b"Map") {
       run need(&mut c.*,b"<")
-      inner=run keyWidth(&mut c.*)
+      innerKey=run mapKey(&mut c.*)
+      inner=innerKey.width()
       run need(&mut c.*,b",")
     }
     run need(&mut c.*,b"U256")
@@ -83,7 +91,7 @@ effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>,storage:bool) -> Pa
     if inner!=0 {run need(&mut c.*,b">")}
     typeName.end=c.at
   } else if !ABI.known(bytes(c.source,typeName)) {fail ContractError.Unsupported}
-  return Parameter{name:name,typeName:typeName,quantity:q,outer:outer,inner:inner,transient:false}
+  return Parameter{name:name,typeName:typeName,quantity:q,outer:outer,inner:inner,outerKey:outerKey,innerKey:innerKey,transient:false}
 }
 pub effect fn resultType(c:&mut Cursor<'_>) -> Span ! ContractError {
   skip(&mut c.*)
