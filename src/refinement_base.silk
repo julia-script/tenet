@@ -1,0 +1,81 @@
+//! Authenticate the entire typed dependency closure of every Base operation
+//! given a primitive interpretation, including recursive and erased edges.
+import kernel { Book, Term, TermId }
+import kernel_words { nameId }
+import kernel_export { closedKey }
+import kernel_slice { children }
+import kernel_text { FormatError }
+import silk.build.source { Source }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.crypto.sha2 { Sha256 }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+fn hex(n:u8) -> u8 {return if n<10 {48+n} else {87+n}}
+
+pub effect fn authentic(book:&Book) -> bool ! FormatError | OutOfMemoryError ? &mut Allocator {
+  let pins=Source.read("base/refinement/scalar.sha256")
+  let mut known=List<bool>.make()
+  run known.appendRepeated(false,book.names.length())
+  let mut terms=List<TermId>.make()
+  let mut at:usize=0
+  while at<pins.length {
+    if pins.length-at<67 || pins[at+64]!=32 || pins[at+65]!=32 {return false}
+    let mut end=at+66
+    while end<pins.length && pins[end]!=10 {end=end+1}
+    let id=nameId(book,Slice.view(pins,at+66,end-at-66))
+    if id!=usize.MAX {
+      let mut i:usize=0
+      while i<book.defs.length() {
+        let d=book.defs.get(i)
+        if u32.toUsize(d.name.index)==id {
+          let ty=run closedKey(book,d.annotation)
+          let body=run closedKey(book,d.body)
+          let mut hash=Sha256.make()
+          hash.update(if d.opaque {b"1"} else {b"0"})
+          hash.update(ty.asSlice())
+          hash.update(b"\n")
+          hash.update(body.asSlice())
+          let digest=(move hash).finish()
+          let mut j:usize=0
+          while j<32 {
+            if pins[at+2*j]!=hex(digest[j]/16) || pins[at+2*j+1]!=hex(digest[j]%16) {return false}
+            j=j+1
+          }
+          known.set(id,true)
+          run terms.append(d.annotation)
+          run terms.append(d.body)
+          break
+        }
+        i=i+1
+      }
+    }
+    at=end+1
+  }
+  let roots=[b"uniform_3a_run",b"uniform_3a_entry",b"runtime_3a_init",b"dispatch_3a_selected",
+             b"dispatch_3a_arm",b"dispatch_3a_finish",b"dispatch_3a_word",b"dispatch_3a_account",b"runtime_3a_bytes",
+             b"Word.add",b"Word.sub",b"uniform_3a_write",b"uniform_3a_emit",b"runtime_3a_wide",b"map__words_3a_get",b"map__words_3a_put",b"map__words_3a_Table"]
+  let mut r:usize=0
+  while r<roots.length {
+    let id=nameId(book,roots[r])
+    if id!=usize.MAX && !known.get(id) {return false}
+    r=r+1
+  }
+  let mut seen=List<bool>.make()
+  run seen.appendRepeated(false,book.terms.length())
+  while terms.length()!=0 {
+    let t=terms.get(terms.length()-1)
+    drop terms.pop()
+    let index=u32.toUsize(t.index)
+    if seen.get(index) {continue}
+    seen.set(index,true)
+    let term=book.terms.get(index)
+    match term {
+      Term.Ref{name} => {if !known.get(u32.toUsize(name.index)) {return false}}
+      _ => {run children(term,&mut terms,false)}
+    }
+  }
+  return true
+}

@@ -1,0 +1,134 @@
+//! Replay candidate images against the supplied checked book. Even an exported
+//! book is parsed and checked again before its runtime meaning is projected.
+import uniform_projection as Projection { ProjectionError }
+import uniform_semantics { Contract, storagePremise, usesMapping }
+import uniform_emit as Emit { Image }
+import evm { AssemblyError }
+import artifact { hex }
+import uniform_validator as Validator
+import kernel_text as Text { FormatError }
+import kernel_live as Live { LiveError }
+import kernel_check as Check
+import kernel_core { CheckError }
+import kernel_stack as Stack
+import syntax { equal }
+import console { write }
+import silk.collections.bytes { Bytes }
+import silk.core.result { Result }
+import silk.core.effect { Effect }
+import silk.io.writer { WriterError }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileSystem, FileError, AtomicWriteError, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+
+pub type InputError = FormatError | LiveError | CheckError | ProjectionError | OutOfMemoryError
+
+effect fn readChecked(text:&[u8]) -> Contract ! InputError ? &mut Allocator {
+  let mut offset:usize=0
+  let book=run Text.parse(text,&mut offset)
+  let mut definition:usize=0
+  run Live.check(&book,&mut definition)
+  run Check.book(&book,&mut definition)
+  return run Projection.project(&book)
+}
+
+pub effect fn checked(text:&[u8]) -> Contract ! InputError ? &mut Allocator {
+  let budget=Stack.acquire()
+  let result=run Effect.result(readChecked(text))
+  Stack.restore(&budget)
+  return match move result {
+    Result<Contract,InputError>.Success{value} => move value
+    Result<Contract,InputError>.Failure{error} => {fail move error}
+  }
+}
+effect fn read(dir:&Path,name:&[u8]) -> Bytes ! FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let path=if name.length>0 && name[0]==47 {run Path.fromBytes(name)} else {run Path.resolveBytes(dir,name)}
+  return run FileSystem.readFile(&path)
+}
+pub effect fn validate(dir:&Path,args:&[Bytes]) -> i32
+  ! FileError | WriterError | OutOfMemoryError ? &mut Allocator {
+  if args.length!=4 || !equal(args[0].asSlice(),b"--book") {
+    run write(b"Usage: tenet validate-image --book CHECKED.bendtt CREATION.bin RUNTIME.bin\n",true)
+    return 2
+  }
+  let mut fs=run MachineFileSystem.make()
+  let text=run read(dir,args[1].asSlice()) |> Effect.provideMut<FileSystem>(&mut fs)
+  let contract=match move run Effect.result(checked(text.asSlice())) {
+    Result<Contract,InputError>.Success{value} => move value
+    Result<Contract,InputError>.Failure{error} => {
+      let reason=match move error {
+        FormatError _ => b"invalid kernel book syntax\n"
+        LiveError _ => b"native liveness check rejected the book\n"
+        CheckError _ => b"native type check or kernel projection rejected the book\n"
+        ProjectionError why => if why==ProjectionError.Unauthenticated {b"unauthenticated library semantics\n"} else {b"unsupported checked entry or initializer\n"}
+        OutOfMemoryError oom => {fail move oom}
+      }
+      run write(reason,true)
+      return 1
+    }
+  }
+  let creation=run read(dir,args[2].asSlice()) |> Effect.provideMut<FileSystem>(&mut fs)
+  let runtime=run read(dir,args[3].asSlice()) |> Effect.provideMut<FileSystem>(&mut fs)
+  if !(run Validator.verify(&contract,creation.asSlice(),runtime.asSlice())) {
+    run write(b"bytecode refinement rejected\n",true)
+    return 1
+  }
+  run write(b"bytecode refinement checked\n",false)
+  if usesMapping(&contract) {
+    run write(b"Storage premise: ",false)
+    run write(storagePremise(),false)
+    run write(b"\n",false)
+  }
+  return 0
+}
+
+pub effect fn lowerBook(dir:&Path,args:&[Bytes]) -> i32
+  ! FileError | WriterError | OutOfMemoryError ? &mut Allocator {
+  if args.length!=3 || !equal(args[1].asSlice(),b"-o") {
+    run write(b"Usage: tenet lower-book CHECKED.bendtt -o IMAGE.json\n",true)
+    return 2
+  }
+  let mut fs=run MachineFileSystem.make()
+  let text=run read(dir,args[0].asSlice()) |> Effect.provideMut<FileSystem>(&mut fs)
+  let contract=match move run Effect.result(checked(text.asSlice())) {
+    Result<Contract,InputError>.Success{value} => move value
+    Result<Contract,InputError>.Failure{error} => {
+      match move error {
+        OutOfMemoryError oom => {fail move oom}
+        ProjectionError why => {run write(if why==ProjectionError.Unauthenticated {b"unauthenticated library semantics\n"} else {b"unsupported entry or initializer\n"},true)}
+        _ => {run write(b"book checking or projection failed\n",true)}
+      }
+      return 1
+    }
+  }
+  let image=match move run Effect.result(Emit.lower(&contract)) {
+    Result<Image,AssemblyError | OutOfMemoryError>.Success{value} => move value
+    Result<Image,AssemblyError | OutOfMemoryError>.Failure{error} => {
+      match move error {
+        OutOfMemoryError oom => {fail move oom}
+        AssemblyError _ => {run write(b"could not assemble checked book\n",true)}
+      }
+      return 1
+    }
+  }
+  let mut json=Bytes.make()
+  run json.append(b"{\"bytecode\":\"0x")
+  run hex(&mut json,image.creation.asSlice())
+  run json.append(b"\",\"deployedBytecode\":\"0x")
+  run hex(&mut json,image.runtime.asSlice())
+  run json.append(b"\",\"manifest\":{\"assumptions\":[")
+  if usesMapping(&contract) {
+    run json.append(b"\"")
+    run json.append(storagePremise())
+    run json.append(b"\"")
+  }
+  run json.append(b"]}}\n")
+  let file=args[2].asSlice()
+  let output=if file.length>0 && file[0]==47 {run Path.fromBytes(file)} else {run Path.resolveBytes(dir,file)}
+  let written=run Effect.result(FileSystem.writeFileAtomic(&output,json.asSlice(),FileSystem.replaceExisting(),FileSystem.buffered()) |> Effect.provideMut<FileSystem>(&mut fs))
+  if let Result<(),AtomicWriteError>.Failure{error}=move written {drop error
+    run write(b"could not write candidate image\n",true)
+    return 1
+  }
+  return 0
+}

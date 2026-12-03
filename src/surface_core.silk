@@ -3997,9 +3997,10 @@ effect fn structuredPredicate(st:&mut State,m:&Module,modules:&[Module],i:usize,
   let moduleName=run intern(&mut st.book,m.name.asSlice())
   run st.book.origins.append(SourceOrigin{name:declared,module:moduleName,start:span.start,end:m.tree.nodes.get(last-1).end})
 }
-effect fn structuredRule(st:&mut State,m:&Module,name:&[u8],ty:TermId,at:usize) -> ()
+effect fn structuredRule(st:&mut State,ctx:&mut Trust.Context,m:&Module,name:&[u8],ty:TermId,at:usize) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let key=run qualified(&st.*,m.name.asSlice(),name)
+  run Trust.mark(&mut ctx.*,st.root.asSlice(),m.name.asSlice(),name,Mark.Law)
   let placeholder=run add(&mut st.book,Term.Rfl)
   run register(&mut st.*,key.asSlice(),ty,placeholder,true)
   let id=run intern(&mut st.book,key.asSlice())
@@ -4007,7 +4008,7 @@ effect fn structuredRule(st:&mut State,m:&Module,name:&[u8],ty:TermId,at:usize) 
   let node=m.tree.nodes.get(at)
   run st.book.origins.append(SourceOrigin{name:id,module:moduleId,start:node.start,end:node.end})
 }
-effect fn finishStructured(st:&mut State,m:&Module,modules:&[Module],last:usize) -> ()
+effect fn finishStructured(st:&mut State,ctx:&mut Trust.Context,m:&Module,modules:&[Module],last:usize) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let subject=run contractState(&mut st.*,m,modules)
   let state=subject.typeId
@@ -4067,7 +4068,7 @@ effect fn finishStructured(st:&mut State,m:&Module,modules:&[Module],last:usize)
   i=0
   while i<3 {
     let name=run Uniform.symbol(sourceHead.asSlice(),suffixes[i])
-    run structuredRule(&mut st.*,m,name.asSlice(),rules[i],last)
+    run structuredRule(&mut st.*,&mut ctx.*,m,name.asSlice(),rules[i],last)
     let key=run qualified(&st.*,m.name.asSlice(),name.asSlice())
     run premises.append(run Terms.reference(&mut st.book,key.asSlice()))
     i=i+1
@@ -4095,7 +4096,7 @@ effect fn finishStructured(st:&mut State,m:&Module,modules:&[Module],last:usize)
       let rule=run Terms.call(&mut st.book,b"segments_3a_MoveRule__body",&[state,event,invariant,tr,moveLaw,entry],6)
       let moves=run Uniform.symbol(sourceHead.asSlice(),b"moves.")
       let decl=run Uniform.symbol(moves.asSlice(),name.asSlice())
-      run structuredRule(&mut st.*,m,decl.asSlice(),rule,i)
+      run structuredRule(&mut st.*,&mut ctx.*,m,decl.asSlice(),rule,i)
     }
     i=i+1
   }
@@ -4300,7 +4301,7 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
         while next<mod.tree.nodes.length() && mod.tree.nodes.get(next).form!=Form.Invariant && mod.tree.nodes.get(next).form!=Form.Transition {next=next+1}
         if next==mod.tree.nodes.length() {
           let mut d=state.book.defs.length()
-          run finishStructured(&mut state,mod,modules.asSlice(),i)
+          run finishStructured(&mut state,&mut ctx.*,mod,modules.asSlice(),i)
           while d<state.book.defs.length() {
             if inspect && state.pending.get(d) {
               let claim=state.book.defs.get(d)
@@ -4313,6 +4314,7 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
       else if mod.tree.nodes.get(i).form==Form.Contract || mod.tree.nodes.get(i).form==Form.Ensures {
         let prefix=run qualified(&state,mod.name.asSlice(),b"")
         let mut origins=List<Uniform.Origin>.make()
+        let firstDef=state.book.defs.length()
         let mut api=Interface{ctors:List<Constructor>.make(),getters:List<Getter>.make()}
         let mut span=Span{start:mod.tree.nodes.get(i).start,end:mod.tree.nodes.get(i).end}
         let result=if mod.tree.nodes.get(i).form==Form.Ensures {
@@ -4350,6 +4352,18 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
         while j<origins.length() {
           let o=&origins.asSlice()[j]
           run state.book.origins.append(SourceOrigin{name:o.name,module:owner,start:o.span.start,end:o.span.end})
+          if mod.tree.nodes.get(i).form==Form.Ensures {
+            let key=state.book.names.asSlice()[u32.toUsize(o.name.index)].asSlice()
+            let local=Slice.view(key,prefix.length(),key.length-prefix.length())
+            if local.length>8 && equal(Slice.view(local,0,8),b"ensures.") {
+              if ctx.build {run ctx.marks.append(Trust.SourceName{key:run Bytes.copy(key),name:run Bytes.copy(local),module:run Bytes.copy(mod.name.asSlice()),markType:Mark.Human})}
+              if inspect {
+                let def=state.book.defs.get(firstDef+j)
+                if def.name.index!=o.name.index {fail ElabError.Invalid}
+                run info.obligations.append(Claim{title:run Bytes.copy(key),statement:def.annotation})
+              }
+            }
+          }
           j=j+1
         }
         run state.pending.appendRepeated(false,origins.length())
