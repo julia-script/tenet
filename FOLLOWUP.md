@@ -302,9 +302,13 @@ examples/vault/vault.tenet:36: withdraw breaks invariant solvent at the call out
 
   Terms print within a size budget, and a trie type prints as `Map<Address, U256>`.
   A reserved name is reported at its source line (`contract Pair:` today fails inside Bend).
-- **Check time.** Profile the vault's 63 s of proof checking, check the profile in, and fix
-  what it shows. The target is 5 s cold; the budget the gate enforces is set from the
-  profile and written into this plan. No cache: every build checks everything.
+- **Check time.** The standalone native vault proof took 50.593 s cold on the measured
+  Linux x86-64 runner. Weak-head reduction appeared in 97.5% of externally sampled stacks.
+  Reusing the result for the same immutable open term and evaluation mode reduced the check to
+  1.594 s. Linux and macOS CI enforce a **5.0 s median wall-clock budget** over three separate
+  processes, each with fresh HOME and TMPDIR, empty PATH, and a successful verdict. Each process
+  checks every declaration. The compiler retains no result between runs.
+  [Measurement and reproduction](tools/profiles/vault-proof.md)
 
 Gate, on Linux and macOS, with an absolute path to `tenet`, an empty `PATH`, a fresh `HOME`:
 
