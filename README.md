@@ -51,7 +51,7 @@ The Register project uses four stateful receipt laws. Each successful receipt sp
 
 At the PR #2 baseline, 10 of the 48 example projects built with an empty executable search path and a fresh home directory on Linux. The other 38 request the pinned Bend source frontend. All builds use the Silk kernel. Release builds additionally run the published BendTT kernel.
 
-For a source-scoped U256 receipt law, `tenet prove --refute METHOD PROOF.tenet -o counterexample.bendtt` searches raw calls on the empty state with zero call value. It tries 0, 1 and 2 for each of the first four arguments and zero for subsequent arguments. A successful search prints the calldata and the differing receipts. Both kernels verify the exported proof that the authored statement at those arguments implies `Empty`. An exhausted search exits unsuccessfully and preserves any existing output file.
+For a source-scoped U256 receipt law, `tenet prove --refute METHOD PROOF.tenet -o counterexample.bendtt` searches raw calls. For pure word views it tests 0, 1 and 2 for the first four arguments and zero for later arguments. For terminal receipts over U256 fields, it also tries the zero state and sets each of the first four fields to one in turn. It samples writable calls with value zero or one and read-only calls with value zero, up to 243 calls. A successful search prints the calldata, return or revert data, and any differing surviving field. Both kernels verify the exported proof that the authored statement at those arguments implies `Empty`. An exhausted search exits unsuccessfully and preserves any existing output file.
 
 | Feature | Supported behavior | Example projects |
 | --- | --- | --- |
