@@ -177,7 +177,7 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
     let mut raw=run Bytes.copy(name)
     run raw.append(b".")
     run raw.append(path.asSlice())
-    if !reservedBase(raw.asSlice(),false) {fail ElabError.Unsupported}
+    if !reservedBase(raw.asSlice(),false) {return run qualified(st,m.name.asSlice(),raw.asSlice())}
     let symbol=run Trust.qualified(b"",b"",raw.asSlice())
     return move symbol
   }
@@ -1094,14 +1094,30 @@ struct Pattern { ctor:usize, aliasAt:usize, original:Quantity, steps:List<Patter
 struct CaseRow { patterns:List<Pattern>, term:TermId, bindings:usize }
 
 effect fn datatypeHead(st:&mut State,paramType:TermId) -> NameId ! ElabError | OutOfMemoryError ? &mut Allocator {
-  // Unfold nullary transparent aliases such as F.Bytes = List<&2, Word(8n)>.
-  // The kernel still checks the original declaration and the match projection.
+  // Expose the result family of a transparent alias, including parameterized
+  // aliases such as Trie(n,V) = Maybe<&2,Node(n,V)>. All substitutions use
+  // the actual arguments and preserve the source context under binders.
   let mut expanded=paramType
   let mut fuel:usize=64
-  while let Term.Ref{name}=get(&st.book,expanded) {
+  while true {
+    let mut alias=expanded
+    let mut args=List<TermId>.make()
+    while let Term.App{quantity:_,function,argument}=get(&st.book,alias) {
+      run args.append(argument)
+      alias=function
+    }
+    let name=match get(&st.book,alias) {Term.Ref{name:n} => n
+      _ => {fail ElabError.Unsupported}}
     let d=definition(&st.book,name)
     if d==usize.MAX || st.book.defs.asSlice()[d].opaque {break}
-    let body=st.book.defs.asSlice()[d].body
+    let mut body=st.book.defs.asSlice()[d].body
+    let mut n=args.length()
+    while let Term.Lam{quantity:_,body:rest}=get(&st.book,body) {
+      if n==0 {break}
+      n=n-1
+      body=rest
+    }
+    if n!=0 {break}
     match get(&st.book,body) {
       Term.Ref{name:_} => {}
       Term.App{quantity:_,function:_,argument:_} => {}
@@ -1109,7 +1125,9 @@ effect fn datatypeHead(st:&mut State,paramType:TermId) -> NameId ! ElabError | O
     }
     if fuel==0 {fail ElabError.Unsupported}
     fuel=fuel-1
-    expanded=body
+    expanded=if args.length()==0 {body} else {
+      run rewriteVariables(&mut st.book,body,VariableChange.Context{values:args.asSlice()},0,0)
+    }
   }
   let mut head=expanded
   while let Term.App{quantity:_,function,argument:_}=get(&st.book,head) {head=function}
@@ -1306,6 +1324,31 @@ effect fn defaultCase(st:&mut State,row:&CaseRow,path:&mut List<usize>) -> TermI
   return run add(&mut st.book,Term.Lam{quantity:Quantity.Affine,body:fields})
 }
 
+// Bend retains the constructor's first occurrence in the source matrix.
+// Kernel functions on open arguments distinguish different match trees.
+effect fn caseOrder(st:&State,rows:&List<CaseRow>,group:&[usize],column:usize,position:usize,family:NameId) -> List<usize> ! OutOfMemoryError ? &mut Allocator {
+  let mut order=List<usize>.make()
+  let mut seen=List<bool>.make()
+  run seen.appendRepeated(false,st.ctors.length())
+  let mut i:usize=0
+  while i<group.length {
+    let pat=&rows.asSlice()[group[i]].patterns.asSlice()[column]
+    let k=if position==usize.MAX {pat.ctor} else {
+      let tag=pat.steps.get(position).tag
+      ctorIndex(st,st.book.names.asSlice()[u32.toUsize(tag.index)].asSlice())
+    }
+    if k!=usize.MAX && !seen.get(k) {seen.set(k,true)
+      run order.append(k)}
+    i=i+1
+  }
+  i=0
+  while i<st.ctors.length() {
+    if !seen.get(i) && st.ctors.asSlice()[i].parent.index==family.index {run order.append(i)}
+    i=i+1
+  }
+  return move order
+}
+
 // Compile nested constructor tests at the same position together. A branch
 // can carry a different number of field binders from its siblings. The rest
 // of its decision tree is constructed in that branch's own scope.
@@ -1346,10 +1389,11 @@ effect fn patternSteps(st:&mut State,rows:&List<CaseRow>,group:&[usize],parents:
   let family=st.ctors.asSlice()[ctor].parent
   let mut dispatch=impossible
   let mut count:usize=0
-  let mut k=st.ctors.length()
-  while k>0 {k=k-1
+  let order=run caseOrder(&st.*,rows,group,column,pos,family)
+  let mut at=order.length()
+  while at>0 {at=at-1
+    let k=order.get(at)
     let candidate=&st.ctors.asSlice()[k]
-    if candidate.parent.index!=family.index {continue}
     let label=candidate.tag
     let mut selected=List<usize>.make()
     i=0
@@ -1409,10 +1453,11 @@ effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&
     if fallback {dispatch=run defaultCase(&mut st.*,last,&mut path.*)}
   }
   let mut found=false
-  let mut k=st.ctors.length()
-  while k>0 {k=k-1
+  let order=run caseOrder(&st.*,rows,selected,column,usize.MAX,parents[column])
+  let mut at=order.length()
+  while at>0 {at=at-1
+    let k=order.get(at)
     let spec=&st.ctors.asSlice()[k]
-    if spec.parent.index!=parents[column].index {continue}
     if variableColumn && !fallback && spec.fields.length()!=0 {fail ElabError.Unsupported}
     let tag=spec.tag
     found=true
@@ -2299,7 +2344,7 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
     if m.name.length()==0 {run recursivePair(&mut st.*,NameId{index:usize.toU32(ix)})}
     return
   }
-  if (m.name.length()!=0 && baseName(symbol.asSlice())) || owner(m,symbol.asSlice()).length!=0 {fail ElabError.Unsupported}
+  if owner(m,symbol.asSlice()).length!=0 {fail ElabError.Unsupported}
   if m.name.length()!=0 && reservedBase(path.asSlice(),false) {fail ElabError.Invalid}
   let key=run qualified(&st.*,m.name.asSlice(),path.asSlice())
   run need(&mut c,b"(")
@@ -2400,6 +2445,21 @@ fn libraryFile(versions:&[u8],name:&[u8]) -> bool {
   return false
 }
 
+effect fn readImport(c:&mut Cursor<'_>) -> Alias ! ElabError | OutOfMemoryError ? &mut Allocator {
+  run keyword(&mut c.*,b"import")
+  if take(&mut c.*,b"Base") {
+    run end(&mut c.*)
+    return Alias{name:Bytes.make(),module:Bytes.make()}
+  }
+  run need(&mut c.*,b"./")
+  let file=run ident(&mut c.*)
+  if !literal(&mut c.*,b".bend") || c.at>=c.text.length || !white(c.text[c.at]) {fail ElabError.Unsupported}
+  run keyword(&mut c.*,b"as")
+  let alias=run symbolName(&mut c.*)
+  run end(&mut c.*)
+  return Alias{name:move alias,module:move file}
+}
+
 effect fn load(dir:&Path,name:&[u8],ctx:&mut Trust.Context,root:&[u8],seen:&mut List<Bytes>,modules:&mut List<Module>,stateful:&mut bool,advanced:&mut bool,depth:usize) -> () ! ElabError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   if depth>=64 {fail ElabError.Unsupported}
   let mut i:usize=0
@@ -2444,19 +2504,12 @@ effect fn load(dir:&Path,name:&[u8],ctx:&mut Trust.Context,root:&[u8],seen:&mut 
     if node.parent==S.ROOT {
       if node.form==Form.Import {
         let mut c=Cursor{text:line(&module,i),at:0}
-        run keyword(&mut c,b"import")
-        if take(&mut c,b"Base") {run end(&mut c)
-          base=true}
+        let alias=run readImport(&mut c)
+        if alias.name.length()==0 {base=true}
         else {
-          run need(&mut c,b"./")
-          let file=run ident(&mut c)
-          if !literal(&mut c,b".bend") || c.at>=c.text.length || !white(c.text[c.at]) {fail ElabError.Unsupported}
-          run keyword(&mut c,b"as")
-          let alias=run symbolName(&mut c)
-          run end(&mut c)
-          if baseName(alias.asSlice()) || owner(&module,alias.asSlice()).length!=0 {fail ElabError.Unsupported}
-          run load(dir,file.asSlice(),&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
-          run module.aliases.append(Alias{name:move alias,module:move file})
+          if baseName(alias.name.asSlice()) || owner(&module,alias.name.asSlice()).length!=0 {fail ElabError.Unsupported}
+          run load(dir,alias.module.asSlice(),&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+          run module.aliases.append(move alias)
         }
       } else if node.form!=Form.Definition && node.form!=Form.Law && node.form!=Form.Type {fail ElabError.Unsupported}
     }
@@ -2570,27 +2623,59 @@ effect fn forwardKind(st:&mut State,m:&Module,key:&[u8]) -> usize ! ElabError | 
   return usize.MAX
 }
 
-/// Elaborate Base from its actual declarations. Only this embedded source
-/// receives the unnamed global namespace. Project authors still cannot
-/// replace a Base name, even if the declaration lies outside this subset.
-effect fn foundation(st:&mut State) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
-  let src=Source.read("base/foundation.tenet")
+// Source modules, including Base, use the authoring frontend. The residual
+// linked book can refer to these definitions by their canonical module names.
+effect fn sourceModule(st:&mut State,name:&[u8],src:&[u8]) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut ds=List<Diagnostic>.make()
   let parsed=run S.parse(src,&mut ds)
   if ds.length()!=0 {fail ElabError.Invalid}
-  let module=Module{name:Bytes.make(),source:run Bytes.copy(src),tree:move parsed,aliases:List<Alias>.make()}
-  let residual=st.book.defs.length()
+  let mut module=Module{name:run Bytes.copy(name),source:run Bytes.copy(src),tree:move parsed,aliases:List<Alias>.make()}
   let mut i:usize=0
+  let mut public=List<NameId>.make()
   while i<module.tree.nodes.length() {
     let mut end=i+1
     while end<module.tree.nodes.length() && module.tree.nodes.get(end).parent!=S.ROOT {end=end+1}
-    if module.tree.nodes.get(i).form==Form.Type {run dataType(&mut st.*,&module,i,end)}
-    else if module.tree.nodes.get(i).form==Form.Definition || module.tree.nodes.get(i).form==Form.Law {run declaration(&mut st.*,&module,i,end)}
-    else {fail ElabError.Invalid}
+    let form=module.tree.nodes.get(i).form
+    if form==Form.Import {
+      let mut c=Cursor{text:line(&module,i),at:0}
+      let alias=run readImport(&mut c)
+      if alias.name.length()!=0 {run module.aliases.append(move alias)}
+    } else {
+      if form==Form.Type {run dataType(&mut st.*,&module,i,end)}
+      else if form==Form.Definition || form==Form.Law {run declaration(&mut st.*,&module,i,end)}
+      else {fail ElabError.Invalid}
+      if name.length!=0 {
+        let mut c=Cursor{text:line(&module,i),at:0}
+        run keyword(&mut c,if form==Form.Type {b"type"} else if form==Form.Law {b"law"} else {b"def"})
+        let first=run symbolName(&mut c)
+        let symbol=run dotted(&mut c,first.asSlice())
+        let key=run qualified(&st.*,name,symbol.asSlice())
+        let id=lookupName(&st.book,key.asSlice())
+        if id==usize.MAX {fail ElabError.Invalid}
+        run public.append(NameId{index:usize.toU32(id)})
+      }
+    }
     i=end
   }
+  if name.length!=0 {
+    let added=st.book.names.length()-st.publicNames.length()
+    run st.publicNames.appendRepeated(false,added)
+    i=0
+    while i<public.length() {st.publicNames.set(u32.toUsize(public.get(i).index),true)
+      i=i+1}
+  }
+}
+
+effect fn foundation(st:&mut State,stateful:bool,advanced:bool) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let residual=st.book.defs.length()
+  run sourceModule(&mut st.*,b"",Source.read("base/foundation.tenet"))
+  if stateful {
+    run sourceModule(&mut st.*,b"boolean_abi",Source.read("base/boolean_abi.tenet"))
+    run sourceModule(&mut st.*,b"numbers",Source.read("base/numbers.bend"))
+  }
+  if advanced {run sourceModule(&mut st.*,b"map_words",Source.read("base/map_words.tenet"))}
   if st.forwards.length()!=0 {fail ElabError.Invalid}
-  i=residual
+  let mut i=residual
   while i<st.pending.length() {if st.pending.get(i) {fail ElabError.Invalid}
     i=i+1}
   // The rest of the bootstrap book calls these source definitions.
@@ -2639,7 +2724,7 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context) -> B
     run basePattern(&mut state,b"abi_3a_Decoded",b"abi_3a_ReadBytes",2)
     run basePattern(&mut state,b"chain_3a_Env",b"chain_3a_Env",7)
   }
-  match move run Effect.result(foundation(&mut state)) {
+  match move run Effect.result(foundation(&mut state,stateful,advanced)) {
     Result<(),ElabError | OutOfMemoryError>.Success{..} => {}
     Result<(),ElabError | OutOfMemoryError>.Failure{error} => match move error {
       ElabError why => {drop why
