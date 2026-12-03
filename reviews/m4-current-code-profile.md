@@ -9,4 +9,4 @@ Both kernels check the following properties in an open book.
 - The code observation carries the exact target and continues with the bit returned by the current world. The continuation receives the original state and balance. The Run extension preserves each historical constructor and adds one payload consisting of an address and a Boolean continuation.
 - The Solidity v1 void decoder returns Unit for arbitrary raw bytes. The caller applies its existing bounded-reply check first.
 
-The negative controls change the restoring-division seed, discard the observed bit or return an absent void result. Each kernel rejects the corresponding open equality. This PR supplies a profile and review evidence; the backend still needs its opcode and validator rules for current-world code reads.
+The negative controls change the restoring-division seed, discard the observed bit or return an absent void result. Each kernel rejects the corresponding open equality. The backend still needs its opcode and validator rules for current-world code reads.
