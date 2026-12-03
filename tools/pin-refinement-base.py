@@ -16,7 +16,8 @@ runtime_3a_bytes Word.add Word.sub uniform_3a_write uniform_3a_emit runtime_3a_w
 access_3a_require__le access_3a_fit checked__words_3a_add checked__words_3a_sub runtime_3a_prefix runtime_3a_panic""".split()
 if "--available-send" in sys.argv:
     sys.argv.remove("--available-send")
-    roots.append("uniform_3a_send")
+    roots += """uniform_3a_send uniform_3a_try__send__stipend uniform_3a_guard Cmp.is__le Word.cmp
+                map__words_3a_NestedTable dispatch_3a_load__word""".split()
 records = {}
 variants = {}
 declarations = [

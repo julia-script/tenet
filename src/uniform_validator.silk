@@ -189,7 +189,14 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let inputSize=run pop(&mut stack)
       drop run pop(&mut stack)
       let outputSize=run pop(&mut stack)
-      if gas!=(run arena.atom(W.AVAILABLE_GAS,pc-1)) || to!=desired.target || payment!=desired.amount ||
+      let requestGas=if desired.stipend {
+        // Cancun adds 2,300 to nonzero-value CALL. At zero the bytecode
+        // must explicitly request the entire fixed recipient budget.
+        let noPayment=run arena.op(0x14,desired.amount,zero,inputs)
+        let limit=run arena.natural(2300)
+        run arena.op(0x02,noPayment,limit,inputs)
+      } else {run arena.atom(W.AVAILABLE_GAS,pc-1)}
+      if gas!=requestGas || to!=desired.target || payment!=desired.amount ||
          inputSize!=zero || outputSize!=zero || !(run arena.sameStore(&handoff,&actual)) {return false}
       called=true
       replyLength=match reply.size {
@@ -277,7 +284,9 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let count=run arena.literal(size)
       if op==0xfd {
         if !accepts {return count==0}
-        if staticFailure || !desired.rejected || count!=4+32*desired.reason.length() {return false}
+        if staticFailure || !desired.rejected {return false}
+        if !desired.prefixed {return count==0 && desired.reason.length()==0}
+        if count!=4+32*desired.reason.length() {return false}
         run space(&mut memory,offset,count,zero)
         let selector=Word.fromU64(usize.toU64(u32.toUsize(desired.selector)))
         let mut j:usize=0
@@ -406,7 +415,10 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
       while cut<cuts.length() {
         let low=cuts.get(cut)
         let high=if cut+1<cuts.length() {cuts.get(cut+1)-1} else {usize.MAX}
-        let sizeOK=method<selectors.length() && low==4+32*contract.methods.asSlice()[method].value.parameters && low==high
+        let sizeOK=if method>=selectors.length() {false} else {
+          let m=&contract.methods.asSlice()[method]
+          if m.padded {low>=4} else {low==4+32*m.value.parameters && low==high}
+        }
         let eligible=sizeOK && (paid==0 || contract.methods.asSlice()[method].payable)
         let addresses=if sizeOK {contract.methods.asSlice()[method].addresses} else {0}
         let mut dirty:u64=0
