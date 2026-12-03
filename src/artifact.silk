@@ -1282,6 +1282,30 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
   run out.append(b"}}")
 }
 
+// Independently recover refinement obligations from the supplied deployment and runtime.
+pub effect fn validationGoals(contract:&Contract, moduleName:&[u8], init:&[u8], runtimeCode:&[u8], starts:&mut List<usize>) -> Bytes
+  ! BackendError | OutOfMemoryError ? &mut Allocator {
+  let mut goals = run Bytes.copy(b"import Base\nimport ./")
+  run goals.append(moduleName)
+  run goals.append(b" as V\n")
+  if contract.hasSigned() {run goals.append(b"import ./signed.bend as Signed\n")}
+  run HelperProofs.helperImports(contract,&mut goals)
+  if contract.hasBool() {run goals.append(b"import ./boolean_abi.bend as BABI\n")}
+  if contract.hasReplyBoundary() {run goals.append(b"import ./reply_bounds.bend as Replies\n")}
+  if contract.usesKeccak() {run goals.append(b"import ./keccak.bend as TenetKeccak\n")}
+  if contract.hasRipemd() {run goals.append(b"import ./ripemd160.bend as RIPEMD\n")}
+  if contract.hasSha256() {run goals.append(b"import ./sha256.bend as SHA\n")}
+  if contract.hasBytes32() {run goals.append(b"import ./bytes32.bend as B32\n")}
+  if contract.hasDivision() {run goals.append(b"import ./division.bend as TenetDivision\n")}
+  if contract.hasShifts() {run goals.append(b"import ./shifts.bend as TenetShifts\n")}
+  if contract.hasInterfaces() || contract.hasBatch() || contract.hasComposed() || contract.hasBytes() || contract.init.guards.length()!=0 || contract.init.emissions.length()!=0 {run goals.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\n")}
+  else if contract.hasReplyBoundary() {run goals.append(b"import ./trace.bend as F\n")}
+  if contract.hasBytes() {run goals.append(b"import ./dynamic_abi.bend as DABI\n")}
+  if contract.hasComposed() {run goals.append(b"import ./checked_words.bend as CheckedWords\n")}
+  if !(run validator.verify(contract, init, runtimeCode, &mut goals, &mut starts.*)) { fail BackendError.InvalidTranslation }
+  return move goals
+}
+
 pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sourceUris: &[u8], lawsHash: &[u8; 32], hashes: &List<[u8; 32]>, laws: &[u8], trust:&[u8], verdict:bool) -> TestedBuild
   ! BackendError | VmError | AssemblyError | OutOfMemoryError ? &mut Allocator {
   let code = run runtime(contract)
@@ -1349,25 +1373,8 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   }
   ctx = Context.empty()
   if contract.receiveIndex()==contract.methods.length() {run mustRevert(code.asSlice(), b"", &ctx, slots.asSlice(),slots.asSlice())}
-  let mut goals = run Bytes.copy(b"import Base\nimport ./")
-  run goals.append(moduleName)
-  run goals.append(b" as V\n")
-  if contract.hasSigned() {run goals.append(b"import ./signed.bend as Signed\n")}
-  run HelperProofs.helperImports(contract,&mut goals)
-  if contract.hasBool() {run goals.append(b"import ./boolean_abi.bend as BABI\n")}
-  if contract.hasReplyBoundary() {run goals.append(b"import ./reply_bounds.bend as Replies\n")}
-  if contract.usesKeccak() {run goals.append(b"import ./keccak.bend as TenetKeccak\n")}
-  if contract.hasRipemd() {run goals.append(b"import ./ripemd160.bend as RIPEMD\n")}
-  if contract.hasSha256() {run goals.append(b"import ./sha256.bend as SHA\n")}
-  if contract.hasBytes32() {run goals.append(b"import ./bytes32.bend as B32\n")}
-  if contract.hasDivision() {run goals.append(b"import ./division.bend as TenetDivision\n")}
-  if contract.hasShifts() {run goals.append(b"import ./shifts.bend as TenetShifts\n")}
-  if contract.hasInterfaces() || contract.hasBatch() || contract.hasComposed() || contract.hasBytes() || contract.init.guards.length()!=0 || contract.init.emissions.length()!=0 {run goals.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\n")}
-  else if contract.hasReplyBoundary() {run goals.append(b"import ./trace.bend as F\n")}
-  if contract.hasBytes() {run goals.append(b"import ./dynamic_abi.bend as DABI\n")}
-  if contract.hasComposed() {run goals.append(b"import ./checked_words.bend as CheckedWords\n")}
   let mut starts = List<usize>.make()
-  if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals, &mut starts)) { fail BackendError.InvalidTranslation }
+  let mut goals = run validationGoals(contract,moduleName,init.asSlice(),code.asSlice(),&mut starts)
   let mut projections=List<ProjectionCase>.make()
   if contract.fields.length()==0 && (created.storage.length()!=0 || created.transient.length()!=0) {fail BackendError.OutcomeMismatch}
   if contract.fields.length()!=0 || contract.init.custom() {

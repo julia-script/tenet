@@ -1,0 +1,276 @@
+//! Attach source provenance to checked native declarations. Keys are resolved
+//! by the source frontend, using the same path escaping it uses for Term.Ref.
+import kernel { Book, NameId, Term, TermId }
+import kernel_slice { children }
+import trust { Node, node, GraphError }
+import syntax { equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileSystem, FileError, Path }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+
+pub enum Mark { Human, Law, Root, Deployed, Spec, Unsafe }
+pub struct SourceName {pub key:Bytes,pub name:Bytes,pub module:Bytes,pub markType:Mark}
+pub struct Link {pub instance:NameId,pub template:NameId}
+impl Copy for Link {}
+pub struct Body {pub name:NameId,pub term:TermId}
+impl Copy for Body {}
+pub struct Context {pub build:bool,pub marks:List<SourceName>,pub links:List<Link>,pub bodies:List<Body>,pub unfilled:List<NameId>}
+pub fn context(build:bool) -> Context {
+  return Context{build:build,marks:List<SourceName>.make(),links:List<Link>.make(),bodies:List<Body>.make(),unfilled:List<NameId>.make()}
+}
+
+fn starts(s:&[u8],p:&[u8]) -> bool {return s.length>=p.length && equal(Slice.view(s,0,p.length),p)}
+fn space(c:u8) -> bool {return c==9 || c==32}
+fn ident(c:u8) -> bool {return (c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57) || c==95 || c==46}
+
+pub effect fn qualified(root:&[u8],module:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut key=Bytes.make()
+  if !equal(root,module) {
+    let mut i:usize=0
+    while i<module.length {
+      if module[i]==95 {run key.append(b"__")} else {run key.append(Slice.view(module,i,1))}
+      i=i+1
+    }
+    run key.append(b"_3a_")
+  }
+  let mut i:usize=0
+  while i<name.length {
+    if name[i]==95 {run key.append(b"__")} else {run key.append(Slice.view(name,i,1))}
+    i=i+1
+  }
+  return move key
+}
+
+pub effect fn mark(ctx:&mut Context,root:&[u8],module:&[u8],name:&[u8],markType:Mark) -> () ! OutOfMemoryError ? &mut Allocator {
+  if !ctx.build {return}
+  run ctx.marks.append(SourceName{key:run qualified(root,module,name),name:run Bytes.copy(name),module:run Bytes.copy(module),markType:markType})
+}
+
+effect fn names(ctx:&mut Context,root:&[u8],module:&[u8],source:&[u8],markType:Mark) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<source.length {
+    let mut end=i
+    while end<source.length && source[end]!=10 && source[end]!=13 {end=end+1}
+    let mut start=i
+    if markType==Mark.Human {
+      let text=Slice.view(source,start,end-start)
+      let mut width:usize=0
+      if starts(text,b"law") {width=3} else if starts(text,b"invariant") {width=9}
+      else if starts(text,b"transition") {width=10}
+      if width!=0 && width<text.length && space(text[width]) {
+        start=start+width
+        while start<end && space(source[start]) {start=start+1}
+        let mut last=start
+        while last<end && ident(source[last]) {last=last+1}
+        if start<last {run mark(&mut ctx.*,root,module,Slice.view(source,start,last-start),markType)}
+      }
+    } else if end>start {run mark(&mut ctx.*,root,module,Slice.view(source,start,end-start),markType)}
+    i=end
+    while i<source.length && (source[i]==10 || source[i]==13) {i=i+1}
+  }
+}
+
+pub effect fn metadata(ctx:&mut Context,dir:&Path,root:&[u8],module:&[u8]) -> () ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  if !ctx.build {return}
+  let mut i:usize=0
+  while i<3 {
+    let mut file=run Bytes.copy(module)
+    run file.append(if i==0 {b".bend.source"} else if i==1 {b".bend.roots"} else {b".bend.spec"})
+    let path=run Path.joinBytes(dir,file.asSlice())
+    if run FileSystem.exists(&path) {
+      let content=run FileSystem.readFile(&path)
+      run names(&mut ctx.*,root,module,content.asSlice(),if i==0 {Mark.Human} else if i==1 {Mark.Deployed} else {Mark.Spec})
+    }
+    i=i+1
+  }
+}
+
+fn lookup(b:&Book,key:&[u8]) -> usize {
+  let mut i:usize=0
+  while i<b.names.length() {
+    if equal(b.names.asSlice()[i].asSlice(),key) {return i}
+    i=i+1
+  }
+  return usize.MAX
+}
+fn moduleNumber(name:&[u8]) -> usize {
+  if !starts(name,b"module") || name.length==6 {return usize.MAX}
+  let mut n:usize=0
+  let mut i:usize=6
+  while i<name.length {
+    if name[i]<48 || name[i]>57 {return usize.MAX}
+    n=n*10+u8.toUsize(name[i]-48)
+    i=i+1
+  }
+  return n
+}
+fn fold(name:&[u8]) -> bool {
+  return equal(name,b"storage_3a_Trie.node__sum") || equal(name,b"storage_3a_Trie.sum") ||
+    equal(name,b"surface_3a_subtotal") || equal(name,b"surface_3a_total") || equal(name,b"surface_3a_sum")
+}
+
+effect fn references(b:&Book,indices:&[usize],terms:&mut List<TermId>,visited:&mut List<usize>,id:usize,item:&mut Node) -> () ! GraphError | OutOfMemoryError ? &mut Allocator {
+  while terms.length()!=0 {
+    let at=u32.toUsize(terms.get(terms.length()-1).index)
+    drop terms.pop()
+    if visited.get(at)==id {continue}
+    visited.set(at,id)
+    let term=b.terms.get(at)
+    match term {
+      Term.Ref{name} => {
+        let ix=indices[u32.toUsize(name.index)]
+        if ix==usize.MAX {fail GraphError.Invalid}
+        run item.refs.append(ix)
+      }
+      _ => {run children(term,&mut terms.*,false)}
+    }
+  }
+}
+
+pub effect fn graph(b:&Book,ctx:&Context,comparison:bool) -> List<Node> ! GraphError | OutOfMemoryError ? &mut Allocator {
+  let mut nodes=List<Node>.make()
+  let mut indices=List<usize>.make()
+  run indices.appendRepeated(usize.MAX,b.names.length())
+  let mut i:usize=0
+  while i<b.defs.length() {
+    let d=b.defs.get(i)
+    let at=u32.toUsize(d.name.index)
+    indices.set(at,i)
+    let encoded=b.names.asSlice()[at].asSlice()
+    let mut item=node()
+    item.key=run Bytes.copy(encoded)
+    item.spec=fold(encoded)
+    run nodes.append(move item)
+    i=i+1
+  }
+  let mut visits=List<usize>.make()
+  run visits.appendRepeated(usize.MAX,b.terms.length())
+  let mut pending=List<TermId>.make()
+  i=0
+  while i<nodes.length() {
+    let d=b.defs.get(i)
+    run pending.append(d.annotation)
+    run pending.append(d.body)
+    run references(b,indices.asSlice(),&mut pending,&mut visits,i,&mut nodes.asMutSlice()[i])
+    i=i+1
+  }
+  i=0
+  while i<ctx.links.length() {
+    let link=ctx.links.get(i)
+    let ix=indices.get(u32.toUsize(link.instance.index))
+    let source=indices.get(u32.toUsize(link.template.index))
+    // Authenticated library templates may have no stand-alone declaration.
+    if ix!=usize.MAX && source!=usize.MAX {run nodes.asMutSlice()[ix].refs.append(source)}
+    i=i+1
+  }
+  i=0
+  while i<ctx.bodies.length() {
+    let body=ctx.bodies.get(i)
+    let ix=indices.get(u32.toUsize(body.name.index))
+    run pending.append(body.term)
+    run references(b,indices.asSlice(),&mut pending,&mut visits,ix,&mut nodes.asMutSlice()[ix])
+    i=i+1
+  }
+  i=0
+  while i<ctx.marks.length() {
+    let fact=&ctx.marks.asSlice()[i]
+    let name=lookup(b,fact.key.asSlice())
+    if name==usize.MAX {fail GraphError.Invalid}
+    let ix=indices.get(name)
+    if ix==usize.MAX {fail GraphError.Invalid}
+    let n=&mut nodes.asMutSlice()[ix]
+    let mut key=Bytes.make()
+    if !equal(fact.module.asSlice(),if comparison {b"comparison"} else {b"module0"}) {
+      run key.append(fact.module.asSlice())
+      run key.append(b":")
+    }
+    run key.append(fact.name.asSlice())
+    n.key=move key
+    n.name=run Bytes.copy(fact.name.asSlice())
+    n.module=moduleNumber(fact.module.asSlice())
+    match fact.markType {
+      Mark.Human => {n.law=true
+        n.root=true}
+      Mark.Law | Mark.Root => {n.root=true}
+      Mark.Deployed => {n.deployed=true
+        n.root=true}
+      Mark.Spec => {n.spec=true}
+      Mark.Unsafe => {n.kind=run Bytes.copy(b"unsafe")
+        n.concrete=true}
+    }
+    if n.spec && n.kind.length()!=0 {fail GraphError.Invalid}
+    i=i+1
+  }
+  i=0
+  while i<ctx.unfilled.length() {
+    let ix=indices.get(u32.toUsize(ctx.unfilled.get(i).index))
+    let item=&mut nodes.asMutSlice()[ix]
+    item.kind=run Bytes.copy(b"unfilled law")
+    item.root=true
+    item.impure=true
+    i=i+1
+  }
+  return move nodes
+}
+
+/// For the native build, elaborate a marked concrete body with all ordinary
+/// checks enabled. Keep its annotation separately on the resolved declaration.
+/// A foreign body or an annotated imported proof fill stays with Bend.
+pub effect fn ordinarySource(ctx:&mut Context,root:&[u8],module:&[u8],source:&[u8],out:&mut Bytes) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  let mut pending=false
+  while i<source.length {
+    let mut end=i
+    while end<source.length && source[end]!=10 && source[end]!=13 {end=end+1}
+    let line=Slice.view(source,i,end-i)
+    let mut start:usize=0
+    if starts(line,b"@unsafe") && (line.length==7 || space(line[7]) || line[7]==35) {
+      if pending {return false}
+      pending=true
+      start=7
+      while start<line.length && space(line[start]) {start=start+1}
+    }
+    let text=Slice.view(line,start,line.length-start)
+    if starts(text,b"def") && text.length>3 && space(text[3]) {
+      let mut a:usize=3
+      while a<text.length && space(text[a]) {a=a+1}
+      let mut b=a
+      while b<text.length && ident(text[b]) {b=b+1}
+      let mut marker=b
+      while marker<text.length && space(text[marker]) {marker=marker+1}
+      let question=marker<text.length && text[marker]==63
+      if pending || question {
+        if b==a {return false}
+        // Qualified fills annotate a law owned by a different module. Bend's
+        // resolved declaration carries that ownership until the native
+        // frontend supports marked fills.
+        let mut c=a
+        while c<b {if text[c]==46 {return false}
+          c=c+1}
+        c=if question {marker+1} else {marker}
+        while c<text.length && space(text[c]) {c=c+1}
+        if c==text.length || text[c]!=40 {return false}
+        run mark(&mut ctx.*,root,module,Slice.view(text,a,b-a),Mark.Unsafe)
+        if question {run out.append(Slice.view(text,0,marker))
+          run out.append(Slice.view(text,marker+1,text.length-marker-1))}
+        else {run out.append(text)}
+      } else {run out.append(line)}
+      pending=false
+    } else {
+      let mut a:usize=0
+      while a<text.length && space(text[a]) {a=a+1}
+      if pending && a<text.length && text[a]!=35 {return false}
+      run out.append(text)
+    }
+    i=end
+    while i<source.length && (source[i]==10 || source[i]==13) {i=i+1}
+    run out.append(Slice.view(source,end,i-end))
+  }
+  return !pending
+}
