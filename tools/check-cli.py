@@ -3062,11 +3062,21 @@ def main():
         )
         continuation.write_text(positive)
         run("prove", "--check-only", continuation.name, env=no_tools)
-        for bad in (positive.replace("HaltWith{", "Done{"),
-                    positive.replace("Bool -> Run<A>", "Run<A> -> Bool")):
-            continuation.write_text(bad)
-            run("prove", "--check-only", continuation.name, env=no_tools, success=False)
-        continuation.write_text(positive)
+        continuation.write_text(positive.replace("HaltWith{", "Done{"))
+        run("prove", "--check-only", continuation.name, env=no_tools, success=False)
+        for domain in ("Run<A> -> Bool", "(Run<A>) -> Bool", "@item: Run<A> -> Bool"):
+            continuation.write_text(positive.replace("Bool -> Run<A>", domain))
+            rejected = run("prove", "--check-only", continuation.name, env=no_tools, success=False)
+            assert "recursive datatype occurs in a function field domain" in rejected
+            assert "set TENET_BEND" not in rejected
+        continuation.write_text(positive.replace("Bool -> Run<A>", "Bool -> ((Run<A>))"))
+        run("prove", "--check-only", continuation.name, env=no_tools)
+        lexical = project / "field-binder-scope.bend"
+        lexical.write_text(
+            "import Base\ntype Observer is Type:\n  Watch{-Observer: Data, observe: Observer -> Bool}\n"
+            "def watcher() -> Observer: Watch{Bool, x => x}\n"
+        )
+        run("prove", "--check-only", lexical.name, env=no_tools)
         matrix = project / "case-table.bend"
         cases = (
             "import Base\ntype Choice is Data:\n  Blank{}\n  Mark{flag: Bool}\n"
@@ -3204,6 +3214,7 @@ def main():
         run("prove", "--verdict", quantities.name, env=verified_env)
         run("prove", "--verdict", closures.name, env=verified_env)
         run("prove", "--verdict", continuation.name, env=verified_env)
+        run("prove", "--verdict", lexical.name, env=verified_env)
         run("prove", "--verdict", matrix.name, env=verified_env)
         run("prove", "--verdict", structural.name, env=verified_env)
         run("prove", "--verdict", flags.name, env=verified_env)

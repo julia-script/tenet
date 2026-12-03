@@ -30,7 +30,7 @@ import silk.num.u8
 import silk.num.u32
 import silk.num.usize
 
-pub enum ElabError { Unsupported, Invalid }
+pub enum ElabError { Unsupported, Invalid, RecursiveDomain }
 pub struct Issue {pub ordinary:bool,pub module:Bytes,pub start:usize,pub end:usize,pub why:ContractError}
 impl Issue {
   pub fn empty() -> Issue {return Issue{ordinary:false,module:Bytes.make(),start:0,end:0,why:ContractError.Syntax}}
@@ -3018,32 +3018,9 @@ effect fn blockBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
 effect fn fieldType(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,selfName:&[u8],selfId:NameId,parameters:usize,depth:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>512 {fail ElabError.Unsupported}
-  let saved=c.at
-  ws(&mut c.*)
-  if c.at<c.text.length && letter(c.text[c.at]) {
-    let ty=run ident(&mut c.*)
-    ws(&mut c.*)
-    if equal(ty.asSlice(),selfName) {
-      let mut ref=run add(&mut st.book,Term.Ref{name:selfId})
-      if parameters!=0 {
-        run need(&mut c.*,b"<")
-        let mut i:usize=0
-        while i<parameters {
-          if i!=0 {run need(&mut c.*,b",")}
-          let arg=run ident(&mut c.*)
-          if !equal(arg.asSlice(),scope.asSlice()[i].name.asSlice()) {fail ElabError.Unsupported}
-          let value=run add(&mut st.book,Term.Var{index:usize.toU32(scope.length()-1-i)})
-          ref=run add(&mut st.book,Term.App{quantity:Quantity.Erased,function:ref,argument:value})
-          i=i+1
-        }
-        run need(&mut c.*,b">")
-      }
-      return ref
-    }
-  }
-  c.at=saved
+  let start=c.at
   if take(&mut c.*,b"&") {
-    c.at=saved
+    c.at=start
     return run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
   }
   let named=take(&mut c.*,b"@")
@@ -3054,6 +3031,43 @@ effect fn fieldType(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
     name=run symbolName(&mut c.*)
     run fresh(&scope.*,name.asSlice())
     run need(&mut c.*,b":")
+  }
+  // Recognize the same uniform recursive application through grouping.
+  // Do this before reading a general domain, where the family is not in scope.
+  let mut atom=Cursor{text:c.text,at:c.at}
+  let mut groups:usize=0
+  while take(&mut atom,b"(") {groups=groups+1}
+  ws(&mut atom)
+  if atom.at<atom.text.length && letter(atom.text[atom.at]) {
+    let first=run ident(&mut atom)
+    let ty=run dotted(&mut atom,first.asSlice())
+    let mut recursive=equal(ty.asSlice(),selfName)
+    let mut binding=scope.length()
+    while recursive && binding>0 {
+      binding=binding-1
+      if equal(first.asSlice(),scope.asSlice()[binding].name.asSlice()) {recursive=false}
+    }
+    if recursive {
+      let mut ref=run add(&mut st.book,Term.Ref{name:selfId})
+      if parameters!=0 {
+        run need(&mut atom,b"<")
+        let mut i:usize=0
+        while i<parameters {
+          if i!=0 {run need(&mut atom,b",")}
+          let arg=run ident(&mut atom)
+          if !equal(arg.asSlice(),scope.asSlice()[i].name.asSlice()) {fail ElabError.Unsupported}
+          let value=run add(&mut st.book,Term.Var{index:usize.toU32(scope.length()-1-i)})
+          ref=run add(&mut st.book,Term.App{quantity:Quantity.Erased,function:ref,argument:value})
+          i=i+1
+        }
+        run need(&mut atom,b">")
+      }
+      while groups>0 && take(&mut atom,b")") {groups=groups-1}
+      if take(&mut atom,b"->") {fail ElabError.RecursiveDomain}
+      if named || groups!=0 {fail ElabError.Unsupported}
+      c.at=atom.at
+      return ref
+    }
   }
   let domain=run productType(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
   if !take(&mut c.*,b"->") {
@@ -4268,8 +4282,7 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
     while i<mod.tree.nodes.length() {
       let mut last=i+1
       while last<mod.tree.nodes.length() && mod.tree.nodes.get(last).parent!=S.ROOT {last=last+1}
-      if mod.tree.nodes.get(i).form==Form.Type {run dataType(&mut state,mod,i,last)}
-      else if mod.tree.nodes.get(i).form==Form.Invariant || mod.tree.nodes.get(i).form==Form.Transition {
+      if mod.tree.nodes.get(i).form==Form.Invariant || mod.tree.nodes.get(i).form==Form.Transition {
         run structuredPredicate(&mut state,mod,modules.asSlice(),i,last)
         let mut next=last
         while next<mod.tree.nodes.length() && mod.tree.nodes.get(next).form!=Form.Invariant && mod.tree.nodes.get(next).form!=Form.Transition {next=next+1}
@@ -4350,7 +4363,8 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
         }
       }
       else if mod.tree.nodes.get(i).form!=Form.Import && mod.tree.nodes.get(i).form!=Form.Abi && mod.tree.nodes.get(i).form!=Form.Error && mod.tree.nodes.get(i).form!=Form.Event && mod.tree.nodes.get(i).form!=Form.Interface && mod.tree.nodes.get(i).form!=Form.Record && !CS.generic(mod.source.asSlice(),&mod.tree,i) && !CS.bounded(mod.source.asSlice(),&mod.tree,i) {
-        let ordinary=run Effect.result(declaration(&mut state,mod,i,last))
+        let ordinary=if mod.tree.nodes.get(i).form==Form.Type {run Effect.result(dataType(&mut state,mod,i,last))}
+          else {run Effect.result(declaration(&mut state,mod,i,last))}
         if let Result<(),ElabError | OutOfMemoryError>.Failure{error}=move ordinary {
           match move error {
             ElabError why => {
