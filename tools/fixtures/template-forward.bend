@@ -7,3 +7,7 @@ def with_constant(~n: Nat,k: Unit) -> Nat: first(n,4n,k)
 def nested(~n: Nat,k: Unit) -> Nat: relay(n,0n,k)
 def kept_constant() -> {with_constant(7n,Unit{}) == 7n : Nat}: {==}
 def used_nested() -> {nested(3n,Unit{}) == 0n : Nat}: {==}
+def relation(-n: Nat,k: Nat) -> Data: {n == k : Nat}
+def Requirement(~n: Nat,k: Nat) -> Data: relation(n,k)
+def preserve(~n: Nat,+k: Nat,p: Requirement(n,k)) -> Requirement(n,k): p
+def evidence() -> Requirement(7n,7n): preserve(7n,7n,{==})

@@ -18,8 +18,8 @@ def library_templates():
     """Authenticate the source-level forwarders of template arguments to checked core helpers."""
     rows = []
     for module, ext, public in [
-        ("chain", "bend", "Valid"), ("segments", "bend", "At"), ("segments", "bend", "Ready"),
-        ("observations", "bend", "Located"), ("segments", "bend", "MoveRule"), ("runtime", "tenet", "construct_clear"),
+        ("segments", "bend", "At"), ("segments", "bend", "Ready"),
+        ("segments", "bend", "MoveRule"), ("runtime", "tenet", "construct_clear"),
         ("runtime", "tenet", "initial_clear"), ("runtime", "tenet", "initial"),
     ]:
         source = (ROOT / "base" / f"{module}.{ext}").read_text()
@@ -121,7 +121,11 @@ def main():
         blocks = text.strip().split("\n\n")
         if stateful:
             names = {block.split(" : ", 1)[0].removeprefix("opaque "): block for block in blocks}
-            prefixes = tuple(module.replace("_", "__") + "_3a_" for module in public_modules)
+            # The native frontend builds these two modules' own generic and
+            # concrete bodies. Retain only specializations still called by
+            # another archived library root.
+            prefixes = tuple(module.replace("_", "__") + "_3a_" for module in public_modules
+                             if module not in ("chain", "observations"))
             live = {name for name in names if name.startswith(("tenetProbe", *prefixes)) and "_3a_tenetSlot" not in name}
             for symbol in extra_symbols:
                 if symbol not in names:
@@ -213,7 +217,7 @@ def main():
         module = Path(filename).stem
         source = (ROOT / "base" / filename).read_text()
         for kind, name, body in foundation_source.declarations(source):
-            if re.match(r"def [\w.]+\(\s*~", body):
+            if module == "runtime" and re.match(r"def [\w.]+\(\s*~", body):
                 continue
             key = module + "_3a_" + name.replace("_", "__")
             ordinary.add(key)
