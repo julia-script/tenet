@@ -56,12 +56,12 @@ def pay_account(+who: F.Address,+value: N.U256,+old: N.U256,+sum: N.U256) -> C.T
       C.Tx.bind(Vault,Unit,F.Bytes,U.send(Vault,who,value),_ =>
       C.Tx.bind(Vault,Unit,F.Bytes,U.emit(Vault,F.Log{Con{withdrawn(),Con{R.wide(who),Nil{}}},R.bytes(value,Nil{})}),_ => success(Vault)))))))
 
-def vault_step(call: VaultCall) -> C.Tx(Vault,F.Bytes):
+def vault_step(call: VaultCall) -> U.Method<Vault>:
   match call:
     case Withdraw{+value}:
-      U.nonpayable(Vault,F.Bytes,C.Tx.bind(Vault,F.Address,F.Bytes,U.environment(Vault,F.Address,U.caller),+who =>
+      U.Nonpayable{C.Tx.bind(Vault,F.Address,F.Bytes,U.environment(Vault,F.Address,U.caller),+who =>
         C.Tx.bind(Vault,N.U256,F.Bytes,U.read(Vault,N.U256,s => credit(s,who)),old =>
-        C.Tx.bind(Vault,N.U256,F.Bytes,U.read(Vault,N.U256,owed),sum => pay_account(who,value,old,sum)))))
+        C.Tx.bind(Vault,N.U256,F.Bytes,U.read(Vault,N.U256,owed),sum => pay_account(who,value,old,sum))))}
 
 def vault_entry(bytes: F.Bytes) -> C.Tx(Vault,F.Bytes): U.entry(Vault,VaultCall,decode_withdraw,vault_step,bytes)
 
@@ -100,8 +100,8 @@ def sum_bytes(fuel: Nat,data: F.Bytes,total: N.U256) -> C.Tx(Unit,F.Bytes):
     case any Nil{}: C.Tx.pure(Unit,F.Bytes,R.bytes(total,Nil{}))
     case 0n Con{b,t}: U.halt(Unit,F.Bytes,Nil{})
     case 1n+p Con{b,t}: sum_bytes(p,t,Word.add(256n,total,N.Word.low(256n,N.Word.num(8n,b))))
-def sum_step(data: F.Bytes) -> C.Tx(Unit,F.Bytes):
-  U.nonpayable(Unit,F.Bytes,sum_bytes(4n,data,zero()))
+def sum_step(data: F.Bytes) -> U.Method<Unit>:
+  U.Nonpayable{sum_bytes(4n,data,zero())}
 def sum_decode(bytes: F.Bytes) -> Maybe<&2,F.Bytes>:
   take_selector(F.Bytes,2718887176,ABI.decoded_blob,bytes)
 def sum_entry(bytes: F.Bytes) -> C.Tx(Unit,F.Bytes):

@@ -50,10 +50,21 @@ def balance(-S: Data) -> C.Tx(S,N.U256):
 def resume(-S: Data,reply: F.Reply,s: S,b: N.U256,k: F.Reply -> S -> N.U256 -> F.Run<S>) -> F.Run<S>:
   Replies.deliver(S,Replies.limit(),reply,r => k(r,s,b))
 
+def yield_mode(-S: Data,ro: Bool,+s: S,+b: N.U256,request: F.Request,k: F.Reply -> S -> N.U256 -> F.Run<S>) -> F.Run<S>:
+  match ro:
+    case False{}: F.Yield{s,request,back => liquid => reply => resume(S,reply,back,liquid,k)}
+    case True{}: F.Yield{s,request,back => liquid => reply => resume(S,reply,s,b,k)}
+
+def affordable(-S: Data,too_costly: Bool,ro: Bool,+s: S,+b: N.U256,req: F.Request,k: F.Reply -> S -> N.U256 -> F.Run<S>) -> F.Run<S>:
+  match too_costly:
+    case True{}: k(F.Bad{Nil{}},s,b)
+    case False{}: yield_mode(S,ro,s,b,req,k)
+
 def try_call(-S: Data,+request: F.Request) -> C.Tx(S,F.Reply):
-  +e => s => b => k =>
-    guard(S,F.Reply,Bool.not(Bool.and(static(e),Bool.not(Cmp.is_eq(Word.cmp(256n,F.Request.pay(request),Word.zero(256n)))))),Nil{},
-      env => st => funds => next => F.Yield{st,request,back => liquid => reply => resume(S,reply,back,liquid,next)})(e,s,b,k)
+  +e => s => +b => k =>
+    +v = F.Request.pay(request)
+    guard(S,F.Reply,Bool.not(Bool.and(static(e),Bool.not(Cmp.is_eq(Word.cmp(256n,v,Word.zero(256n)))))),Nil{},
+      env => st => funds => next => affordable(S,Cmp.is_lt(Word.cmp(256n,b,v)),static(env),st,funds,request,next))(e,s,b,k)
 
 def try_ask(-S: Data,query: F.Query) -> C.Tx(S,F.Reply):
   e => +s => +b => k => F.Ask{s,query,back => liquid => reply => resume(S,reply,s,b,k)}
@@ -66,18 +77,38 @@ def send_result(-S: Data,r: F.Reply) -> C.Tx(S,Unit):
 def send(-S: Data,to: F.Address,amount: N.U256) -> C.Tx(S,Unit):
   C.Tx.bind(S,F.Reply,Unit,try_call(S,F.Request{to,amount,Nil{}}),r => send_result(S,r))
 
-# The method function contains the generated typed-Call case tree; its
-# individual nonpayable arms use nonpayable before the user's action.
+def result(-S: Data,-A: Data,value: Maybe<&2,A>) -> C.Tx(S,A):
+  match value:
+    case Some{x}: C.Tx.pure(S,A,x)
+    case None{}: halt(S,A,Nil{})
+def typed(-S: Data,-A: Data,decode: F.Bytes -> Maybe<&2,A>,reply: F.Reply) -> C.Tx(S,A):
+  match reply:
+    case F.Bad{error}: halt(S,A,error)
+    case F.Good{data}: result(S,A,decode(data))
+def ask(-S: Data,-A: Data,q: F.Query,decode: F.Bytes -> Maybe<&2,A>) -> C.Tx(S,A):
+  C.Tx.bind(S,F.Reply,A,try_ask(S,q),r => typed(S,A,decode,r))
+def call(-S: Data,-A: Data,req: F.Request,decode: F.Bytes -> Maybe<&2,A>) -> C.Tx(S,A):
+  C.Tx.bind(S,F.Reply,A,try_call(S,req),r => typed(S,A,decode,r))
+
 def nonpayable(-S: Data,-A: Type,m: C.Tx(S,A)) -> C.Tx(S,A):
   +e => s => b => k => guard(S,A,Cmp.is_eq(Word.cmp(256n,C.pay(e),Word.zero(256n))),Nil{},m)(e,s,b,k)
 
-def step(-S: Data,-Call: Data,method: Call -> C.Tx(S,F.Bytes),call: Call) -> C.Tx(S,F.Bytes):
-  method(call)
+type Method<-S: Data> is Type:
+  Payable{action: C.Tx(S,F.Bytes)}
+  Nonpayable{action: C.Tx(S,F.Bytes)}
 
-def decoded(-S: Data,-Call: Data,call: Maybe<&2,Call>,method: Call -> C.Tx(S,F.Bytes)) -> C.Tx(S,F.Bytes):
+def dispatch(-S: Data,selected: Method<S>) -> C.Tx(S,F.Bytes):
+  match selected:
+    case Payable{m}: m
+    case Nonpayable{m}: nonpayable(S,F.Bytes,m)
+
+def step(-S: Data,-Call: Data,method: Call -> Method<S>,call: Call) -> C.Tx(S,F.Bytes):
+  dispatch(S,method(call))
+
+def decoded(-S: Data,-Call: Data,call: Maybe<&2,Call>,method: Call -> Method<S>) -> C.Tx(S,F.Bytes):
   match call:
     case None{}: halt(S,F.Bytes,Nil{})
     case Some{x}: step(S,Call,method,x)
 
-def entry(-S: Data,-Call: Data,decode: F.Bytes -> Maybe<&2,Call>,method: Call -> C.Tx(S,F.Bytes),data: F.Bytes) -> C.Tx(S,F.Bytes):
+def entry(-S: Data,-Call: Data,decode: F.Bytes -> Maybe<&2,Call>,method: Call -> Method<S>,data: F.Bytes) -> C.Tx(S,F.Bytes):
   decoded(S,Call,decode(data),method)
