@@ -208,6 +208,16 @@ def main():
     if foundation_source.remaining(result, foundation).strip():
         raise SystemExit("word dependency slice contains terms that were not compiled from Base source")
     source_prefixes = tuple(module.replace("_", "__") + "_3a_" for module in SOURCE_MODULES)
+    ordinary = set()
+    for module in ("chain", "observations"):
+        source = (ROOT / "base" / (module + ".bend")).read_text()
+        for kind, name, body in foundation_source.declarations(source):
+            if re.match(r"def [\w.]+\(\s*~", body):
+                continue
+            key = module + "_3a_" + name.replace("_", "__")
+            ordinary.add(key)
+            if kind == "type":
+                ordinary.add(key + ".arms")
     for filename, content in (
         ("library-instances.txt", "\n".join(instances) + "\n"),
         ("library-templates.txt", "".join(f"{public} {helper} {count}\n" for public, helper, count in templates)),
@@ -217,7 +227,7 @@ def main():
     ):
         if filename.endswith(".bendtt"):
             content = foundation_source.remaining(content, foundation)
-            blocks = [b for b in content.strip().split("\n\n") if not b.startswith(source_prefixes)]
+            blocks = [b for b in content.strip().split("\n\n") if not b.startswith(source_prefixes) and b.split(" : ", 1)[0] not in ordinary]
             # U32 literals are generated per constant. Keep those still referenced
             # by the residual book after removing the source-elaborated modules.
             literals = {value for block in blocks for value in
@@ -226,7 +236,7 @@ def main():
                       or b.split(" : ", 1)[0] in literals]
             content = "\n\n".join(blocks) + "\n"
         if filename in ("library-names.txt", "library-patterns.txt"):
-            content = "".join(line for line in content.splitlines(keepends=True) if not line.startswith(source_prefixes))
+            content = "".join(line for line in content.splitlines(keepends=True) if not line.startswith(source_prefixes) and line.split()[0] not in ordinary)
         target = ROOT / "base/kernel" / filename
         if args.check:
             if target.read_text() != content:
