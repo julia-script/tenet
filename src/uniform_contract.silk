@@ -5,7 +5,7 @@ import contract_abi as ABI
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Member, Parameter, Span }
-import contract_actions as Actions { Lens }
+import contract_actions as Actions { Component, Lens, RecordCell, Value }
 import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_terms { add, apply, arrow, call, constructor, intern, label, lam, literalSelector, literalWord, nat, reference, variable }
 import syntax { Form, Syntax, equal }
@@ -16,7 +16,7 @@ import silk.num.u32
 import silk.num.usize
 
 pub struct Origin {pub name:NameId,pub span:Span}
-struct RecordLayout {ty:TermId,zero:TermId,lenses:List<Lens>}
+struct RecordLayout {cell:RecordCell,lenses:List<Lens>}
 struct Variant { tag:NameId, fields:List<TermId> }
 effect fn symbol(prefix:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   let mut out=run Bytes.copy(prefix)
@@ -86,12 +86,14 @@ effect fn destruct(b:&mut Book,fields:&[Parameter],raw:TermId) -> TermId ! OutOf
   return body
 }
 effect fn fieldType(b:&mut Book,source:&[u8],field:Parameter,records:&[RecordLayout]) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
-  if field.record!=usize.MAX {return records[field.record].ty}
-  if field.outer==0 {return run ABI.representation(&mut b.*,CS.bytes(source,field.typeName))}
+  if field.outer==0 {
+    if field.record!=usize.MAX {return records[field.record].cell.ty}
+    return run ABI.representation(&mut b.*,CS.bytes(source,field.typeName))
+  }
   let leaf=CS.bytes(source,field.typeName)
   if !equal(leaf,b"U256") || field.depth>2 {
     let path=run CS.keyTypes(source,field.path)
-    let mut ty=run ABI.representation(&mut b.*,leaf)
+    let mut ty=if field.record!=usize.MAX {records[field.record].cell.ty} else {run ABI.representation(&mut b.*,leaf)}
     let mut i=path.length()
     while i>0 {
       i=i-1
@@ -279,12 +281,20 @@ effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:T
     let handler=run recordCases(&mut b.*,tag,fields,record)
     let update=run lam(&mut b.*,Quantity.Affine,handler)
     let write=run define(&mut b.*,setter.asSlice(),setterType,update,span,&mut origins.*)
-    run result.append(Lens{name:span,member:Span{start:0,end:0},leaf:f.typeName,read:read,write:write,valueType:ty,outer:f.outer,inner:f.inner,path:f.path,depth:f.depth})
+    let leaf=if f.outer!=0 && f.record!=usize.MAX {Value.Record{cell:records[f.record].cell}} else {Value.Scalar}
+    run result.append(Lens{value:leaf,component:Component.Whole,name:span,member:Span{start:0,end:0},leaf:f.typeName,read:read,write:write,valueType:ty,outer:f.outer,inner:f.inner,path:f.path,depth:f.depth})
     if f.record!=usize.MAX {
       let parts=records[f.record].lenses.asSlice()
       let mut j:usize=0
       while j<parts.length {
         let part=parts[j]
+        if f.outer!=0 {
+          run result.append(Lens{value:leaf,component:Component.Member{read:part.read,write:part.write},
+                                 name:span,member:part.name,leaf:f.typeName,read:read,write:write,valueType:ty,
+                                 outer:f.outer,inner:f.inner,path:f.path,depth:f.depth})
+          j=j+1
+          continue
+        }
         let s=run variable(&mut b.*,0)
         let outer=run apply(&mut b.*,read,&[s],0)
         let inner=run apply(&mut b.*,part.read,&[outer],0)
@@ -309,7 +319,7 @@ effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:T
         let setterName=run symbol(setterPath.asSlice(),CS.bytes(source,part.name))
         let setterType=run arrow(&mut b.*,Quantity.Affine,part.valueType,setterTail)
         let writeMember=run define(&mut b.*,setterName.asSlice(),setterType,memberSetter,part.name,&mut origins.*)
-        run result.append(Lens{name:span,member:part.name,leaf:part.leaf,read:readMember,write:writeMember,valueType:part.valueType,
+        run result.append(Lens{value:Value.Scalar,component:Component.Whole,name:span,member:part.name,leaf:part.leaf,read:readMember,write:writeMember,valueType:part.valueType,
                                outer:part.outer,inner:part.inner,path:part.path,depth:part.depth})
         j=j+1
       }
@@ -337,8 +347,8 @@ effect fn initialization(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&M
   return run lam(&mut b.*,Quantity.Affine,action)
 }
 effect fn initialField(b:&mut Book,source:&[u8],f:Parameter,records:&[RecordLayout]) -> TermId ! OutOfMemoryError ? &mut Allocator {
-  if f.record!=usize.MAX {return records[f.record].zero}
   if f.outer!=0 {return run constructor(&mut b.*,b"None",&[])}
+  if f.record!=usize.MAX {return records[f.record].cell.zero}
   if equal(CS.bytes(source,f.typeName),b"Bool") {return run constructor(&mut b.*,b"False",&[])}
   let name=CS.bytes(source,f.typeName)
   let width=run nat(&mut b.*,ABI.bits(name))
@@ -365,8 +375,22 @@ effect fn recordLayouts(b:&mut Book,source:&[u8],decls:&[CS.RecordDecl],prefix:&
     run one.append(Variant{tag:run intern(&mut b.*,name.asSlice()),fields:move tys})
     let ty=run datatype(&mut b.*,name.asSlice(),&one,decls[i].name,&mut origins.*)
     let zero=run constructor(&mut b.*,name.asSlice(),zeros.asSlice())
+    let mut all=run constructor(&mut b.*,b"True",&[])
+    let mut k=fields.length
+    while k>0 {
+      k=k-1
+      let val=run variable(&mut b.*,fields.length-k-1)
+      let empty=run ABI.isZero(&mut b.*,CS.bytes(source,fields[k].typeName),val)
+      all=run call(&mut b.*,b"Bool.and",&[empty,all],0)
+    }
+    let tag=run intern(&mut b.*,name.asSlice())
+    let emptyBody=run recordCases(&mut b.*,tag,fields,all)
+    let flag=run reference(&mut b.*,b"Bool")
+    let testType=run arrow(&mut b.*,Quantity.Affine,ty,flag)
+    let testName=run symbol(name.asSlice(),b".is__zero")
+    let test=run define(&mut b.*,testName.asSlice(),testType,emptyBody,decls[i].name,&mut origins.*)
     let members=run lenses(&mut b.*,source,name.asSlice(),fields,ty,&[],&mut origins.*)
-    run records.append(RecordLayout{ty:ty,zero:zero,lenses:move members})
+    run records.append(RecordLayout{cell:RecordCell{ty:ty,zero:zero,empty:test},lenses:move members})
     i=i+1
   }
   return move records

@@ -11,6 +11,7 @@ import tempfile
 
 TOOLS = Path(__file__).resolve().parent
 SCHEMAS = [
+    ("map-records", "positions.tenet", "Positions", ["256:256"]),
     ("deep-maps", "registry.tenet", "Registry", ["160:256:256"]),
     ("map-values", "values.tenet", "Values", ["160", "256", "256", "160:256"]),
     ("word-keys", "keys.tenet", "KeyBooks", ["256", "256", "160:256", "256:160"]),
@@ -29,6 +30,7 @@ SOLIDITY_LAYOUTS = [
 ]
 
 SOURCE_HASHES = {
+    "map-records": "5a6b48cd4fffc125a0df4e765bd74eab8f7c696a6702a0421dd7bd7cd07925bb",
     "deep-maps": "5c4a6efb458aa85dfa2f62f6e9feb0a5806a5762eaa080501d3c14c253d715d6",
     "map-values": "b294d15b58af25fe4b01e277902663c2f2cf639897d06f4c9b9b810bdfe0c28a",
     "records": "5242368f2d893f94958c05686ee7425e05cceb34d724f91828784fb9f72894eb",
@@ -43,12 +45,26 @@ SOURCE_HASHES = {
 }
 
 
-def four_levels(tenet, folder, terms):
+def check_calls(tenet, source, folder, state, tests, terms):
     from eth_hash.auto import keccak
-    from uniform_map_values import trie
-    source = TOOLS / "fixtures/four-map-keys.tenet"
-    book = folder / "four.bendtt"
+    data, word, app = (terms[k] for k in ("data", "word", "applications"))
+    book = folder / f"{state}.bendtt"
     subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
+    env = data("chain_3a_Env", word(1,160), word(0,256), word(0,256), word(1,256),
+               word(2,160), word(1,256), data("False"))
+    pool = terms["BytePool"]()
+    with book.open("a") as out:
+        for label, signature, args, initial, final, returned in tests:
+            raw = keccak(signature.encode())[:4] + b"".join(arg.to_bytes(32, "big") for arg in args)
+            actual = app("observed__entry", initial, word(0,256), env, pool.bytes(raw))
+            expected = data("trace_3a_Over", final, pool.bytes(returned))
+            pool.flush(out)
+            out.write(f"{label} : {{{actual} == {expected} : (trace_3a_Run -{state})}} = {{==}}\n")
+    subprocess.run([tenet, "kernel", book], check=True)
+
+
+def four_levels(tenet, folder, terms):
+    from uniform_map_values import trie
     data, word, app = (terms[k] for k in ("data", "word", "applications"))
     widths = [160, 256, 256, 1]
     keys = (11, 2**165 + 9, 2**238 + 33, 1)
@@ -56,23 +72,36 @@ def four_levels(tenet, folder, terms):
     typed = trie([(keys, signed)], widths, "I256", word, terms["natural"], data, app)
     populated = data("Four", typed)
     empty = "empty__state"
-    env = data("chain_3a_Env", word(1,160), word(0,256), word(0,256), word(1,256),
-               word(2,160), word(1,256), data("False"))
-    pool = terms["BytePool"]()
-    def check(out, label, signature, args, initial, final, returned):
-        raw = keccak(signature.encode())[:4] + b"".join(arg.to_bytes(32, "big") for arg in args)
-        actual = app("observed__entry", initial, word(0,256), env, pool.bytes(raw))
-        expected = data("trace_3a_Over", final, pool.bytes(returned))
-        pool.flush(out)
-        out.write(f"{label} : {{{actual} == {expected} : (trace_3a_Run -Four)}} = {{==}}\n")
-    with book.open("a") as out:
-        save = "remember(address,uint256,bytes32,bool,int256)"
-        read = "recall(address,uint256,bytes32,bool)"
-        check(out, "Insert", save, (*keys, signed), empty, populated, b"")
-        check(out, "Read", read, keys, populated, populated, signed.to_bytes(32, "big"))
-        check(out, "Other", read, (*keys[:-1], 0), populated, populated, bytes(32))
-        check(out, "Delete", save, (*keys, 0), populated, empty, b"")
-    subprocess.run([tenet, "kernel", book], check=True)
+    save = "remember(address,uint256,bytes32,bool,int256)"
+    read = "recall(address,uint256,bytes32,bool)"
+    check_calls(tenet, TOOLS / "fixtures/four-map-keys.tenet", folder, "Four", [
+        ("Insert", save, (*keys, signed), empty, populated, b""),
+        ("Read", read, keys, populated, populated, signed.to_bytes(32, "big")),
+        ("Other", read, (*keys[:-1], 0), populated, populated, bytes(32)),
+        ("Delete", save, (*keys, 0), populated, empty, b""),
+    ], terms)
+
+
+def record_deletion(tenet, folder, terms, schema):
+    from uniform_map_values import checked_leaves, trie
+    data, word, app = (terms[k] for k in ("data", "word", "applications"))
+    widths = [256, 256]
+    kind = checked_leaves(schema, {0: 2}, {0: 0}, {0: widths})[0]
+    keys = (17, 2**250 + 3)
+    sibling = (17, 2**251 + 3)
+    def state(cells):
+        leaves = [(keys, cells), (sibling, {1: 23})]
+        return data("Positions", trie(leaves, widths, kind, word, terms["natural"], data, app))
+    full = state({0: 51 + (1 << 160), 1: 17})
+    flags = state({0: 51 + (1 << 160)})
+    active = state({0: 1 << 160})
+    pruned = state({})
+    check_calls(tenet, TOOLS.parent / "examples/map-records/positions.tenet", folder, "Positions", [
+        ("ClearAmount", "set_amount(uint256,bytes32,uint256)", (*keys, 0), full, flags, b""),
+        ("ClearOwner", "set_owner(uint256,bytes32,address)", (*keys, 0), flags, active, b""),
+        ("ClearLast", "set_open(uint256,bytes32,bool)", (*keys, 0), active, pruned, b""),
+        ("Neighbor", "amount(uint256,bytes32)", sibling, pruned, pruned, (23).to_bytes(32, "big")),
+    ], terms)
 
 
 def main():
@@ -93,7 +122,7 @@ def main():
                 options.extend(["--mapping", f"{i}:{len(parts)}", "--keys", f"{i}:{item}"])
             else:
                 options.extend(["--scalar", f"{i}:{item}"])
-        if name in ("map-values", "deep-maps"):
+        if name in ("map-values", "deep-maps", "map-records"):
             options.extend(["--mapping-layout", args.anchors / "generated" / (name + ".json.gz")])
         projects.append((name, filename, state, len(schema), options))
     for name, filename, state, count, extra in SOLIDITY_LAYOUTS:
@@ -121,6 +150,8 @@ def main():
     # ordinary call observes whatever transient values its caller supplied.
     with tempfile.TemporaryDirectory() as temp:
         four_levels(tenet, Path(temp), terms)
+        record_schema = args.anchors / "generated/map-records.json.gz"
+        record_deletion(tenet, Path(temp), terms, json.loads(gzip.decompress(record_schema.read_bytes()))["storageLayout"])
         book = Path(temp) / "scratch.bendtt"
         source = TOOLS.parent / "examples/transient/scratch.tenet"
         subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
@@ -157,6 +188,16 @@ def main():
         rejected = subprocess.run([tenet, "prove", "--check-only", wrong], capture_output=True, text=True)
         if rejected.returncode != 1 or "native type check rejected action.save" not in rejected.stderr:
             raise ValueError("exchanging bytes32 and signed map values must fail type checking")
+        source = (TOOLS.parent / "examples/map-records/positions.tenet").read_text()
+        for old, new, diagnostic in [
+            ("[index][tag].amount := amount", "[index][tag].digest := amount", "native type check rejected action.set_amount"),
+            ("[index][tag].owner := owner", "[index][tag].absent := owner", "unbound contract expression"),
+            ("[index][tag].owner := owner", ".owner[index][tag] := owner", "invalid contract declaration"),
+        ]:
+            wrong.write_text(source.replace(old, new, 1))
+            rejected = subprocess.run([tenet, "prove", "--check-only", wrong], capture_output=True, text=True)
+            if rejected.returncode != 1 or diagnostic not in rejected.stderr:
+                raise ValueError("incorrect record mapping component was accepted")
         ledger = (TOOLS.parent / "examples/records/ledger.tenet").read_text()
         # Two fields with the same record type must keep separate storage.
         # Prove a nonzero, non-default sibling survives reconstruction.

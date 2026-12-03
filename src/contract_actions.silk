@@ -17,15 +17,19 @@ import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
-pub struct Lens {pub name:Span,pub member:Span,pub leaf:Span,pub read:TermId,pub write:TermId,pub valueType:TermId,pub outer:usize,pub inner:usize,pub path:Span,pub depth:usize}
+pub struct RecordCell {pub ty:TermId,pub zero:TermId,pub empty:TermId}
+impl Copy for RecordCell {}
+pub union Value {Scalar,Record{pub cell:RecordCell}}
+impl Copy for Value {}
+pub union Component {Whole,Member{pub read:TermId,pub write:TermId}}
+impl Copy for Component {}
+pub struct Lens {pub value:Value,pub component:Component,pub name:Span,pub member:Span,pub leaf:Span,pub read:TermId,pub write:TermId,pub valueType:TermId,pub outer:usize,pub inner:usize,pub path:Span,pub depth:usize}
 impl Copy for Lens {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
 impl Copy for Step {}
 struct Context<'a> {source:&'a [u8],fields:&'a [Lens],errors:&'a [CustomError],events:&'a [Decl],state:TermId,word:TermId,bytes:TermId,unit:TermId,width:TermId}
 impl<'a> Copy for Context<'a> {}
-effect fn field(ctx:&Context<'_>,to:Span,c:&mut Cursor<'_>) -> Lens ! ContractError {
-  let nested=CS.take(&mut c.*,b".")
-  let member=if nested {run CS.ident(&mut c.*)} else {Span{start:0,end:0}}
+effect fn field(ctx:&Context<'_>,to:Span,member:Span) -> Lens ! ContractError {
   let mut i:usize=0
   while i<ctx.fields.length {
     let lens=ctx.fields[i]
@@ -103,10 +107,31 @@ effect fn mapKeys(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Sp
   }
   return move args
 }
-effect fn typedMapAccess(b:&mut Book,leaf:&[u8],widths:&List<Key>,keys:&List<TermId>,table:TermId,value:TermId,write:bool) -> TermId
+struct Target {lens:Lens,keys:List<TermId>}
+effect fn target(b:&mut Book,source:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>,name:Span,depth:usize) -> Target
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let base=run field(ctx,name,Span{start:0,end:0})
+  let keys=run mapKeys(&mut b.*,&mut source.*,ctx,locals,base,depth)
+  let selected=if CS.take(&mut source.*,b".") {run field(ctx,name,run CS.ident(&mut source.*))} else {base}
+  return Target{lens:selected,keys:move keys}
+}
+effect fn typedMapAccess(b:&mut Book,leaf:&[u8],f:Lens,widths:&List<Key>,keys:&List<TermId>,table:TermId,value:TermId,write:bool) -> TermId
   ! OutOfMemoryError ? &mut Allocator {
   let mut children=List<TermId>.make()
-  let ty=run ABI.representation(&mut b.*,leaf)
+  let cell=match f.value {
+    Value.Record{cell} => cell
+    Value.Scalar => {
+      let ty=run ABI.representation(&mut b.*,leaf)
+      let width=run nat(&mut b.*,ABI.bits(leaf))
+      let raw=run call(&mut b.*,b"Word.zero",&[width],0)
+      let zero=if equal(leaf,b"Bool") {run constructor(&mut b.*,b"False",&[])} else {run ABI.fromWord(&mut b.*,leaf,raw)}
+      let v=run variable(&mut b.*,0)
+      let test=run ABI.isZero(&mut b.*,leaf,v)
+      let empty=run lam(&mut b.*,Quantity.Affine,test)
+      RecordCell{ty:ty,zero:zero,empty:empty}
+    }
+  }
+  let ty=cell.ty
   run children.append(ty)
   let mut i=widths.length()-1
   while i>0 {
@@ -115,9 +140,6 @@ effect fn typedMapAccess(b:&mut Book,leaf:&[u8],widths:&List<Key>,keys:&List<Ter
     run children.append(run call(&mut b.*,b"storage_3a_Trie",&[n,child],0))
     i=i-1
   }
-  let width=run nat(&mut b.*,ABI.bits(leaf))
-  let rawZero=run call(&mut b.*,b"Word.zero",&[width],0)
-  let flag=equal(leaf,b"Bool")
   if !write {
     let mut current=table
     let mut i:usize=0
@@ -125,22 +147,24 @@ effect fn typedMapAccess(b:&mut Book,leaf:&[u8],widths:&List<Key>,keys:&List<Ter
       let n=run nat(&mut b.*,widths.get(i).width())
       let remaining=keys.length()-1-i
       let zero=if remaining!=0 {run constructor(&mut b.*,b"None",&[])}
-        else if flag {run constructor(&mut b.*,b"False",&[])} else {run ABI.fromWord(&mut b.*,leaf,rawZero)}
+        else {cell.zero}
       current=run call(&mut b.*,b"map__words_3a_leaf__at",&[children.get(remaining),n,current,keys.get(i),zero],1)
       i=i+1
     }
-    return current
+    return match f.component {
+      Component.Whole => current
+      Component.Member{read,..} => run apply(&mut b.*,read,&[current],0)
+    }
   }
-  let v=run variable(&mut b.*,0)
-  let raw=if ABI.nominal(leaf) {run ABI.toWord(&mut b.*,leaf,v)} else {v}
-  let empty=if flag {run call(&mut b.*,b"Bool.not",&[v],0)} else {
-    let cmp=run call(&mut b.*,b"Word.cmp",&[width,raw,rawZero],0)
-    run call(&mut b.*,b"Cmp.is__eq",&[cmp],0)
-  }
-  let predicate=run lam(&mut b.*,Quantity.Affine,empty)
   i=keys.length()-1
   let mut n=run nat(&mut b.*,widths.get(i).width())
-  let mut editor=run call(&mut b.*,b"map__words_3a_edit__leaf",&[ty,n,keys.get(i),value,predicate],1)
+  let mut editor=match f.component {
+    Component.Whole => run call(&mut b.*,b"map__words_3a_edit__leaf",&[ty,n,keys.get(i),value,cell.empty],1)
+    Component.Member{write:replace,..} => {
+      let change=run apply(&mut b.*,replace,&[value],0)
+      run call(&mut b.*,b"map__words_3a_edit__member",&[ty,n,keys.get(i),cell.zero,cell.empty,change],1)
+    }
+  }
   while i>0 {
     let sub=children.get(keys.length()-1-i)
     i=i-1
@@ -156,7 +180,7 @@ effect fn mapAccess(b:&mut Book,source:&[u8],f:Lens,keys:&List<TermId>,state:Ter
   let leaf=CS.bytes(source,f.leaf)
   if f.depth>2 || !equal(leaf,b"U256") {
     let widths=run CS.keyTypes(source,f.path)
-    return run typedMapAccess(&mut b.*,leaf,&widths,keys,table,value,write)
+    return run typedMapAccess(&mut b.*,leaf,f,&widths,keys,table,value,write)
   }
   if f.outer!=160 || (f.inner!=0 && f.inner!=160) {
     let n=run nat(&mut b.*,f.outer)
@@ -198,11 +222,11 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
     if extra==0 {fail ContractError.Unsupported}
     run CS.need(&mut c.*,b".")
     let first=run CS.ident(&mut c.*)
-    let f=run field(ctx,first,&mut c.*)
+    let selected=run target(&mut b.*,&mut c.*,ctx,locals,first,depth)
+    let f=selected.lens
     let st=run variable(&mut b.*,0)
     if f.outer!=0 {
-      let keys=run mapKeys(&mut b.*,&mut c.*,ctx,locals,f,depth)
-      return run mapAccess(&mut b.*,ctx.source,f,&keys,st,st,false)
+      return run mapAccess(&mut b.*,ctx.source,f,&selected.keys,st,st,false)
     }
     return run apply(&mut b.*,f.read,&[st],0)
   }
@@ -738,21 +762,21 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       run steps.append(Step{action:action,result:ctx.unit,binder:Quantity.Affine})
       run locals.append(Span{start:row.at,end:row.at})
     } else if CS.take(&mut row,b"self.") {
-      let target=run CS.ident(&mut row)
+      let name=run CS.ident(&mut row)
       if CS.take(&mut row,b"(") {
-        let action=run privateCall(&mut b.*,&mut row,&ctx,&locals,prefix,members,target)
+        let action=run privateCall(&mut b.*,&mut row,&ctx,&locals,prefix,members,name)
         run steps.append(Step{action:action,result:ctx.bytes,binder:Quantity.Affine})
         run locals.append(Span{start:row.at,end:row.at})
         i=i+1
         continue
       }
-      let f=run field(&ctx,target,&mut row)
-      let keys=run mapKeys(&mut b.*,&mut row,&ctx,&locals,f,0)
+      let selected=run target(&mut b.*,&mut row,&ctx,&locals,name,0)
+      let f=selected.lens
       run CS.need(&mut row,b":=")
       let value=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
       run CS.done(&mut row)
       let st=run variable(&mut b.*,0)
-      let fieldValue=if f.outer==0 {value} else {run mapAccess(&mut b.*,ctx.source,f,&keys,st,value,true)}
+      let fieldValue=if f.outer==0 {value} else {run mapAccess(&mut b.*,ctx.source,f,&selected.keys,st,value,true)}
       let updated=run apply(&mut b.*,f.write,&[fieldValue,st],0)
       let transform=run closure(&mut b.*,updated)
       let assigned=run call(&mut b.*,b"access_3a_assign",&[state,transform],1)
