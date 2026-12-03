@@ -64,6 +64,13 @@ def main():
         result = subprocess.run([binary, "kernel", broken], env=env, capture_output=True, text=True)
         assert result.returncode != 0 and "Refuted.actual_byte" in result.stderr + result.stdout
 
+        contract.write_text(source.replace("U256.sub_wrap(x, y)", "U256.sub_wrap(y, x)"))
+        second = refute("difference")
+        assert second.returncode == 0, second.stdout
+        assert "actual return 0x" + "ff" * 32 in second.stdout, second.stdout
+        assert "specified return 0x" + f"{1:064x}" in second.stdout
+        certificate = counterexample.read_text()
+        subprocess.run([binary, "kernel", counterexample], env=env, check=True)
         contract.write_text(source)
         for method, message in (("double", "no counterexample"), ("missing", "unknown entry-scoped law")):
             result = refute(method)
