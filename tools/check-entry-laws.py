@@ -132,6 +132,37 @@ def main():
         assert honest.returncode != 0 and "no counterexample" in honest.stdout, honest.stdout
         assert counterexample.read_text() == certificate
 
+        fixture = ROOT / "examples/constructor"
+        for src in fixture.glob("*.tenet"):
+            shutil.copyfile(src, project / src.name)
+        subject = project / "main.tenet"
+        source = subject.read_text()
+        positive = proof.read_text() + """
+def receipt(+a: N.U256,+b: N.U256) ->
+  T.Created(V.Seed,V.InitArgs,V.empty_state(),V.init,V.init_decode,V.InitArgs.Build{a,b},L.answer.init(a,b)):
+  L.ensures.init(a,b)
+"""
+        proof.write_text(positive)
+        subprocess.run([binary, "prove", "--verdict", proof, "-o", output], env=env, check=True)
+        valid = output.read_bytes()
+        proof.write_text(positive.replace("V.empty_state(),V.init,V.init_decode", "V.empty_state(),RT.init(V.Seed),V.init_decode"))
+        rejected = subprocess.run([binary, "prove", "--check-only", proof, "-o", output], env=env, capture_output=True, text=True)
+        assert rejected.returncode != 0 and "native type check rejected receipt" in rejected.stderr, rejected
+        assert output.read_bytes() == valid
+        proof.write_text(positive)
+        subject.write_text(source.replace("      self.second := end\n", ""))
+        result = refute("init")
+        assert result.returncode == 0, result.stdout
+        for expected in (f"at calldata 0x{1:064x}{0:064x}\n", "Seed.read.second", f"actual field 0x{1:064x}", f"specified field 0x{0:064x}"):
+            assert expected in result.stdout, result.stdout
+        evidence = counterexample.read_bytes()
+        assert b"observed__init" in evidence and b"terminal__receipts_3a_Created" in evidence
+        subprocess.run([binary, "kernel", counterexample], env=env, check=True)
+        subject.write_text(source)
+        result = refute("init")
+        assert result.returncode != 0 and "no counterexample" in result.stdout
+        assert counterexample.read_bytes() == evidence
+
         fixture = ROOT / "tools/fixtures/uniform-execution"
         for name in ("PROOF.tenet", "math.tenet", "LAWS.tenet"):
             shutil.copyfile(fixture / name, project / name)

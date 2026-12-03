@@ -4115,13 +4115,28 @@ def L.initialized(payment): {==}
         ])
         source = project / "main.tenet"
         original = source.read_text()
-        source.write_text(original.replace("payable init", "init"))
-        run("build", "--release")
         checked = artifact.read_bytes()
-        check_constructor(json.loads(checked), False)
+        source.write_text(original.replace("payable init", "init"))
+        run("build", success=False)
+        assert artifact.read_bytes() == checked
         source.write_text(original.replace("self.second := end", "self.second := start"))
         run("build", success=False)
         assert artifact.read_bytes() == checked
+
+        # Changing payability changes the source receipt. Exercise the original
+        # nonpayable ABI control with its own constructor state equation.
+        source.write_text(original.replace("payable init", "init"))
+        (project / "LAWS.tenet").write_text("""import Base
+import ./main.tenet as V
+law deployed_state:
+  for +payment: Word(256n)
+  for +a: Word(256n)
+  for +b: Word(256n)
+  {V.initial_state(payment,a,b) == V.Seed{a,b,payment,Word.not(256n,Word.zero(256n))} : V.Seed}
+""")
+        (project / "PROOF.tenet").write_text("import Base\nimport ./LAWS.tenet as L\ndef L.deployed_state(payment,a,b): {==}\n")
+        run("build", "--release")
+        check_constructor(json.loads(artifact.read_bytes()), False)
         project = work / "bit-layout"
         shutil.copytree(ROOT / "examples/bit-layout", project)
         run("build")

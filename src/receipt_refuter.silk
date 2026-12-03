@@ -21,7 +21,7 @@ import silk.num.u32
 
 pub enum Search { Unknown, Ambiguous, Unsupported, Exhausted }
 pub struct Hit {pub reverted:bool,pub args:List<u8>,pub input:Bytes,pub actual:List<u8>,pub specified:List<u8>,pub specifiedRevert:bool,pub field:Bytes,pub before:List<u8>,pub payment:u8,pub readOnly:bool,pub actualField:Word,pub specifiedField:Word}
-struct Schema {terminal:bool,arity:usize,claim:TermId,state:TermId,empty:TermId,entry:NameId,answers:NameId,selector:[u8;4]}
+struct Schema {creating:bool,terminal:bool,arity:usize,claim:TermId,state:TermId,empty:TermId,entry:NameId,answers:NameId,selector:[u8;4]}
 impl Copy for Schema {}
 effect fn name(b:&Book,key:&[u8]) -> NameId ! Search {
   let index=lookupName(b,key)
@@ -85,13 +85,16 @@ effect fn setup(b:&mut Book,method:&[u8]) -> Schema ! Search | OutOfMemoryError 
   }
   let head=run refName(&b.*,f)
   let headName=b.names.asSlice()[u32.toUsize(head.index)].asSlice()
-  let terminal=equal(headName,b"terminal__receipts_3a_Bound")
-  if inputs.length()!=6 || (!terminal && !equal(headName,b"law__receipts_3a_View")) {fail Search.Unsupported}
-  let decoder=run refName(&b.*,inputs.get(3))
+  let creating=equal(headName,b"terminal__receipts_3a_Created")
+  let terminal=creating || equal(headName,b"terminal__receipts_3a_Bound")
+  let inputCount:usize=if creating {7} else {6}
+  if inputs.length()!=inputCount || (!terminal && !equal(headName,b"law__receipts_3a_View")) {fail Search.Unsupported}
+  let decoder=run refName(&b.*,inputs.get(if creating {2} else {3}))
   let path=b.names.asSlice()[u32.toUsize(decoder.index)].asSlice()
-  if path.length<6 || !equal(Slice.view(path,path.length-6,6),b"decode") {fail Search.Unsupported}
-  let prefix=Slice.view(path,0,path.length-6)
-  let entry=run named(&b.*,prefix,b"observed__entry")
+  let suffixName=if creating {b"init__decode"} else {b"decode"}
+  if path.length<suffixName.length || !equal(Slice.view(path,path.length-suffixName.length,suffixName.length),suffixName) {fail Search.Unsupported}
+  let prefix=Slice.view(path,0,path.length-suffixName.length)
+  let entry=run named(&b.*,prefix,if creating {b"observed__init"} else {b"observed__entry"})
   let emptyId=run named(&b.*,prefix,b"empty__state")
   let empty=run ref(&mut b.*,emptyId)
   let level=run label(&mut b.*,b"Q1")
@@ -115,7 +118,7 @@ effect fn setup(b:&mut Book,method:&[u8]) -> Schema ! Search | OutOfMemoryError 
   }
   run signature.append(b")")
   let hash=keccak256(signature.asSlice())
-  return Schema{terminal:terminal,arity:args.length(),claim:claim,state:inputs.get(5),empty:empty,entry:entry,answers:answers,selector:[hash[0],hash[1],hash[2],hash[3]]}
+  return Schema{creating:creating,terminal:terminal,arity:args.length(),claim:claim,state:inputs.get(if creating {6} else {5}),empty:empty,entry:entry,answers:answers,selector:[hash[0],hash[1],hash[2],hash[3]]}
 }
 effect fn word(b:&mut Book,value:u8,width:usize) -> TermId ! OutOfMemoryError ? &mut Allocator {
   return run wordValue(&mut b.*,Word.fromU64(u8.toU64(value)),width)
@@ -175,7 +178,7 @@ effect fn proof(b:&mut Book,s:Schema,hit:&Hit) -> () ! Search | OutOfMemoryError
     }
     let spelling=&b.names.asSlice()[u32.toUsize(stateName.index)]
     let mut stateConstructor=run Bytes.copy(spelling.asSlice())
-    let state=run constructor(&mut b.*,stateConstructor.asSlice(),fields.asSlice())
+    let state=if s.creating {s.empty} else {run constructor(&mut b.*,stateConstructor.asSlice(),fields.asSlice())}
     let before=run append(&mut b.*,b"Refuted.initial_state",s.state,state)
     let pay=run word(&mut b.*,hit.payment,256)
     let mode=run constructor(&mut b.*,if hit.readOnly {b"True"} else {b"False"},&[])
@@ -183,7 +186,7 @@ effect fn proof(b:&mut Book,s:Schema,hit:&Hit) -> () ! Search | OutOfMemoryError
     let actual=run apply(&mut b.*,entry,&[before,pay,context,payload],0)
     let receipt=run apply(&mut b.*,answer,&[context,before,pay],0)
     let expected=run call(&mut b.*,b"terminal__receipts_3a_tree",&[s.state,receipt],1)
-    let eq=run apply(&mut b.*,assumption,&[context,before,pay,payload,refl],0)
+    let eq=if s.creating {run apply(&mut b.*,assumption,&[z,context,payload,refl,refl],0)} else {run apply(&mut b.*,assumption,&[context,before,pay,payload,refl],0)}
     let test=if hit.field.length()!=0 {
       let getter=run reference(&mut b.*,hit.field.asSlice())
       let w=run wordValue(&mut b.*,hit.specifiedField,256)
@@ -257,8 +260,8 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
   while i<s.arity && count<81 {count=count*3
     i=i+1}
   // Round-robin the argument vectors, storage seeds and admissible EVM contexts.
-  let seeds=if s.terminal {1+(if getters.length()<4 {getters.length()} else {4})} else {1}
-  let contexts:usize=if s.terminal {3} else {1}
+  let seeds=if s.terminal && !s.creating {1+(if getters.length()<4 {getters.length()} else {4})} else {1}
+  let contexts:usize=if s.creating {2} else if s.terminal {3} else {1}
   let mut trial:usize=0
   while trial<count*seeds*contexts && trial<243 {
     let mode=trial%contexts
@@ -278,10 +281,10 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
         run terms.append(run Eval.encodeWord(&mut core,&labels,Word.fromU64(u8.toU64(value)),256))
         field=field+1
       }
-      run Eval.data(&mut core,&labels,stateConstructor,terms.asSlice())
+      if s.creating {state} else {run Eval.data(&mut core,&labels,stateConstructor,terms.asSlice())}
     } else {state}
     let mut args=List<u8>.make()
-    let mut data=run Bytes.copy(&s.selector)
+    let mut data=if s.creating {Bytes.make()} else {run Bytes.copy(&s.selector)}
     let mut expected=run core.put(Core.REF,1,u32.toUsize(s.answers.index),0,0)
     let mut digits=trial/(contexts*seeds)
     i=0
