@@ -182,7 +182,12 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
     let mut raw=run Bytes.copy(name)
     run raw.append(b".")
     run raw.append(path.asSlice())
-    if !reservedBase(raw.asSlice(),false) {return run qualified(st,m.name.asSlice(),raw.asSlice())}
+    if !reservedBase(raw.asSlice(),false) {
+      let local=run qualified(st,m.name.asSlice(),raw.asSlice())
+      let id=lookupName(&st.book,local.asSlice())
+      if id!=usize.MAX && definition(&st.book,NameId{index:usize.toU32(id)})<st.baseCount {fail ElabError.Unsupported}
+      return move local
+    }
     let symbol=run Trust.qualified(b"",b"",raw.asSlice())
     return move symbol
   }
@@ -347,11 +352,8 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
       return run constructor(&mut st.book,b"U32",&[bits])
     }
     if value>4096 {fail ElabError.Unsupported}
-    if value==1 && literal(&mut c.*,b"+") {
-      let predecessor=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
-      return run constructor(&mut st.book,b"Succ",&[predecessor])
-    }
-    let mut t=run constructor(&mut st.book,b"Zero",&[])
+    let mut t=if literal(&mut c.*,b"+") {run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)}
+      else {run constructor(&mut st.book,b"Zero",&[])}
     while value>0 {t=run constructor(&mut st.book,b"Succ",&[t])
       value=value-1}
     return t
@@ -1236,6 +1238,27 @@ effect fn underBinders(b:&mut Book,value:BoundValue,depth:usize) -> TermId ! Ela
 effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,inputType:TermId,scrutinee:Quantity,scope:&mut List<Binding>,inputs:&[Binding],steps:&mut List<PatternStep>,depth:usize) -> ParsedPattern
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>64 {fail ElabError.Unsupported}
+  // Bend's h <> t pattern is the List.Con constructor with two fields.
+  let mut list=Cursor{text:arm.text,at:arm.at}
+  drop q(&mut list)
+  ws(&mut list)
+  if list.at<list.text.length && letter(list.text[list.at]) {
+    drop run ident(&mut list)
+    let stop=list.at
+    if take(&mut list,b"<>") {
+      let tail=list.at
+      drop q(&mut list)
+      drop run symbolName(&mut list)
+      let mut expanded=run Bytes.copy(b"Con{")
+      run expanded.append(Slice.view(arm.text,arm.at,stop-arm.at))
+      run expanded.append(b",")
+      run expanded.append(Slice.view(arm.text,tail,list.at-tail))
+      run expanded.append(b"}")
+      arm.at=list.at
+      let mut con=Cursor{text:expanded.asSlice(),at:0}
+      return run pattern(&mut st.*,m,&mut con,parent,inputType,scrutinee,&mut scope.*,inputs,&mut steps.*,depth)
+    }
+  }
   let zero=take(&mut arm.*,b"0n")
   let natural=zero || take(&mut arm.*,b"1n+")
   let alias=if natural {run Bytes.copy(if zero {b"Zero"} else {b"Succ"})} else {run ident(&mut arm.*)}
@@ -2021,7 +2044,7 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       if arm.at<arm.text.length && letter(arm.text[arm.at]) {
         drop run ident(&mut arm)
         ws(&mut arm)
-        variable=arm.at<arm.text.length && arm.text[arm.at]!=123 && arm.text[arm.at]!=46
+        variable=arm.at<arm.text.length && arm.text[arm.at]!=123 && arm.text[arm.at]!=46 && !take(&mut arm,b"<>")
       }
       arm.at=saved
       let aliasAt=locals.length()
@@ -3310,7 +3333,6 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context) -> B
   let mut state=State{forwards:List<NameId>.make(),seeking:false,publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
   if stateful {run sourceNames(&mut state)}
   run state.pending.appendRepeated(false,state.book.defs.length())
-  if stateful {run basePattern(&mut state,b"U32",b"U32",1)}
   if advanced {run libraryPatterns(&mut state)} else if stateful {
     let result=run intern(&mut state.book,b"trace_3a_Run")
     run state.families.append(Family{name:result,arity:1})
