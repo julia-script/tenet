@@ -20,7 +20,16 @@ SCHEMAS = [
     ("transient", "scratch.tenet", "Scratch", ["transient:0:256", "slot:0:256"]),
 ]
 
+SOLIDITY_LAYOUTS = [
+    ("records", "ledger.tenet", "Ledger", 4, []),
+    ("nominal-storage", "main.tenet", "Book", 3, []),
+    ("packed-fields", "main.tenet", "Settings", 6, ["--transient-member", "5:0:0:t_bool"]),
+]
+
 SOURCE_HASHES = {
+    "records": "5242368f2d893f94958c05686ee7425e05cceb34d724f91828784fb9f72894eb",
+    "nominal-storage": "3345388d4867b6b9920729696addcb2451984747b8b35fc46af62f111e391749",
+    "packed-fields": "605458a133444d6fada26f613feb9b5e9c5ce81da23d68aef66ec5a5214e2e97",
     "signed-map-keys": "290deaba1a968e05b9d9730b002aacee1c80ce9596ede8995b5e458658234ba3",
     "word-keys": "f06bf3b77fdc0e1fc65ea070b894747c5c4f934903ee67c348ad970fa2aac7f1",
     "transient": "fb393cd3a356bc465851858255ceba9dea6d558faf11beca59e0a4b784bf5b8b",
@@ -39,26 +48,36 @@ def main():
     terms = runpy.run_path(str(TOOLS / "check-uniform-anchors.py"))
     data, word = terms["data"], terms["word"]
     roots = 0
-    for project, filename, state, schema in SCHEMAS:
+    projects = []
+    for name, filename, state, schema in SCHEMAS:
+        options = []
+        for i, item in enumerate(schema):
+            parts = item.split(":")
+            if parts[0].isdigit():
+                options.extend(["--mapping", f"{i}:{len(parts)}", "--keys", f"{i}:{item}"])
+            else:
+                options.extend(["--scalar", f"{i}:{item}"])
+        projects.append((name, filename, state, len(schema), options))
+    for name, filename, state, count, extra in SOLIDITY_LAYOUTS:
+        layout = args.anchors / "generated" / (name + ".json.gz")
+        projects.append((name, filename, state, count, ["--solidity-layout", layout, *extra]))
+
+    for project, filename, state, count, options in projects:
         source = TOOLS.parent / "examples" / project / filename
         if hashlib.sha256(source.read_bytes()).hexdigest() != SOURCE_HASHES[project]:
             raise ValueError(f"{project} differs from its original frozen source")
+        corpora = []
         for folder in [args.anchors, args.anchors / "generated"]:
             index = json.loads((folder / "index.json").read_text())[project]
             corpus = folder / (project + ".json.gz")
             if hashlib.sha256(gzip.decompress(corpus.read_bytes())).hexdigest() != index["sha256"]:
                 raise ValueError(f"incorrect frozen {project} corpus in {folder}")
             roots += index["root_cases"]
-            layout = []
-            for i, item in enumerate(schema):
-                parts = item.split(":")
-                if parts[0].isdigit():
-                    layout.extend(["--mapping", f"{i}:{len(parts)}", "--keys", f"{i}:{item}"])
-                else:
-                    layout.extend(["--scalar", f"{i}:{item}"])
+            corpora.append(corpus)
+        for corpus in corpora:
             subprocess.run([sys.executable, TOOLS / "check-uniform-anchors.py", "--tenet", tenet,
                             "--corpus", corpus, "--source", source, "--state", state,
-                            "--fields", str(len(schema)), "--check-negative", *layout], check=True)
+                            "--fields", str(count), "--check-negative", *options], check=True)
 
     # The initial transaction clears the entire transient bank, while an
     # ordinary call observes whatever transient values its caller supplied.
@@ -93,7 +112,39 @@ def main():
             rejected = subprocess.run([tenet, "prove", "--check-only", wrong], capture_output=True, text=True)
             if rejected.returncode != 1 or f"native type check rejected action.{action}" not in rejected.stderr:
                 raise ValueError(f"wrong key representation in {action} was accepted")
-    print(f"Verified {len(SCHEMAS)} of the 48 frozen projects in this storage slice across {roots} original and generated roots.")
+        ledger = (TOOLS.parent / "examples/records/ledger.tenet").read_text()
+        # Two fields with the same record type must keep separate storage.
+        # Prove a nonzero, non-default sibling survives reconstruction.
+        record_book = Path(temp) / "ledger.bendtt"
+        subprocess.run([tenet, "prove", "--verdict", TOOLS.parent / "examples/records/ledger.tenet",
+                        "-o", record_book], check=True)
+        flag, off = data("True"), data("False")
+        current = data("Position", word(17, 256), word(18, 160), off)
+        previous = data("Position", word(25, 256), word(26, 160), off)
+        initial = data("Ledger", flag, current, off, previous)
+        changed = data("Position", word(17, 256), word(18, 160), flag)
+        target = data("Ledger", flag, changed, off, previous)
+        update = terms["applications"]("Ledger.write.current.live", flag, initial)
+        with record_book.open("a") as out:
+            out.write(f"OneMember : {{{update} == {target} : Ledger}} = {{==}}\n")
+        subprocess.run([tenet, "kernel", record_book], check=True)
+        wrong_branch = data("Ledger", flag, current, off, changed)
+        with record_book.open("a") as out:
+            out.write(f"OtherRecord : {{{update} == {wrong_branch} : Ledger}} = {{==}}\n")
+        rejected = subprocess.run([tenet, "kernel", record_book], capture_output=True, text=True)
+        if rejected.returncode != 1 or "native type check rejected OtherRecord" not in rejected.stderr:
+            raise ValueError("a record update altered the wrong outer field")
+
+        for changed, diagnostic in [
+            (ledger.replace("self.current.owner := owner", "self.current.owner := live")
+                   .replace("self.current.live := live", "self.current.live := owner"), "rejected action.update"),
+            (ledger.replace("self.current.live := live", "self.current.missing := live"), "unbound contract expression"),
+        ]:
+            wrong.write_text(changed)
+            rejected = subprocess.run([tenet, "prove", "--check-only", wrong], capture_output=True, text=True)
+            if rejected.returncode != 1 or diagnostic not in rejected.stderr:
+                raise ValueError("ill-typed record member update passed unexpectedly")
+    print(f"Verified {len(projects)} of the 48 frozen projects in this storage slice across {roots} original and generated roots.")
 
 
 if __name__ == "__main__":
