@@ -42,9 +42,12 @@ def main():
         receipt = "Lean-built BendTT checked book"
         assert run("prove", "--check-only", proof).stderr.count(receipt) == 0
         assert run("prove", "--verdict", proof).stderr.count(receipt) == 1
-        assert run("build", "--release", proof, "-o", artifact).stderr.count(receipt) == 2
+        # The checked-source release and prove paths replay the same complete book.
+        release = run("build", "--release", proof, "-o", artifact)
+        assert release.stderr.count(receipt) == 1, release.stderr
         old = artifact.read_bytes()
-        assert json.loads(old)["manifest"]["kernels"] == ["silk", "lean-bendtt"]
+        manifest = json.loads(old)["manifest"]
+        assert manifest["backend"] == "checked-book" and manifest["kernels"] == ["silk", "lean-bendtt"]
         assert not (home / ".cache").exists()
         # A cached copy is authenticated again, even if its directory is hash-named.
         cached = home / ".cache" / "tenet" / "verifiers" / digest / "bendtt"
@@ -53,12 +56,25 @@ def main():
         assert cached.read_bytes() == content
         del env["TENET_BENDTT"]
         assert Path(run("verifier", "--install").stdout.strip()) == cached
-        assert run("prove", "--verdict", proof).stderr.count(receipt) == 1
+        checked_book = home / "register.bendtt"
+        assert run("prove", "--verdict", proof, "-o", checked_book).stderr.count(receipt) == 1
+        # Run the authenticated process directly so a Silk rejection cannot mask its verdict.
+        kernel_env = {**env, "LEAN_STACK_SIZE_KB": "4194304"}
+        def replay(book):
+            return subprocess.run([cached, book], cwd=home, env=kernel_env, capture_output=True,
+                                  text=True, timeout=180)
+        accepted = replay(checked_book)
+        assert (accepted.returncode, accepted.stdout) == (0, "ALL PROOFS CHECK\n"), accepted
+        invalid = home / "invalid.bendtt"
+        invalid.write_bytes(checked_book.read_bytes() +
+                            b"\noffline_rejection : {(.True,()) == (.False,()):Bool} =\n  {==}\n")
+        rejected = replay(invalid)
+        assert rejected.returncode != 0 and "In offline_rejection:" in rejected.stdout, rejected
         cached.write_bytes(content + b"changed")
         assert "SHA-256 mismatch" in run("build", "--release", proof, "-o", artifact, ok=False).stderr
         assert artifact.read_bytes() == old
         assert cached.read_bytes() == content + b"changed"
-    print(f"{machine} {platform.system()}: offline pinned override, cache, release and corruption passed")
+    print(f"{machine} {platform.system()}: offline override, cache, release, independent rejection and corruption passed")
 
 
 if __name__ == "__main__":

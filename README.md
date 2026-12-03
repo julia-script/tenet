@@ -55,6 +55,8 @@ At the PR #2 baseline, 10 of the 48 example projects built with an empty executa
 
 For a source-scoped U256 receipt law, `tenet prove --refute METHOD PROOF.tenet -o counterexample.bendtt` searches raw calls. For pure word views it tests 0, 1 and 2 for the first four arguments and zero for later arguments. For terminal receipts over U256 fields, it also tries the zero state and sets each of the first four fields to one in turn. It samples writable calls with value zero or one and read-only calls with value zero, up to 243 calls. A successful search prints the calldata, return or revert data, and any differing surviving field. Both kernels verify the exported proof that the authored statement at those arguments implies `Empty`. An exhausted search exits unsuccessfully and preserves any existing output file.
 
+Run `tools/mutate-source --tenet /path/to/tenet --output results` for the seeded Word-views, Register and Seed source mutations. The report lists the source change, law, concrete calldata and observations for each checked counterexample. Each kill retains a replayable proof that the statement implies `Empty`. Mutants lacking a checked refutation count as survivors, and the report lists projects still awaiting seeds.
+
 | Feature | Supported behavior | Example projects |
 | --- | --- | --- |
 | Scalars and ABI | U256, I256, Bool, Address and Bytes32. Narrow argument padding is checked. | [Word views](examples/word-views), [signed](examples/signed), [Bytes32](examples/bytes32) |

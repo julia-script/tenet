@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Mutate checked-in contract sources and retain kernel-verified counterexamples."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+# Each replacement must match a single location in the unchanged contract.
+CASES = {
+    "word-views": ("math.tenet", [
+        ("replace-double", "double", "U256.add_wrap(x, x)", "U256.sub_wrap(x, x)"),
+        ("reverse-difference", "difference", "U256.sub_wrap(x, y)", "U256.sub_wrap(y, x)"),
+    ]),
+    "register": ("register.tenet", [
+        ("drop-previous-write", "advance", "      self.previous := old\n", ""),
+        ("credit-from-previous", "credit", "payment: U256 <- Tx.value()", "payment: U256 <- self.previous"),
+        ("return-current", "last", "    self.previous\n", "    self.value\n"),
+        ("remove-payability", "credit", "payable entry credit", "entry credit"),
+    ]),
+    "constructor": ("main.tenet", [
+        ("drop-second-write", "init", "      self.second := end\n", ""),
+        ("drop-paid-write", "init", "      self.paid := Tx.value()\n", ""),
+    ]),
+}
+
+
+def run(binary, *args, cwd, env):
+    return subprocess.run([binary, *args], cwd=cwd, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, timeout=300)
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write(path, raw):
+    # Publish only a completed file; keep interrupted writes out of the report.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(raw)
+    os.replace(tmp.name, path)
+
+
+def exercise(binary, project, subject, candidate, env, output):
+    marker, method, old, new = candidate
+    original = subject.read_text()
+    if original.count(old) != 1 or old == new:
+        raise ValueError(f"{project}/{marker} no longer selects exactly one change")
+    changed = original.replace(old, new)
+    result = {
+        "project": project, "mutant": marker, "law": f"ensures.{method}",
+        "file": subject.name, "line": original[:original.index(old)].count("\n") + 1,
+        "originalSha256": digest(original.encode()), "mutantSha256": digest(changed.encode()),
+        "old": old, "new": new,
+    }
+    subject.write_text(changed)
+    try:
+        normal = run(binary, "prove", "--check-only", "PROOF.tenet", cwd=subject.parent, env=env)
+        result["originalProofOnMutant"] = "accepted" if normal.returncode == 0 else "rejected"
+        with tempfile.TemporaryDirectory(dir=subject.parent) as staging:
+            evidence = Path(staging) / "evidence.bendtt"
+            attempt = run(binary, "prove", "--refute", method, "PROOF.tenet", "-o", evidence,
+                          cwd=subject.parent, env=env)
+            if attempt.returncode:
+                if attempt.returncode != 1:
+                    raise RuntimeError(f"refuter process failed for {marker}: {attempt.stdout}")
+                result.update(status="survivor", reason=attempt.stdout.strip())
+                return result
+            if normal.returncode == 0:
+                raise ValueError(f"{project}/{marker}: both a proof and its refutation checked")
+            raw = evidence.read_bytes()
+            conclusion = next(line for line in raw.splitlines() if line.startswith(b"Refuted.counterexample :"))
+            if b"Refuted.statement" not in conclusion or b" -> Empty =" not in conclusion:
+                raise ValueError(f"{project}/{marker}: missing checked implication to Empty")
+            checked = run(binary, "kernel", evidence, cwd=subject.parent, env=env)
+            if checked.returncode or "Lean-built BendTT checked book" not in checked.stdout:
+                raise ValueError(f"{project}/{marker}: certificate replay failed: {checked.stdout}")
+            lines = attempt.stdout.splitlines()
+            header = f"refuted {method} at calldata "
+            selection = next(i for i, line in enumerate(lines) if line.startswith(header))
+            certificate_hash = digest(raw)
+            output_file = f"{project}-{marker}-{certificate_hash}.bendtt"
+            result.update(status="killed", calldata=lines[selection][len(header):],
+                          observations=lines[selection + 1:], kernels=["silk", "lean-bendtt"],
+                          certificate=output_file, certificateSha256=certificate_hash)
+            write(output / output_file, raw)
+            return result
+    finally:
+        subject.write_text(original)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tenet", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--project", action="append", choices=CASES)
+    args = parser.parse_args()
+    projects = args.project or sorted(CASES)
+    if len(set(projects)) != len(projects):
+        parser.error("each project can be selected once")
+    env = dict(os.environ, PATH="")
+    env.pop("TENET_BEND", None)
+    binary, output = args.tenet.resolve(), args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    cases, controls = [], []
+    all_projects = sorted(p.name for p in (ROOT / "examples").iterdir() if p.is_dir())
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in projects:
+            source, mutations = CASES[name]
+            workspace = Path(tmp) / name
+            shutil.copytree(ROOT / "examples" / name, workspace)
+            original = run(binary, "prove", "--verdict", "PROOF.tenet", cwd=workspace, env=env)
+            if original.returncode or "Lean-built BendTT checked book" not in original.stdout:
+                raise ValueError(f"unmutated proof failed for {name}: {original.stdout}")
+            for candidate in mutations:
+                result = exercise(binary, name, workspace / source, candidate, env, output)
+                cases.append(result)
+                print(f"{name}/{result['mutant']}: {result['status']} ({result['law']})", flush=True)
+            if name == "word-views":
+                # This mutation breaks difference's proof. It supplies no evidence
+                # against double, and must not be attributed to its law.
+                unrelated = ("unrelated-difference", "double", "U256.sub_wrap(x, y)", "U256.sub_wrap(y, x)")
+                control = exercise(binary, name, workspace / source, unrelated, env, output)
+                if (control["status"] != "survivor" or control["originalProofOnMutant"] != "rejected"
+                        or "no counterexample" not in control["reason"]):
+                    raise ValueError(f"incorrect law attribution: {control}")
+                controls.append(control)
+    survivors = sum(case["status"] == "survivor" for case in cases)
+    report = {"format": 1, "projects": projects, "unexercisedProjects": sorted(set(all_projects) - set(projects)),
+              "killed": len(cases) - survivors, "survivors": survivors, "cases": cases, "controls": controls}
+    write(output / "report.json", (json.dumps(report, indent=2) + "\n").encode())
+    return int(bool(survivors))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
