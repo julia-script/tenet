@@ -7,8 +7,8 @@ import contract_branches as Branch
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Cursor, Member, Span }
-import kernel { Book, Quantity, Term, TermId }
-import kernel_terms { add, apply, call, constructor, lam, literalWord, nat, reference, variable }
+import kernel { Book, NameId, Quantity, Term, TermId }
+import kernel_terms { add, apply, call, constructor, intern, lam, literalWord, nat, reference, variable }
 import syntax { Form, Syntax, equal }
 import silk.collections.bytes { Bytes }
 import silk.collections.slice { Slice }
@@ -31,7 +31,7 @@ struct Local {name:Span,ty:TermId}
 impl Copy for Local {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
 impl Copy for Step {}
-struct Context<'a> {source:&'a [u8],fields:&'a [Lens],errors:&'a [CustomError],events:&'a [Decl],interfaces:&'a [Interfaces.Method],helpers:&'a [CS.Helper],state:TermId,word:TermId,bytes:TermId,unit:TermId,width:TermId}
+struct Context<'a> {source:&'a [u8],fields:&'a [Lens],errors:&'a [CustomError],events:&'a [Decl],interfaces:&'a [Interfaces.Method],helpers:&'a [CS.Helper],scope:&'a CS.Scope,state:TermId,word:TermId,bytes:TermId,unit:TermId,width:TermId}
 impl<'a> Copy for Context<'a> {}
 effect fn field(ctx:&Context<'_>,to:Span,member:Span) -> Lens ! ContractError {
   let mut i:usize=0
@@ -262,12 +262,33 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   if depth>=64 {fail ContractError.Unsupported}
   if CS.take(&mut c.*,b"0x") {return run hex(&mut b.*,&mut c.*)}
-  if c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {return run decimalWord(&mut b.*,&mut c.*,256)}
+  if c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {
+    let mut stop=c.at
+    while stop<c.end && c.source[stop]>=48 && c.source[stop]<=57 {stop=stop+1}
+    if stop<c.end && c.source[stop]==110 {
+      let mut n:usize=0
+      while c.at<stop {
+        let digit=u8.toUsize(c.source[c.at]-48)
+        if n>(4096-digit)/10 {fail ContractError.Unsupported}
+        n=n*10+digit
+        c.at=c.at+1
+      }
+      c.at=c.at+1
+      return run nat(&mut b.*,n)
+    }
+    return run decimalWord(&mut b.*,&mut c.*,256)
+  }
   let token=run CS.ident(&mut c.*)
   let key=CS.bytes(c.source,token)
   if equal(key,b"True") || equal(key,b"False") {
     run CS.need(&mut c.*,b"{}")
     return run constructor(&mut b.*,key,&[])
+  }
+  if equal(key,b"Word") {
+    run CS.need(&mut c.*,b"(")
+    let n=run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1)
+    run CS.need(&mut c.*,b")")
+    return run call(&mut b.*,b"Word",&[n],0)
   }
   if equal(key,b"Abi") {
     run CS.need(&mut c.*,b".first_word(")
@@ -404,13 +425,20 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
         else if equal(op,b"mul") {b"checked__words_3a_product"} else {b"checked__words_3a_sum"}
       return run call(&mut b.*,function,&[hi,lo,proof],0)
     }
-    if !equal(op,b"add_wrap") && !equal(op,b"sub_wrap") && !equal(op,b"mul_wrap") && !equal(op,b"shl") {fail ContractError.Unsupported}
+    if equal(op,b"not") {
+      let input=run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1)
+      run CS.need(&mut c.*,b")")
+      return run call(&mut b.*,b"Word.not",&[ctx.width,input],0)
+    }
+    let opName=if equal(op,b"add_wrap") {b"Word.add"} else if equal(op,b"sub_wrap") {b"Word.sub"}
+      else if equal(op,b"mul_wrap") {b"Word.mul"} else if equal(op,b"xor") {b"Word.xor"}
+      else if equal(op,b"or") {b"Word.or"} else if equal(op,b"and") {b"Word.and"}
+      else if equal(op,b"shl") {b"shifts_3a_left"} else {fail ContractError.Unsupported}
     let left=run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1)
     run CS.need(&mut c.*,b",")
     let right=run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1)
     run CS.need(&mut c.*,b")")
     if equal(op,b"shl") {return run call(&mut b.*,b"shifts_3a_left",&[left,right],0)}
-    let opName=if equal(op,b"add_wrap") {b"Word.add"} else if equal(op,b"sub_wrap") {b"Word.sub"} else {b"Word.mul"}
     return run call(&mut b.*,opName,&[ctx.width,left,right],0)
   }
   let mut h:usize=0
@@ -426,6 +454,28 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
   let mut i=locals.length()
   while i>0 {i=i-1
     if equal(key,CS.bytes(c.source,locals.get(i).name)) {return run variable(&mut b.*,locals.length()-i-1+extra)}
+  }
+  let mut ns=Slice.view(key,0,0)
+  let mut member=key
+  if CS.take(&mut c.*,b".") {ns=key
+    member=CS.bytes(c.source,run CS.ident(&mut c.*))}
+  let mut f:usize=0
+  while f<ctx.scope.functions.length() {
+    let pure=&ctx.scope.functions.asSlice()[f]
+    if equal(ns,pure.namespace.asSlice()) && equal(member,pure.name.asSlice()) {
+      run CS.need(&mut c.*,b"(")
+      let mut args=List<TermId>.make()
+      if !CS.take(&mut c.*,b")") {
+        while true {
+          run args.append(run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1))
+          if CS.take(&mut c.*,b")") {break}
+          run CS.need(&mut c.*,b",")
+        }
+      }
+      let name=run Bytes.copy(b.names.asSlice()[u32.toUsize(pure.target.index)].asSlice())
+      return run call(&mut b.*,name.asSlice(),args.asSlice(),0)
+    }
+    f=f+1
   }
   fail ContractError.Unknown
 }
@@ -735,6 +785,91 @@ effect fn proofStep(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&Lis
   let action=run call(&mut b.*,b"access_3a_require__le",&[ctx.state,actual[0],checkedLimit,error],1)
   return Step{action:action,result:ty,binder:q}
 }
+// Match the checked tagged sum on its declared constructor order. Each arm
+// introduces its own fields inside the action, after the single read of the scrutinee.
+effect fn taggedBranch(b:&mut Book,ctx:&Context<'_>,tree:&Syntax,m:&Member,locals:&List<Local>,node:usize,limit:usize,at:&mut Span,depth:usize,test:TermId) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let constructors=ctx.scope.constructors.asSlice()
+  let mut arms=List<TermId>.make()
+  let missing=TermId{index:u32.MAX}
+  run arms.appendRepeated(missing,constructors.length)
+  let mut family=u32.MAX
+  let unit=run intern(&mut b.*,b"()")
+  let empty=run add(&mut b.*,Term.Efq)
+  let mut i=node+1
+  while i<limit {
+    if tree.nodes.get(i).parent!=node {fail ContractError.Syntax}
+    let mut row=CS.row(ctx.source,tree,i)
+    at.*=Span{start:row.at,end:row.end}
+    run CS.need(&mut row,b"case ")
+    let first=CS.bytes(ctx.source,run CS.ident(&mut row))
+    let mut ns=Slice.view(first,0,0)
+    let mut name=first
+    if CS.take(&mut row,b".") {ns=first
+      name=CS.bytes(ctx.source,run CS.ident(&mut row))}
+    let mut ci:usize=0
+    while ci<constructors.length && !(equal(ns,constructors[ci].namespace.asSlice()) && equal(name,constructors[ci].name.asSlice())) {ci=ci+1}
+    if ci==constructors.length {fail ContractError.Unknown}
+    // Two aliases for the same imported type share constructor identity.
+    let tag=constructors[ci].tag.index
+    ci=0
+    while constructors[ci].tag.index!=tag {ci=ci+1}
+    let spec=&constructors[ci]
+    if family!=u32.MAX && family!=spec.family.index {fail ContractError.Syntax}
+    if arms.get(ci).index!=u32.MAX {fail ContractError.Duplicate}
+    family=spec.family.index
+    let mut scope=List<Local>.make()
+    run scope.appendSlice(locals.asSlice())
+    let mut binders=List<Quantity>.make()
+    run CS.need(&mut row,b"{")
+    let mut f:usize=0
+    while f<spec.fields.length() {
+      if f!=0 {run CS.need(&mut row,b",")}
+      let field=spec.fields.get(f)
+      let q=if CS.take(&mut row,b"+") {Quantity.Copyable} else {field.quantity}
+      if field.quantity==Quantity.Erased && q!=Quantity.Erased {fail ContractError.Unsupported}
+      let bound=run CS.ident(&mut row)
+      let mut prev=locals.length()
+      while prev<scope.length() {
+        if equal(CS.bytes(ctx.source,bound),CS.bytes(ctx.source,scope.get(prev).name)) {fail ContractError.Duplicate}
+        prev=prev+1
+      }
+      run scope.append(Local{name:bound,ty:field.ty})
+      run binders.append(q)
+      f=f+1
+    }
+    run CS.need(&mut row,b"}")
+    run CS.need(&mut row,b":")
+    CS.skip(&mut row)
+    let end=CS.after(tree,i)
+    let tx=if row.at==row.end {run pureBranch(&mut b.*,ctx,tree,m,&scope,i+1,end,&mut at.*,depth+1)}
+      else {if end!=i+1 {fail ContractError.Syntax}
+        run result(&mut b.*,ctx,&mut row,&scope,m,false)}
+    let mut handler=run add(&mut b.*,Term.Mat{label:unit,handler:tx,otherwise:empty})
+    while f>0 {f=f-1
+      let body=run lam(&mut b.*,binders.get(f),handler)
+      handler=run add(&mut b.*,Term.Prj{handler:body})
+    }
+    arms.set(ci,handler)
+    i=end
+  }
+  if family==u32.MAX {fail ContractError.Syntax}
+  let mut cases=empty
+  let mut c=constructors.length
+  while c>0 {c=c-1
+    if constructors[c].family.index==family {
+      let mut first:usize=0
+      while constructors[first].tag.index!=constructors[c].tag.index {first=first+1}
+      if c!=first {continue}
+      if arms.get(c).index==u32.MAX {fail ContractError.Syntax}
+      cases=run add(&mut b.*,Term.Mat{label:constructors[c].tag,handler:arms.get(c),otherwise:cases})
+    }
+  }
+  let actual=run add(&mut b.*,Term.Ref{name:NameId{index:family}})
+  let inspected=run inspect(&mut b.*,ctx,test,actual)
+  let select=run add(&mut b.*,Term.Prj{handler:cases})
+  return run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,actual,ctx.bytes,inspected,select],3)
+}
 effect fn pureBranch(b:&mut Book,ctx:&Context<'_>,tree:&Syntax,m:&Member,locals:&List<Local>,node:usize,limit:usize,at:&mut Span,depth:usize) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   if depth>=64 || node>=limit {fail ContractError.Syntax}
@@ -760,6 +895,12 @@ effect fn pureBranch(b:&mut Book,ctx:&Context<'_>,tree:&Syntax,m:&Member,locals:
     yes=run pureBranch(&mut b.*,ctx,tree,m,locals,node+1,alternate,&mut at.*,depth+1)
     no=run pureBranch(&mut b.*,ctx,tree,m,locals,alternate+1,limit,&mut at.*,depth+1)
   } else {
+    if node+1>=limit {fail ContractError.Syntax}
+    let mut first=CS.row(ctx.source,tree,node+1)
+    run CS.need(&mut first,b"case ")
+    if !CS.take(&mut first,b"True{}") && !CS.take(&mut first,b"False{}") {
+      return run taggedBranch(&mut b.*,ctx,tree,m,locals,node,limit,&mut at.*,depth,test)
+    }
     let mut seenTrue=false
     let mut seenFalse=false
     let mut i=node+1
@@ -1119,9 +1260,9 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
   return term
 }
 
-pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],interfaces:&[Interfaces.Method],helpers:&[CS.Helper],at:&mut Span,prefix:&[u8],members:&[Member]) -> TermId
+pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],interfaces:&[Interfaces.Method],helpers:&[CS.Helper],scope:&CS.Scope,at:&mut Span,prefix:&[u8],members:&[Member]) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
-  let ctx=Context{source:source,fields:fields,errors:errors,events:events,interfaces:interfaces,helpers:helpers,state:state,word:run reference(&mut b.*,b"numbers_3a_U256"),
+  let ctx=Context{source:source,fields:fields,errors:errors,events:events,interfaces:interfaces,helpers:helpers,scope:scope,state:state,word:run reference(&mut b.*,b"numbers_3a_U256"),
     bytes:run reference(&mut b.*,b"trace_3a_Bytes"),unit:run reference(&mut b.*,b"Unit"),width:run nat(&mut b.*,256)}
   let mut locals=List<Local>.make()
   let mut i:usize=0
