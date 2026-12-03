@@ -118,6 +118,12 @@ def main():
         original = {"bytecode": "0x" + corpus["blobs"][corpus["creation"]],
                     "deployedBytecode": "0x" + corpus["blobs"][corpus["runtime"]]}
         assert self_transfers(artifact, 0, 1) == self_transfers(original, 3, 4)
+        deploy = runpy.run_path(str(HERE / "check_constructors.py"))["deploy"]
+        for tail in (b"", b"\xff", bytes(range(35))):
+            for value in (0, 1):
+                assert deploy(artifact, tail, value)[0] == deploy(original, tail, value)[0] == bool(value)
+        strict_creation = runpy.run_path(str(HERE.parent / "check-send-refinement.py"))["install"](runtime)
+        scalar["verify"](tool, book, root, strict_creation, runtime, False)
         if args.upstream_harness:
             subprocess.run([sys.executable, HERE.parents[1] / "spike/s2/suites/weth/run.py",
                             output, args.upstream_harness.resolve()], check=True)
@@ -125,7 +131,8 @@ def main():
         # A direct transfer and an unlimited delegated transfer distinguish OR.
         ops = list(scalar["instructions"](runtime))
         choices = [pc for i, (pc, op, _) in enumerate(ops) if op == 0x16 and i+7 < len(ops)
-                   and [x[1] for x in ops[i+2:i+8]] == [0x52, 0x61, 0x51, 0x15, 0x61, 0x57]]
+                   and ops[i+2][1] == 0x52 and 0x60 <= ops[i+3][1] <= 0x7f
+                   and [x[1] for x in ops[i+4:i+8]] == [0x51, 0x15, 0x61, 0x57]]
         assert len(choices) == 2
         for pc, label in zip(choices, ("direct transfer", "delegated unlimited transfer")):
             mutant = runtime[:pc] + b"\x17" + runtime[pc+1:]

@@ -37,7 +37,7 @@ python tools/weth/record.py --ds-weth-artifact ../weth-reference/WETH9_.json \
 cmp tools/weth/ds-weth9.json.gz /tmp/ds-weth9.json.gz
 ```
 
-The full 2992-byte Cancun runtime is built from the frozen source and the source-connected withdrawal and supply proofs. Its image validator checks both outcomes of the allowance test, including the shared token-transfer continuation, against arbitrary account state under the reported storage and gas assumptions. The runtime gate compares every recorded result, storage image, nested account, event and stipend. Two alternate images change the allowance conjunction to a disjunction and fail validation. Independent Cancun execution distinguishes each altered branch.
+The full Cancun runtime is built from the frozen source and the source-connected withdrawal and supply proofs. Its image validator checks both outcomes of the allowance test, including the shared token-transfer continuation, against arbitrary account state under the reported storage and gas assumptions. The runtime gate compares every recorded result, storage image, nested account, event and stipend. Two alternate images change the allowance conjunction to a disjunction and fail validation. Independent Cancun execution distinguishes each altered branch.
 
 After compiling the pinned upstream harness as above, run the complete release check from the compiler checkout.
 
@@ -46,3 +46,5 @@ python tools/weth/check_runtime.py --tenet build/x86_64-unknown-linux-gnu/dev/te
   --source ../weth-input/spike/s2/contracts/weth/weth.tenet \
   --upstream-harness ../weth-reference/WETH9Test.json
 ```
+
+The constructor gate also deploys the original and emitted WETH9 with suffix bytes and nonzero ETH. Separate two-word constructors run against solc 0.4.26 and 0.8.30 to check missing words, address cleanup, trailing words and nonpayable reverts. Canonical Tenet constructors require the exact declared argument length. The self-transfer cases independently compare both runtimes on direct and delegated transfers back to the owner, including insufficient credit, insufficient allowance, unlimited allowance and zero amounts.

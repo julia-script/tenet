@@ -46,7 +46,7 @@ def main():
         assert artifact["manifest"]["kernels"] == ["silk", "lean-bendtt"]
         interface = {f["name"]: f["outputs"][0]["type"] for f in artifact["abi"] if f["type"] == "function"}
         assert interface == dict(zip(names, ("string", "string", "uint8", "uint256")))
-        state, account, sender, tx, vm, code = cancun["deploy_cancun"](artifact)
+        state, account, sender, tx, vm, code = cancun["deploy_cancun"](artifact, reject_trailing=False)
         state.set_balance(sender, 1)
         for balance in (0, 17, 2**198 + 13):
             state.set_balance(account, balance)
