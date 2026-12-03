@@ -1,4 +1,136 @@
 import Base
+import ./journal.tenet as J
 import ./LAWS.tenet as L
+import Tenet.Chain as C
+import Tenet.Access as A
+import Tenet.Frame as F
+import Tenet.Numbers as N
+import Tenet.Runtime as RT
+import Tenet.Uniform as U
+import Tenet.TerminalReceipts as R
 
-def L.log_snapshots(before,delta,payment): {==}
+def environment(a: F.Address,p: N.U256,t: N.U256,n: N.U256,self: F.Address,id: N.U256) -> C.Env:
+  C.Env{a,p,t,n,self,id,False{}}
+def last(+d: N.U256,+old: N.U256,+final: N.U256,+p: N.U256) -> F.Run<J.Journal>:
+  F.Logged{J.event.Changed(d,final,old,final,p),F.Over{J.Journal{final},Nil{}}}
+def logs(+d: N.U256,+old: N.U256,+current: N.U256,+final: N.U256,+p: N.U256) -> F.Run<J.Journal>:
+  F.Logged{J.event.Changed(old,current,d,old,p),F.Logged{J.event.Checkpoint(),last(d,old,final,p)}}
+def logged(+event: F.Log,-a: F.Run<J.Journal>,-b: F.Run<J.Journal>,h: {a == b : F.Run<J.Journal>}) ->
+    {F.Logged{event,a} == F.Logged{event,b} : F.Run<J.Journal>}:
+  Equal.cong(F.Run<J.Journal>,F.Run<J.Journal>,r => F.Logged{event,r},a,b,h)
+# Start at the last event and use the actual continuation after each source
+# statement to reconstruct the two earlier events in their original order.
+def last_event(+d: N.U256,+old: N.U256,+final: N.U256,+b: N.U256,+a: F.Address,+p: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256) ->
+    {U.run(J.Journal,J.continuation.record.s5(d,old,Unit{},Unit{},Unit{},Unit{}),environment(a,p,t,n,self,id),J.Journal{final},b) == last(d,old,final,p) : F.Run<J.Journal>}:
+  {==}
+def checkpoint_event(+d: N.U256,+old: N.U256,+current: N.U256,+b: N.U256,+a: F.Address,+p: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256) ->
+    {U.run(J.Journal,J.continuation.record.s3(d,old,Unit{},Unit{}),environment(a,p,t,n,self,id),J.Journal{current},b) == F.Logged{J.event.Checkpoint(),last(d,old,Word.add(256n,current,p),p)} : F.Run<J.Journal>}:
+  logged(J.event.Checkpoint(),U.run(J.Journal,J.continuation.record.s5(d,old,Unit{},Unit{},Unit{},Unit{}),environment(a,p,t,n,self,id),J.Journal{Word.add(256n,current,p)},b),last(d,old,Word.add(256n,current,p),p),
+    last_event(d,old,Word.add(256n,current,p),b,a,p,t,n,self,id))
+def first_event(+d: N.U256,+old: N.U256,+current: N.U256,+b: N.U256,+a: F.Address,+p: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256) ->
+    {U.run(J.Journal,J.continuation.record.s2(d,old,Unit{}),environment(a,p,t,n,self,id),J.Journal{current},b) ==
+      logs(d,old,current,Word.add(256n,current,p),p) : F.Run<J.Journal>}:
+  logged(J.event.Changed(old,current,d,old,p),U.run(J.Journal,J.continuation.record.s3(d,old,Unit{},Unit{}),environment(a,p,t,n,self,id),J.Journal{current},b),
+    F.Logged{J.event.Checkpoint(),last(d,old,Word.add(256n,current,p),p)},checkpoint_event(d,old,current,b,a,p,t,n,self,id))
+
+# Carry the remaining action through the initial read and assignment.
+def head(+d: N.U256,k: N.U256 -> Unit -> C.Tx(J.Journal,F.Bytes)) -> C.Tx(J.Journal,F.Bytes):
+  C.Tx.bind(J.Journal,N.U256,F.Bytes,A.inspect(J.Journal,N.U256,frame => s => J.Journal.read.value(s)),+old =>
+    C.Tx.bind(J.Journal,Unit,F.Bytes,A.assign(J.Journal,frame => s => J.Journal.write.value(Word.add(256n,old,d),s)),u => k(old,u)))
+def starts(+d: N.U256) ->
+    {U.step(J.Journal,J.Call,J.method,J.Call.record{d}) == head(d,J.continuation.record.s2(d)) : C.Tx(J.Journal,F.Bytes)}:
+  {==}
+def starts_run(+d: N.U256,+x: N.U256,+b: N.U256,+e: C.Env) ->
+    {U.run(J.Journal,U.step(J.Journal,J.Call,J.method,J.Call.record{d}),e,J.Journal{x},b) ==
+      U.run(J.Journal,head(d,J.continuation.record.s2(d)),e,J.Journal{x},b) : F.Run<J.Journal>}:
+  Equal.cong(C.Tx(J.Journal,F.Bytes),F.Run<J.Journal>,m => U.run(J.Journal,m,e,J.Journal{x},b),
+    U.step(J.Journal,J.Call,J.method,J.Call.record{d}),head(d,J.continuation.record.s2(d)),starts(d))
+def prefix_step(+d: N.U256,+x: N.U256,+b: N.U256,+a: F.Address,+p: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,-k: N.U256 -> Unit -> C.Tx(J.Journal,F.Bytes)) ->
+    {U.run(J.Journal,head(d,k),environment(a,p,t,n,self,id),J.Journal{x},b) ==
+     U.run(J.Journal,k(x,Unit{}),environment(a,p,t,n,self,id),J.Journal{Word.add(256n,x,d)},b) : F.Run<J.Journal>}:
+  {==}
+def issued(+d: N.U256,+x: N.U256,+b: N.U256,+a: F.Address,+p: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256) ->
+    {U.run(J.Journal,U.step(J.Journal,J.Call,J.method,J.Call.record{d}),environment(a,p,t,n,self,id),J.Journal{x},b) ==
+      U.run(J.Journal,J.continuation.record.s2(d,x,Unit{}),environment(a,p,t,n,self,id),J.Journal{Word.add(256n,x,d)},b) : F.Run<J.Journal>}:
+  Equal.trans(F.Run<J.Journal>,U.run(J.Journal,U.step(J.Journal,J.Call,J.method,J.Call.record{d}),environment(a,p,t,n,self,id),J.Journal{x},b),
+    U.run(J.Journal,head(d,J.continuation.record.s2(d)),environment(a,p,t,n,self,id),J.Journal{x},b),
+    U.run(J.Journal,J.continuation.record.s2(d,x,Unit{}),environment(a,p,t,n,self,id),J.Journal{Word.add(256n,x,d)},b),
+    starts_run(d,x,b,environment(a,p,t,n,self,id)),prefix_step(d,x,b,a,p,t,n,self,id,J.continuation.record.s2(d)))
+# Relate the authored receipt to the same before, intermediate, and final values.
+def planned(+d: N.U256,+old: N.U256,+p: N.U256) -> R.Receipt<J.Journal>:
+  +current = Word.add(256n,old,d)
+  +final = Word.add(256n,current,p)
+  R.Emitted{J.event.Changed(old,current,d,old,p),R.Emitted{J.event.Checkpoint(),R.Emitted{J.event.Changed(d,final,old,final,p),R.Returned{J.Journal{final},Nil{}}}}}
+def model(+d: N.U256,+e: C.Env,+s: J.Journal,+b: N.U256) ->
+    {L.answer.record(d,e,s,b) == R.reject_if(J.Journal,U.static(e),planned(d,J.Journal.read.value(s),C.pay(e))) : R.Receipt<J.Journal>}:
+  {==}
+def render_events(+a: F.Log,+b: F.Log,+c: F.Log,+s: J.Journal) ->
+    {F.Logged{a,F.Logged{b,F.Logged{c,F.Over{s,Nil{}}}}} ==
+     R.tree(J.Journal,R.Emitted{a,R.Emitted{b,R.Emitted{c,R.Returned{s,Nil{}}}}}) : F.Run<J.Journal>}:
+  {==}
+def render_values(+d: N.U256,+x: N.U256,+current: N.U256,+final: N.U256,+p: N.U256) ->
+    {logs(d,x,current,final,p) == R.tree(J.Journal,R.Emitted{J.event.Changed(x,current,d,x,p),R.Emitted{J.event.Checkpoint(),
+      R.Emitted{J.event.Changed(d,final,x,final,p),R.Returned{J.Journal{final},Nil{}}}}}) : F.Run<J.Journal>}:
+  render_events(J.event.Changed(x,current,d,x,p),J.event.Checkpoint(),J.event.Changed(d,final,x,final,p),J.Journal{final})
+def rendered(+d: N.U256,+x: N.U256,+p: N.U256) ->
+    {logs(d,x,Word.add(256n,x,d),Word.add(256n,Word.add(256n,x,d),p),p) == R.tree(J.Journal,planned(d,x,p)) : F.Run<J.Journal>}:
+  render_values(d,x,Word.add(256n,x,d),Word.add(256n,Word.add(256n,x,d),p),p)
+def select_plain(-d: N.U256,-p: N.U256,-old: N.U256,-v: N.U256,-x: N.U256,reads: {old == x : N.U256},paid: {v == p : N.U256}) ->
+    {planned(d,old,v) == planned(d,x,p) : R.Receipt<J.Journal>}:
+  Equal.trans(R.Receipt<J.Journal>,planned(d,old,v),planned(d,x,v),planned(d,x,p),
+    Equal.cong(N.U256,R.Receipt<J.Journal>,o => planned(d,o,v),old,x,reads),
+    Equal.cong(N.U256,R.Receipt<J.Journal>,y => planned(d,x,y),v,p,paid))
+def select_model(+d: N.U256,+x: N.U256,+b: N.U256,+a: F.Address,+p: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256) ->
+    {L.answer.record(d,environment(a,p,t,n,self,id),J.Journal{x},b) == planned(d,x,p) : R.Receipt<J.Journal>}:
+  +e = environment(a,p,t,n,self,id)
+  Equal.trans(R.Receipt<J.Journal>,L.answer.record(d,e,J.Journal{x},b),planned(d,J.Journal.read.value(J.Journal{x}),C.pay(e)),planned(d,x,p),
+    model(d,e,J.Journal{x},b),select_plain(d,p,J.Journal.read.value(J.Journal{x}),C.pay(e),x,{==},{==}))
+def specified(+d: N.U256,+x: N.U256,+b: N.U256,+a: F.Address,+p: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256) ->
+    {logs(d,x,Word.add(256n,x,d),Word.add(256n,Word.add(256n,x,d),p),p) == R.tree(J.Journal,L.answer.record(d,environment(a,p,t,n,self,id),J.Journal{x},b)) : F.Run<J.Journal>}:
+  +e = environment(a,p,t,n,self,id)
+  -source = L.answer.record(d,e,J.Journal{x},b)
+  -answer = planned(d,x,p)
+  Equal.trans(F.Run<J.Journal>,logs(d,x,Word.add(256n,x,d),Word.add(256n,Word.add(256n,x,d),p),p),R.tree(J.Journal,answer),R.tree(J.Journal,source),rendered(d,x,p),
+    Equal.cong(R.Receipt<J.Journal>,F.Run<J.Journal>,R.tree(J.Journal),answer,source,
+      Equal.sym(R.Receipt<J.Journal>,source,answer,select_model(d,x,b,a,p,t,n,self,id))))
+def writes(+d: N.U256,+x: N.U256,+b: N.U256,+a: F.Address,+p: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256) ->
+    {U.run(J.Journal,U.step(J.Journal,J.Call,J.method,J.Call.record{d}),environment(a,p,t,n,self,id),J.Journal{x},b) ==
+      R.tree(J.Journal,L.answer.record(d,environment(a,p,t,n,self,id),J.Journal{x},b)) : F.Run<J.Journal>}:
+  -begin = U.run(J.Journal,U.step(J.Journal,J.Call,J.method,J.Call.record{d}),environment(a,p,t,n,self,id),J.Journal{x},b)
+  -next = U.run(J.Journal,J.continuation.record.s2(d,x,Unit{}),environment(a,p,t,n,self,id),J.Journal{Word.add(256n,x,d)},b)
+  -trace = logs(d,x,Word.add(256n,x,d),Word.add(256n,Word.add(256n,x,d),p),p)
+  -promised = R.tree(J.Journal,L.answer.record(d,environment(a,p,t,n,self,id),J.Journal{x},b))
+  Equal.trans(F.Run<J.Journal>,begin,next,promised,issued(d,x,b,a,p,t,n,self,id),
+    Equal.trans(F.Run<J.Journal>,next,trace,promised,first_event(d,x,Word.add(256n,x,d),b,a,p,t,n,self,id),specified(d,x,b,a,p,t,n,self,id)))
+def goal(+d: N.U256,+x: N.U256,+b: N.U256,+e: C.Env) -> Type:
+  {U.run(J.Journal,U.step(J.Journal,J.Call,J.method,J.Call.record{d}),e,J.Journal{x},b) == R.tree(J.Journal,L.answer.record(d,e,J.Journal{x},b)) : F.Run<J.Journal>}
+def carry(-P: C.Env -> Type,-e: C.Env,-f: C.Env,h: {e == f : C.Env},ok: P(e)) -> P(f):
+  %h : P(_)
+  ok
+def writable_frame(+d: N.U256,+x: N.U256,+b: N.U256,+a: F.Address,+p: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256) ->
+    goal(d,x,b,C.Env{a,p,t,n,self,id,False{}}):
+  carry(goal(d,x,b),environment(a,p,t,n,self,id),C.Env{a,p,t,n,self,id,False{}},{==},writes(d,x,b,a,p,t,n,self,id))
+def record_state(+d: N.U256,+e: C.Env,+x: N.U256,+b: N.U256) ->
+  {U.run(J.Journal,U.step(J.Journal,J.Call,J.method,J.Call.record{d}),e,J.Journal{x},b) == R.tree(J.Journal,L.answer.record(d,e,J.Journal{x},b)) : F.Run<J.Journal>}:
+  match e:
+    case C.Env{who,pay,time,n,account,id,False{}}: writable_frame(d,x,b,who,pay,time,n,account,id)
+    case C.Env{who,pay,time,n,account,id,True{}}: {==}
+def record(+d: N.U256,+e: C.Env,+s: J.Journal,+b: N.U256) ->
+  {U.run(J.Journal,U.step(J.Journal,J.Call,J.method,J.Call.record{d}),e,s,b) == R.tree(J.Journal,L.answer.record(d,e,s,b)) : F.Run<J.Journal>}:
+  match s:
+    case J.Journal{x}: record_state(d,e,x,b)
+def L.row.record(d): +e => +s => +b => record(d,e,s,b)
+
+def writable(ro: Bool) -> C.Env:
+  C.Env{Word.zero(160n),Word.zero(256n),Word.zero(256n),Word.zero(256n),Word.zero(160n),Word.zero(256n),ro}
+def uncharged(+e: C.Env,+s: J.Journal,+b: N.U256) -> R.Receipt<J.Journal>:
+  L.answer.checkpoint(writable(U.static(e)),s,b)
+def checkpoint(+e: C.Env,+s: J.Journal,+b: N.U256) ->
+  {U.run(J.Journal,R.body(J.Journal,J.method(J.Call.checkpoint{})),e,s,b) == R.tree(J.Journal,uncharged(e,s,b)) : F.Run<J.Journal>}:
+  match e:
+    case C.Env{who,pay,time,n,account,id,False{}}: {==}
+    case C.Env{who,pay,time,n,account,id,True{}}: {==}
+def L.row.checkpoint(): +e => +s => +b => R.nonpayable(J.Journal,RT.zero(C.pay(e)),R.body(J.Journal,J.method(J.Call.checkpoint{})),e,s,b,uncharged(e,s,b),checkpoint(e,s,b))
+def L.receipts.init(): RT.initial(J.Journal,s => b => Unit,J.empty_state(),b => Unit{})
+
+def L.log_snapshots(before,delta,payment): record_state(delta,L.record_env(payment),before,Word.zero(256n))

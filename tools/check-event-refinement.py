@@ -7,15 +7,10 @@ import runpy
 import sys
 import tempfile
 
-from refinement_anchors import read, replay
+from refinement_anchors import journal, read
 
 scalar = runpy.run_path(str(Path(__file__).with_name("check-scalar-refinement.py")))
 process = runpy.run_path(str(Path(__file__).with_name("check-register-refinement.py")))["process"]
-
-
-# The independent cohort also deploys solc 0.8.30's equivalent Journal.
-SOLIDITY = ("328071feff5dfd63911bbc75be5af5ecf78bce362bc50524e44f0f6ad8409e81",
-            "6f9bccc3daaba9c2b9510eff7f136159930df977ac38896cb0d31921c81e77b5")
 
 
 def main():
@@ -42,8 +37,7 @@ def main():
         creation, runtime = image(book)
         scalar["verify"](tool, book, directory, creation, runtime, True)
         def differences(cohort, creation, runtime):
-            other = [SOLIDITY] if SOLIDITY[0] in cohort["blobs"] else []
-            return replay("event-history", cohort, creation, runtime, other)
+            return journal(cohort, creation, runtime)
 
         for cohort in inputs:
             assert not differences(cohort, creation, runtime)

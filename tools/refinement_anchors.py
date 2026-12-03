@@ -110,3 +110,13 @@ def read(project, path):
     data = json.loads(payload)
     assert len(data["cases"]) == index["root_cases"]
     return data
+
+
+# The independent cohort also deploys solc 0.8.30's equivalent Journal.
+JOURNAL_SOLIDITY = ("328071feff5dfd63911bbc75be5af5ecf78bce362bc50524e44f0f6ad8409e81",
+            "6f9bccc3daaba9c2b9510eff7f136159930df977ac38896cb0d31921c81e77b5")
+
+
+def journal(cohort, creation, runtime, nested=False):
+    references = [JOURNAL_SOLIDITY] if JOURNAL_SOLIDITY[0] in cohort["blobs"] else []
+    return replay("event-history", cohort, creation, runtime, references, nested=nested)
