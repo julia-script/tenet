@@ -250,6 +250,8 @@ Gate:
   entry can change that reserve, a kernel-checked refutation of its obligation;
 - one failed attempt by each of two reviewers to state something false that a spike accepts.
 
+**Recorded S2 decision.** Entry-scoped stretch laws (candidate A) and the guarded rule passed the nine-book, two-kernel spike. The proofs carry prior replies and ordered events, observe static child frames, and protect reserves across the call boundary. WETH's actual 2300-gas policy is recorded in the outside suite and remains an M2/M4 requirement. The outside suites passed against their reference contracts. M5 still owes the runs against compiled Tenet contracts. [Checked decision and limitations](https://github.com/julia-script/tenet/blob/d11587d46050f12609b1594577106d396accc8b3/spike/laws/README.md)
+
 ### M2. One frontend, one meaning for an entry
 
 - **Uniform elaboration.** A `contract` elaborates to the `Tx`, `step` and `entry` that S1
@@ -458,4 +460,6 @@ No new work on what neither widens the language nor shrinks the trust list:
 
 ## 8. Changes to the frozen S2 files
 
-None yet. Each entry: the file, what changed, why, and who reviewed it.
+The three sources, three law files and three exclusion lists were frozen after the S2 spike and reference suites passed. Their SHA-256 digests are checked in CI. [Frozen inputs](https://github.com/julia-script/tenet/blob/a1faa5b/spike/s2/FROZEN.sha256)
+
+No post-freeze edits yet. Each entry: the file, what changed, why, and who reviewed it.
