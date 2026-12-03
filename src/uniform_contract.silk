@@ -70,12 +70,6 @@ effect fn datatype(b:&mut Book,name:&[u8],variants:&List<Variant>,src:Span,origi
   let ty=run add(&mut b.*,Term.Sig{quantity:Quantity.Affine,first:choices,second:selected})
   return run define(&mut b.*,name,kind,ty,src,&mut origins.*)
 }
-effect fn variant(b:&mut Book,name:&[u8],fields:usize,word:TermId) -> Variant ! OutOfMemoryError ? &mut Allocator {
-  let mut types=List<TermId>.make()
-  run types.appendRepeated(word,fields)
-  let tag=run intern(&mut b.*,name)
-  return Variant{tag:tag,fields:move types}
-}
 effect fn destruct(b:&mut Book,fields:&[Parameter],raw:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
   let unit=run intern(&mut b.*,b"()")
   let empty=run add(&mut b.*,Term.Efq)
@@ -119,6 +113,9 @@ effect fn arguments(b:&mut Book,callType:TermId,tag:&[u8],source:&[u8],parameter
     if ABI.dynamic(CS.bytes(source,parameters[i].typeName)) {
       let original=run variable(&mut b.*,2*i)
       body=run call(&mut b.*,b"dispatch_3a_blob",&[callType,original,data,item],1)
+    } else if ABI.unsignedBits(CS.bytes(source,parameters[i].typeName))!=0 && ABI.unsignedBits(CS.bytes(source,parameters[i].typeName))<256 {
+      let width=run nat(&mut b.*,ABI.unsignedBits(CS.bytes(source,parameters[i].typeName)))
+      body=run call(&mut b.*,b"dispatch_3a_small",&[callType,width,data,item],1)
     } else {
       let addr=equal(CS.bytes(source,parameters[i].typeName),b"Address")
       let decoder=if addr {
@@ -167,17 +164,18 @@ effect fn recordCases(b:&mut Book,tag:NameId,fields:&[Parameter],result:TermId) 
   let arm=run add(&mut b.*,Term.Mat{label:tag,handler:body,otherwise:efq})
   return run add(&mut b.*,Term.Prj{handler:arm})
 }
-effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:TermId,word:TermId,origins:&mut List<Origin>) -> List<Lens>
+effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:TermId,origins:&mut List<Origin>) -> List<Lens>
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let tag=run intern(&mut b.*,name)
   let get=run symbol(name,b".read.")
   let set=run symbol(name,b".write.")
-  let getterType=run arrow(&mut b.*,Quantity.Affine,state,word)
   let setterTail=run arrow(&mut b.*,Quantity.Affine,state,state)
-  let setterType=run arrow(&mut b.*,Quantity.Affine,word,setterTail)
   let mut result=List<Lens>.make()
   let mut i:usize=0
   while i<fields.length {
+    let fieldType=run ABI.representation(&mut b.*,CS.bytes(source,fields[i].typeName))
+    let getterType=run arrow(&mut b.*,Quantity.Affine,state,fieldType)
+    let setterType=run arrow(&mut b.*,Quantity.Affine,fieldType,setterTail)
     let span=fields[i].name
     let getter=run symbol(get.asSlice(),CS.bytes(source,span))
     let setter=run symbol(set.asSlice(),CS.bytes(source,span))
@@ -222,17 +220,19 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let errors=run Errors.declarations(source,tree,&mut at.*)
   let c=run CS.parse(source,tree,node,&mut at.*)
-  let word=run reference(&mut b.*,b"numbers_3a_U256")
   let bytes=run reference(&mut b.*,b"trace_3a_Bytes")
   let stateName=run symbol(prefix,CS.bytes(source,c.name))
   let mut records=List<Variant>.make()
-  run records.append(run variant(&mut b.*,stateName.asSlice(),c.fields.length(),word))
+  run records.append(run abiVariant(&mut b.*,stateName.asSlice(),source,c.fields.asSlice()))
   let state=run datatype(&mut b.*,stateName.asSlice(),&records,c.name,&mut origins.*)
-  let access=run lenses(&mut b.*,source,stateName.asSlice(),c.fields.asSlice(),state,word,&mut origins.*)
+  let access=run lenses(&mut b.*,source,stateName.asSlice(),c.fields.asSlice(),state,&mut origins.*)
   let mut initial=List<TermId>.make()
-  let width=run nat(&mut b.*,256)
-  let zero=run call(&mut b.*,b"Word.zero",&[width],0)
-  run initial.appendRepeated(zero,c.fields.length())
+  let mut f:usize=0
+  while f<c.fields.length() {
+    let width=run nat(&mut b.*,ABI.bits(CS.bytes(source,c.fields.get(f).typeName)))
+    run initial.append(run call(&mut b.*,b"Word.zero",&[width],0))
+    f=f+1
+  }
   let fresh=run constructor(&mut b.*,stateName.asSlice(),initial.asSlice())
   drop run expose(&mut b.*,prefix,b"empty__state",state,fresh,c.name,&mut origins.*)
   let mut variants=List<Variant>.make()

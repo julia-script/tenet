@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from uniform_packed_state import scalar_fields
+
 
 def data(tag, *fields):
     tail = "()"
@@ -57,7 +59,9 @@ def state(corpus, key, address):
     return accounts.get(address, {})
 
 
-def source_state(name, fields, account):
+def source_state(name, fields, account, layout=None):
+    if layout is not None:
+        return data(name, *(word(value, bits) for value, bits in scalar_fields(layout, fields, account)))
     slots = {int(k, 16): int(v, 16) for k, v in account.get("storage", {}).items() if int(v, 16)}
     if account.get("transient") or set(slots) - set(range(fields)):
         raise ValueError("fixture has storage outside the scalar contract schema")
@@ -83,8 +87,8 @@ def proposition(corpus, idx, case, state_name, field_count):
     expected_balance = integer(before, "balance") if reverted else funded
     if integer(after, "balance") != expected_balance:
         raise ValueError("unexpected receipt balance for a call-free action")
-    initial = "empty__state" if create else source_state(state_name, field_count, entered)
-    expected_state = source_state(state_name, field_count, after)
+    initial = "empty__state" if create else source_state(state_name, field_count, entered, corpus.get("storageLayout"))
+    expected_state = source_state(state_name, field_count, after, corpus.get("storageLayout"))
     if reverted and (after.get("storage", {}) != before.get("storage", {}) or
                      after.get("transient", {}) != before.get("transient", {})):
         raise ValueError("reverted frozen frame leaked a write")
