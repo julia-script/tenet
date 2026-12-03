@@ -71,6 +71,29 @@ def main():
             run([*frontend, negative, "--check-only"], d, rejected=blame.replace("__", "_"))
             print(f"{source.name}: {len(roots)} named roots and {len(equalities)} checked definition equalities")
 
+        # Each frontend chooses its own private names for static instances.
+        # Verify the observable results of the same four independent calls.
+        source = ROOT / "tools/fixtures/template-forward.bend"
+        run([tenet, "prove", "--check-only", source], d, offline)
+        run([tenet, "prove", "--verdict", source, "-o", native], d)
+        run([*frontend, source, "-o", reference], d)
+        run([*pinned, reference], d)
+        roots = {"swap__one", "swap__two", "kept__constant", "used__nested"}
+        assert all(roots <= definitions(path).keys() for path in (native, reference))
+        for before, after in [("first(b,a,k)", "first(a,b,k)"),
+                              ("first(n,4n,k)", "first(4n,n,k)")]:
+            negative.write_text(source.read_text().replace(before, after))
+            run([tenet, "prove", "--check-only", negative], d, offline, "SOME PROOFS FAIL")
+            run([*frontend, negative, "--check-only"], d, rejected="SOME PROOFS FAIL")
+        # A runtime input has no closed specialization. The native path must
+        # refuse before producing a book.
+        negative.write_text(source.read_text() + "\ndef dynamic(x: Nat) -> Nat: first(x,0n,Unit{})\n")
+        unavailable = d / "dynamic.bendtt"
+        refused = subprocess.run([tenet, "prove", "--verdict", negative, "-o", unavailable],
+                                 cwd=d, env=offline, capture_output=True)
+        assert refused.returncode and not unavailable.exists()
+        print("template-forward.bend: repeated, reordered, mixed and nested closed arguments verified")
+
 
 if __name__ == "__main__":
     main()
