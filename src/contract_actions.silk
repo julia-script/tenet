@@ -2,6 +2,7 @@
 //! operations. Locals are de Bruijn binders in source order.
 import contract_abi as ABI
 import contract_branches as Branch
+import decimal { number }
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Cursor, Member, Span }
@@ -597,8 +598,14 @@ effect fn replyContinuation(b:&mut Book,ctx:&Context<'_>,m:&Member,prefix:&[u8],
   let mut name=run Bytes.copy(prefix)
   run name.append(b"reply.")
   run name.append(CS.bytes(ctx.source,m.name))
+  let ty=run call(&mut b.*,b"chain_3a_Tx",&[ctx.state,ctx.bytes],0)
+  return run capture(&mut b.*,m,steps,types,body,ty,move name,span,&mut continuations.*)
+}
+effect fn capture(b:&mut Book,m:&Member,steps:&List<Step>,types:&List<TermId>,body:TermId,signature:TermId,
+                  name:Bytes,span:Span,continuations:&mut List<ReplyHandler>) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut invoked=run reference(&mut b.*,name.asSlice())
-  let mut ty=run call(&mut b.*,b"chain_3a_Tx",&[ctx.state,ctx.bytes],0)
+  let mut ty=signature
   let mut value=body
   let mut quantities=List<Quantity>.make()
   let mut i:usize=0
@@ -679,7 +686,20 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       }
       let flag=run reference(&mut b.*,b"Bool")
       let inspected=run inspect(&mut b.*,&ctx,pred,flag)
-      let choose=run Branch.choose(&mut b.*,yes,no)
+      let mut choose=run Branch.choose(&mut b.*,yes,no)
+      if depth==0 {
+        let mut name=run Bytes.copy(prefix)
+        run name.append(b"branch.")
+        run name.append(CS.bytes(source,m.name))
+        run name.append(b".s")
+        run number(&mut name,steps.length())
+        let tx=run call(&mut b.*,b"chain_3a_Tx",&[state,ctx.bytes],0)
+        let ty=run arrow(&mut b.*,Quantity.Affine,flag,tx)
+        // Keep the checked choice visible as a Bool eliminator during
+        // symbolic reduction, including when the predicate is neutral.
+        let annotated=run add(&mut b.*,Term.Ann{term:choose,annotation:ty})
+        choose=run capture(&mut b.*,m,&steps,&types,annotated,ty,move name,locations.get(steps.length()),&mut continuations.*)
+      }
       let selected=run call(&mut b.*,b"chain_3a_Tx.bind",&[state,flag,ctx.bytes,inspected,choose],3)
       run steps.append(Step{action:selected,result:ctx.bytes,binder:Quantity.Affine})
       run locals.append(Span{start:row.at,end:row.at})
