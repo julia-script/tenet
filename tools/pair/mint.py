@@ -108,7 +108,7 @@ def replay(args, work):
             hex(1),
         ]
     original = args.source.read_text()
-    section = original[: original.index("  entry burn(to:")]
+    section = original[: original.index("  entry burn(")]
     source, book = work / "mint.tenet", work / "mint.bendtt"
     source.write_text(section)
     H["export_observer"](args.tenet.resolve(), source, work / "observed.tenet", book)
