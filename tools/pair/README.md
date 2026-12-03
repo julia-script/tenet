@@ -104,3 +104,15 @@ git worktree add --detach ../pair-mint-input 981b97575429429b2019b665b5320d5b9c7
 python tools/pair/mint.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
   --source ../pair-mint-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-mint-input/tools
 ```
+
+## Liquidity burning
+
+Fifteen complete public burns run against the published Pair. A normal LP transfer funds the Pair for each redemption. The two underlying token accounts execute the published ERC-20 balance and transfer methods, so returning assets updates their real balances and emits their own logs. Each source comparison checks the ordered requests, replies, all Pair state fields, Pair logs and exact output bytes. The ledger checks also verify the foreign balances and their rollback when the second transfer refuses.
+
+The 64 child frames cover both transfer positions, the fee query and post-transfer balance reads. Cases include full and rounded redemptions, protocol fees, zero liquidity, raw empty and false token results, child failure, reserve lock and static protection. Removing any of nine copyable marks in the original entry fails its native live check.
+
+```sh
+git worktree add --detach ../pair-burn-input 902804e072cbe29342efde90274c94494e0294f4
+python tools/pair/burn.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-burn-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-burn-input/tools
+```
