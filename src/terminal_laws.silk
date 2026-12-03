@@ -40,14 +40,40 @@ effect fn prior(b:&mut Book,scope:&Scope<'_>,i:usize) -> TermId ! OutOfMemoryErr
 }
 effect fn word(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
   if depth>=64 {fail ContractError.Unsupported}
+  let mut value=run atom(&mut b.*,&mut c.*,scope,depth)
+  while true {
+    let plus=CS.take(&mut c.*,b"+")
+    if !plus && !CS.take(&mut c.*,b"-") {return value}
+    let right=run atom(&mut b.*,&mut c.*,scope,depth)
+    let width=run nat(&mut b.*,256)
+    value=run call(&mut b.*,if plus {b"Word.add"} else {b"Word.sub"},&[width,value,right],0)
+  }
+  fail ContractError.Syntax
+}
+effect fn atom(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
   let key=CS.bytes(c.source,run CS.ident(&mut c.*))
   if equal(key,scope.state) {
     run CS.need(&mut c.*,b".")
     let i=run field(scope,CS.bytes(c.source,run CS.ident(&mut c.*)))
     let f=scope.contract.fields.get(i)
-    let value=run prior(&mut b.*,scope,i)
+    let mut value=run prior(&mut b.*,scope,i)
     if f.outer==0 {return value}
-    run CS.need(&mut c.*,b"[")
+    while CS.take(&mut c.*,b".") {
+      run CS.need(&mut c.*,if f.inner==0 {b"set("} else {b"set2("})
+      let outer=run word(&mut b.*,&mut c.*,scope,depth+1)
+      run CS.need(&mut c.*,b",")
+      if f.inner==0 {
+        let v=run word(&mut b.*,&mut c.*,scope,depth+1)
+        value=run call(&mut b.*,b"map__words_3a_put",&[value,outer,v],0)
+      } else {
+        let inner=run word(&mut b.*,&mut c.*,scope,depth+1)
+        run CS.need(&mut c.*,b",")
+        let v=run word(&mut b.*,&mut c.*,scope,depth+1)
+        value=run call(&mut b.*,b"map__words_3a_nested__put",&[value,outer,inner,v],0)
+      }
+      run CS.need(&mut c.*,b")")
+    }
+    if !CS.take(&mut c.*,b"[") {return value}
     let outerKey=run word(&mut b.*,&mut c.*,scope,depth+1)
     run CS.need(&mut c.*,b"]")
     if f.inner==0 {return run call(&mut b.*,b"map__words_3a_get",&[value,outerKey],0)}
@@ -72,6 +98,8 @@ effect fn word(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> Te
   let op=CS.bytes(c.source,run CS.ident(&mut c.*))
   run CS.need(&mut c.*,b"(")
   let width=run nat(&mut b.*,256)
+  if equal(op,b"max") {run CS.need(&mut c.*,b")")
+    return run reference(&mut b.*,b"numbers_3a_U256.max")}
   if equal(op,b"zero") {run CS.need(&mut c.*,b")")
     return run call(&mut b.*,b"Word.zero",&[width],0)}
   let fnName=if equal(op,b"add_wrap") {b"Word.add"} else if equal(op,b"sub_wrap") {b"Word.sub"} else if equal(op,b"mul_wrap") {b"Word.mul"} else {fail ContractError.Unknown}
@@ -239,21 +267,33 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
     let arm=clauses.rows.get(loc)
     let mut guard=Cursor{source:clauses.source.asSlice(),at:arm.text.start,end:arm.text.end}
     at.*=arm.origin
-    run Entry.expectName(&mut guard,scope.env)
-    run CS.need(&mut guard,b".")
-    let e=run variable(&mut b.*,2)
-    if CS.take(&mut guard,b"value") {
-      if seenPay {fail ContractError.Duplicate}
-      seenPay=true
-      run CS.need(&mut guard,b"!=")
-      run CS.need(&mut guard,b"0")
-      predicted=run call(&mut b.*,b"terminal__receipts_3a_with__value",&[st,e,predicted],1)
-    } else {
-      run CS.need(&mut guard,b"readonly")
-      if seenStatic {fail ContractError.Duplicate}
-      seenStatic=true
-      let ro=run call(&mut b.*,b"uniform_3a_static",&[e],0)
-      predicted=run call(&mut b.*,b"terminal__receipts_3a_reject__if",&[st,ro,predicted],1)
+    let mut conditions=List<TermId>.make()
+    while true {
+      run Entry.expectName(&mut guard,scope.env)
+      run CS.need(&mut guard,b".")
+      let e=run variable(&mut b.*,2)
+      let condition=if CS.take(&mut guard,b"value") {
+        if seenPay {fail ContractError.Duplicate}
+        seenPay=true
+        run CS.need(&mut guard,b"!=")
+        run CS.need(&mut guard,b"0")
+        let amount=run call(&mut b.*,b"chain_3a_pay",&[e],0)
+        let zero=run call(&mut b.*,b"runtime_3a_zero",&[amount],0)
+        run call(&mut b.*,b"Bool.not",&[zero],0)
+      } else {
+        run CS.need(&mut guard,b"readonly")
+        if seenStatic {fail ContractError.Duplicate}
+        seenStatic=true
+        run call(&mut b.*,b"uniform_3a_static",&[e],0)
+      }
+      run conditions.append(condition)
+      if !CS.take(&mut guard,b"||") {break}
+    }
+    // Every disjunct has the same return bytes. Preserve the author's order.
+    let mut idx=conditions.length()
+    while idx>0 {
+      idx=idx-1
+      predicted=run call(&mut b.*,b"terminal__receipts_3a_reject__if",&[st,conditions.get(idx),predicted],1)
     }
     run CS.need(&mut guard,b"=>")
     run CS.need(&mut guard,b"Reverted{0x}")
