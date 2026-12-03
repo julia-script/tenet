@@ -106,21 +106,25 @@ def applied_contexts():
         tx = apply(name, "-S", "-C", "dec", "m", "raw")
         return apply("uniform_3a_run", "-S", tx, "e", "s", "funded")
 
-    def send(name):
-        tx = apply("chain_3a_Tx.bind", "-S", "-Unit", "-trace_3a_Bytes", apply(name, "-S", "addr", "pay"), "next")
+    def send(name, kind):
+        tx = apply("chain_3a_Tx.bind", "-S", "-"+kind, "-trace_3a_Bytes", apply(name, "-S", "addr", "pay"), "next")
         return apply("uniform_3a_run", "-S", tx, "e", "s", "funded")
 
     invoke = equality(entry("Reviewed.uniform_3a_entry"), entry("uniform_3a_entry"), run)
     witness = apply("Agreement.uniform_3a_entry", "-S", "-C", "dec", "m", "raw", "e", "s", "funded", terminal)
     closed_entry = definition("Agreement.running_entry", entry_type + invoke,
                               "λ-S => λ-C => λdec => λm => λraw => λe => λs => λfunded => " + witness)
-    send_type = ("∀-S:*(.Q2) -> ∀addr:trace_3a_Address -> ∀pay:numbers_3a_U256 -> "
-                 "∀next:∀u:Unit -> ((chain_3a_Tx S) trace_3a_Bytes) -> " + frame.replace("∀e:", "∀+e:"))
-    resume = "λu => λs2 => λv2 => " + apply("next", "u", "e", "s2", "v2", terminal)
-    proof = apply("Agreement.uniform_3a_send", "-S", "addr", "pay", "e", "s", "funded", resume)
-    bound_send = definition("Agreement.bound_send", send_type + equality(send("Reviewed.uniform_3a_send"), send("uniform_3a_send"), run),
-                            "λ-S => λaddr => λpay => λnext => λ+e => λs => λfunded => " + proof)
-    return [closed_entry, bound_send]
+    results = [closed_entry]
+    for operation, kind, claim in (("uniform_3a_send", "Unit", "bound_send"),
+                                   ("uniform_3a_try__send__stipend", "trace_3a_Reply", "bound_stipend")):
+        send_type = ("∀-S:*(.Q2) -> ∀addr:trace_3a_Address -> ∀pay:numbers_3a_U256 -> "
+                     f"∀next:∀u:{kind} -> ((chain_3a_Tx S) trace_3a_Bytes) -> " + frame.replace("∀e:", "∀+e:"))
+        resume = "λu => λs2 => λv2 => " + apply("next", "u", "e", "s2", "v2", terminal)
+        proof = apply("Agreement." + operation, "-S", "addr", "pay", "e", "s", "funded", resume)
+        statement = send_type + equality(send("Reviewed."+operation, kind), send(operation, kind), run)
+        results.append(definition("Agreement."+claim, statement,
+                                  "λ-S => λaddr => λpay => λnext => λ+e => λs => λfunded => " + proof))
+    return results
 
 
 def value_agreement(name, kind):
@@ -148,7 +152,7 @@ def check(args):
     # Share only dependency-identical definitions, or closed values for which
     # the kernel checks unrestricted equality and contextual substitution.
     values = {"reply__bounds_3a_limit": "U32", "runtime_3a_panic": "trace_3a_Bytes"}
-    operational = {"uniform_3a_send", "uniform_3a_step", "uniform_3a_entry"}
+    operational = {"uniform_3a_send", "uniform_3a_try__send__stipend", "uniform_3a_step", "uniform_3a_entry"}
     if changes & current.keys() != values.keys() | operational:
         raise ValueError("changed primitive inventory requires a fresh classification")
     dependencies = {name: set(IDENT.findall(reference[name])) & previous.keys() for name in previous}
@@ -170,7 +174,7 @@ def check(args):
         if native[name].rsplit(" =\n", 1)[0] != kind:
             raise ValueError(f"{name} is no longer a closed {kind} value")
         book.extend(value_agreement(name, kind))
-    for name in ("uniform_3a_step", "uniform_3a_send"):
+    for name in ("uniform_3a_step", "uniform_3a_send", "uniform_3a_try__send__stipend"):
         book.append(definition("Agreement." + name, *operation(name, native[name].rsplit(" =\n", 1)[0])))
     book.append(decoded_agreement(native["uniform_3a_decoded"].rsplit(" =\n", 1)[0]))
     statement, body = operation("uniform_3a_entry", native["uniform_3a_entry"].rsplit(" =\n", 1)[0])
