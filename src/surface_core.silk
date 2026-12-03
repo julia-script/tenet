@@ -452,18 +452,7 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
     st.seeking=false
     if d!=usize.MAX {ix=u32.toUsize(st.book.defs.get(d).name.index)}
   }
-  if d==usize.MAX {
-    let spec=libraryInstance(path.asSlice())
-    if spec.root.length!=0 {
-      let id=lookupName(&st.book,spec.root)
-      if id==usize.MAX {fail ElabError.Unsupported}
-      let target=definition(&st.book,NameId{index:usize.toU32(id)})
-      if target>=st.baseCount {fail ElabError.Unsupported}
-      let publicName=run intern(&mut st.book,path.asSlice())
-      return run templateCall(&mut st.*,m,&mut c.*,&mut scope.*,depth,target,Template{name:publicName,count:spec.count})
-    }
-    fail ElabError.Unsupported
-  }
+  if d==usize.MAX {fail ElabError.Unsupported}
   let ref=NameId{index:usize.toU32(ix)}
   let ty=st.book.defs.asSlice()[d].annotation
   let value=run add(&mut st.book,Term.Ref{name:ref})
@@ -805,83 +794,6 @@ effect fn templateSelf(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List
   return run remainingArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,value,ty)
 }
 
-struct Stage {root:&'static [u8],parameters:&'static [u8],closure:&'static [u8],count:usize}
-impl Copy for Stage {}
-
-fn token<'a>(text:&'a [u8],at:&mut usize,sep:u8) -> &'a [u8] {
-  let begin=at.*
-  while at.*<text.length && text[at.*]!=sep {at.*=at.*+1}
-  let end=at.*
-  if at.*<text.length {at.*=at.*+1}
-  return Slice.view(text,begin,end-begin)
-}
-
-fn libraryInstance(name:&[u8]) -> Stage {
-  let rows=Source.read("base/kernel/library-instances.txt")
-  let mut pos:usize=0
-  while pos<rows.length {
-    let line=token(rows,&mut pos,10)
-    let mut at:usize=0
-    let owner=token(line,&mut at,124)
-    if equal(owner,name) {
-      let root=token(line,&mut at,124)
-      let params=token(line,&mut at,124)
-      let closure=token(line,&mut at,124)
-      let mut i:usize=0
-      let mut count:usize=0
-      while i<params.length {drop token(params,&mut i,32)
-        count=count+1}
-      return Stage{root:root,parameters:params,closure:closure,count:count}
-    }
-  }
-  return Stage{root:b"",parameters:b"",closure:b"",count:0}
-}
-
-// Each opaque parameter model is discarded. Its actual argument is checked at
-// the substituted domain, then every dependent definition is checked anew.
-effect fn concreteInstance(st:&mut State,template:Template,spec:Stage,values:&[TermId]) -> NameId ! ElabError | OutOfMemoryError ? &mut Allocator {
-  let original=st.book.names.length()
-  let mut names=List<u32>.make()
-  run names.appendRepeated(u32.MAX,original)
-  let mut actuals=List<u32>.make()
-  run actuals.appendRepeated(u32.MAX,original)
-  let mut at:usize=0
-  let mut n:usize=0
-  while at<spec.parameters.length {
-    let parameterId=lookupName(&st.book,token(spec.parameters,&mut at,32))
-    if parameterId>=original || n>=values.length {fail ElabError.Unsupported}
-    actuals.set(parameterId,usize.toU32(n))
-    n=n+1
-  }
-  let mut defs=List<usize>.make()
-  at=0
-  while at<spec.closure.length {
-    let key=token(spec.closure,&mut at,32)
-    let id=lookupName(&st.book,key)
-    if id>=original {fail ElabError.Unsupported}
-    let d=definition(&st.book,NameId{index:usize.toU32(id)})
-    if d>=st.baseCount {fail ElabError.Unsupported}
-    let fresh=run instanceName(&st.*,template.name,b".stage",defs.length())
-    let target=run intern(&mut st.book,fresh.asSlice())
-    names.set(id,target.index)
-    run defs.append(d)
-  }
-  let mut memo=List<u32>.make()
-  run memo.appendRepeated(u32.MAX,st.book.terms.length())
-  n=0
-  while n<defs.length() {
-    let def=st.book.defs.get(defs.get(n))
-    let id=u32.toUsize(def.name.index)
-    let ty=run InstanceCore.rename(&mut st.book,def.annotation,&names,&mut memo)
-    let slot=actuals.get(id)
-    let body=if slot!=u32.MAX {values[u32.toUsize(slot)]} else {run InstanceCore.rename(&mut st.book,def.body,&names,&mut memo)}
-    run st.book.defs.append(Def{name:NameId{index:names.get(id)},annotation:ty,body:body,opaque:slot==u32.MAX && def.opaque,emission:def.emission})
-    run st.pending.append(false)
-    n=n+1
-  }
-  return NameId{index:names.get(lookupName(&st.book,spec.root))}
-}
-
 fn ordinaryWrapper(st:&State,name:NameId) -> bool {
   let mut i:usize=0
   while i<st.wrappers.length() {if st.wrappers.get(i).index==name.index {return true}
@@ -1058,8 +970,7 @@ effect fn closedInstance(st:&mut State,decl:usize,template:Template,values:&[Ter
       j=j+1
     }
     if generic && st.book.defs.asSlice()[decl].name.index==template.name.index {drop run makeInstance(&mut st.*,decl,template,values,true)}
-    let spec=libraryInstance(st.book.names.asSlice()[u32.toUsize(template.name.index)].asSlice())
-    name=if spec.count!=0 && st.book.defs.get(decl).name.index!=template.name.index {run concreteInstance(&mut st.*,template,spec,values)} else {run makeInstance(&mut st.*,decl,template,values,false)}
+    name=run makeInstance(&mut st.*,decl,template,values,false)
     run st.instances.append(Instance{template:template.name,key:move key,name:name})
   }
   return name
@@ -3898,6 +3809,7 @@ effect fn foundation(st:&mut State,stateful:bool) -> () ! ElabError | OutOfMemor
     run sourceModule(&mut st.*,b"map_words",Source.read("base/map_words.tenet"))
     run sourceModule(&mut st.*,b"accounts",Source.read("base/accounts.bend"))
     run sourceModule(&mut st.*,b"segments",Source.read("base/segments.bend"))
+    run sourceModule(&mut st.*,b"affine_segments",Source.read("base/affine_segments.bend"))
     run sourceModule(&mut st.*,b"runtime",Source.read("base/runtime.tenet"))
     run sourceModule(&mut st.*,b"reply_bounds",Source.read("base/reply_bounds.tenet"))
     run sourceModule(&mut st.*,b"surface",Source.read("base/surface.tenet"))

@@ -6,11 +6,10 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-import library_instances
 import foundation_source
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_MODULES = ("reply_bounds", "trace", "word_map", "surface", "accounts", "word_exact", "checked_words", "shifts", "division", "debits", "sums", "cancel", "algebra", "abi", "storage", "numbers", "boolean_abi", "map_words")
+SOURCE_MODULES = ("affine_segments", "reply_bounds", "trace", "word_map", "surface", "accounts", "word_exact", "checked_words", "shifts", "division", "debits", "sums", "cancel", "algebra", "abi", "storage", "numbers", "boolean_abi", "map_words")
 BASE_SHA256 = "88187bc8e1154f7db5687acf91d93394371470155417732a02aef5c5b8313d18"
 
 
@@ -47,7 +46,6 @@ def main():
     ])
     library_shapes = []
     public_names = []
-    instances = []
 
     def export(roots, stateful=False, public_modules=()):
         with tempfile.TemporaryDirectory() as temp:
@@ -56,14 +54,10 @@ def main():
                 for path in (ROOT / "base").iterdir():
                     if path.suffix in (".bend", ".tenet"):
                         (work / (path.stem + ".bend")).write_bytes(path.read_bytes().replace(b".tenet as", b".bend as"))
-            originals, counts = library_instances.add_probes(work) if public_modules else ({}, {})
             (work / "roots.bend").write_text("\n".join(roots) + "\n")
             subprocess.run(["bun", frontend / "main.ts", "roots.bend", "-o", "roots.bendtt"], cwd=work, check=True)
             text = (work / "roots.bendtt").read_text()
             if public_modules:
-                instances.extend(library_instances.recipes(text.strip().split("\n\n"), counts))
-                for path, source in originals.items():
-                    path.write_text(source)
                 shapes = subprocess.check_output(["bun", ROOT / "tools/library-shapes.mjs", frontend,
                                                   work / "roots.bend", work / "names.txt"], cwd=work, text=True).splitlines()
                 public_names.extend((work / "names.txt").read_text().splitlines())
@@ -76,8 +70,8 @@ def main():
             # concrete bodies. Retain only specializations still called by
             # another archived library root.
             prefixes = tuple(module.replace("_", "__") + "_3a_" for module in public_modules
-                             if module not in ("chain", "observations", "runtime", "segments"))
-            live = {name for name in names if name.startswith(("tenetProbe", *prefixes)) and "_3a_tenetSlot" not in name}
+                             if module not in ("chain", "observations", "runtime", "segments", "affine_segments"))
+            live = {name for name in names if name.startswith(("tenetProbe", *prefixes))}
             pending = list(live)
             while pending:
                 body = names[pending.pop()].split(" : ", 1)[1]
@@ -168,7 +162,6 @@ def main():
             if kind == "type":
                 ordinary.add(key + ".arms")
     for filename, content in (
-        ("library-instances.txt", "\n".join(instances) + "\n"),
         ("library.bendtt", proof), ("library-sources.txt", proof_versions),
         ("library-patterns.txt", "\n".join(library_shapes) + "\n"),
         ("library-names.txt", "\n".join(public_names) + "\n"), ("base-names.txt", symbols),

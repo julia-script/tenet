@@ -21,7 +21,7 @@ def run(command, directory, env=None, success=True):
 
 def definitions(book):
     result = {}
-    for definition in book.strip().split("\n\n"):
+    for definition in filter(None, book.strip().split("\n\n")):
         name, remainder = definition.split(" : ", 1)
         result[name] = remainder.rsplit(" =\n", 1)
     return result
@@ -155,8 +155,10 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
         run(["bun", frontend / "main.ts", source, "--check-only"], directory, success=False)
         print(f"{len(roots)} original frame declarations and the Frame.sound negative checked")
         modules = {"trace": "Frame", "numbers": "Numbers", "chain": "Chain",
-                   "abi": "ABI", "boolean_abi": "BoolABI"}
+                   "abi": "ABI", "boolean_abi": "BoolABI", "segments": "Segments"}
         for module, templates, old, new in [
+            ("affine_segments", ("below", "later", "enter", "resume", "failed", "answered", "initial", "at", "deployed"),
+             "      seen(can)\n", "      Unit{}\n"),
             ("chain", ("sound", "deployed"), "move_good(S, T, I, tr, t0, s, b, t, v, h, ok)",
              "Unit{}"),
             ("observations", ("every", "deployed"), "move_inv(S,I,st,b,t,v,seen,ok)",
@@ -170,7 +172,7 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
         ]:
             extension = "tenet" if module == "runtime" else "bend"
             original = (ROOT / f"base/{module}.{extension}").read_text()
-            native_source = re.sub(r"\./(trace|numbers|chain|abi|boolean_abi)\.bend",
+            native_source = re.sub(r"\./(trace|numbers|chain|abi|boolean_abi|segments)\.bend",
                                    lambda m: "Tenet." + modules[m[1]], original)
             source.write_text(native_source)
             run([tenet, "prove", "--check-only", source], directory, native_env)
@@ -181,13 +183,18 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
             for template in templates:
                 assert any(re.fullmatch(re.escape(template) + r"_7e_\d+\.generic0", key)
                            for key in checked), template
-            assert old in native_source
+            assert native_source.count(old) == 1
             source.write_text(native_source.replace(old, new, 1))
             diagnostic = run([tenet, "prove", "--check-only", source], directory, native_env, False)
             assert "native type check rejected" in diagnostic, diagnostic
+            if module in ("affine_segments", "chain", "observations"):
+                assert re.search(r"native type check rejected " + templates[0] + r"_7e_\d+\.generic0",
+                                 diagnostic), diagnostic
             reference = directory / "wrong-obligation.bend"
             reference.write_text(original.replace(old, new, 1))
-            run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
+            report = run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
+            if module in ("affine_segments", "chain", "observations"):
+                assert "Location: " + templates[0] + "\n" in report and "- observed : Unit" in report, report
             print(f"{module}: both kernels checked every original declaration and closed generic")
     print(f"{len(declarations)} upstream source declarations, {len(symbols)} kernel definitions, both kernels agree")
     for path in sorted((ROOT / "base/kernel").glob("*.bendtt")):
