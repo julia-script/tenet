@@ -6,6 +6,7 @@ import ./trace.bend as F
 import ./checked_words.bend as W
 import ./shifts.bend as Shifts
 import ./division.bend as Div
+import ./dispatch.bend as D
 import ./numbers.bend as N
 import ./runtime.bend as R
 
@@ -136,3 +137,30 @@ def apply_word(-S: Data,f: @+a: N.U256 -> N.U256,input: C.Tx(S,N.U256)) -> C.Tx(
 
 def min_word(-S: Data,left: C.Tx(S,N.U256),right: C.Tx(S,N.U256)) -> C.Tx(S,N.U256):
   C.Tx.bind(S,N.U256,N.U256,left,+a => C.Tx.bind(S,N.U256,N.U256,right,+b => C.Tx.pure(S,N.U256,Bool.pick(N.U256,Cmp.is_le(Word.cmp(256n,a,b)),a,b))))
+
+def saturating_sub(+a: N.U256,+b: N.U256) -> N.U256:
+  Bool.pick(N.U256,Cmp.is_lt(Word.cmp(256n,a,b)),Word.zero(256n),Word.sub(256n,a,b))
+
+type ForeignField is Data:
+  FixedField{word: F.Bytes}
+  DynamicField{payload: F.Bytes}
+type ForeignParts is Data:
+  ForeignParts{heads: F.Bytes,tails: F.Bytes}
+def prepend_fixed(w: F.Bytes,p: ForeignParts) -> ForeignParts:
+  match p:
+    case ForeignParts{h,t}: ForeignParts{D.concat(w,h),t}
+def prepend_blob(offset: N.U256,tail: F.Bytes,p: ForeignParts) -> ForeignParts:
+  match p:
+    case ForeignParts{h,t}: ForeignParts{R.bytes(offset,h),D.concat(tail,t)}
+def foreign_parts(fields: List<&2,ForeignField>,+offset: N.U256) -> ForeignParts:
+  match fields:
+    case Nil{}: ForeignParts{Nil{},Nil{}}
+    case Con{FixedField{w},rest}: prepend_fixed(w,foreign_parts(rest,offset))
+    case Con{DynamicField{raw},rest}:
+      +tail = D.append_blob(raw,Nil{})
+      prepend_blob(offset,tail,foreign_parts(rest,Word.add(256n,offset,R.byte_length(tail))))
+def join_parts(p: ForeignParts) -> F.Bytes:
+  match p:
+    case ForeignParts{heads,tails}: D.concat(heads,tails)
+def encode_fields(fields: List<&2,ForeignField>,offset: N.U256) -> F.Bytes:
+  join_parts(foreign_parts(fields,offset))
