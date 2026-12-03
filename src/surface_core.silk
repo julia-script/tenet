@@ -3860,6 +3860,33 @@ fn lawOrdinal(m:&Module,index:usize) -> usize {
   return total
 }
 
+// The public ledger law compares unbounded mathematical quantities.  Keep
+// the sum and conversion explicit so 256-bit wraparound cannot satisfy it.
+effect fn ledgerOperand(st:&mut State,c:&mut Cursor<'_>,scope:&List<Binding>,subject:&Subject,state:&[u8],balance:&[u8]) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mapping=take(&mut c.*,b"Map.sum")
+  if !mapping {run need(&mut c.*,b"U256.num")}
+  run need(&mut c.*,b"(")
+  let name=run symbolName(&mut c.*)
+  let mut index=scope.length()
+  while index>0 && !equal(scope.asSlice()[index-1].name.asSlice(),name.asSlice()) {index=index-1}
+  if index==0 {fail ElabError.Invalid}
+  let argument=run Terms.variable(&mut st.book,scope.length()-index)
+  let value=if equal(name.asSlice(),state) {
+    run need(&mut c.*,b".")
+    let field=run symbolName(&mut c.*)
+    let mut lens=run qualified(&st.*,subject.module.asSlice(),subject.name.asSlice())
+    run lens.append(b".read.")
+    run lens.append(field.asSlice())
+    let id=run intern(&mut st.book,lens.asSlice())
+    if definition(&st.book,id)==usize.MAX {fail ElabError.Invalid}
+    run Terms.call(&mut st.book,lens.asSlice(),&[argument],0)
+  } else {
+    if mapping || !equal(name.asSlice(),balance) {fail ElabError.Invalid}
+    argument
+  }
+  run need(&mut c.*,b")")
+  return run Terms.call(&mut st.book,if mapping {b"surface_3a_sum"} else {b"numbers_3a_U256.num"},&[value],0)
+}
 effect fn structuredPredicate(st:&mut State,m:&Module,modules:&[Module],i:usize,last:usize) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let transition=m.tree.nodes.get(i).form==Form.Transition
@@ -3883,6 +3910,15 @@ effect fn structuredPredicate(st:&mut State,m:&Module,modules:&[Module],i:usize,
     if m.tree.nodes.get(j).parent!=i {fail ElabError.Invalid}
     let mut row=Cursor{text:line(m,j),at:0}
     let keywordName=run ident(&mut row)
+    if !transition && equal(keywordName.asSlice(),b"balance") {
+      run need(&mut row,b":")
+      run need(&mut row,b"U256")
+      run end(&mut row)
+      if role2.length()!=0 {fail ElabError.Invalid}
+      role2=run Bytes.copy(b"balance")
+      j=j+1
+      continue
+    }
     drop q(&mut row)
     let binder=run symbolName(&mut row)
     if owner(m,binder.asSlice()).length!=0 || equal(binder.asSlice(),b"ctx") {fail ElabError.Invalid}
@@ -3928,7 +3964,18 @@ effect fn structuredPredicate(st:&mut State,m:&Module,modules:&[Module],i:usize,
     j=j+1
   }
   let mut formula=Cursor{text:line(m,last-1),at:0}
-  let mut body=run typeExpr(&mut st.*,m,&mut formula,&mut scope,0)
+  let mut peek=Cursor{text:formula.text,at:formula.at}
+  let mut body=if !transition && (take(&mut peek,b"Map.sum") || take(&mut peek,b"U256.num")) {
+    let left=run ledgerOperand(&mut st.*,&mut formula,&scope,&subject,role1.asSlice(),role2.asSlice())
+    let order=take(&mut formula,b"<=")
+    if !order {run need(&mut formula,b"==")}
+    let right=run ledgerOperand(&mut st.*,&mut formula,&scope,&subject,role1.asSlice(),role2.asSlice())
+    if order {run Terms.call(&mut st.book,b"debits_3a_LE",&[left,right],2)}
+    else {
+      let number=run Terms.reference(&mut st.book,b"numbers_3a_Num")
+      run add(&mut st.book,Term.Eql{left:left,right:right,annotation:number})
+    }
+  } else {run typeExpr(&mut st.*,m,&mut formula,&mut scope,0)}
   run end(&mut formula)
   while scope.length()>fixed {
     let arg=&scope.asSlice()[scope.length()-1]
