@@ -1,0 +1,76 @@
+import Base
+import ./weth.tenet as W
+
+invariant solvent:
+  for s: W.WrappedEther
+  balance: U256
+  Map.sum(s.balances) <= U256.num(balance)
+
+ensures W.WrappedEther.init():
+  begins Call{ctx}
+  from empty,balance
+  cases:
+    ctx.value != 0 => Reverted{0x}
+    otherwise => Returned{0x,[],empty}
+
+for view,answer in [
+  (W.WrappedEther.name(),Abi.string("Wrapped Ether")), (W.WrappedEther.symbol(),Abi.string("WETH")),
+  (W.WrappedEther.decimals(),Abi.uint8(18)), (W.WrappedEther.totalSupply(),Abi.word(balance)),
+  (W.WrappedEther.balanceOf(src),Abi.word(s.balances[src])),
+  (W.WrappedEther.allowance(src,guy),Abi.word(s.allowances[src][guy]))]:
+  ensures view:
+    begins Call{ctx}
+    from s,balance
+    cases:
+      ctx.value != 0 => Reverted{0x}
+      otherwise => Returned{answer,[],s}
+
+for method in [W.WrappedEther.receive(),W.WrappedEther.fallback(data),W.WrappedEther.deposit()]:
+  ensures method:
+    begins Call{ctx}
+    from s,balance
+    cases:
+      ctx.readonly => Reverted{0x}
+      otherwise => Returned{0x,[W.Deposit{ctx.caller,ctx.value}],
+                            s.with(balances=s.balances.set(ctx.caller,s.balances[ctx.caller]+ctx.value))}
+
+ensures W.WrappedEther.approve(guy,wad):
+  begins Call{ctx}
+  from s,balance
+  cases:
+    ctx.value != 0 || ctx.readonly => Reverted{0x}
+    otherwise => Returned{Abi.bool(True{}),[W.Approval{ctx.caller,guy,wad}],
+                          s.with(allowances=s.allowances.set2(ctx.caller,guy,wad))}
+
+for method,src in [(W.WrappedEther.transfer(dst,wad),ctx.caller),
+                   (W.WrappedEther.transferFrom(owner,dst,wad),owner)]:
+  ensures method:
+    begins Call{ctx}
+    from s,balance
+    let limit = s.allowances[src][ctx.caller]
+    let spend = src != ctx.caller && limit != U256.max()
+    let debited = s.balances.set(src,s.balances[src]-wad)
+    cases:
+      ctx.value != 0 => Reverted{0x}
+      s.balances[src] < wad => Reverted{0x}
+      spend && limit < wad => Reverted{0x}
+      ctx.readonly => Reverted{0x}
+      otherwise => Returned{Abi.bool(True{}),[W.Transfer{src,dst,wad}],
+                            s.with(balances=debited.set(dst,debited[dst]+wad),
+                                   allowances=if spend then s.allowances.set2(src,ctx.caller,limit-wad) else s.allowances)}
+
+ensures W.WrappedEther.withdraw(wad):
+  begins Call{ctx}
+  from s,balance
+  cases:
+    ctx.value != 0 || s.balances[ctx.caller] < wad || ctx.readonly => Reverted{0x}
+    otherwise => Yield{Request{ctx.caller,wad,0x,stipend=2300},[],
+                       s.with(balances=s.balances.set(ctx.caller,s.balances[ctx.caller]-wad))}
+
+ensures W.WrappedEther.withdraw(wad):
+  begins Resume{ctx,history=[Payment{to=ctx.caller,value=wad,data=0x,reply}]}
+  from resumed,balance
+  cases:
+    Bytes.length(reply.data) > 4096 => Reverted{0x}
+    reply is Bad{reason} => Reverted{reason}
+    reply is Good{data} => Returned{0x,[W.Withdrawal{ctx.caller,wad}],resumed}
