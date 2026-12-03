@@ -49,8 +49,15 @@ def main():
         run("validate-image", "--book", source, *binary)
         # These are valid kernel terms. Their changes alter successful decoding
         # or replace the observed transaction with the deployment action.
+        pure = "(((chain_3a_Tx.pure -Math) -trace_3a_Bytes) (.Nil,()))"
+        false_law = ("\nDetachedStepLaw : ∀_v0:Call -> {(step _v0) == " + pure +
+                     " : ((chain_3a_Tx Math) trace_3a_Bytes)} = λ_v0 => {==}\n")
+        source.write_text(book + false_law)
+        run("kernel", source, expect=1, diagnostic="type check rejected")
+        detached = change("step", "((((uniform_3a_step -Math) -Call) method) _v0)", pure)
         for text,reason in [
             (change("dispatch_3a_finish", "(.Some,(_v1,()))", "(.None,())"), "unauthenticated library"),
+            (detached + false_law, "unsupported entry"),
             (change("observed__entry", "(entry _v3)", "(init _v3)"), "unsupported entry"),
         ]:
             source.write_text(text)
@@ -58,6 +65,7 @@ def main():
             output.write_bytes(b"existing output")
             run("lower-book", source, "-o", output, expect=1, diagnostic=reason)
             assert output.read_bytes() == b"existing output"
+            run("validate-image", "--book", source, *binary, expect=1, diagnostic=reason.split()[0])
     print("Checked book changes altered bytecode and refused mismatched library and observation roots.")
 
 
