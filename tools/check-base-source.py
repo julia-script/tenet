@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 import foundation_source
+import library_source_parity
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -130,6 +131,7 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
             source.write_text("import Base\n" + negative + "\n")
             run([tenet, "prove", "--check-only", source], directory, native_env, False)
             run(["bun", frontend / "main.ts", source, "--check-only"], directory, success=False)
+        library_source_parity.check(ROOT, directory, tenet, frontend, native_env, run, definitions)
     print(f"{len(declarations)} upstream source declarations, {len(symbols)} kernel definitions, both kernels agree")
     for path in sorted((ROOT / "base/kernel").glob("*.bendtt")):
         residual = definitions(path.read_text())

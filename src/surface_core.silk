@@ -1324,6 +1324,31 @@ effect fn defaultCase(st:&mut State,row:&CaseRow,path:&mut List<usize>) -> TermI
   return run add(&mut st.book,Term.Lam{quantity:Quantity.Affine,body:fields})
 }
 
+// Bend retains the constructor's first occurrence in the source matrix.
+// Kernel functions on open arguments distinguish different match trees.
+effect fn caseOrder(st:&State,rows:&List<CaseRow>,group:&[usize],column:usize,position:usize,family:NameId) -> List<usize> ! OutOfMemoryError ? &mut Allocator {
+  let mut order=List<usize>.make()
+  let mut seen=List<bool>.make()
+  run seen.appendRepeated(false,st.ctors.length())
+  let mut i:usize=0
+  while i<group.length {
+    let pat=&rows.asSlice()[group[i]].patterns.asSlice()[column]
+    let k=if position==usize.MAX {pat.ctor} else {
+      let tag=pat.steps.get(position).tag
+      ctorIndex(st,st.book.names.asSlice()[u32.toUsize(tag.index)].asSlice())
+    }
+    if k!=usize.MAX && !seen.get(k) {seen.set(k,true)
+      run order.append(k)}
+    i=i+1
+  }
+  i=0
+  while i<st.ctors.length() {
+    if !seen.get(i) && st.ctors.asSlice()[i].parent.index==family.index {run order.append(i)}
+    i=i+1
+  }
+  return move order
+}
+
 // Compile nested constructor tests at the same position together. A branch
 // can carry a different number of field binders from its siblings. The rest
 // of its decision tree is constructed in that branch's own scope.
@@ -1364,10 +1389,11 @@ effect fn patternSteps(st:&mut State,rows:&List<CaseRow>,group:&[usize],parents:
   let family=st.ctors.asSlice()[ctor].parent
   let mut dispatch=impossible
   let mut count:usize=0
-  let mut k=st.ctors.length()
-  while k>0 {k=k-1
+  let order=run caseOrder(&st.*,rows,group,column,pos,family)
+  let mut at=order.length()
+  while at>0 {at=at-1
+    let k=order.get(at)
     let candidate=&st.ctors.asSlice()[k]
-    if candidate.parent.index!=family.index {continue}
     let label=candidate.tag
     let mut selected=List<usize>.make()
     i=0
@@ -1427,10 +1453,11 @@ effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&
     if fallback {dispatch=run defaultCase(&mut st.*,last,&mut path.*)}
   }
   let mut found=false
-  let mut k=st.ctors.length()
-  while k>0 {k=k-1
+  let order=run caseOrder(&st.*,rows,selected,column,usize.MAX,parents[column])
+  let mut at=order.length()
+  while at>0 {at=at-1
+    let k=order.get(at)
     let spec=&st.ctors.asSlice()[k]
-    if spec.parent.index!=parents[column].index {continue}
     if variableColumn && !fallback && spec.fields.length()!=0 {fail ElabError.Unsupported}
     let tag=spec.tag
     found=true
