@@ -1,11 +1,15 @@
-"""Replay scalar uniform initializer and entry outcomes as closed kernel equalities."""
+"""Check closed uniform outcomes against independent Cancun receipts."""
 import argparse
 import gzip
 import hashlib
 import json
 from pathlib import Path
+from functools import lru_cache
+import re
 import subprocess
 import tempfile
+
+from uniform_packed_state import scalar_fields
 
 
 def data(tag, *fields):
@@ -21,6 +25,7 @@ def applications(fn, *args):
     return fn
 
 
+@lru_cache(maxsize=2048)
 def word(n, width):
     if n < 0 or n.bit_length() > width:
         raise ValueError("frozen input exceeds its declared width")
@@ -30,11 +35,41 @@ def word(n, width):
     return tail
 
 
-def byte_list(raw):
-    tail = data("Nil")
-    for v in reversed(raw):
-        tail = data("Con", word(v, 8), tail)
-    return tail
+class BytePool:
+    """Keep large return buffers below the textual kernel parser's nesting bound."""
+    def __init__(self):
+        self.known = {b"": data("Nil")}
+        self.definitions = {}
+        self.octets = set()
+        n = data("Zero")
+        for _ in range(8):
+            n = data("Succ", n)
+        self.definitions["AnchorOctet"] = f"AnchorOctet : *(.Q2) = (Word {n})\n"
+
+    def bytes(self, raw):
+        if raw in self.known:
+            return self.known[raw]
+        tail = data("Nil")
+        for end in range(len(raw), 0, -48):
+            start = max(0, end - 48)
+            value = raw[start:]
+            if value in self.known:
+                tail = self.known[value]
+                continue
+            for v in reversed(raw[start:end]):
+                octet = f"AnchorOctet{v}"
+                if octet not in self.octets:
+                    self.octets.add(octet)
+                    self.definitions[octet] = f"{octet} : AnchorOctet = {word(v,8)}\n"
+                tail = data("Con", octet, tail)
+            name = "AnchorBuffer" + hashlib.sha256(value).hexdigest()
+            self.definitions[name] = f"{name} : trace_3a_Bytes = {tail}\n"
+            self.known[value] = tail = name
+        return tail
+
+    def flush(self, out):
+        out.writelines(self.definitions.values())
+        self.definitions.clear()
 
 
 def blob(corpus, ident):
@@ -57,16 +92,95 @@ def state(corpus, key, address):
     return accounts.get(address, {})
 
 
-def source_state(name, fields, account):
+def mapping_paths(corpus, mapping):
+    if not mapping:
+        return {}
+    from eth_hash.auto import keccak
+    def slot(key, base):
+        return int.from_bytes(keccak(key.to_bytes(32, "big") + base.to_bytes(32, "big")), "big")
+    candidates = set()
+    for accounts in corpus["states"].values():
+        candidates.update(int(address, 16) for address in accounts)
+    for root in corpus["cases"]:
+        pending = [root]
+        while pending:
+            case = pending.pop()
+            pending.extend(case["children"])
+            candidates.update(int(case[k], 16) for k in ("address", "sender") if case.get(k))
+            raw = blob(corpus, case["data"])[4:]
+            candidates.update(int.from_bytes(raw[j:j + 32], "big") for j in range(0, len(raw) - 31, 32))
+            for _, topics, _ in case["logs"]:
+                candidates.update(int(t, 16) for t in topics)
+    for digest, (key, base) in corpus.get("mappingPreimages", {}).items():
+        key, base = int(key, 16), int(base, 16)
+        if slot(key, base) != int(digest, 16):
+            raise ValueError("invalid recorded Keccak mapping preimage")
+        candidates.add(key)
+    keys = sorted(k for k in candidates if k < 2**160)
+    paths = {}
+    for base, depth in mapping.items():
+        for k in keys:
+            outer = slot(k, base)
+            if depth == 1:
+                paths[outer] = (base, k)
+            else:
+                for inner in keys:
+                    paths[slot(inner, outer)] = (base, k, inner)
+    return paths
+
+
+def source_state(name, fields, account, mapping, paths, layout=None):
+    if layout is not None and not mapping:
+        return data(name, *(word(value, bits) for value, bits in scalar_fields(layout, fields, account)))
     slots = {int(k, 16): int(v, 16) for k, v in account.get("storage", {}).items() if int(v, 16)}
-    if account.get("transient") or set(slots) - set(range(fields)):
-        raise ValueError("fixture has storage outside the scalar contract schema")
-    return data(name, *(word(slots.get(i, 0), 256) for i in range(fields)))
+    if account.get("transient"):
+        raise ValueError("unexpected transient storage in persistent fixture")
+    values = [data("None") if i in mapping else word(slots.pop(i, 0), 256) for i in range(fields)]
+    for index, value in sorted(slots.items()):
+        if index not in paths:
+            raise ValueError(f"missing declared mapping preimage for storage slot {index:#x}")
+        base, *keys = paths[index]
+        action = "map__words_3a_put" if len(keys) == 1 else "map__words_3a_nested__put"
+        args = [values[base]] + [word(k, 160) for k in keys] + [word(value, 256)]
+        if len(keys) == 2:
+            args[0] = "+" + args[0]
+            args[1] = "+" + args[1]
+        values[base] = applications(action, *args)
+    return data(name, *values)
 
 
-def proposition(corpus, idx, case, state_name, field_count):
-    if case["children"] or case["logs"] or case["status"] not in ("success", "Revert"):
-        raise ValueError("expected one leaf frame terminating normally or with REVERT")
+def listed(values):
+    tail = data("Nil")
+    for value in reversed(values):
+        tail = data("Con", value, tail)
+    return tail
+
+
+def owned_logs(corpus, case, pool):
+    logs = list(case["logs"])
+    # The Cancun receipt includes successful descendants' logs. Their own
+    # uniform frames are checked independently, so subtract each contiguous
+    # child log sequence before comparing this action's emissions.
+    for child in case["children"]:
+        emitted = child["logs"] if child["status"] == "success" else []
+        if emitted and case["status"] == "success":
+            at = next((i for i in range(len(logs)) if logs[i:i+len(emitted)] == emitted), None)
+            if at is None:
+                raise ValueError("child logs absent from committed parent receipt")
+            del logs[at:at+len(emitted)]
+    result = []
+    for emitter, topics, payload in logs:
+        if emitter != case["address"]:
+            raise ValueError("unaccounted foreign log emitter")
+        result.append(data("trace_3a_Log", listed([word(int(k,16),256) for k in topics]), pool.bytes(blob(corpus,payload))))
+    return result
+
+
+def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool):
+    if case["status"] not in ("success", "Revert", "WriteProtection"):
+        raise ValueError("unsupported frame termination")
+    if case["status"] == "WriteProtection" and (not case["static"] or blob(corpus, case["output"])):
+        raise ValueError("malformed static write-protection receipt")
     create = case["kind"] == "create"
     address = case["address"]
     env = case["environment"]
@@ -74,12 +188,10 @@ def proposition(corpus, idx, case, state_name, field_count):
     after = state(corpus, case["after"], address)
     entered = state(corpus, case["at_entry"], address)
     funded = integer(entered, "balance")
-    reverted = case["status"] == "Revert"
-    expected_balance = integer(before, "balance") if reverted else funded
-    if integer(after, "balance") != expected_balance:
-        raise ValueError("unexpected receipt balance for a call-free action")
-    initial = "empty__state" if create else source_state(state_name, field_count, entered)
-    expected_state = source_state(state_name, field_count, after)
+    reverted = case["status"] != "success"
+    typed = lambda account: source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"))
+    initial = "empty__state" if create else typed(entered)
+    expected_state = typed(after)
     if reverted and (after.get("storage", {}) != before.get("storage", {}) or
                      after.get("transient", {}) != before.get("transient", {})):
         raise ValueError("reverted frozen frame leaked a write")
@@ -89,14 +201,68 @@ def proposition(corpus, idx, case, state_name, field_count):
         if output != blob(corpus, corpus["runtime"]) or after["code"] != corpus["runtime"]:
             raise ValueError("successful frozen creation returned unexpected runtime")
         output = b""
-    environment = data("chain_3a_Env", word(int(case["sender"], 16), 160),
-                       word(integer(case, "value"), 256), word(integer(env, "timestamp"), 256),
-                       word(integer(env, "block"), 256), word(int(address, 16), 160),
-                       word(integer(env, "chain"), 256), data("True" if case["static"] else "False"))
-    left = applications("observed__init" if create else "observed__entry",
-                        initial, word(funded, 256), environment, byte_list(payload))
-    right = data("trace_3a_Stop", byte_list(output)) if reverted else data("trace_3a_Over", expected_state, byte_list(output))
-    return f"Anchor{idx} : {{{left} == {right} : (trace_3a_Run -{state_name})}} = {{==}}\n"
+    environment = data("chain_3a_Env", word(int(case["sender"],16),160), word(integer(case,"value"),256),
+                       word(integer(env,"timestamp"),256), word(integer(env,"block"),256),
+                       word(int(address,16),160), word(integer(env,"chain"),256), data("True" if case["static"] else "False"))
+    left = applications("observed__init" if create else "observed__entry", initial, word(funded,256), environment, pool.bytes(payload))
+    # U.write maps write protection to an empty failure. The independent JSON
+    # preserves its exceptional-halt status, which includes a gas consequence.
+    done = data("AnchorReverted", pool.bytes(output)) if reverted else data("AnchorComplete",expected_state,pool.bytes(output))
+    answers, requests = [], []
+    liquid = funded
+    for child in case["children"]:
+        held = state(corpus, child["before"],address)
+        back = state(corpus, child["after"],address)
+        if integer(held,"balance") != liquid:
+            raise ValueError("unexplained balance change before handoff")
+        target = word(int(child["address"],16),160)
+        arg = pool.bytes(blob(corpus,child["data"]))
+        if child["kind"] == "staticcall":
+            requests.append(data("AnchorAsked",typed(held),data("trace_3a_Query",target,arg)))
+        elif child["kind"] == "call":
+            requests.append(data("AnchorPaid",typed(held),data("trace_3a_Request",target,word(integer(child,"value"),256),arg)))
+        else:
+            raise ValueError(f"unsupported outward action {child['kind']}")
+        reply = data("trace_3a_Good" if child["status"] == "success" else "trace_3a_Bad",pool.bytes(blob(corpus,child["output"])))
+        liquid = integer(back,"balance")
+        answers.append((typed(back),word(liquid,256),reply))
+    if integer(after,"balance") != (integer(before,"balance") if reverted else liquid):
+        raise ValueError("unexplained terminal balance")
+    replies = data("AnchorEmpty")
+    for answer in reversed(answers):
+        replies = data("AnchorAnswer",*answer,replies)
+    logs = owned_logs(corpus,case,pool)
+    fuel = data("Zero")
+    for _ in range(4 + len(requests) + len(logs)):
+        fuel = data("Succ",fuel)
+    left = applications("anchor__observe","-"+state_name,fuel,left,replies)
+    right = data("AnchorReceipt",done,listed(requests),listed(logs))
+    return f"Anchor{idx} : {{{left} == {right} : (AnchorReceipt -{state_name})}} = {{==}}\n"
+
+
+def subject_frames(corpus):
+    """A factory or Solidity comparison harness can enclose a subject frame."""
+    targets = []
+    foreign = 0
+    creation = blob(corpus, corpus["creation"])
+    for root in corpus["cases"]:
+        pending = [root]
+        while pending:
+            case = pending.pop()
+            pending.extend(reversed(case["children"]))
+            code = blob(corpus, case["code"])
+            if case["kind"] == "create":
+                matches = ("constructor_args" in case and
+                           code == creation + blob(corpus, case["constructor_args"]))
+            else:
+                matches = case["code"] == corpus["runtime"]
+            if matches:
+                targets.append(dict(case, environment=root["environment"]))
+            else:
+                foreign += 1
+    if not targets:
+        raise ValueError("no frames executed the fixture's recorded creation or runtime image")
+    return targets, foreign
 
 
 def main():
@@ -108,32 +274,58 @@ def main():
                       help="check that a changed successful byte result fails its proposition")
     args.add_argument("--state", required=True)
     args.add_argument("--fields", type=int, required=True)
+    args.add_argument("--mapping", action="append", default=[], metavar="FIELD:DEPTH",
+                      help="address mapping slot and nesting depth")
     config = args.parse_args()
     tenet = config.tenet.resolve()
     with gzip.open(config.corpus) as f:
         corpus = json.load(f)
     if corpus["format"] != 1 or not corpus["cases"]:
         raise ValueError("expected nonempty v1 frozen Cancun corpus")
+    expected_source = corpus.get("tenet_source_sha256")
+    if expected_source and hashlib.sha256(config.source.read_bytes()).hexdigest() != expected_source:
+        raise ValueError("candidate Tenet source differs from the frozen Solidity control")
+    cases, foreign = subject_frames(corpus)
+    mapping = dict(tuple(map(int, pair.split(":"))) for pair in config.mapping)
+    if any(k < 0 or k >= config.fields or depth not in (1,2) for k,depth in mapping.items()):
+        raise ValueError("invalid mapping schema")
+    paths = mapping_paths(corpus, mapping)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
-        subprocess.run([tenet, "prove", "--verdict", config.source.resolve(), "-o", book], check=True)
+        source = Path(d) / "anchored.tenet"
+        observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
+        original = config.source.read_text()
+        local = re.compile(r"(?m)^(import\s+)(\.{1,2}/[^\s]+)")
+        original = local.sub(lambda m: m[1] + str((config.source.parent / m[2]).resolve()), original)
+        observation = observer.read_text().replace("F.", "AnchorFrame.").replace("N.", "AnchorNumbers.")
+        source.write_text("import Tenet.Frame as AnchorFrame\nimport Tenet.Numbers as AnchorNumbers\n" +
+                          original + "\n" + observation)
+        subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
+        pool = BytePool()
         with book.open("a") as out:
-            for i, case in enumerate(corpus["cases"]):
-                out.write(proposition(corpus, i, case, config.state, config.fields))
+            for i, case in enumerate(cases):
+                goal = proposition(corpus,i,case,config.state,config.fields,mapping,paths,pool)
+                pool.flush(out)
+                out.write(goal)
         subprocess.run([tenet, "kernel", book], check=True)
         if config.check_negative:
-            changed = next(c.copy() for c in corpus["cases"] if c["kind"] != "create"
-                           and c["status"] == "success" and blob(corpus, c["output"]))
+            changed = next(c.copy() for c in cases if c["kind"] != "create" and c["status"] == "success")
             raw = bytearray(blob(corpus, changed["output"]))
-            raw[-1] ^= 1
+            if raw:
+                raw[-1] ^= 1
+            else:
+                raw.append(1)
             changed["output"] = hashlib.sha256(raw).hexdigest()
             corpus["blobs"][changed["output"]] = raw.hex()
             with book.open("a") as out:
-                out.write(proposition(corpus, len(corpus["cases"]), changed, config.state, config.fields))
+                goal = proposition(corpus,len(cases),changed,config.state,config.fields,mapping,paths,pool)
+                pool.flush(out)
+                out.write(goal)
             rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
-            if not rejected.returncode or f"native type check rejected Anchor{len(corpus['cases'])}" not in rejected.stderr:
+            if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError(f"changed oracle result did not fail the expected theorem: {rejected.stderr}")
-    print(f"Both kernels checked {len(corpus['cases'])} frozen {corpus['project']} frame outcomes")
+    print(f"Both kernels checked {len(cases)} frozen {corpus['project']} frame outcomes; "
+          f"{foreign} frames executed other images")
 
 
 if __name__ == "__main__":

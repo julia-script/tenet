@@ -91,10 +91,14 @@ fn contains(text:&[u8],part:&[u8]) -> bool {
   return false
 }
 
-struct Snapshots { properties:List<Declaration>, trustSyntax:bool, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
+struct Snapshots { uniformEntries:bool, properties:List<Declaration>, trustSyntax:bool, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
+
+struct ProofContract {index:usize, source:Bytes, domains:List<Domain>}
 
 effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Path, build: bool) -> bool
   ! FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let mut proofContracts=List<ProofContract>.make()
+  let mut sourceEntries=false
   let mut structured=List<usize>.make()
   let mut helperRoots=List<usize>.make()
   let mut libraryModules=List<bool>.make()
@@ -155,6 +159,7 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
           i=i+1
         }
       }
+      if line==start && visible.length>8 && equal(Slice.view(visible,0,8),b"ensures ") {sourceEntries=true}
       if Laws.structured(Slice.view(src,line,end-line)) {safety=true}
       if end - line > 8 && equal(Slice.view(src, line, 8), b"contract") && space(src[line + 8]) { isContract = true }
       if end - line >= 7 && equal(Slice.view(src, line, 6), b"import") && space(src[line + 6]) {
@@ -163,6 +168,7 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
         let mut b = a
         while b < end && !space(src[b]) && src[b] != 35 { b = b + 1 }
         let path = Slice.view(src, a, b - a)
+        if equal(path,b"Tenet.Uniform") {sourceEntries=true}
         if !equal(path, b"Base") {
           let embedded=prelude.builtin(path)
           if embedded.length!=0 {
@@ -214,8 +220,9 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
         run FileSystem.writeFile(&declarations,specs.asSlice())
       }
     }
-    if isContract && !build && index==0 {
+    if isContract && !build {
       run prelude.stage(scratch,true,true,true)
+      if index!=0 {run proofContracts.append(ProofContract{index:index,source:run Bytes.copy(src),domains:move domains})}
     } else if isContract {
       let mut contract = match move run Effect.result(Views.parseWithDomains(src,domains.asSlice())) {
         Result<Contract, SourceError | OutOfMemoryError>.Success { value } => move value
@@ -257,6 +264,31 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
     run dependencies.append(move imports)
     run libraryModules.append(library)
     index = index + 1
+  }
+  // Keep the rewritten local imports and original declarations until the full
+  // graph is known. An entry-scoped law always checks the actual uniform entry.
+  if !build && sourceEntries {inputs.uniformEntries=true
+    return true}
+  let mut proof:usize=0
+  while proof<proofContracts.length() {
+    let item=&proofContracts.asSlice()[proof]
+    let mut contract=match move run Effect.result(Views.parseWithDomains(item.source.asSlice(),item.domains.asSlice())) {
+      Result<Contract,SourceError | OutOfMemoryError>.Success{value} => move value
+      Result<Contract,SourceError | OutOfMemoryError>.Failure{error} => {drop error
+        run write(b"unsupported contract syntax in ",true)
+        run write(files.asSlice()[item.index].rawBytes(),true)
+        run write(b"\n",true)
+        return false}
+    }
+    let staged=run name(item.index)
+    let path=run Path.joinBytes(scratch,staged.asSlice())
+    let source=run FileSystem.readFile(&path)
+    contract.imports=run Views.importsOf(source.asSlice())
+    let model=run chain_model.book(&contract)
+    run FileSystem.writeFile(&path,model.asSlice())
+    run inputs.contracts.append(move contract)
+    run inputs.indices.append(item.index)
+    proof=proof+1
   }
   // Built-in storage folds can enter a deployed expression through a source
   // helper importing a library. Run the resolved graph check on that path.
@@ -364,7 +396,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
   run files.append(run Path.fromBytes(source.rawBytes()))
-  let mut inputs = Snapshots { properties:List<Declaration>.make(), trustSyntax:false, contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
+  let mut inputs = Snapshots { uniformEntries:false, properties:List<Declaration>.make(), trustSyntax:false, contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
   let mut lawsIndex: usize = 0
   if !(run snapshot(&mut files, &mut inputs, scratch,build)) { return 1 }
   if ends(source.rawBytes(), b"/PROOF.tenet") {
@@ -396,7 +428,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
     let spansPath=run Path.join(scratch,"trust-laws.json")
     run FileSystem.writeFile(&spansPath,lawSpans.asSlice())
   }
-  let nativeBookText=match move run checkedModule(scratch,dir,b"module0",verdict,build,allowUnsafe,inputs.trustSyntax) {
+  let nativeBookText=match move run checkedModule(scratch,dir,b"module0",verdict,build,allowUnsafe,inputs.uniformEntries,inputs.trustSyntax) {
     Option<Bytes>.Some{value} => move value
     Option<Bytes>.None => {
       let mut i:usize=0
@@ -464,7 +496,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
       }
       let testBook = run Path.join(scratch, "comparison.bend")
       run FileSystem.writeFile(&testBook, built.obligations.asSlice())
-      let certificate=run checkedModule(scratch,dir,b"comparison",verdict,build,allowUnsafe,inputs.trustSyntax)
+      let certificate=run checkedModule(scratch,dir,b"comparison",verdict,build,allowUnsafe,inputs.uniformEntries,inputs.trustSyntax)
       let verified=match move certificate {
         Option<Bytes>.Some{value} => move value
         Option<Bytes>.None => {run write(b"bytecode results did not verify against the source book\n",true)
@@ -494,7 +526,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   return 0
 }
 
-effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build:bool,allowUnsafe:bool,trustSyntax:bool) -> Option<Bytes>
+effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build:bool,allowUnsafe:bool,uniformEntries:bool,trustSyntax:bool) -> Option<Bytes>
   ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   if !build || !trustSyntax {
     let mut issue=Issue.empty()
@@ -533,6 +565,10 @@ effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build
         OutOfMemoryError e => {fail move e}
       }
     }
+  }
+  if uniformEntries {
+    run write(b"SOME PROOFS FAIL\nunsupported declaration in native uniform proof\n",true)
+    return Option<Bytes>.none()
   }
   let repository = match move run HostInput.variableNamed("TENET_BEND") {
     Option<Bytes>.Some { value } => run local(dir, value.asSlice())

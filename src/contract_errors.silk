@@ -1,0 +1,69 @@
+//! Declared custom error signatures are authenticated by the authored types.
+import contract_syntax as CS { ContractError, Span }
+import kernel { Book, TermId }
+import kernel_terms { call, constructor, literalSelector }
+import keccak { keccak256 }
+import syntax { Form, Syntax, equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub struct CustomError {pub name:Span,pub count:usize,pub selector:[u8;4]}
+pub effect fn declarations(source:&[u8],tree:&Syntax,at:&mut Span) -> List<CustomError>
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut out=List<CustomError>.make()
+  let mut i:usize=0
+  while i<tree.nodes.length() {
+    let node=tree.nodes.get(i)
+    if node.form==Form.Error {
+      let mut c=CS.row(source,tree,i)
+      at.*=Span{start:c.at,end:c.end}
+      run CS.need(&mut c,b"error ")
+      let name=run CS.ident(&mut c)
+      let mut j:usize=0
+      while j<out.length() {
+        if equal(CS.bytes(source,name),CS.bytes(source,out.asSlice()[j].name)) {fail ContractError.Duplicate}
+        j=j+1
+      }
+      let mut signature=run Bytes.copy(CS.bytes(source,name))
+      run signature.append(b"(")
+      run CS.need(&mut c,b"{")
+      let mut fields=List<Span>.make()
+      if !CS.take(&mut c,b"}") {
+        while true {
+          let member=run CS.ident(&mut c)
+          j=0
+          while j<fields.length() {
+            if equal(CS.bytes(source,fields.get(j)),CS.bytes(source,member)) {fail ContractError.Duplicate}
+            j=j+1
+          }
+          run fields.append(member)
+          run CS.need(&mut c,b":")
+          run CS.need(&mut c,b"U256")
+          run signature.append(b"uint256")
+          if CS.take(&mut c,b"}") {break}
+          run CS.need(&mut c,b",")
+          run signature.append(b",")
+        }
+      }
+      run CS.done(&mut c)
+      run signature.append(b")")
+      let h=keccak256(signature.asSlice())
+      run out.append(CustomError{name:name,count:fields.length(),selector:[h[0],h[1],h[2],h[3]]})
+    }
+    i=i+1
+  }
+  return move out
+}
+pub effect fn encode(b:&mut Book,spec:&CustomError,arguments:&[TermId]) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if spec.count!=arguments.length {fail ContractError.Syntax}
+  let mut bytes=run constructor(&mut b.*,b"Nil",&[])
+  let mut i=arguments.length
+  while i>0 {
+    i=i-1
+    bytes=run call(&mut b.*,b"runtime_3a_bytes",&[arguments[i],bytes],0)
+  }
+  let selector=run literalSelector(&mut b.*,&spec.selector)
+  let value=run constructor(&mut b.*,b"U32",&[selector])
+  return run call(&mut b.*,b"runtime_3a_prefix",&[value,bytes],0)
+}
