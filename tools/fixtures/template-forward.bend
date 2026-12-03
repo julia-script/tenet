@@ -11,3 +11,10 @@ def relation(-n: Nat,k: Nat) -> Data: {n == k : Nat}
 def Requirement(~n: Nat,k: Nat) -> Data: relation(n,k)
 def preserve(~n: Nat,+k: Nat,p: Requirement(n,k)) -> Requirement(n,k): p
 def evidence() -> Requirement(7n,7n): preserve(7n,7n,{==})
+def family(which: Bool) -> Data:
+  match which:
+    case True{}: Unit
+    case False{}: Empty
+def Selected(~which: Bool) -> Data: family(which)
+def keep_selected(~which: Bool,p: Selected(which)) -> Selected(which): p
+def selected_unit() -> Selected(True{}): keep_selected(True{},Unit{})
