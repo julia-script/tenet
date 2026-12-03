@@ -1,0 +1,222 @@
+//! Search closed source calls and materialize a counterexample in the same
+//! kernel arena. The returned book checks the law as a type and proves its
+//! negation for the concrete arguments using the actual public decoder.
+import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
+import kernel_terms { add, apply, arrow, call, constructor, intern, label, lam, nat, lookupName, reference, variable }
+import kernel_slice as SliceBook
+import kernel_core as Core { CheckError }
+import keccak { keccak256 }
+import machine { Context }
+import model_evaluation as Eval
+import syntax { equal }
+import word { Word }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+import silk.num.u8
+import silk.num.u32
+
+pub enum Search { Unknown, Ambiguous, Unsupported, Exhausted }
+pub struct Hit {pub reverted:bool,pub args:List<u8>,pub input:Bytes,pub actual:List<u8>,pub specified:List<u8>}
+struct Schema {arity:usize,claim:TermId,state:TermId,empty:TermId,entry:NameId,answers:NameId,selector:[u8;4]}
+impl Copy for Schema {}
+effect fn name(b:&Book,key:&[u8]) -> NameId ! Search {
+  let index=lookupName(b,key)
+  if index==usize.MAX {fail Search.Unsupported}
+  return NameId{index:usize.toU32(index)}
+}
+effect fn named(b:&Book,prefix:&[u8],suffix:&[u8]) -> NameId ! Search | OutOfMemoryError ? &mut Allocator {
+  let mut key=run Bytes.copy(prefix)
+  run key.append(suffix)
+  return run name(b,key.asSlice())
+}
+effect fn ref(b:&mut Book,id:NameId) -> TermId ! OutOfMemoryError ? &mut Allocator {return run add(&mut b.*,Term.Ref{name:id})}
+effect fn append(b:&mut Book,key:&[u8],ty:TermId,body:TermId) -> TermId ! Search | OutOfMemoryError ? &mut Allocator {
+  if lookupName(&b.*,key)!=usize.MAX {fail Search.Unsupported}
+  let id=run intern(&mut b.*,key)
+  run b.defs.append(Def{name:id,annotation:ty,body:body,opaque:false,emission:Emission.None})
+  return run ref(&mut b.*,id)
+}
+fn get(b:&Book,t:TermId) -> Term {return b.terms.get(u32.toUsize(t.index))}
+effect fn refName(b:&Book,t:TermId) -> NameId ! Search {
+  if let Term.Ref{name:n}=get(b,t) {return n}
+  fail Search.Unsupported
+}
+effect fn setup(b:&mut Book,method:&[u8]) -> Schema ! Search | OutOfMemoryError ? &mut Allocator {
+  let mut suffix=run Bytes.copy(b"ensures.")
+  run suffix.append(method)
+  let mut found=usize.MAX
+  let mut i:usize=0
+  while i<b.defs.length() {
+    let key=b.names.asSlice()[u32.toUsize(b.defs.asSlice()[i].name.index)].asSlice()
+    let id=b.defs.get(i).name
+    let mut authored:usize=0
+    while authored<b.receiptLaws.length() && b.receiptLaws.get(authored).index!=id.index {authored=authored+1}
+    if authored<b.receiptLaws.length() && key.length>=suffix.length() && equal(Slice.view(key,key.length-suffix.length(),suffix.length()),suffix.asSlice()) {
+      if found!=usize.MAX {fail Search.Ambiguous}
+      found=i
+    }
+    i=i+1
+  }
+  if found==usize.MAX {fail Search.Unknown}
+  let d=b.defs.get(found)
+  let raw=b.names.asSlice()[u32.toUsize(d.name.index)].asSlice()
+  let mut answer=run Bytes.copy(Slice.view(raw,0,raw.length-suffix.length()))
+  run answer.append(b"answer.")
+  run answer.append(method)
+  let answers=run name(&b.*,answer.asSlice())
+  let mut ty=d.annotation
+  let mut args=List<Term>.make()
+  while let Term.All{quantity:q,domain:t,codomain:next}=get(&b.*,ty) {
+    let n=run refName(&b.*,t)
+    let text=b.names.asSlice()[u32.toUsize(n.index)].asSlice()
+    if !equal(text,b"numbers_3a_U256") || q!=Quantity.Copyable {fail Search.Unsupported}
+    run args.append(get(&b.*,ty))
+    ty=next
+  }
+  let mut f=ty
+  let mut inputs=List<TermId>.make()
+  while let Term.App{quantity:_,function:head,argument:value}=get(&b.*,f) {
+    run inputs.append(value)
+    f=head
+  }
+  let head=run refName(&b.*,f)
+  if inputs.length()!=6 || !equal(b.names.asSlice()[u32.toUsize(head.index)].asSlice(),b"law__receipts_3a_View") {fail Search.Unsupported}
+  let decoder=run refName(&b.*,inputs.get(3))
+  let path=b.names.asSlice()[u32.toUsize(decoder.index)].asSlice()
+  if path.length<6 || !equal(Slice.view(path,path.length-6,6),b"decode") {fail Search.Unsupported}
+  let prefix=Slice.view(path,0,path.length-6)
+  let entry=run named(&b.*,prefix,b"observed__entry")
+  let emptyId=run named(&b.*,prefix,b"empty__state")
+  let empty=run ref(&mut b.*,emptyId)
+  let level=run label(&mut b.*,b"Q1")
+  let mut kind=run add(&mut b.*,Term.Kind{quantity:level})
+  let mut claimBody=ty
+  i=args.length()
+  while i>0 {i=i-1
+    if let Term.All{quantity:q,domain:dom,codomain:_}=args.get(i) {
+      kind=run arrow(&mut b.*,q,dom,kind)
+      claimBody=run lam(&mut b.*,q,claimBody)
+    }
+  }
+  let claim=run append(&mut b.*,b"Refuted.statement",kind,claimBody)
+  let mut signature=run Bytes.copy(method)
+  run signature.append(b"(")
+  i=0
+  while i<args.length() {
+    if i>0 {run signature.append(b",")}
+    run signature.append(b"uint256")
+    i=i+1
+  }
+  run signature.append(b")")
+  let hash=keccak256(signature.asSlice())
+  return Schema{arity:args.length(),claim:claim,state:inputs.get(5),empty:empty,entry:entry,answers:answers,selector:[hash[0],hash[1],hash[2],hash[3]]}
+}
+effect fn word(b:&mut Book,value:u8,width:usize) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let yes=run constructor(&mut b.*,b"True",&[])
+  let no=run constructor(&mut b.*,b"False",&[])
+  let mut w=run constructor(&mut b.*,b"WNil",&[])
+  let mut i=width
+  while i>0 {i=i-1
+    let bit=if i<8 && u8.shiftRight(value,usize.toU8(i))%2!=0 {yes} else {no}
+    w=run constructor(&mut b.*,b"WCon",&[bit,w])
+  }
+  return w
+}
+effect fn byteList(b:&mut Book,raw:&[u8]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let mut tail=run constructor(&mut b.*,b"Nil",&[])
+  let mut i=raw.length
+  while i>0 {i=i-1
+    let h=run word(&mut b.*,raw[i],8)
+    tail=run constructor(&mut b.*,b"Con",&[h,tail])
+  }
+  return tail
+}
+effect fn proof(b:&mut Book,s:Schema,hit:&Hit) -> () ! Search | OutOfMemoryError ? &mut Allocator {
+  let mut answer=run ref(&mut b.*,s.answers)
+  let mut statement=s.claim
+  let mut i:usize=0
+  while i<hit.args.length() {
+    let arg=run word(&mut b.*,hit.args.get(i),256)
+    answer=run add(&mut b.*,Term.App{quantity:Quantity.Copyable,function:answer,argument:arg})
+    statement=run add(&mut b.*,Term.App{quantity:Quantity.Copyable,function:statement,argument:arg})
+    i=i+1
+  }
+  let z=run word(&mut b.*,0,256)
+  let a=run word(&mut b.*,0,160)
+  let no=run constructor(&mut b.*,b"False",&[])
+  let env=run constructor(&mut b.*,b"chain_3a_Env",&[a,z,z,z,a,z,no])
+  let payload=run byteList(&mut b.*,hit.input.asSlice())
+  let entry=run ref(&mut b.*,s.entry)
+  let actual=run apply(&mut b.*,entry,&[s.empty,z,env,payload],0)
+  let spec=run call(&mut b.*,b"law__receipts_3a_expected",&[s.state,answer],1)
+  let expected=run call(&mut b.*,b"uniform_3a_run",&[s.state,spec,env,s.empty,z],1)
+  let refl=run add(&mut b.*,Term.Rfl)
+  let assumption=run variable(&mut b.*,0)
+  let eq=run apply(&mut b.*,assumption,&[s.empty,z,env,payload,refl],0)
+  let mut pos:usize=0
+  while !hit.reverted && pos<hit.actual.length() && pos<hit.specified.length() && hit.actual.get(pos)==hit.specified.get(pos) {pos=pos+1}
+  if pos>=hit.specified.length() {fail Search.Unsupported}
+  let offset=run nat(&mut b.*,pos)
+  let wanted=run word(&mut b.*,hit.specified.get(pos),8)
+  let read=run call(&mut b.*,b"receipt__refutation_3a_returned",&[s.state,offset,wanted,actual],1)
+  let claim=run call(&mut b.*,b"receipt__refutation_3a_returned",&[s.state,offset,wanted,expected],1)
+  let boolType=run reference(&mut b.*,b"Bool")
+  let yes=run constructor(&mut b.*,b"True",&[])
+  let missType=run add(&mut b.*,Term.Eql{left:read,right:no,annotation:boolType})
+  let hitType=run add(&mut b.*,Term.Eql{left:claim,right:yes,annotation:boolType})
+  let miss=run append(&mut b.*,b"Refuted.actual_byte",missType,refl)
+  let matching=run append(&mut b.*,b"Refuted.specified_byte",hitType,refl)
+  let conclusion=run call(&mut b.*,b"receipt__refutation_3a_conflict",&[s.state,actual,expected,offset,wanted,eq,miss,matching],5)
+  let empty=run reference(&mut b.*,b"Empty")
+  let ty=run arrow(&mut b.*,Quantity.Affine,statement,empty)
+  let body=run lam(&mut b.*,Quantity.Affine,conclusion)
+  let root=b.defs.length()
+  drop run append(&mut b.*,b"Refuted.counterexample",ty,body)
+  run SliceBook.dependencies(&mut b.*,root,&[])
+}
+pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutOfMemoryError ? &mut Allocator {
+  let s=run setup(&mut b.*,method)
+  let mut core=run Core.read(&b.*)
+  core.memoizeClosedHeads=true
+  let labels=Eval.labels(&b.*)
+  let empty=run refName(&b.*,s.empty)
+  let state=run core.put(Core.REF,1,u32.toUsize(empty.index),0,0)
+  let context=Context.empty()
+  let mut count:usize=1
+  let mut i:usize=0
+  while i<s.arity && count<81 {count=count*3
+    i=i+1}
+  let mut trial:usize=0
+  while trial<count {
+    let mut args=List<u8>.make()
+    let mut data=run Bytes.copy(&s.selector)
+    let mut expected=run core.put(Core.REF,1,u32.toUsize(s.answers.index),0,0)
+    let mut digits=trial
+    i=0
+    while i<s.arity {
+      let n=usize.toU8(digits%3)
+      digits=digits/3
+      run args.append(n)
+      let mut encoded:[u8;32]=[0;32]
+      encoded[31]=n
+      run data.append(&encoded)
+      let w=run Eval.encodeWord(&mut core,&labels,Word.fromU64(u8.toU64(n)),256)
+      expected=run core.put(Core.APP,2,expected,w,0)
+      i=i+1
+    }
+    let result=run Eval.evaluate(&b.*,&mut core,s.entry,state,&context,data.asSlice(),&[])
+    let mut budget:usize=10000000
+    let wanted=run Eval.decodeBytes(&mut core,&labels,expected,&mut budget)
+    if result.reverted || !equal(result.output.asSlice(),wanted.asSlice()) {
+      let hit=Hit{reverted:result.reverted,args:move args,input:move data,actual:move result.output,specified:move wanted}
+      run proof(&mut b.*,s,&hit)
+      return move hit
+    }
+    trial=trial+1
+  }
+  fail Search.Exhausted
+}

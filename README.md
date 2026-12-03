@@ -49,6 +49,8 @@ export TENET_BEND="$(cd ../tenet-bend && pwd)"
 
 At the PR #2 baseline, 10 of the 48 example projects built with an empty executable search path and a fresh home directory on Linux. The other 38 request the pinned Bend source frontend. All builds use the Silk kernel. Release builds additionally run the published BendTT kernel.
 
+For a source-scoped U256 receipt law, `tenet prove --refute METHOD PROOF.tenet -o counterexample.bendtt` searches raw calls on the empty state with zero call value. It tries 0, 1 and 2 for each of the first four arguments and zero for subsequent arguments. A successful search prints the calldata and the differing receipts. Both kernels verify the exported proof that the authored statement at those arguments implies `Empty`. An exhausted search exits unsuccessfully and preserves any existing output file.
+
 | Feature | Supported behavior | Example projects |
 | --- | --- | --- |
 | Scalars and ABI | U256, I256, Bool, Address and Bytes32. Narrow argument padding is checked. | [Word views](examples/word-views), [signed](examples/signed), [Bytes32](examples/bytes32) |
