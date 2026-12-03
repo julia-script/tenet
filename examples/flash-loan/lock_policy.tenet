@@ -1,0 +1,137 @@
+import Base
+import Tenet.Frame as F
+import Tenet.Chain as C
+import Tenet.Uniform as U
+import Tenet.Runtime as RT
+import Tenet.ReplyBounds as B
+import Tenet.CheckedWords as W
+import Tenet.Numbers as N
+import ./lender.tenet as V
+import ./receipt_laws.tenet as R
+import ./settlement.tenet as P
+
+import ./lock_law.tenet as Q
+
+def allowed(-A: Type,-old: N.U256,ok: Bool,-reason: F.Bytes,-m: C.Tx(V.Lender,A),
+    -e: C.Env,-s: V.Lender,-b: N.U256,-k: A -> V.Lender -> N.U256 -> F.Run<V.Lender>,
+    good: Q.Held(old,m(e,s,b,k))) -> Q.Held(old,U.guard(V.Lender,A,ok,reason,m)(e,s,b,k)):
+  match ok:
+    case False{}: Unit{}
+    case True{}: good
+
+def terminal(-old: N.U256,-tree: F.Run<V.Lender>,leaf: Q.Receipt<old,tree>) -> Q.Held(old,tree):
+  match leaf:
+    case Q.Returned{s,d,same,result}:
+      %result : Q.Held(old,_)
+      same
+    case Q.Failed{d,result}:
+      %result : Q.Held(old,_)
+      Unit{}
+
+def write_result(-old: N.U256,ok: Bool,+s: V.Lender,-e: C.Env,-after: N.U256,h: {V.Lender.read.held(s) == old : N.U256}) ->
+    Q.Receipt<old,U.guard(V.Lender,Unit,ok,Nil{},C.Tx.pure(V.Lender,Unit,Unit{}))(e,s,after,u => st => b => F.Over{st,Nil{}})>:
+  match ok:
+    case False{}: Q.Failed{Nil{},{==}}
+    case True{}: Q.Returned{s,Nil{},h,{==}}
+
+def written(+old: N.U256,+s: V.Lender,+after: N.U256,+e: C.Env) ->
+    Q.Receipt<old,U.write(V.Lender,st => V.Lender.write.held(old,st))(e,s,after,u => st => b => F.Over{st,Nil{}})>:
+  write_result(old,Bool.not(U.static(e)),V.Lender.write.held(old,s),e,after,P.restored(old,s))
+
+def received(+to: F.Address,+v: N.U256,+old: N.U256,+open: W.Bound(old,R.z()),
+    +before: N.U256,+after: N.U256,+e: C.Env,+back: V.Lender) ->
+    Q.Receipt<old,U.run(V.Lender,V.continuation.loan.s6(to,v,old,R.z(),open,before,Unit{},Unit{}),e,back,after)>:
+  P.checked(r => Q.Receipt<old,r>,before,after,W.le(before,after),{==},R.under(before,after),e,back,after,
+    h => s => b => V.continuation.loan.s8(to,v,old,R.z(),open,before,Unit{},Unit{},after,h)(e,s,b,R.done),
+    Q.Failed{R.under(before,after),{==}},paid => written(old,back,after,e))
+
+def strict(+to: F.Address,+v: N.U256,+old: N.U256,+open: W.Bound(old,R.z()),+before: N.U256,
+           +e: C.Env,+back: V.Lender,+after: N.U256,r: F.Reply) ->
+    Q.Receipt<old,U.send_result(V.Lender,r)(e,back,after,
+      u => s => b => V.continuation.loan.s6(to,v,old,R.z(),open,before,Unit{},u)(e,s,b,R.done))>:
+  match r:
+    case F.Good{x}: received(to,v,old,open,before,after,e,back)
+    case F.Bad{+x}: Q.Failed{x,{==}}
+
+def choice(-old: N.U256,flag: Bool,-r: F.Reply,-k: F.Reply -> F.Run<V.Lender>,h: Q.Receipt<old,k(r)>) ->
+    Q.Receipt<old,B.choose(V.Lender,flag,r,k)>:
+  match flag:
+    case False{}: Q.Failed{Nil{},{==}}
+    case True{}: h
+
+def resumed(-old: N.U256,+back: V.Lender,+after: N.U256,+r: F.Reply,-k: F.Reply -> V.Lender -> N.U256 -> F.Run<V.Lender>,
+    h: Q.Receipt<old,k(r,back,after)>) -> Q.Receipt<old,U.resume(V.Lender,r,back,after,k)>:
+  choice(old,B.acceptable(B.limit(),r),r,j => k(j,back,after),h)
+
+def mode(-old: N.U256,ro: Bool,+s: V.Lender,+b: N.U256,-req: F.Request,-k: F.Reply -> V.Lender -> N.U256 -> F.Run<V.Lender>,
+    set: {V.Lender.read.held(s) == N.U256.one() : N.U256},
+    yes: @+back: V.Lender -> @+after: N.U256 -> @+x: F.Bytes -> Q.Receipt<old,k(F.Good{x},back,after)>,
+    no: @+back: V.Lender -> @+after: N.U256 -> @+x: F.Bytes -> Q.Receipt<old,k(F.Bad{x},back,after)>) ->
+    Q.Held(old,U.yield_mode(V.Lender,ro,s,b,req,k)):
+  match ro:
+    case False{}: (set,
+      +back => +after => +x => resumed(old,back,after,F.Good{x},k,yes(back,after,x)),
+      +back => +after => +x => resumed(old,back,after,F.Bad{x},k,no(back,after,x)))
+    case True{}: (set,
+      +back => +after => +x => resumed(old,s,b,F.Good{x},k,yes(s,b,x)),
+      +back => +after => +x => resumed(old,s,b,F.Bad{x},k,no(s,b,x)))
+
+def funded(-old: N.U256,too_costly: Bool,ro: Bool,+s: V.Lender,+b: N.U256,-req: F.Request,-k: F.Reply -> V.Lender -> N.U256 -> F.Run<V.Lender>,
+    set: {V.Lender.read.held(s) == N.U256.one() : N.U256},
+    yes: @+back: V.Lender -> @+after: N.U256 -> @+x: F.Bytes -> Q.Receipt<old,k(F.Good{x},back,after)>,
+    no: @+back: V.Lender -> @+after: N.U256 -> @+x: F.Bytes -> Q.Receipt<old,k(F.Bad{x},back,after)>) ->
+    Q.Held(old,U.affordable(V.Lender,too_costly,ro,s,b,req,k)):
+  match too_costly:
+    case True{}: terminal(old,k(F.Bad{Nil{}},s,b),no(s,b,Nil{}))
+    case False{}: mode(old,ro,s,b,req,k,set,yes,no)
+
+def transfer(+to: F.Address,+v: N.U256,+e: C.Env,+s: V.Lender,+b: N.U256,
+    -old: N.U256,-k: F.Reply -> V.Lender -> N.U256 -> F.Run<V.Lender>,
+    set: {V.Lender.read.held(s) == N.U256.one() : N.U256},
+    yes: @+back: V.Lender -> @+after: N.U256 -> @+x: F.Bytes -> Q.Receipt<old,k(F.Good{x},back,after)>,
+    no: @+back: V.Lender -> @+after: N.U256 -> @+x: F.Bytes -> Q.Receipt<old,k(F.Bad{x},back,after)>) ->
+    Q.Held(old,U.try_call(V.Lender,F.Request{to,v,Nil{}})(e,s,b,k)):
+  allowed(F.Reply,old,Bool.not(Bool.and(U.static(e),Bool.not(Cmp.is_eq(Word.cmp(256n,v,R.z()))))),
+    Nil{},env => st => funds => next => U.affordable(V.Lender,Cmp.is_lt(Word.cmp(256n,b,v)),U.static(env),st,funds,F.Request{to,v,Nil{}},next),
+    e,s,b,k,funded(old,Cmp.is_lt(Word.cmp(256n,b,v)),U.static(e),s,b,F.Request{to,v,Nil{}},k,set,yes,no))
+
+def lending(+to: F.Address,+v: N.U256,+old: N.U256,+open: W.Bound(old,R.z()),+e: C.Env,+s: V.Lender,+b: N.U256) ->
+    Q.Held(old,U.run(V.Lender,V.continuation.loan.s5(to,v,old,R.z(),open,b,Unit{}),e,V.Lender.write.held(N.U256.one(),s),b)):
+  transfer(to,v,e,V.Lender.write.held(N.U256.one(),s),b,old,
+    r => back => after => U.send_result(V.Lender,r)(e,back,after,u => st => q => V.continuation.loan.s6(to,v,old,R.z(),open,b,Unit{},u)(e,st,q,R.done)),
+    P.restored(N.U256.one(),s),+back => +after => +x => strict(to,v,old,open,b,e,back,after,F.Good{x}),
+    +back => +after => +x => strict(to,v,old,open,b,e,back,after,F.Bad{x}))
+
+def acquired(+to: F.Address,+v: N.U256,+old: N.U256,+open: W.Bound(old,R.z()),+e: C.Env,+s: V.Lender,+b: N.U256) ->
+    Q.Held(old,U.run(V.Lender,V.continuation.loan.s3(to,v,old,R.z(),open),e,s,b)):
+  allowed(Unit,old,Bool.not(U.static(e)),Nil{},C.Tx.pure(V.Lender,Unit,Unit{}),e,V.Lender.write.held(N.U256.one(),s),b,
+    u => st => q => V.continuation.loan.s5(to,v,old,R.z(),open,b,u)(e,st,q,R.done),lending(to,v,old,open,e,s,b))
+
+def loan(+to: F.Address,+v: N.U256,+e: C.Env,+s: V.Lender,+b: N.U256,+old: N.U256) ->
+    Q.Held(old,U.run(V.Lender,V.continuation.loan.s1(to,v,old),e,s,b)):
+  P.checked(r => Q.Held(old,r),old,R.z(),W.le(old,R.z()),{==},RT.prefix(254696300,Nil{}),e,s,b,
+    h => st => q => V.continuation.loan.s3(to,v,old,R.z(),h)(e,st,q,R.done),Unit{},open => acquired(to,v,old,open,e,s,b))
+
+def body(method: U.Method<V.Lender>) -> C.Tx(V.Lender,F.Bytes):
+  match method:
+    case U.Payable{m}: m
+    case U.Nonpayable{m}: m
+
+def by_method(+s: V.Lender,+b: N.U256,+e: C.Env,call: V.Call) ->
+    Q.Held(V.Lender.read.held(s),U.run(V.Lender,U.step(V.Lender,V.Call,V.method,call),e,s,b)):
+  match call:
+    case V.Call.repay{}: {==}
+    case V.Call.loan{+to,+v}:
+      allowed(F.Bytes,V.Lender.read.held(s),Cmp.is_eq(Word.cmp(256n,C.pay(e),R.z())),Nil{},body(V.action.loan(to,v)),e,s,b,R.done,
+        loan(to,v,e,s,b,V.Lender.read.held(s)))
+
+def decoded(+s: V.Lender,+b: N.U256,+e: C.Env,call: Maybe<&2,V.Call>) ->
+    Q.Held(V.Lender.read.held(s),U.run(V.Lender,U.decoded(V.Lender,V.Call,call,V.method),e,s,b)):
+  match call:
+    case None{}: Unit{}
+    case Some{x}: by_method(s,b,e,x)
+def entry(+s: V.Lender,+b: N.U256,+e: C.Env,+input: F.Bytes) ->
+    Q.Held(V.Lender.read.held(s),V.observed_entry(s,b,e,input)):
+  decoded(s,b,e,V.decode(input))
+
+def verified() -> Q.LockRule: entry

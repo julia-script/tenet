@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Check the Lender's real post-send continuation and its unpaid-loan counterexample."""
+"""Check the Lender deployment, its lock, its settlement and two source counterexamples."""
 import argparse
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -16,9 +17,10 @@ def main():
     independent = subprocess.check_output([tool, "verifier", "--install"], text=True).strip()
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
-        for name in ("lender", "receipt_laws", "settlement"):
+        for name in ("lender", "receipt_laws", "settlement", "lock_law", "lock_policy", "GUARD_LAWS", "GUARD_PROOF"):
             shutil.copy(ROOT / "examples/flash-loan" / f"{name}.tenet", project)
-        shutil.copy(ROOT / "tools/fixtures/unpaid-loan/REFUTE.tenet", project)
+        shutil.copy(ROOT / "tools/fixtures/unpaid-loan/REFUTE.tenet", project / "unpaid.tenet")
+        shutil.copy(ROOT / "tools/fixtures/unlocked-loan/REFUTE.tenet", project / "unlocked.tenet")
         book = project / "checked.bendtt"
         env = {"PATH": "/nonexistent", "HOME": tmp, "TENET_BENDTT": independent}
 
@@ -30,10 +32,13 @@ def main():
             if ok:
                 assert b"Lean-built BendTT checked book" in result.stdout + result.stderr
 
-        verify("settlement.tenet")
+        verify("GUARD_PROOF.tenet")
         saved = book.read_bytes()
-        assert b"checked__settlement :" in saved and b"locked__at :" in saved
-        verify("REFUTE.tenet", ok=False)
+        required = (b"checked__settlement :", b"locked__at :", b"execution.observations :",
+                    b"execution.stretches.held__while__lending :", b"Lender.guards.held__while__lending :")
+        assert all(name in saved for name in required)
+        verify("unpaid.tenet", ok=False)
+        verify("unlocked.tenet", ok=False)
         assert book.read_bytes() == saved
         source = project / "lender.tenet"
         original = source.read_text()
@@ -42,10 +47,23 @@ def main():
         source.write_text(original.replace(check, check.replace("before, after", "after, after")))
         verify("settlement.tenet", ok=False)
         assert book.read_bytes() == saved
-        verify("REFUTE.tenet")
+        verify("unpaid.tenet")
         negative = book.read_bytes()
         assert b"candidate__result :" in negative and b"refuted :" in negative
-    print("Both kernels checked Lender settlement and refuted the unchanged claim on an unpaid loan.")
+        lock = "self.held := U256.one()"
+        assert original.count(lock) == 1
+        source.write_text(original.replace(lock, "self.held := U256.zero()"))
+        verify("GUARD_PROOF.tenet", ok=False)
+        assert book.read_bytes() == negative
+        verify("unlocked.tenet")
+        assert b"at__handoff :" in book.read_bytes()
+    lender = ROOT / "examples/flash-loan/lender.tenet"
+    corpus = ROOT / "tools/fixtures/anchors"
+    for cases in (corpus / "flash-loan.json.gz", corpus / "generated/flash-loan.json.gz"):
+        subprocess.run([sys.executable, ROOT / "tools/check-uniform-anchors.py", "--tenet", tool,
+                        "--source", lender, "--corpus", cases, "--state", "Lender", "--fields", "1",
+                        "--scalar", "0:transient:0:256", "--check-negative"], check=True)
+    print("Both kernels checked the deployed Lender guard and settlement, and refuted both source mutations.")
 
 
 if __name__ == "__main__":
