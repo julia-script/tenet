@@ -16,6 +16,7 @@ import silk.num.u32
 import silk.num.usize
 
 pub struct Origin {pub name:NameId,pub span:Span}
+struct RecordLayout {ty:TermId,zero:TermId,lenses:List<Lens>}
 struct Variant { tag:NameId, fields:List<TermId> }
 effect fn symbol(prefix:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   let mut out=run Bytes.copy(prefix)
@@ -84,7 +85,8 @@ effect fn destruct(b:&mut Book,fields:&[Parameter],raw:TermId) -> TermId ! OutOf
   }
   return body
 }
-effect fn fieldType(b:&mut Book,source:&[u8],field:Parameter) -> TermId ! OutOfMemoryError ? &mut Allocator {
+effect fn fieldType(b:&mut Book,source:&[u8],field:Parameter,records:&[RecordLayout]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  if field.record!=usize.MAX {return records[field.record].ty}
   if field.outer==0 {return run ABI.representation(&mut b.*,CS.bytes(source,field.typeName))}
   if field.outer!=160 || (field.inner!=0 && field.inner!=160) {
     let n=run nat(&mut b.*,field.outer)
@@ -233,7 +235,7 @@ effect fn recordCases(b:&mut Book,tag:NameId,fields:&[Parameter],result:TermId) 
   let arm=run add(&mut b.*,Term.Mat{label:tag,handler:body,otherwise:efq})
   return run add(&mut b.*,Term.Prj{handler:arm})
 }
-effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:TermId,origins:&mut List<Origin>) -> List<Lens>
+effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:TermId,records:&[RecordLayout],origins:&mut List<Origin>) -> List<Lens>
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let tag=run intern(&mut b.*,name)
   let get=run symbol(name,b".read.")
@@ -243,7 +245,7 @@ effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:T
   let mut i:usize=0
   while i<fields.length {
     let f=fields[i]
-    let ty=run fieldType(&mut b.*,source,f)
+    let ty=run fieldType(&mut b.*,source,f,records)
     let getterType=run arrow(&mut b.*,Quantity.Affine,state,ty)
     let setterType=run arrow(&mut b.*,Quantity.Affine,ty,setterTail)
     let span=f.name
@@ -265,7 +267,41 @@ effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:T
     let handler=run recordCases(&mut b.*,tag,fields,record)
     let update=run lam(&mut b.*,Quantity.Affine,handler)
     let write=run define(&mut b.*,setter.asSlice(),setterType,update,span,&mut origins.*)
-    run result.append(Lens{name:span,read:read,write:write,valueType:ty,outer:f.outer,inner:f.inner,outerKey:f.outerKey,innerKey:f.innerKey})
+    run result.append(Lens{name:span,member:Span{start:0,end:0},read:read,write:write,valueType:ty,outer:f.outer,inner:f.inner,outerKey:f.outerKey,innerKey:f.innerKey})
+    if f.record!=usize.MAX {
+      let parts=records[f.record].lenses.asSlice()
+      let mut j:usize=0
+      while j<parts.length {
+        let part=parts[j]
+        let s=run variable(&mut b.*,0)
+        let outer=run apply(&mut b.*,read,&[s],0)
+        let inner=run apply(&mut b.*,part.read,&[outer],0)
+        let memberGetter=run lam(&mut b.*,Quantity.Affine,inner)
+        let getterPath=run symbol(getter.asSlice(),b".")
+        let getterName=run symbol(getterPath.asSlice(),CS.bytes(source,part.name))
+        let memberType=run arrow(&mut b.*,Quantity.Affine,state,part.valueType)
+        let readMember=run define(&mut b.*,getterName.asSlice(),memberType,memberGetter,part.name,&mut origins.*)
+        let replacement=run variable(&mut b.*,fields.length)
+        let changed=run apply(&mut b.*,part.write,&[replacement,fieldValue],0)
+        let stored=if f.transient {run constructor(&mut b.*,b"access_3a_TransientSlot",&[changed])} else {changed}
+        let mut other=List<TermId>.make()
+        let mut k:usize=0
+        while k<fields.length {
+          run other.append(if k==i {stored} else {run variable(&mut b.*,fields.length-k-1)})
+          k=k+1
+        }
+        let rebuilt=run constructor(&mut b.*,name,other.asSlice())
+        let rebuild=run recordCases(&mut b.*,tag,fields,rebuilt)
+        let memberSetter=run lam(&mut b.*,Quantity.Affine,rebuild)
+        let setterPath=run symbol(setter.asSlice(),b".")
+        let setterName=run symbol(setterPath.asSlice(),CS.bytes(source,part.name))
+        let setterType=run arrow(&mut b.*,Quantity.Affine,part.valueType,setterTail)
+        let writeMember=run define(&mut b.*,setterName.asSlice(),setterType,memberSetter,part.name,&mut origins.*)
+        run result.append(Lens{name:span,member:part.name,read:readMember,write:writeMember,valueType:part.valueType,
+                               outer:part.outer,inner:part.inner,outerKey:part.outerKey,innerKey:part.innerKey})
+        j=j+1
+      }
+    }
     i=i+1
   }
   return move result
@@ -288,11 +324,47 @@ effect fn initialization(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&M
   let action=run call(&mut b.*,b"uniform_3a_entry",&[state,ty,decode,selected,data],2)
   return run lam(&mut b.*,Quantity.Affine,action)
 }
+effect fn initialField(b:&mut Book,source:&[u8],f:Parameter,records:&[RecordLayout]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  if f.record!=usize.MAX {return records[f.record].zero}
+  if f.outer!=0 {return run constructor(&mut b.*,b"None",&[])}
+  if equal(CS.bytes(source,f.typeName),b"Bool") {return run constructor(&mut b.*,b"False",&[])}
+  let name=CS.bytes(source,f.typeName)
+  let width=run nat(&mut b.*,ABI.bits(name))
+  let raw=run call(&mut b.*,b"Word.zero",&[width],0)
+  return run ABI.fromWord(&mut b.*,name,raw)
+}
+
+effect fn recordLayouts(b:&mut Book,source:&[u8],decls:&[CS.RecordDecl],prefix:&[u8],origins:&mut List<Origin>)
+  -> List<RecordLayout> ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut records=List<RecordLayout>.make()
+  let mut i:usize=0
+  while i<decls.length {
+    let name=run symbol(prefix,CS.bytes(source,decls[i].name))
+    let mut tys=List<TermId>.make()
+    let mut zeros=List<TermId>.make()
+    let fields=decls[i].fields.asSlice()
+    let mut j:usize=0
+    while j<fields.length {
+      run tys.append(run fieldType(&mut b.*,source,fields[j],&[]))
+      run zeros.append(run initialField(&mut b.*,source,fields[j],&[]))
+      j=j+1
+    }
+    let mut one=List<Variant>.make()
+    run one.append(Variant{tag:run intern(&mut b.*,name.asSlice()),fields:move tys})
+    let ty=run datatype(&mut b.*,name.asSlice(),&one,decls[i].name,&mut origins.*)
+    let zero=run constructor(&mut b.*,name.asSlice(),zeros.asSlice())
+    let members=run lenses(&mut b.*,source,name.asSlice(),fields,ty,&[],&mut origins.*)
+    run records.append(RecordLayout{ty:ty,zero:zero,lenses:move members})
+    i=i+1
+  }
+  return move records
+}
 pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:&[u8],at:&mut Span,origins:&mut List<Origin>) -> ()
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let events=run Events.declarations(source,tree,&mut at.*)
   let errors=run Errors.declarations(source,tree,&mut at.*)
   let c=run CS.parse(source,tree,node,&mut at.*)
+  let layouts=run recordLayouts(&mut b.*,source,c.records.asSlice(),prefix,&mut origins.*)
   let bytes=run reference(&mut b.*,b"trace_3a_Bytes")
   let stateName=run symbol(prefix,CS.bytes(source,c.name))
   let mut records=List<Variant>.make()
@@ -300,25 +372,18 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let mut k:usize=0
   while k<c.fields.length() {
     let f=c.fields.get(k)
-    let ty=run fieldType(&mut b.*,source,f)
+    let ty=run fieldType(&mut b.*,source,f,layouts.asSlice())
     run fieldTypes.append(if f.transient {run call(&mut b.*,b"access_3a_TransientSlot",&[ty],1)} else {ty})
     k=k+1
   }
   run records.append(Variant{tag:run intern(&mut b.*,stateName.asSlice()),fields:move fieldTypes})
   let state=run datatype(&mut b.*,stateName.asSlice(),&records,c.name,&mut origins.*)
-  let access=run lenses(&mut b.*,source,stateName.asSlice(),c.fields.asSlice(),state,&mut origins.*)
+  let access=run lenses(&mut b.*,source,stateName.asSlice(),c.fields.asSlice(),state,layouts.asSlice(),&mut origins.*)
   let mut initial=List<TermId>.make()
-  let none=run constructor(&mut b.*,b"None",&[])
   k=0
   while k<c.fields.length() {
     let f=c.fields.get(k)
-    let value=if f.outer!=0 {none}
-      else if equal(CS.bytes(source,f.typeName),b"Bool") {run constructor(&mut b.*,b"False",&[])}
-      else {
-        let width=run nat(&mut b.*,ABI.bits(CS.bytes(source,f.typeName)))
-        let raw=run call(&mut b.*,b"Word.zero",&[width],0)
-        run ABI.fromWord(&mut b.*,CS.bytes(source,f.typeName),raw)
-      }
+    let value=run initialField(&mut b.*,source,f,layouts.asSlice())
     run initial.append(if f.transient {run constructor(&mut b.*,b"access_3a_TransientSlot",&[value])} else {value})
     k=k+1
   }

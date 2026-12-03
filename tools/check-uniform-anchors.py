@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from uniform_packed_state import scalar_fields
+from uniform_banked_layout import Layout
 
 
 def data(tag, *fields):
@@ -261,7 +262,12 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     entered = state(corpus, case["at_entry"], address)
     funded = integer(entered, "balance")
     reverted = case["status"] != "success"
+    physical = corpus.get("bankedLayout")
+    if physical and physical.padding(before) != physical.padding(after):
+        raise ValueError("frame changed padding or unrelated physical storage")
     def typed(account):
+        if physical:
+            return physical.state(state_name, account, data, word)
         code = blob(corpus, account["code"]) if corpus.get("projectedScalars") and account.get("code") else b""
         return source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"),
                             constants, corpus.get("projectedScalars"), code, corpus.get("keyWidths"))
@@ -344,6 +350,41 @@ def subject_frames(corpus):
     return targets, foreign
 
 
+def check_spare_bit(corpus, cases, config):
+    # Flip one unowned bit in a recorded account and rehash the receipt's
+    # state. The source representation is unchanged; the raw storage check
+    # must still reject, independently for each bank present in the layout.
+    layout = corpus["bankedLayout"]
+    for bank in {bank for bank, _ in layout.fields}:
+        partial = next(((slot, mask) for (transient, slot), mask in layout.used.items()
+                        if transient == bank and mask.bit_count() < 256), None)
+        if not partial:
+            continue
+        slot, mask = partial
+        unused = ((1 << 256) - 1) ^ mask
+        bit = unused & -unused
+        altered = next(c.copy() for c in cases if c["kind"] != "create" and c["status"] == "success")
+        address = altered["address"]
+        accounts = corpus["states"][altered["after"]].copy()
+        account = accounts[address].copy()
+        cells_name = "transient" if bank else "storage"
+        cells = account.get(cells_name, {}).copy()
+        pointer = hex(slot)
+        cells[pointer] = hex(int(cells.get(pointer, "0x0"), 16) ^ bit)
+        account[cells_name] = cells
+        accounts[address] = account
+        encoded = json.dumps(accounts, sort_keys=True, separators=(",", ":")).encode()
+        altered["after"] = hashlib.sha256(encoded).hexdigest()
+        changed = dict(corpus, states={**corpus["states"], altered["after"]: accounts})
+        try:
+            proposition(changed, len(cases), altered, config.state, config.fields, {}, {}, BytePool())
+        except ValueError as error:
+            if str(error) != "frame changed padding or unrelated physical storage":
+                raise
+        else:
+            raise ValueError(f"spare-bit change in {cells_name} passed the receipt check")
+
+
 def export_observer(tenet, original_file, source, book):
     observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
     original = original_file.read_text()
@@ -368,6 +409,10 @@ def main():
                       help="require every CALL to deliver exactly 2300 gas and expose the fixed policy in its checked request")
     args.add_argument("--mapping", action="append", default=[], metavar="FIELD:DEPTH[:PHYSICAL_SLOT]",
                       help="logical field number and nesting depth; an optional physical mapping slot locates reference state")
+    args.add_argument("--solidity-layout", type=Path,
+                      help="frozen generated corpus containing the reference solc layout, including struct members")
+    args.add_argument("--transient-member", action="append", default=[], metavar="INDEX:SLOT:OFFSET:TYPE",
+                      help="insert a transient field into the source tuple using its independently known Solidity layout")
     args.add_argument("--keys", action="append", default=[], metavar="FIELD:WIDTH[:WIDTH]",
                       help="trie key widths, in Solidity storage hashing order")
     args.add_argument("--scalar", action="append", default=[], metavar="FIELD:BANK:SLOT:BITS[:TYPE]",
@@ -418,6 +463,18 @@ def main():
             raise ValueError("incorrect trie key widths for the specified mapping")
         widths[field] = parts
     corpus["keyWidths"] = widths
+    if config.solidity_layout:
+        if mapping or constants or config.scalar:
+            raise ValueError("mixed physical projections must be described by one schema")
+        layout = json.loads(gzip.decompress(config.solidity_layout.read_bytes()))["storageLayout"]
+        transient = [(int(i), int(slot), int(offset), ty) for i, slot, offset, ty in
+                     (spec.split(":") for spec in config.transient_member)]
+        physical = Layout(layout, transient)
+        if len(physical.fields) != config.fields:
+            raise ValueError("source field count disagrees with the Solidity layout")
+        corpus["bankedLayout"] = physical
+        if config.check_negative:
+            check_spare_bit(corpus, cases, config)
     paths = mapping_paths(corpus, mapping, base_slots, widths)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
