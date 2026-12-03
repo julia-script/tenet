@@ -504,3 +504,5 @@ The Pair public contract selects the Solidity 0.5.16 ABI policy. The published d
 Independent review reconstructed the previous source by deleting the single public ABI attribute. The 19 published swaps passed both kernels, including dirty address bits and trailing calldata. Reverting the decoder policy rejected both of those receipts. An empty-code recipient remains a measured separate discrepancy.
 
 The 0.5.16 Pair checks the current callback recipient runtime code before transferring control. The swap now reads `Tx.has_code(to)` after its token transfers and requires a true result with empty failure data. This read creates no foreign frame. SHA-256 changes from `b26eb7d9aff60740cef2c47416cde3c2c9f58388f40e2b038c92eef1cbddd351` to `a4ec6ee044a5faf881a76e1394f815d1fc0bdffe0d537ba259659cc37500e212`.
+
+The `Callee` interface now declares the published Solidity 0.5.16 reply policy. Its void flash callback accepts arbitrary success bytes. The same bounded raw-reply and revert propagation applies. SHA-256 changes from `a4ec6ee044a5faf881a76e1394f815d1fc0bdffe0d537ba259659cc37500e212` to `e079f4b61b516768c8e0f1103c818e2c0fc179cfc84582a29ed768231a855b76`.
