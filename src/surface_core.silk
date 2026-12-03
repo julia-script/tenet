@@ -1652,9 +1652,18 @@ effect fn fieldBinder(st:&State,rows:&List<CaseRow>,group:&[usize],column:usize,
   return Quantity.Copyable
 }
 
+effect fn captureArguments(book:&mut Book,value:TermId,captures:&[usize],fields:usize) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if captures.length==0 {return value}
+  let mut body=run rewriteVariables(&mut book.*,value,VariableChange.Capture{indices:captures,fields:fields},0,0)
+  let mut i=captures.length
+  while i>0 {i=i-1
+    body=run add(&mut book.*,Term.Lam{quantity:Quantity.Affine,body:body})}
+  return body
+}
+
 // The catch-all receives the unmatched constructor's tag and payload.
 // Reconstruct the whole source scrutinee under these two binders.
-effect fn defaultCase(st:&mut State,row:&CaseRow,path:&mut List<usize>) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
+effect fn defaultCase(st:&mut State,row:&CaseRow,path:&mut List<usize>,captures:&[usize]) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
   let column=path.length()
   let mut n=column
   while n<row.patterns.length() {run path.append(usize.MAX)
@@ -1681,7 +1690,8 @@ effect fn defaultCase(st:&mut State,row:&CaseRow,path:&mut List<usize>) -> TermI
     run values.append(run add(&mut st.book,Term.Var{index:usize.toU32(i+1)}))
     i=i+1
   }
-  let body=run rewriteVariables(&mut st.book,term,VariableChange.Context{values:values.asSlice()},0,0)
+  let selected=run rewriteVariables(&mut st.book,term,VariableChange.Context{values:values.asSlice()},0,0)
+  let body=run captureArguments(&mut st.book,selected,captures,2)
   let fields=run add(&mut st.book,Term.Lam{quantity:Quantity.Affine,body:body})
   return run add(&mut st.book,Term.Lam{quantity:Quantity.Affine,body:fields})
 }
@@ -1779,11 +1789,7 @@ effect fn patternSteps(st:&mut State,rows:&List<CaseRow>,group:&[usize],parents:
       i=0
       while i<pos {if first.get(i).action==PatternAction.Bind {fields=fields+1}
         i=i+1}
-      value=run rewriteVariables(&mut st.book,value,VariableChange.Capture{indices:captures,fields:fields},0,0)
-      i=captures.length
-      while i>0 {i=i-1
-        value=run add(&mut st.book,Term.Lam{quantity:Quantity.Affine,body:value})}
-      return value
+      return run captureArguments(&mut st.book,value,captures,fields)
     }
   }
   if done {
@@ -1936,7 +1942,7 @@ effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&
   // An explicit branch for every constructor can receive its captures as
   // soon as this column is selected. A final catch-all may still supply the
   // defaults for the later columns inside each of these branches.
-  if variableColumn {
+  if variableColumn && column+1<parents.length {
     let parent=parents[column]
     let mut tag:usize=0
     while tag<st.ctors.length() {
@@ -1976,7 +1982,7 @@ effect fn caseSwitch(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents
     while final && i+1<selected.length && rows.asSlice()[selected[i]].patterns.asSlice()[column].ctor!=usize.MAX {i=i+1}
     fallback=final && i+1==selected.length
     specialized=fallback && rows.asSlice()[selected[0]].refined && column==0 && parents.length==2 && last.patterns.asSlice()[1].ctor==usize.MAX
-    if fallback && (column+1==parents.length || specialized) {dispatch=run defaultCase(&mut st.*,last,&mut path.*)}
+    if fallback && (column+1==parents.length || specialized) {dispatch=run defaultCase(&mut st.*,last,&mut path.*,captures)}
     else if fallback {
       // A closed final row with only variables consumes every remaining
       // column. It can be carried into the explicit alternatives verbatim.
@@ -2029,7 +2035,7 @@ effect fn caseSwitch(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents
       if !fallback {fail ElabError.Invalid}
       if column+1<parents.length && dispatch.index==impossible.index {
         let last=&rows.asSlice()[selected[selected.length-1]]
-        dispatch=run defaultCase(&mut st.*,last,&mut path.*)
+        dispatch=run defaultCase(&mut st.*,last,&mut path.*,captures)
       }
       continue
     }
@@ -3697,6 +3703,7 @@ effect fn load(dir:&Path,name:&[u8],ctx:&mut Trust.Context,root:&[u8],seen:&mut 
         run load(dir,b"dispatch",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
       } else if node.form==Form.Invariant || node.form==Form.Transition {
         module.structured=true
+        if node.form==Form.Transition {run load(dir,b"relational_stretches",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)}
         run load(dir,b"deep_observations",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
         run load(dir,b"surface",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
       } else if node.form==Form.Ensures {
@@ -4136,6 +4143,11 @@ effect fn finishStructured(st:&mut State,m:&Module,modules:&[Module],last:usize)
       let moves=run Uniform.symbol(sourceHead.asSlice(),b"moves.")
       let decl=run Uniform.symbol(moves.asSlice(),name.asSlice())
       run structuredRule(&mut st.*,m,decl.asSlice(),rule,i)
+      let filled=run qualified(&st.*,m.name.asSlice(),decl.asSlice())
+      let local=run Terms.reference(&mut st.book,filled.asSlice())
+      let title=run Uniform.symbol(b"execution.stretches.",name.asSlice())
+      let node=m.tree.nodes.get(i)
+      run stretchTheorem(&mut st.*,facts,b"relational__stretches_3a_deployed",moveLaw,local,laws.asSlice(),title.asSlice(),module,Span{start:node.start,end:node.end})
     }
     i=i+1
   }
