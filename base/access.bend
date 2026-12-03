@@ -1,4 +1,5 @@
 import Base
+import ./abi.bend as Abi
 import ./chain.bend as C
 import ./uniform.bend as U
 import ./trace.bend as F
@@ -63,3 +64,12 @@ def fit_or(-S: Data,checked: W.GuardedWord,reason: F.Bytes) -> C.Tx(S,N.U256):
 
 def binary(-S: Data,f: N.U256 -> N.U256 -> C.Tx(S,N.U256),left: C.Tx(S,N.U256),right: C.Tx(S,N.U256)) -> C.Tx(S,N.U256):
   C.Tx.bind(S,N.U256,N.U256,left,x => C.Tx.bind(S,N.U256,N.U256,right,y => f(x,y)))
+
+# Read a big-endian prefix. Missing bytes at the right are zero, and trailing bytes are skipped.
+def prefix_word(n: Nat,bs: F.Bytes) -> Word(Abi.Abi.width(n)):
+  match n:
+    case 0n: WNil{}
+    case 1n++p:
+      match bs:
+        case Nil{}: Word.zero(Abi.Abi.width(1n+p))
+        case Con{h,t}: Abi.Abi.join(Abi.Abi.width(p),prefix_word(p,t),h)
