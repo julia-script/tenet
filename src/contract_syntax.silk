@@ -42,7 +42,7 @@ pub effect fn ident(c:&mut Cursor<'_>) -> Span ! ContractError {
   while c.at<c.end && (letter(c.source[c.at]) || (c.source[c.at]>=48 && c.source[c.at]<=57)) {c.at=c.at+1}
   return Span{start:start,end:c.at}
 }
-pub struct Parameter { pub name:Span, pub typeName:Span, pub quantity:Quantity }
+pub struct Parameter { pub name:Span, pub typeName:Span, pub quantity:Quantity, pub outer:usize, pub inner:usize }
 impl Copy for Parameter {}
 pub struct Member { pub node:usize, pub limit:usize, pub form:Form, pub name:Span, pub payable:bool,
   pub args:List<Parameter>, pub result:Span, pub inlineBody:Span, pub selector:[u8;4] }
@@ -51,7 +51,13 @@ pub fn row<'a>(source:&'a [u8],tree:&Syntax,i:usize) -> Cursor<'a> {
   let n=tree.nodes.get(i)
   return Cursor{source:source,at:n.start,end:n.end}
 }
-effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>) -> Parameter ! ContractError {
+effect fn keyWidth(c:&mut Cursor<'_>) -> usize ! ContractError {
+  let key=run ident(&mut c.*)
+  let name=bytes(c.source,key)
+  if equal(name,b"Address") {return 160}
+  fail ContractError.Unsupported
+}
+effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>,storage:bool) -> Parameter ! ContractError {
   let q=if take(&mut c.*,b"+") {Quantity.Copyable} else {Quantity.Affine}
   let name=run ident(&mut c.*)
   let mut i:usize=0
@@ -60,9 +66,24 @@ effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>) -> Parameter ! Con
     i=i+1
   }
   run need(&mut c.*,b":")
-  let typeName=run ident(&mut c.*)
-  if !ABI.known(bytes(c.source,typeName)) {fail ContractError.Unsupported}
-  return Parameter{name:name,typeName:typeName,quantity:q}
+  let mut typeName=run ident(&mut c.*)
+  let mut outer:usize=0
+  let mut inner:usize=0
+  if storage && equal(bytes(c.source,typeName),b"Map") {
+    run need(&mut c.*,b"<")
+    outer=run keyWidth(&mut c.*)
+    run need(&mut c.*,b",")
+    if take(&mut c.*,b"Map") {
+      run need(&mut c.*,b"<")
+      inner=run keyWidth(&mut c.*)
+      run need(&mut c.*,b",")
+    }
+    run need(&mut c.*,b"U256")
+    run need(&mut c.*,b">")
+    if inner!=0 {run need(&mut c.*,b">")}
+    typeName.end=c.at
+  } else if !ABI.known(bytes(c.source,typeName)) {fail ContractError.Unsupported}
+  return Parameter{name:name,typeName:typeName,quantity:q,outer:outer,inner:inner}
 }
 pub effect fn resultType(c:&mut Cursor<'_>) -> Span ! ContractError {
   skip(&mut c.*)
@@ -134,8 +155,8 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
         at.*=Span{start:field.start,end:field.end}
         if field.parent!=i {fail ContractError.Syntax}
         let mut child=row(source,tree,j)
-        let value=run parameter(&mut child,&out.fields)
-        if ABI.bits(bytes(source,value.typeName))==0 {fail ContractError.Unsupported}
+        let value=run parameter(&mut child,&out.fields,true)
+        if value.outer==0 && ABI.bits(bytes(source,value.typeName))==0 {fail ContractError.Unsupported}
         run done(&mut child)
         run out.fields.append(value)
         j=j+1
@@ -152,7 +173,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
       let mut args=List<Parameter>.make()
       if !take(&mut c,b")") {
         while true {
-          let arg=run parameter(&mut c,&args)
+          let arg=run parameter(&mut c,&args,false)
           if legacyWords && !equal(bytes(source,arg.typeName),b"Address") && !equal(bytes(source,arg.typeName),b"U256") {fail ContractError.Unsupported}
           run args.append(arg)
           run ABI.signature(&mut signature,bytes(source,arg.typeName))

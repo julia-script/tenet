@@ -1,0 +1,58 @@
+# A finite observation used by the independent Cancun anchor replay.
+# The driver supplies each foreign reply and returned account from py-evm.
+type AnchorReturns<-S: Data> is Data:
+  AnchorEmpty{}
+  AnchorAnswer{back: S, balance: N.U256, reply: F.Reply, rest: AnchorReturns<S>}
+
+type AnchorEnd<-S: Data> is Data:
+  AnchorComplete{state: S, output: F.Bytes}
+  AnchorReverted{error: F.Bytes}
+  AnchorIncomplete{}
+
+type AnchorCall<-S: Data> is Data:
+  AnchorPaid{state: S, request: F.Request}
+  AnchorAsked{state: S, query: F.Query}
+
+type AnchorReceipt<-S: Data> is Data:
+  AnchorReceipt{result: AnchorEnd<S>, calls: List<&2,AnchorCall<S>>, logs: List<&2,F.Log>}
+
+def anchor_missing(-S: Data) -> AnchorReceipt<S>:
+  AnchorReceipt{AnchorIncomplete{},Nil{},Nil{}}
+
+def anchor_terminal(-S: Data,result: AnchorEnd<S>,rest: AnchorReturns<S>) -> AnchorReceipt<S>:
+  match rest:
+    case AnchorEmpty{}: AnchorReceipt{result,Nil{},Nil{}}
+    case AnchorAnswer{a,b,c,d}: anchor_missing(S)
+
+def anchor_logs(-S: Data,done: AnchorEnd<S>,event: F.Log,logs: List<&2,F.Log>) -> List<&2,F.Log>:
+  match done:
+    case AnchorComplete{s,data}: Con{event,logs}
+    case AnchorReverted{error}: Nil{}
+    case AnchorIncomplete{}: Nil{}
+
+def anchor_emit(-S: Data,event: F.Log,receipt: AnchorReceipt<S>) -> AnchorReceipt<S>:
+  match receipt:
+    case AnchorReceipt{+done,calls,logs}: AnchorReceipt{done,calls,anchor_logs(S,done,event,logs)}
+
+def anchor_record(-S: Data,call: AnchorCall<S>,receipt: AnchorReceipt<S>) -> AnchorReceipt<S>:
+  match receipt:
+    case AnchorReceipt{done,calls,logs}: AnchorReceipt{done,Con{call,calls},logs}
+
+def anchor_resume(-S: Data,call: AnchorCall<S>,next: S -> N.U256 -> F.Reply -> F.Run<S>,answers: AnchorReturns<S>,
+                  go: F.Run<S> -> AnchorReturns<S> -> AnchorReceipt<S>) -> AnchorReceipt<S>:
+  match answers:
+    case AnchorEmpty{}: anchor_missing(S)
+    case AnchorAnswer{back,b,reply,rest}: anchor_record(S,call,go(next(back,b,reply),rest))
+
+def anchor_step(-S: Data,tree: F.Run<S>,answers: AnchorReturns<S>,go: F.Run<S> -> AnchorReturns<S> -> AnchorReceipt<S>) -> AnchorReceipt<S>:
+  match tree:
+    case F.Over{s,output}: anchor_terminal(S,AnchorComplete{s,output},answers)
+    case F.Stop{error}: anchor_terminal(S,AnchorReverted{error},answers)
+    case F.Logged{ev,rest}: anchor_emit(S,ev,go(rest,answers))
+    case F.Yield{s,req,next}: anchor_resume(S,AnchorPaid{s,req},next,answers,go)
+    case F.Ask{s,q,next}: anchor_resume(S,AnchorAsked{s,q},next,answers,go)
+
+def anchor_observe(-S: Data,fuel: Nat,tree: F.Run<S>,answers: AnchorReturns<S>) -> AnchorReceipt<S>:
+  match fuel:
+    case 0n: anchor_missing(S)
+    case 1n+p: anchor_step(S,tree,answers,t => replies => anchor_observe(S,p,t,replies))
