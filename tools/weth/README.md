@@ -21,6 +21,8 @@ The withdrawal proofs import the frozen contract and use its actual `observed_en
 
 The source-level `guarded.withdrawal` theorem combines these cases into the shared `Stretch.Local` predicate for every calling environment, decoded withdrawal, entered balance and solvent source state. It proves the map-sum invariant for the debited handoff and preserves ordered logs and reply bytes through reentry. The `guarded.total_supply` theorem checks the live ETH balance and the nonpayable refusal on both writable and static frames. Each mutant also yields a checked proof that a local witness requiring the correct debit and stipend implies `Empty`.
 
+The remaining selected-entry receipt proofs cover initialization, all six getters, native receive, fallback, deposit, approve, transfer and transferFrom. The transfer proof follows the checked allowance branch on arbitrary addresses. The finite delegated allowance is reduced before the token updates. Direct and unlimited transfers preserve allowances. The destination reads the balance after the source debit, including when the two addresses coincide. Both kernels check the returned boolean bytes, all indexed event topics and event data, and each empty revert for value, balance, allowance or a read-only frame. Changing the allowance decrement to an increment or swapping the indexed event addresses fails the corresponding proof.
+
 To reproduce the corpus, use an isolated checkout of the reference repository and the same suite patch and compiler settings as the upstream test runner.
 
 ```sh

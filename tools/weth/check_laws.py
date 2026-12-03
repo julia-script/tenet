@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check withdrawal stretches and constructive refutations against the reviewed WETH9 source."""
+"""Check selected-entry WETH9 receipt proofs and their source mutations."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -30,6 +30,24 @@ def main():
         positive = root / "guarded.tenet"
         shutil.copyfile(HERE / positive.name, positive)
         subprocess.run([tenet, "prove", "--verdict", positive], check=True)
+        for name in ("views", "ledger", "transfers"):
+            proof = root / f"{name}.tenet"
+            shutil.copyfile(HERE / proof.name, proof)
+            subprocess.run([tenet, "prove", "--verdict", proof], check=True)
+        transfers = root / "transfers.tenet"
+        for old, new, theorem in [
+            (b"self.allowances[src][caller] := U256.sub_wrap(old,wad)",
+             b"self.allowances[src][caller] := U256.add_wrap(old,wad)", "charged__branch"),
+            (b"Tx.emit(Transfer{src,dst,wad})", b"Tx.emit(Transfer{dst,src,wad})", "finished"),
+        ]:
+            if original.count(old) != 1:
+                raise ValueError("the transfer mutation site must be unique")
+            source.write_bytes(original.replace(old, new))
+            subprocess.run([tenet, "prove", "--check-only", source], check=True)
+            rejected = subprocess.run([tenet, "prove", "--check-only", transfers], capture_output=True, text=True)
+            if rejected.returncode == 0 or f"native type check rejected {theorem}" not in rejected.stderr:
+                raise AssertionError(f"the changed transfer must fail its receipt proof: {rejected.stderr}")
+        source.write_bytes(original)
         refuter = root / "refutations.tenet"
         shutil.copyfile(HERE / refuter.name, refuter)
         rejected = subprocess.run([tenet, "prove", "--check-only", refuter], capture_output=True, text=True)
@@ -43,7 +61,7 @@ def main():
                 raise ValueError("the withdrawal mutation site must be unique")
             source.write_bytes(original.replace(old, new))
             subprocess.run([tenet, "prove", "--verdict", refuter], check=True)
-    print("Both kernels checked the guarded withdrawal and supply stretches and two refutations of an incorrect Local handoff.")
+    print("Both kernels checked the WETH9 entry receipts. Four well-typed source mutations violate their respective claims.")
 
 
 if __name__ == "__main__":

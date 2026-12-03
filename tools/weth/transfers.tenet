@@ -1,0 +1,171 @@
+import Base
+import ./weth.tenet as W
+import ./withdraw.tenet as V
+import ./guarded.tenet as G
+import ./ledger.tenet as K
+import Tenet.Numbers as N
+import Tenet.Maps as M
+import Tenet.Frame as F
+import Tenet.Chain as C
+import Tenet.Runtime as R
+import Tenet.Uniform as U
+
+type Move is Data:
+  Movement{source: F.Address,destination: F.Address,value: N.U256,agent: F.Address}
+def src(m: Move) -> F.Address:
+  match m:
+    case Movement{a,z,v,c}: a
+def dst(m: Move) -> F.Address:
+  match m:
+    case Movement{a,z,v,c}: z
+def wad(m: Move) -> N.U256:
+  match m:
+    case Movement{a,z,v,c}: v
+def caller(m: Move) -> F.Address:
+  match m:
+    case Movement{a,z,v,c}: c
+def limit(+m: Move,s: W.WrappedEther) -> N.U256:
+  M.nested_get(W.WrappedEther.read.allowances(s),src(m),caller(m))
+def spending(+m: Move,s: W.WrappedEther) -> Bool:
+  Bool.and(Bool.not(Cmp.is_eq(Word.cmp(160n,caller(m),src(m)))),Bool.not(Cmp.is_eq(Word.cmp(256n,limit(m,s),N.U256.max()))))
+def set_limit(+m: Move,old: N.U256,+s: W.WrappedEther) -> W.WrappedEther:
+  W.WrappedEther.write.allowances(M.nested_put(W.WrappedEther.read.allowances(s),src(m),caller(m),Word.sub(256n,old,wad(m))),s)
+def debit(+m: Move,+s: W.WrappedEther) -> W.WrappedEther:
+  W.WrappedEther.write.balances(M.put(W.WrappedEther.read.balances(s),src(m),Word.sub(256n,V.credited(s,src(m)),wad(m))),s)
+def moved(+m: Move,s: W.WrappedEther) -> W.WrappedEther:
+  +debited = debit(m,s)
+  W.WrappedEther.write.balances(M.put(W.WrappedEther.read.balances(debited),dst(m),Word.add(256n,V.credited(debited,dst(m)),wad(m))),debited)
+def topic() -> N.U256:
+  V.join(32n,224n,R.bits(4112757743),V.join(32n,192n,R.bits(687168077),V.join(32n,160n,R.bits(1673830678),V.join(32n,128n,R.bits(2502666225),V.join(32n,96n,R.bits(4231499178),V.join(32n,64n,R.bits(1774366824),V.join(32n,32n,R.bits(467847323),R.bits(3723645613))))))))
+def event(+m: Move) -> F.Log:
+  F.Log{Con{topic(),Con{R.wide(src(m)),Con{R.wide(dst(m)),Nil{}}}},R.bytes(wad(m),Nil{})}
+
+# The continuation after the original optional allowance block reads the
+# destination from the debited state. This also covers src == dst.
+def common(+m: Move,s: W.WrappedEther,b: N.U256,e: C.Env) -> F.Run<W.WrappedEther>:
+  W.continuation.move.s3(src(m),dst(m),wad(m),Unit{},caller(m),Nil{})(e,s,b,x => st => wei => F.Over{st,K.yes()})
+def finished(+m: Move,ro: Bool,+s: W.WrappedEther,+b: N.U256,a: F.Address,p: N.U256,t: N.U256,n: N.U256,self: F.Address,id: N.U256) ->
+    {common(m,s,b,C.Env{a,p,t,n,self,id,ro}) == K.tree(ro,moved(m,s),K.yes(),event(m)) : F.Run<W.WrappedEther>}:
+  match ro:
+    case True{}: {==}
+    case False{}: {==}
+
+# Expose the source's guard and continuation at a symbolic allowance. Both
+# branches of the source Bool match are retained until a spend decision.
+def allowed(+m: Move,old: N.U256) -> Bool: Cmp.is_le(Word.cmp(256n,wad(m),old))
+def branch(flag: Bool,+m: Move,s: W.WrappedEther,b: N.U256,+e: C.Env) -> F.Run<W.WrappedEther>:
+  C.Tx.bind(W.WrappedEther,F.Bytes,F.Bytes,C.Tx.bind(W.WrappedEther,Bool,F.Bytes,C.Tx.pure(W.WrappedEther,Bool,flag),
+      W.branch.move.s2(src(m),dst(m),wad(m),Unit{},caller(m))),x => W.continuation.move.s3(src(m),dst(m),wad(m),Unit{},caller(m),x))(e,s,b,x => st => wei => F.Over{st,K.yes()})
+def original(+m: Move,s: W.WrappedEther,b: N.U256,e: C.Env) -> F.Run<W.WrappedEther>:
+  W.continuation.move.s2(src(m),dst(m),wad(m),Unit{},caller(m))(e,s,b,x => st => wei => F.Over{st,K.yes()})
+def branches(+m: Move,+s: W.WrappedEther,+b: N.U256,+e: C.Env) ->
+    {original(m,s,b,e) == branch(spending(m,s),m,s,b,e) : F.Run<W.WrappedEther>}:
+  match e:
+    case C.Env{a,p,t,n,self,id,ro}: {==}
+
+def adjusted(spend: Bool,+m: Move,+s: W.WrappedEther) -> W.WrappedEther:
+  match spend:
+    case True{}: set_limit(m,limit(m,s),s)
+    case False{}: s
+def refused(spend: Bool,enough: Bool,ro: Bool) -> Bool:
+  match spend:
+    case False{}: ro
+    case True{}: K.refuse(enough,ro)
+def wanted(+m: Move,+s: W.WrappedEther,spend: Bool,blocked: Bool) -> F.Run<W.WrappedEther>:
+  K.tree(blocked,moved(m,adjusted(spend,m,s)),K.yes(),event(m))
+def guarded(+m: Move,ok: Bool,+s: W.WrappedEther,b: N.U256,+e: C.Env) -> F.Run<W.WrappedEther>:
+  U.guard(W.WrappedEther,Unit,ok,Nil{},C.Tx.pure(W.WrappedEther,Unit,Unit{}))(e,s,b,
+    u => st => funds => U.write(W.WrappedEther,changed => set_limit(m,limit(m,s),changed))(e,st,funds,
+      z => end => wei => common(m,end,wei,e)))
+def charged(+m: Move,ok: Bool,ro: Bool,+s: W.WrappedEther,+b: N.U256,+a: F.Address,p: N.U256,t: N.U256,n: N.U256,self: F.Address,id: N.U256) ->
+    {guarded(m,ok,s,b,C.Env{a,p,t,n,self,id,ro}) == wanted(m,s,True{},K.refuse(ok,ro)) : F.Run<W.WrappedEther>}:
+  match ok ro:
+    case False{} flag: {==}
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+def charged_frame(+m: Move,ok: Bool,+s: W.WrappedEther,+b: N.U256,e: C.Env) ->
+    {guarded(m,ok,s,b,e) == wanted(m,s,True{},K.refuse(ok,U.static(e))) : F.Run<W.WrappedEther>}:
+  match e:
+    case C.Env{a,p,t,n,self,id,ro}: charged(m,ok,ro,s,b,a,p,t,n,self,id)
+def skipped(+m: Move,+s: W.WrappedEther,+b: N.U256,e: C.Env) ->
+    {branch(False{},m,s,b,e) == wanted(m,s,False{},U.static(e)) : F.Run<W.WrappedEther>}:
+  match e:
+    case C.Env{a,p,t,n,self,id,ro}: finished(m,ro,s,b,a,p,t,n,self,id)
+def charged_branch(+m: Move,+s: W.WrappedEther,+b: N.U256,+e: C.Env) ->
+    {branch(True{},m,s,b,e) == guarded(m,allowed(m,limit(m,s)),s,b,e) : F.Run<W.WrappedEther>}:
+  {==}
+def allowance_branch(spend: Bool,+m: Move,+s: W.WrappedEther,+b: N.U256,+e: C.Env) ->
+    {branch(spend,m,s,b,e) == wanted(m,s,spend,refused(spend,allowed(m,limit(m,s)),U.static(e))) : F.Run<W.WrappedEther>}:
+  match spend:
+    case False{}: skipped(m,s,b,e)
+    case True{}:
+      %Equal.sym(F.Run<W.WrappedEther>,branch(True{},m,s,b,e),guarded(m,allowed(m,limit(m,s)),s,b,e),charged_branch(m,s,b,e)) : {_ == wanted(m,s,True{},K.refuse(allowed(m,limit(m,s)),U.static(e))) : F.Run<W.WrappedEther>}
+      charged_frame(m,allowed(m,limit(m,s)),s,b,e)
+
+type Route is Data:
+  Direct{to: F.Address,amount: N.U256}
+  Delegated{owner: F.Address,to: F.Address,amount: N.U256}
+def method(route: Route) -> W.Call:
+  match route:
+    case Direct{to,v}: W.Call.transfer{to,v}
+    case Delegated{owner,to,v}: W.Call.transferFrom{owner,to,v}
+def movement(route: Route,+a: F.Address) -> Move:
+  match route:
+    case Direct{to,v}: Movement{a,to,v,a}
+    case Delegated{owner,to,v}: Movement{owner,to,v,a}
+def funded(+m: Move,s: W.WrappedEther) -> Bool:
+  G.credit(wad(m),s,src(m))
+def decision(+m: Move,+s: W.WrappedEther,ro: Bool) -> Bool:
+  refused(spending(m,s),allowed(m,limit(m,s)),ro)
+def allowance(+m: Move,+s: W.WrappedEther,+b: N.U256,+e: C.Env) ->
+    {original(m,s,b,e) == wanted(m,s,spending(m,s),decision(m,s,U.static(e))) : F.Run<W.WrappedEther>}:
+  %Equal.sym(F.Run<W.WrappedEther>,original(m,s,b,e),branch(spending(m,s),m,s,b,e),branches(m,s,b,e)) : {_ == wanted(m,s,spending(m,s),decision(m,s,U.static(e))) : F.Run<W.WrappedEther>}
+  allowance_branch(spending(m,s),m,s,b,e)
+
+# The outer guard checks the sender's token balance before considering allowance.
+def balances(ok: Bool,+m: Move,s: W.WrappedEther,b: N.U256,+e: C.Env) -> F.Run<W.WrappedEther>:
+  U.guard(W.WrappedEther,Unit,ok,Nil{},C.Tx.pure(W.WrappedEther,Unit,Unit{}))(e,s,b,
+    u => st => wei => original(m,st,wei,e))
+def runs(ok: Bool,+m: Move,+s: W.WrappedEther,+b: N.U256,+e: C.Env) ->
+    {balances(ok,m,s,b,e) == wanted(m,s,spending(m,s),K.refuse(ok,decision(m,s,U.static(e)))) : F.Run<W.WrappedEther>}:
+  match ok:
+    case False{}: {==}
+    case True{}: allowance(m,s,b,e)
+def body(free: Bool,route: Route,s: W.WrappedEther,b: N.U256,e: C.Env) -> F.Run<W.WrappedEther>:
+  U.guard(W.WrappedEther,F.Bytes,free,Nil{},V.action(W.WrappedEther,W.method(method(route))))(e,s,b,x => end => wei => F.Over{end,x})
+def method_balance(+route: Route,+s: W.WrappedEther,+b: N.U256,+e: C.Env) ->
+    {body(True{},route,s,b,e) == balances(funded(movement(route,U.caller(e)),s),movement(route,U.caller(e)),s,b,e) : F.Run<W.WrappedEther>}:
+  match route e:
+    case Direct{to,v} C.Env{a,p,t,n,self,id,ro}: {==}
+    case Delegated{owner,to,v} C.Env{a,p,t,n,self,id,ro}: {==}
+def blocked(free: Bool,+m: Move,+s: W.WrappedEther,ro: Bool) -> Bool:
+  K.refuse(free,K.refuse(funded(m,s),decision(m,s,ro)))
+def public(free: Bool,+route: Route,+s: W.WrappedEther,+b: N.U256,+e: C.Env) ->
+    {body(free,route,s,b,e) == wanted(movement(route,U.caller(e)),s,spending(movement(route,U.caller(e)),s),blocked(free,movement(route,U.caller(e)),s,U.static(e))) : F.Run<W.WrappedEther>}:
+  match free:
+    case False{}: {==}
+    case True{}:
+      +m = movement(route,U.caller(e))
+      %Equal.sym(F.Run<W.WrappedEther>,body(True{},route,s,b,e),balances(funded(m,s),m,s,b,e),method_balance(route,s,b,e)) : {_ == wanted(m,s,spending(m,s),blocked(True{},m,s,U.static(e))) : F.Run<W.WrappedEther>}
+      runs(funded(m,s),m,s,b,e)
+def expected(+route: Route,+s: W.WrappedEther,+e: C.Env) -> F.Run<W.WrappedEther>:
+  +m = movement(route,U.caller(e))
+  wanted(m,s,spending(m,s),blocked(G.fee(C.pay(e)),m,s,U.static(e)))
+def typed(+route: Route,+s: W.WrappedEther,+b: N.U256,+e: C.Env) ->
+    {V.chosen(Some{method(route)},s,b,e) == expected(route,s,e) : F.Run<W.WrappedEther>}:
+  match route:
+    case Direct{to,v}: public(G.fee(C.pay(e)),Direct{to,v},s,b,e)
+    case Delegated{owner,to,v}: public(G.fee(C.pay(e)),Delegated{owner,to,v},s,b,e)
+def selected(+route: Route,+s: W.WrappedEther,+b: N.U256,+e: C.Env,+d: F.Bytes,
+    selection: {Some{method(route)} == W.decode(d) : Maybe<&2,W.Call>}) ->
+    {W.observed_entry(s,b,e,d) == expected(route,s,e) : F.Run<W.WrappedEther>}:
+  %selection : {V.chosen(_,s,b,e) == expected(route,s,e) : F.Run<W.WrappedEther>}
+  typed(route,s,b,e)
+def claim(+m: Move,+s: W.WrappedEther,b: N.U256,+e: C.Env,d: F.Bytes,actual: F.Run<W.WrappedEther>) -> Type:
+  K.receipt(blocked(G.fee(C.pay(e)),m,s,U.static(e)),moved(m,adjusted(spending(m,s),m,s)),K.yes(),event(m),actual,e,d,s,b)
+def transfers(+route: Route,+s: W.WrappedEther,+b: N.U256,+e: C.Env,+d: F.Bytes,
+    selection: {Some{method(route)} == W.decode(d) : Maybe<&2,W.Call>}) ->
+    claim(movement(route,U.caller(e)),s,b,e,d,W.observed_entry(s,b,e,d)):
+  +m = movement(route,U.caller(e))
+  %Equal.sym(F.Run<W.WrappedEther>,W.observed_entry(s,b,e,d),expected(route,s,e),selected(route,s,b,e,d,selection)) : claim(m,s,b,e,d,_)
+  K.exact(blocked(G.fee(C.pay(e)),m,s,U.static(e)),moved(m,adjusted(spending(m,s),m,s)),K.yes(),event(m),e,d,s,b)
