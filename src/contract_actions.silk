@@ -22,7 +22,7 @@ pub struct Lens {pub name:Span,pub read:TermId,pub write:TermId,pub outer:usize,
 impl Copy for Lens {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
 impl Copy for Step {}
-struct Context<'a> {source:&'a [u8],fields:&'a [Lens],errors:&'a [CustomError],events:&'a [Decl],interfaces:&'a [Interfaces.Method],state:TermId,word:TermId,bytes:TermId,unit:TermId,width:TermId}
+struct Context<'a> {source:&'a [u8],fields:&'a [Lens],errors:&'a [CustomError],events:&'a [Decl],interfaces:&'a [Interfaces.Method],helpers:&'a [CS.Helper],state:TermId,word:TermId,bytes:TermId,unit:TermId,width:TermId}
 impl<'a> Copy for Context<'a> {}
 effect fn field(ctx:&Context<'_>,to:Span) -> Lens ! ContractError {
   let mut i:usize=0
@@ -350,6 +350,37 @@ effect fn query(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Sp
   let k=run lam(&mut b.*,Quantity.Affine,ask)
   return run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,queryType,ty,checked,k],3)
 }
+effect fn helper(row:&Cursor<'_>,ctx:&Context<'_>) -> usize ! ContractError {
+  let mut c=Cursor{source:row.source,at:row.at,end:row.end}
+  CS.skip(&mut c)
+  if c.at==c.end || (c.source[c.at]>=48 && c.source[c.at]<=57) {return usize.MAX}
+  let token=run CS.ident(&mut c)
+  if !CS.take(&mut c,b"(") {return usize.MAX}
+  let mut i:usize=0
+  while i<ctx.helpers.length {
+    if equal(CS.bytes(ctx.source,ctx.helpers[i].name),CS.bytes(ctx.source,token)) {return i}
+    i=i+1
+  }
+  return usize.MAX
+}
+
+effect fn helperValue(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>,depth:usize) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if depth>=64 {fail ContractError.Unsupported}
+  let index=run helper(&row.*,ctx)
+  if index==usize.MAX {
+    let value=run expression(&mut b.*,&mut row.*,ctx,locals,2,0)
+    return run inspect(&mut b.*,ctx,value,ctx.word)
+  }
+  drop run CS.ident(&mut row.*)
+  run CS.need(&mut row.*,b"(")
+  let left=run helperValue(&mut b.*,&mut row.*,ctx,locals,depth+1)
+  run CS.need(&mut row.*,b",")
+  let right=run helperValue(&mut b.*,&mut row.*,ctx,locals,depth+1)
+  run CS.need(&mut row.*,b")")
+  return run call(&mut b.*,b"access_3a_binary",&[ctx.state,ctx.helpers[index].function,left,right],1)
+}
+
 effect fn boundArguments(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>) -> [TermId;2]
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   run CS.need(&mut row.*,b"(")
@@ -359,7 +390,7 @@ effect fn boundArguments(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals
   run CS.need(&mut row.*,b")")
   return [lo,hi]
 }
-effect fn quoted(row:&mut Cursor<'_>) -> Bytes ! ContractError | OutOfMemoryError ? &mut Allocator {
+pub effect fn quoted(row:&mut Cursor<'_>) -> Bytes ! ContractError | OutOfMemoryError ? &mut Allocator {
   run CS.need(&mut row.*,b"\"")
   let mut data=Bytes.make()
   while row.at<row.end {
@@ -693,9 +724,18 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
         continue
       }
       let f=run field(&ctx,target)
-      let keys=run mapKeys(&mut b.*,&mut row,&ctx,&locals,f,0)
+      let keysAt=row.at
+      let mut keys=run mapKeys(&mut b.*,&mut row,&ctx,&locals,f,0)
       run CS.need(&mut row,b":=")
-      let value=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
+      let value=if (run helper(&row,&ctx))!=usize.MAX {
+        let computed=run helperValue(&mut b.*,&mut row,&ctx,&locals,0)
+        run steps.append(Step{action:computed,result:ctx.word,binder:Quantity.Affine})
+        run locals.append(Span{start:row.at,end:row.at})
+        run types.append(ctx.word)
+        let mut keyRow=Cursor{source:source,at:keysAt,end:row.end}
+        keys=run mapKeys(&mut b.*,&mut keyRow,&ctx,&locals,f,0)
+        run variable(&mut b.*,2)
+      } else {run expression(&mut b.*,&mut row,&ctx,&locals,2,0)}
       run CS.done(&mut row)
       let st=run variable(&mut b.*,0)
       let fieldValue=if f.outer==0 {value} else {run mapAccess(&mut b.*,f,&keys,st,value,true)}
@@ -746,6 +786,11 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       }
       let read=if CS.take(&mut row,b"Tx.fit(") {run fit(&mut b.*,&mut row,&ctx,&locals)}
         else if CS.take(&mut row,b"Tx.ask(") {run query(&mut b.*,&mut row,&ctx,&locals)}
+        else if (run helper(&row,&ctx))!=usize.MAX {
+          let value=run helperValue(&mut b.*,&mut row,&ctx,&locals,0)
+          run CS.done(&mut row)
+          value
+        }
         else {
           let value=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
           run CS.done(&mut row)
@@ -767,9 +812,9 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
   return term
 }
 
-pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],interfaces:&[Interfaces.Method],at:&mut Span,prefix:&[u8],members:&[Member]) -> TermId
+pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],interfaces:&[Interfaces.Method],helpers:&[CS.Helper],at:&mut Span,prefix:&[u8],members:&[Member]) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
-  let ctx=Context{source:source,fields:fields,errors:errors,events:events,interfaces:interfaces,state:state,word:run reference(&mut b.*,b"numbers_3a_U256"),
+  let ctx=Context{source:source,fields:fields,errors:errors,events:events,interfaces:interfaces,helpers:helpers,state:state,word:run reference(&mut b.*,b"numbers_3a_U256"),
     bytes:run reference(&mut b.*,b"trace_3a_Bytes"),unit:run reference(&mut b.*,b"Unit"),width:run nat(&mut b.*,256)}
   let mut locals=List<Span>.make()
   let mut i:usize=0

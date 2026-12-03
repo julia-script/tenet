@@ -32,15 +32,15 @@ contract Queries {
 """
 
 
-def runtime(compiler, work):
-    query = {"language": "Solidity", "sources": {"Queries.sol": {"content": SOLIDITY}},
-             "settings": {"evmVersion": "cancun", "outputSelection": {"*": {"Queries": ["evm.deployedBytecode.object"]}}}}
+def runtime(compiler, work, source=SOLIDITY, contract="Queries"):
+    query = {"language": "Solidity", "sources": {"Queries.sol": {"content": source}},
+             "settings": {"evmVersion": "cancun", "outputSelection": {"*": {contract: ["evm.deployedBytecode.object"]}}}}
     with (work / "solc.json").open("w+") as out:
         subprocess.run([compiler, "--standard-json"], input=json.dumps(query), text=True, stdout=out, check=True)
         out.seek(0)
         parsed = out.read()
     result = json.loads(parsed[parsed.index("{"):])
-    return bytes.fromhex(result["contracts"]["Queries.sol"]["Queries"]["evm"]["deployedBytecode"]["object"])
+    return bytes.fromhex(result["contracts"]["Queries.sol"][contract]["evm"]["deployedBytecode"]["object"])
 
 
 def execute(code, signature, payload, refused):
