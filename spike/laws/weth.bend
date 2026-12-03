@@ -41,14 +41,14 @@ def received(who: F.Address,v: N.U256,s: Account,b: N.U256,r: F.Reply,k: F.Bytes
   match r:
     case F.Good{x}: F.Logged{note(who,v),k(Nil{},s,b)}
     case F.Bad{x}: F.Stop{x}
-def withdraw(ok: Bool,+who: F.Address,+v: N.U256,s: Account,k: F.Bytes -> Account -> N.U256 -> F.Run<Account>) -> F.Run<Account>:
+def withdraw(ok: Bool,+who: F.Address,+v: N.U256,s: Account,b: N.U256,k: F.Bytes -> Account -> N.U256 -> F.Run<Account>) -> F.Run<Account>:
   match ok:
     case False{}: F.Stop{Nil{}}
     case True{}:
-      F.Yield{debit(s,who,v),req(who,v),
-        back => funds => r => B.deliver(Account,B.limit(),r,ack => received(who,v,back,funds,ack,k))}
+      U.yield_mode(Account,False{},debit(s,who,v),b,req(who,v),
+        ack => back => funds => received(who,v,back,funds,ack,k))
 def action(+v: N.U256) -> C.Tx(Account,F.Bytes):
-  +e => +s => +b => k => withdraw(eligible(e,s,b,v),U.caller(e),v,s,k)
+  +e => +s => +b => k => withdraw(eligible(e,s,b,v),U.caller(e),v,s,b,k)
 # The deposit arm is used by the concrete nested-frame witness below.
 def deposit_note(who: F.Address,v: N.U256) -> F.Log:
   +sig = R.word_or(ABI.Abi.word(R.prefix(3791649988,R.prefix(2453472437,R.prefix(1509216922,R.prefix(2348575962,R.prefix(82533133,R.prefix(1011222353,R.prefix(3258985564,R.prefix(1556680860,Nil{}))))))))),zero())
@@ -66,13 +66,17 @@ def method(call: Method) -> U.Method<Account>:
       U.Nonpayable{C.Tx.bind(Account,N.U256,F.Bytes,U.balance(Account),b => C.Tx.pure(Account,F.Bytes,R.bytes(b,Nil{})))}
     case Withdraw{v}: U.Nonpayable{action(v)}
     case Deposit{}: U.Payable{+e => s => b => k => deposit(U.static(e),U.caller(e),C.pay(e),s,b,k)}
-def amount(w: Maybe<&2,N.U256>) -> Maybe<&2,Method>:
-  match w:
-    case Some{x}: Some{Withdraw{x}}
-    case None{}: None{}
+# A solc 0.4.26 static argument is a CALLDATALOAD. It right-pads the
+# last word and does not reject extra trailing bytes after the last argument.
+def legacy_bytes(n: Nat,data: F.Bytes) -> F.Bytes:
+  match n data:
+    case 0n any: Nil{}
+    case 1n+p Nil{}: ABI.Abi.zeros(1n+p)
+    case 1n+p Con{head,tail}: Con{head,legacy_bytes(p,tail)}
+def argument(data: F.Bytes) -> N.U256: R.word_or(ABI.Abi.word(legacy_bytes(32n,data)),zero())
 def select(+id: Word(32n),+xs: F.Bytes) -> Maybe<&2,Method>:
   Bool.pick(Maybe<&2,Method>,Cmp.is_eq(Word.cmp(32n,id,R.bits(404098525))),Some{Supply{}},
-    Bool.pick(Maybe<&2,Method>,Cmp.is_eq(Word.cmp(32n,id,R.bits(773487949))),amount(ABI.Abi.word(xs)),Bool.pick(Maybe<&2,Method>,Cmp.is_eq(Word.cmp(32n,id,R.bits(3504541104))),Some{Deposit{}},None{})))
+    Bool.pick(Maybe<&2,Method>,Cmp.is_eq(Word.cmp(32n,id,R.bits(773487949))),Some{Withdraw{argument(xs)}},Bool.pick(Maybe<&2,Method>,Cmp.is_eq(Word.cmp(32n,id,R.bits(3504541104))),Some{Deposit{}},None{})))
 def decode(data: F.Bytes) -> Maybe<&2,Method>:
   R.selector(Maybe<&2,Method>,ABI.Abi.take(4n,data),select,None{})
 def entry(s: Account,b: N.U256,e: C.Env,d: F.Bytes) -> F.Run<Account>:
@@ -130,7 +134,7 @@ def bad_local(flag: Bool,+e: C.Env,+d: F.Bytes,+s: Account,+b: N.U256,+who: F.Ad
     case False{}:
       shift(Bool,f => bad(f,x,L.Reverted{Nil{}},Nil{}),False{},B.allowed(B.limit(),x),eq,({==},{==}))
 def withdrawal(ok: Bool,+e: C.Env,+d: F.Bytes,+s: Account,+b: N.U256,+who: F.Address,+v: N.U256) ->
-    checked(expect(ok,who,v),withdraw(ok,who,v,s,done),opening(e,d,s,b),b):
+    checked(expect(ok,who,v),withdraw(ok,who,v,s,b,done),opening(e,d,s,b),b):
   match ok:
     case False{}: ({==},{==})
     case True{}:
@@ -201,3 +205,9 @@ def low(w: N.U256) -> Bool:
     case WCon{bit,rest}: bit
 def whole_call_refuted(h: wrong(F.finish(Account,schedule(),one(),entry(start(),one(),env(zero()),withdraw_data())))) -> Empty:
   P.incompatible(Equal.cong(N.U256,Bool,low,one(),zero(),h))
+
+
+def short_withdraw() -> {decode(R.prefix(773487949,Nil{})) == Some{Withdraw{zero()}} : Maybe<&2,Method>}:
+  {==}
+def trailing_withdraw() -> {decode(R.prefix(773487949,R.bytes(one(),Con{Word.zero(8n),Nil{}}))) == Some{Withdraw{one()}} : Maybe<&2,Method>}:
+  {==}
