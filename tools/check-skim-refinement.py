@@ -74,7 +74,7 @@ def image(runtime):
     return ctor.image()
 
 
-def assemble(change=None, hook=False):
+def assemble(change=None, hook=False, prefix=False):
     c = Cancun()
     require(c, ("EQ", "CALLDATASIZE", 36))
     c.jump("bad", "CALLVALUE")
@@ -101,7 +101,10 @@ def assemble(change=None, hook=False):
         c.emit(("RETURNDATACOPY", 75, 0, "RETURNDATASIZE"))
         c.emit(("REVERT", 75, "RETURNDATASIZE"))
         c.label(("balance", index))
-        require(c, ("EQ", 32, "RETURNDATASIZE"))
+        if prefix:
+            c.jump("bad", ("LT", "RETURNDATASIZE", 32))
+        else:
+            require(c, ("EQ", 32, "RETURNDATASIZE"))
         at = 210 + 32 * index
         c.emit(("RETURNDATACOPY", at, 0, 32))
         balance = ("MLOAD", 210 if index and change == "earlier-reply" else at)
@@ -144,7 +147,7 @@ def rename_pair_slots(address, allocation):
     }
 
 
-def reentry(runtime):
+def reentry(runtime, prefix=False):
     pair, owner, first, second, rotated, dst = (x.to_bytes(20, "big") for x in range(0xAB01, 0xAB07))
     state = CancunVM.get_state_class()(
         AtomicDB(), ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0), BLANK_ROOT_HASH
@@ -165,7 +168,7 @@ def reentry(runtime):
         c.emit("STOP")
         c.label("view")
         c.emit(("MSTORE", 0, balance))
-        c.emit(("RETURN", 0, 32))
+        c.emit(("RETURN", 0, 36 if prefix else 32))
         c.reject()
         state.set_code(address, c.image())
     msg = Message(3_000_000, pair, owner, 0, signature("skim(address)") + dst.rjust(32, b"\0"), runtime)
@@ -188,6 +191,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("tenet", "frontend", "book", "corpus", "source", "anchor-tools"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--v1", action="store_true", help="Use the two Solidity v1 query declarations")
     a = parser.parse_args()
     tool, book = a.tenet.resolve(), a.book.resolve()
     sys.path.insert(0, str(a.anchor_tools.resolve()))
@@ -196,6 +200,9 @@ def main():
     assert len(frozen["cases"]) == 11
     assert sum(len(case["children"]) for case in frozen["cases"]) == 28
     fixture = (TOOLS / "fixtures/checked-pair-skim.tenet").read_text()
+    if a.v1:
+        for name in ("Asset", "Factory"):
+            fixture = fixture.replace("interface " + name + ":", "@abi(solidity_v1)\ninterface " + name + ":")
     raw = a.source.read_text()
     assert fixture == (
         raw[: raw.index("event Transfer{")]
@@ -225,12 +232,12 @@ def main():
             return tuple(bytes.fromhex(d[k][2:]) for k in ("bytecode", "deployedBytecode"))
 
         c, r = native(book)
-        alternate = assemble()
+        alternate = assemble(prefix=a.v1)
         for creation, code in ((c, r), (image(alternate), alternate)):
             verify(tool, book, work, creation, code, True)
             assert not compare(creation, code)
         for change in ("earlier-reply", "missing-call"):
-            altered = assemble(change)
+            altered = assemble(change, prefix=a.v1)
             assert compare(image(altered), altered), change
             verify(tool, book, work, image(altered), altered, False)
         source = work / "rotate.tenet"
@@ -242,13 +249,13 @@ def main():
             check=True,
         )
         c, r = native(rotated)
-        second = assemble(hook=True)
+        second = assemble(hook=True, prefix=a.v1)
         for creation, code in ((c, r), (image(second), second)):
             verify(tool, rotated, work, creation, code, True)
-            reentry(code)
-        stale = assemble("early-target", True)
+            reentry(code, prefix=a.v1)
+        stale = assemble("early-target", hook=True, prefix=a.v1)
         try:
-            reentry(stale)
+            reentry(stale, prefix=a.v1)
         except AssertionError:
             pass
         else:

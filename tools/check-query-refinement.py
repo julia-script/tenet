@@ -25,7 +25,7 @@ WORD_MAX = 2**256 - 1
 METHODS = (("probe()", "balanceOf(address)", TOKEN), ("fee()", "feeTo()", FACTORY))
 
 
-def alternative(change=None):
+def alternative(change=None, prefix=False):
     code = Code()
     require(code, ("EQ", "CALLDATASIZE", 4))
     code.jump("bad", "CALLVALUE")
@@ -60,12 +60,19 @@ def alternative(change=None):
         else:
             code.emit(("REVERT", 0, 0))
         code.label(method+"ok")
-        if change == "extra-bytes":
+        if change == "extra-bytes" or (prefix and change != "exact-size"):
             code.jump("bad", ("LT", "RETURNDATASIZE", 32))
         else:
             require(code, ("EQ", 32, "RETURNDATASIZE"))
         code.emit(("RETURNDATACOPY", 75, 0, 32))
-        if index and change != "dirty-address":
+        if index and prefix and change != "reject-dirty":
+            if change != "no-mask":
+                code.emit(("MLOAD", 75))
+                code.emit(2**(159 if change == "mask-159" else 160)-1)
+                code.raw.append(0x16)
+                code.emit(75)
+                code.emit("MSTORE")
+        elif index and change != "dirty-address":
             code.jump("bad", ("GT", ("MLOAD", 75), 2**160-1))
         code.emit(("RETURN", 76 if change == "wrong-result" else 75, 32))
     return code.image()
@@ -101,10 +108,57 @@ def expected(index, payload, good):
     return True, receiver, data, 0, not good, payload, not accepted, result, ()
 
 
+def check_v1(tool, book, path):
+    out = path / "v1-image.json"
+    process(tool, ["lower-book", book, "-o", out], True)
+    image = json.loads(out.read_bytes())
+    creation, emitted = (bytes.fromhex(image[key][2:]) for key in ("bytecode", "deployedBytecode"))
+    values = [b"", bytes(1), bytes(31), word(0), word(2**159), word(2**200 + 17),
+              word(WORD_MAX), word(50) + b"tail", word(2**255 + 0x7777) + b"tail",
+              bytes(4096), b"x" * 4096, b"x" * 4097]
+    def oracle(index, payload, good):
+        request = expected(index, payload, good)
+        accepted = good and 32 <= len(payload) <= 4096
+        if accepted:
+            value = payload[:32] if index == 0 else bytes(12) + payload[12:32]
+        else:
+            value = payload if not good and len(payload) <= 4096 else b""
+        return (*request[:6], not accepted, value, ())
+
+    for candidate in (emitted, alternative(prefix=True)):
+        verify(tool, book, path, creation if candidate == emitted else install(candidate), candidate, True)
+        for index in range(2):
+            for static in (False, True):
+                for good in (False, True):
+                    for payload in values:
+                        assert execute(candidate, index, payload, good, static) == oracle(index, payload, good)
+
+    for change, index, payload in (
+        ("exact-size", 0, word(50) + b"tail"),
+        ("reject-dirty", 1, word(2**255 + 17)),
+        ("no-mask", 1, word(2**255 + 17) + b"tail"),
+        ("mask-159", 1, word(2**159))
+    ):
+        candidate = alternative(change, prefix=True)
+        assert execute(candidate, index, payload) != oracle(index, payload, True)
+        verify(tool, book, path, install(candidate), candidate, False)
+
+    decls = book.read_text().split("\n\n")
+    i, = [i for i, decl in enumerate(decls) if decl.startswith("access_3a_v1__address : ")]
+    decls[i] = decls[i].split(" =\n", 1)[0] + " =\n  λ_v0 => (.None,())"
+    changed = path / "altered-v1.bendtt"
+    changed.write_text("\n\n".join(decls))
+    process(tool, ["kernel", changed], True)
+    process(tool, ["lower-book", changed, "-o", out], False, "unauthenticated")
+    print("Two layouts each matched 96 Solidity-v1 query runs. Four changed image policies "
+          "and a changed checked decoder were refused.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("tenet", "book", "solc", "frontend-tools", "source"):
         parser.add_argument("--"+name, type=Path, required=True)
+    parser.add_argument("--v1-book", type=Path)
     args = parser.parse_args()
     tool, book = args.tenet.resolve(), args.book.resolve()
     source = args.source.read_text()
@@ -114,6 +168,8 @@ def main():
             assert line.strip() in {x.strip() for x in source.splitlines()}
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
+        if args.v1_book:
+            check_v1(tool, args.v1_book.resolve(), path)
         out = path / "image.json"
         process(tool, ["lower-book", book, "-o", out], True)
         doc = json.loads(out.read_text())

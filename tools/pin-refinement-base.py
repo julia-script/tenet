@@ -20,7 +20,7 @@ if "--available-send" in sys.argv:
                 map__words_3a_NestedTable dispatch_3a_load__word""".split()
 if "--typed-query" in sys.argv:
     sys.argv.remove("--typed-query")
-    roots += """uniform_3a_ask abi_3a_Abi.word runtime_3a_address__result
+    roots += """uniform_3a_ask abi_3a_Abi.word runtime_3a_address__result access_3a_v1__word access_3a_v1__address
                 numbers_3a_Word.low numbers_3a_Word.num trace_3a_Address""".split()
 if "--optional-result" in sys.argv:
     sys.argv.remove("--optional-result")
