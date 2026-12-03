@@ -83,7 +83,8 @@ def main():
                 pool.flush(out)
                 out.write(f"Arithmetic{i} : {{{got} == {want} : (trace_3a_Run -MathSample)}} = {{==}}\n")
         subprocess.run([tenet,"kernel",book],check=True)
-        subprocess.run(["bun",HERE.parent/"runtime/verifier.mjs",book],check=True)
+        official = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
+        subprocess.run([official, book], check=True)
         for a,b in [("return U256.div_floor(x,y)","return U256.div_floor(x,x)"),
                     ("x -? y","recipient -? y"),("Tx<A,U256>: Tx.fit_or","Tx<B,U256>: Tx.fit_or")]:
             subject.write_text(source.replace(a,b))
