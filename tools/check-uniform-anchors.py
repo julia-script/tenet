@@ -478,6 +478,8 @@ def main():
     args.add_argument("--source", type=Path, required=True)
     args.add_argument("--check-negative", action="store_true",
                       help="check that a changed successful byte result fails its proposition")
+    args.add_argument("--batch-size", type=int,
+                      help="check at most this many independent receipt equations per kernel book")
     args.add_argument("--state", required=True)
     args.add_argument("--fields", type=int, required=True)
     args.add_argument("--stipend", action="store_true",
@@ -496,6 +498,8 @@ def main():
     args.add_argument("--constant-slot", action="append", default=[], metavar="SLOT:VALUE",
                       help="verify a stored reference constant represented by a source view")
     config = args.parse_args()
+    if config.batch_size is not None and config.batch_size < 1:
+        args.error("--batch-size must be positive")
     tenet = config.tenet.resolve()
     with gzip.open(config.corpus) as f:
         corpus = json.load(f)
@@ -561,14 +565,17 @@ def main():
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
         export_observer(tenet, config.source, source, book)
-        source_book = book.read_bytes() if config.check_negative else b""
-        pool = BytePool()
-        with book.open("a") as out:
-            for i, case in enumerate(cases):
-                goal = proposition(corpus,i,case,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
-                pool.flush(out)
-                out.write(goal)
-        subprocess.run([tenet, "kernel", book], check=True)
+        source_book = book.read_bytes()
+        batch_size = config.batch_size or len(cases)
+        for start in range(0, len(cases), batch_size):
+            book.write_bytes(source_book)
+            pool = BytePool()
+            with book.open("a") as out:
+                for i in range(start, min(start + batch_size, len(cases))):
+                    goal = proposition(corpus,i,cases[i],config.state,config.fields,mapping,paths,pool,config.stipend,constants)
+                    pool.flush(out)
+                    out.write(goal)
+            subprocess.run([tenet, "kernel", book], check=True)
         if config.check_negative and config.stipend:
             case = next(c for c in cases if any(k["kind"] == "call" for k in c["children"]))
             wrong = Path(d) / "wrong-policy.bendtt"
