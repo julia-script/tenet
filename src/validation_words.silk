@@ -59,18 +59,16 @@ pub struct Assignment {pub temporary:bool,pub slot:usize,pub value:usize}
 impl Copy for Assignment {}
 pub struct Condition {pub id:usize,pub nonzero:bool}
 impl Copy for Condition {}
+pub enum CallKind { Available, Stipend, Query, Optional }
+pub struct Request {
+  pub kind:CallKind,pub target:usize,pub amount:usize,pub selector:u32,
+  pub selfArgument:bool,pub argument:usize,pub quantity:usize,
+}
+impl Copy for Request {}
+pub struct Handoff {pub request:Request,pub account:Store}
 pub struct Store {
   pub generation:usize,
-  pub target:usize,
-  pub amount:usize,
-  pub stipend:bool,
-  pub query:bool,
-  pub optionalResult:bool,
-  pub argument:usize,
-  pub quantity:usize,
   pub failureBytes:List<u8>,
-  pub querySelector:u32,
-  pub selfArgument:bool,
   pub prefixed:bool,
   pub bubble:bool,
   pub callRejected:bool,
@@ -88,11 +86,15 @@ pub struct Store {
   pub logPrefixes:List<usize>,
 }
 impl Store {
-  pub fn empty() -> Store {return Store{generation:0,target:OTHER,amount:OTHER,stipend:false,query:false,optionalResult:false,argument:OTHER,quantity:OTHER,failureBytes:List<u8>.make(),querySelector:0,selfArgument:false,prefixed:false,bubble:false,callRejected:false,conditions:List<Condition>.make(),impossible:false,rejected:false,staticFault:false,selector:0,reason:List<usize>.make(),writes:List<Assignment>.make(),fresh:false,logs:List<usize>.make(),logPrefixes:List<usize>.make()}}
-  pub effect fn suspend(self:&mut Self,handoff:&mut Store) -> () ! OutOfMemoryError ? &mut Allocator {
-    run handoff.writes.appendSlice(self.writes.asSlice())
-    run handoff.logs.appendSlice(self.logs.asSlice())
-    run handoff.logPrefixes.appendSlice(self.logPrefixes.asSlice())
+  pub fn empty() -> Store {return Store{generation:0,failureBytes:List<u8>.make(),prefixed:false,bubble:false,callRejected:false,conditions:List<Condition>.make(),impossible:false,rejected:false,staticFault:false,selector:0,reason:List<usize>.make(),writes:List<Assignment>.make(),fresh:false,logs:List<usize>.make(),logPrefixes:List<usize>.make()}}
+  pub effect fn suspend(self:&mut Self,handoffs:&mut List<Handoff>,request:Request) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut account=Store.empty()
+    account.fresh=self.fresh
+    account.generation=self.generation
+    run account.writes.appendSlice(self.writes.asSlice())
+    run account.logs.appendSlice(self.logs.asSlice())
+    run account.logPrefixes.appendSlice(self.logPrefixes.asSlice())
+    run handoffs.append(Handoff{request:request,account:move account})
     self.logs.clear()
     self.logPrefixes.clear()
   }
@@ -297,6 +299,15 @@ impl Arena {
     let a=self.bounds(left,inputs)
     let b=self.bounds(right,inputs)
     let same=left==right
+    if opcode==0x16 || opcode==0x17 {
+      if a.high.compare(Word.zero())==0 {return if opcode==0x16 {left} else {right}}
+      if b.high.compare(Word.zero())==0 {return if opcode==0x16 {right} else {left}}
+      if opcode==0x16 {
+        let one=Word.fromU64(1)
+        if self.nodes.get(left).op==CONSTANT && a.low.bitAnd(a.low.wrappingAdd(one)).compare(Word.zero())==0 && b.high.compare(a.low)<=0 {return right}
+        if self.nodes.get(right).op==CONSTANT && b.low.bitAnd(b.low.wrappingAdd(one)).compare(Word.zero())==0 && a.high.compare(b.low)<=0 {return left}
+      }
+    }
     if opcode==0x14 {
       if same {return run self.natural(1)}
       if a.high.compare(b.low)<0 || b.high.compare(a.low)<0 || self.excludes(left,right,inputs) || self.excludes(right,left,inputs) {return run self.natural(0)}
@@ -326,7 +337,7 @@ impl Arena {
     let swap=(opcode==0x01 || opcode==0x02 || opcode==0x14 || opcode==0x16 || opcode==0x17 || opcode==0x18) && right<left
     return run self.node(opcode,Word.zero(),if swap {right} else {left},if swap {left} else {right})
   }
-  pub effect fn expected(self:&mut Self,p:&Program,result:u32,inputs:&Inputs<'_>,store:&mut Store,handoff:&mut Store,readOnly:bool,reply:Reply,failure:usize) -> usize
+  pub effect fn expected(self:&mut Self,p:&Program,result:u32,inputs:&Inputs<'_>,store:&mut Store,handoffs:&mut List<Handoff>,readOnly:bool,replies:&[Reply],failure:usize) -> usize
     ! Refusal | OutOfMemoryError ? &mut Allocator {
     if p.nodes.length()>8192 || (result!=EMPTY_RESULT && u32.toUsize(result)>=p.nodes.length()) {fail Refusal.Unsupported}
     let mut ids=List<usize>.make()
@@ -348,14 +359,12 @@ impl Arena {
         Flat.OptionalWordCall{target,recipient,amount,selector,reason,size} => {
           let at=u32.toUsize(reason)
           let count=u32.toUsize(size)
-          if store.target!=OTHER || inputs.creating || reply.size==ReplySize.Bounded || at>p.bytes.length() || count>p.bytes.length()-at {fail Refusal.Unsupported}
-          store.optionalResult=true
-          store.querySelector=selector
-          store.target=run previous(&ids,target)
-          store.argument=run previous(&ids,recipient)
-          store.quantity=run previous(&ids,amount)
-          store.amount=run self.natural(0)
-          run store.suspend(&mut handoff.*)
+          let call=handoffs.length()
+          if call>=replies.length || inputs.creating || at>p.bytes.length() || count>p.bytes.length()-at {fail Refusal.Unsupported}
+          let reply=replies[call]
+          if reply.size==ReplySize.Bounded {fail Refusal.Unsupported}
+          run store.suspend(&mut handoffs.*,Request{kind:CallKind.Optional,target:run previous(&ids,target),amount:run self.natural(0),
+            selector:selector,selfArgument:false,argument:run previous(&ids,recipient),quantity:run previous(&ids,amount)})
           if reply.size==ReplySize.Oversize || !reply.success || reply.size==ReplySize.Short || (reply.size!=ReplySize.Empty && !reply.nonzero) {
             store.rejected=true
             store.callRejected=true
@@ -369,30 +378,30 @@ impl Arena {
             return OTHER
           }
           if !readOnly {store.writes.clear()
-            store.generation=1}
+            store.generation=store.generation+1}
           OTHER
         }
         Flat.StaticQuery{target,selector,selfArgument,addressResult} => {
-          if store.target!=OTHER || inputs.creating || reply.size==ReplySize.Bounded {fail Refusal.Unsupported}
-          store.query=true
-          store.querySelector=selector
-          store.selfArgument=selfArgument
-          store.target=run previous(&ids,target)
-          run store.suspend(&mut handoff.*)
+          let call=handoffs.length()
+          if call>=replies.length || inputs.creating {fail Refusal.Unsupported}
+          let reply=replies[call]
+          if reply.size==ReplySize.Bounded {fail Refusal.Unsupported}
+          run store.suspend(&mut handoffs.*,Request{kind:CallKind.Query,target:run previous(&ids,target),amount:run self.natural(0),
+            selector:selector,selfArgument:selfArgument,argument:OTHER,quantity:OTHER})
           if !reply.success || reply.size!=ReplySize.Word || (addressResult && reply.dirty) {
             store.rejected=true
             store.callRejected=true
             store.bubble=!reply.success && reply.size!=ReplySize.Empty && reply.size!=ReplySize.Oversize
             return OTHER
           }
-          run self.atom(REPLY_WORD,if reply.dirty {1} else {0})
+          run self.node(REPLY_WORD,Word.zero(),if reply.dirty {1} else {0},call)
         }
         Flat.Send{target,amount,stipend} => {
-          store.stipend=stipend
-          if store.target!=OTHER || readOnly || inputs.creating {fail Refusal.Unsupported}
-          store.target=run previous(&ids,target)
-          store.amount=run previous(&ids,amount)
-          run store.suspend(&mut handoff.*)
+          let call=handoffs.length()
+          if call>=replies.length || readOnly || inputs.creating {fail Refusal.Unsupported}
+          let reply=replies[call]
+          run store.suspend(&mut handoffs.*,Request{kind:if stipend {CallKind.Stipend} else {CallKind.Available},target:run previous(&ids,target),amount:run previous(&ids,amount),
+            selector:0,selfArgument:false,argument:OTHER,quantity:OTHER})
           // All bounded failures bubble their bytes. Both statuses above the
           // cap revert empty. An unaffordable CALL returns the empty failure.
           if !reply.success || reply.size==ReplySize.Oversize {
@@ -402,7 +411,7 @@ impl Arena {
             return OTHER
           }
           store.writes.clear()
-          store.generation=1
+          store.generation=store.generation+1
           OTHER
         }
         Flat.Guard{failure:predicate,prefixed,selector,words,count} => {

@@ -25,7 +25,7 @@ if "--typed-query" in sys.argv:
 if "--optional-result" in sys.argv:
     sys.argv.remove("--optional-result")
     roots += """uniform_3a_try__call Cmp.is__eq Cmp.is__ge Bool.not
-                runtime_3a_byte__length access_3a_prefix__word dispatch_3a_encode__blob""".split()
+                runtime_3a_byte__length access_3a_prefix__word dispatch_3a_encode__blob access_3a_reply__case access_3a_fit__or""".split()
 records = {}
 variants = {}
 declarations = [
