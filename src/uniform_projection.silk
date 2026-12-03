@@ -11,6 +11,7 @@ import flat { Flat, Program, Operator, Fact }
 import word { Word }
 import uniform_semantics { Contract, Method, EMPTY_RESULT }
 import silk.collections.list { List }
+import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u64
 import silk.num.usize
@@ -91,9 +92,11 @@ effect fn stop(c:&mut Core,b:&Book,name:&[u8]) -> () ! ProjectionError {
   c.defs.set(at,d)
 }
 
-// Normalize only the two authenticated arithmetic primitives to opcodes.
-// All user-defined helpers retain their actual bodies during specialization.
-struct Record {state:usize,tag:usize,unit:usize,count:usize,width:usize}
+// Each source symbol denotes a pre-state word or the pre-state cell at the
+// caller in its own mapping. Helpers reduce through their actual bodies.
+struct Symbol {id:u32,mapping:bool}
+impl Copy for Symbol {}
+struct Record {state:usize,tag:usize,unit:usize,count:usize,width:usize,maps:List<bool>}
 effect fn data(c:&mut Core,tag:usize,unit:usize,items:&[usize]) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
   let mut chain=unit
   let mut i=items.length
@@ -131,9 +134,8 @@ effect fn fields(c:&mut Core,r:&Record,v:usize,fuel:&mut usize) -> List<usize> !
   if (run whnf(&mut c.*,tail,&mut fuel.*))!=r.unit {fail ProjectionError.Unsupported}
   return move items
 }
-// Consecutive full persistent words are the layout of this closed domain. The
-// entire state family must have one constructor with independent Word(256)
-// fields; checking only its empty value would admit unrelated narrow fields.
+// Each full word or address mapping reserves one consecutive declaration slot.
+// Check the entire state family as well as its empty value.
 effect fn shape(c:&mut Core,b:&Book,state:usize,fuel:&mut usize) -> Record ! Error ? &mut Allocator {
   let unit=run c.put(K.LAB,1,W.nameId(b,b"()"),0,0)
   let fresh=run asNode(&c.*,run body(&c.*,b,b"empty__state"),K.TUP)
@@ -150,6 +152,7 @@ effect fn shape(c:&mut Core,b:&Book,state:usize,fuel:&mut usize) -> Record ! Err
   let expected=run apply(&mut c.*,word,&[w])
   let mut ty=run Eval.inst(&mut c.*,family.b,fresh.a)
   let mut count:usize=0
+  let mut maps=List<bool>.make()
   while true {
     let current=run whnf(&mut c.*,ty,&mut fuel.*)
     let n=c.nodes.get(current)
@@ -158,30 +161,62 @@ effect fn shape(c:&mut Core,b:&Book,state:usize,fuel:&mut usize) -> Record ! Err
       if end.a!=W.nameId(b,b"()") || end.b!=0 {fail ProjectionError.Unsupported}
       break
     }
-    if n.op!=K.SIG || count>=64 || c.free.get(n.b)!=0 || !(run same(&mut c.*,n.a,expected,&mut fuel.*)) {fail ProjectionError.Unsupported}
+    if n.op!=K.SIG || count>=64 || c.free.get(n.b)!=0 {fail ProjectionError.Unsupported}
+    let mapping=named(&c.*,b,n.a,K.REF,b"map__words_3a_Table")
+    if !mapping && !(run same(&mut c.*,n.a,expected,&mut fuel.*)) {fail ProjectionError.Unsupported}
+    run maps.append(mapping)
     count=count+1
     ty=n.b
   }
-  let r=Record{state:state,tag:fresh.a,unit:unit,count:count,width:w}
+  let r=Record{state:state,tag:fresh.a,unit:unit,count:count,width:w,maps:move maps}
   let first=run body(&c.*,b,b"empty__state")
   let initial=run fields(&mut c.*,&r,first,&mut fuel.*)
   let mut i:usize=0
   while i<count {
-    if (run W.readWidth(&mut c.*,b,initial.get(i),256,&mut fuel.*)).byteLength()!=0 {fail ProjectionError.Unsupported}
+    if r.maps.get(i) {
+      let value=run whnf(&mut c.*,initial.get(i),&mut fuel.*)
+      if !empty(&c.*,b,value,b"None") {fail ProjectionError.Unsupported}
+    } else if (run W.readWidth(&mut c.*,b,initial.get(i),256,&mut fuel.*)).byteLength()!=0 {fail ProjectionError.Unsupported}
     i=i+1
   }
   return move r
 }
 
-effect fn arithmetic(c:&mut Core,b:&Book,t:usize,symbols:&[u32],width:usize,depth:usize,
+effect fn arithmetic(c:&mut Core,b:&Book,t:usize,symbols:&[Symbol],width:usize,depth:usize,
                      fuel:&mut usize,p:&mut Program) -> u32 ! Error ? &mut Allocator {
   if depth>=256 {fail ProjectionError.Unsupported}
   let term=run whnf(&mut c.*,t,&mut fuel.*)
   let node=c.nodes.get(term)
-  if node.op==K.VAR && node.a<symbols.length {return symbols[node.a]}
+  if node.op==K.VAR && node.a<symbols.length {
+    if symbols[node.a].mapping {fail ProjectionError.Unsupported}
+    return symbols[node.a].id
+  }
+  if node.op==K.APP {
+    let fun=c.nodes.get(node.a)
+    if fun.op==K.APP && named(&c.*,b,fun.a,K.REF,b"map__words_3a_get") {
+      let table=run whnf(&mut c.*,fun.b,&mut fuel.*)
+      let who=run whnf(&mut c.*,node.b,&mut fuel.*)
+      if !variable(&c.*,who,symbols.length) {fail ProjectionError.Unsupported}
+      let neutral=c.nodes.get(table)
+      if neutral.op==K.VAR {
+        if neutral.a>=symbols.length || !symbols[neutral.a].mapping {fail ProjectionError.Unsupported}
+        return symbols[neutral.a].id
+      }
+      // The authentic trie reads its most recent put at the same logical key.
+      let update=run application(&c.*,b,table,b"map__words_3a_put",3)
+      let key=run whnf(&mut c.*,update.args[1],&mut fuel.*)
+      if !variable(&c.*,key,symbols.length) {fail ProjectionError.Unsupported}
+      return run arithmetic(&mut c.*,b,update.args[2],symbols,width,depth+1,&mut fuel.*,&mut p.*)
+    }
+  }
   if node.op==K.TUP && c.free.get(term)==0 {
     let value=run W.readWord(&mut c.*,b,term,&mut fuel.*)
     return run p.add(Flat.Constant{value:value})
+  }
+  if node.op==K.APP && named(&c.*,b,node.a,K.REF,b"runtime_3a_wide") {
+    let address=run whnf(&mut c.*,node.b,&mut fuel.*)
+    if !variable(&c.*,address,symbols.length) {fail ProjectionError.Unsupported}
+    return run p.add(Flat.Environment{fact:Fact.Caller})
   }
   let a=run spine(&c.*,term,3)
   let op=if named(&c.*,b,a.root,K.REF,b"Word.add") {Operator.Add}
@@ -192,6 +227,46 @@ effect fn arithmetic(c:&mut Core,b:&Book,t:usize,symbols:&[u32],width:usize,dept
   let x=run arithmetic(&mut c.*,b,a.args[1],symbols,width,depth+1,&mut fuel.*,&mut p.*)
   let y=run arithmetic(&mut c.*,b,a.args[2],symbols,width,depth+1,&mut fuel.*,&mut p.*)
   return run p.apply(op,&[x,y])
+}
+
+// Read the actual checked F.Log constructor, including the ordering of both
+// lists. Data encoding uses only the authenticated big-endian word encoder.
+effect fn log(c:&mut Core,b:&Book,event:usize,r:&Record,symbols:&[Symbol],fuel:&mut usize,p:&mut Program) -> () ! Error ? &mut Allocator {
+  let v=run whnf(&mut c.*,event,&mut fuel.*)
+  let ctor=run asNode(&c.*,v,K.TUP)
+  if !named(&c.*,b,ctor.a,K.LAB,b"trace_3a_Log") {fail ProjectionError.Unsupported}
+  let firstHead=run whnf(&mut c.*,ctor.b,&mut fuel.*)
+  let first=run asNode(&c.*,firstHead,K.TUP)
+  let secondHead=run whnf(&mut c.*,first.b,&mut fuel.*)
+  let second=run asNode(&c.*,secondHead,K.TUP)
+  if second.b!=r.unit {fail ProjectionError.Unsupported}
+  let mut topics=List<u32>.make()
+  let mut t=run whnf(&mut c.*,first.a,&mut fuel.*)
+  while !empty(&c.*,b,t,b"Nil") {
+    let cons=run asNode(&c.*,t,K.TUP)
+    if !named(&c.*,b,cons.a,K.LAB,b"Con") || topics.length()>=4 {fail ProjectionError.Unsupported}
+    let itemHead=run whnf(&mut c.*,cons.b,&mut fuel.*)
+    let item=run asNode(&c.*,itemHead,K.TUP)
+    let restHead=run whnf(&mut c.*,item.b,&mut fuel.*)
+    let rest=run asNode(&c.*,restHead,K.TUP)
+    if rest.b!=r.unit {fail ProjectionError.Unsupported}
+    run topics.append(run arithmetic(&mut c.*,b,item.a,symbols,r.width,0,&mut fuel.*,&mut p.*))
+    t=run whnf(&mut c.*,rest.a,&mut fuel.*)
+  }
+  let mut values=List<u32>.make()
+  let mut payload=run whnf(&mut c.*,second.a,&mut fuel.*)
+  while !empty(&c.*,b,payload,b"Nil") {
+    let encoded=run application(&c.*,b,payload,b"runtime_3a_bytes",2)
+    if values.length()>=256 {fail ProjectionError.Unsupported}
+    run values.append(run arithmetic(&mut c.*,b,encoded.args[0],symbols,r.width,0,&mut fuel.*,&mut p.*))
+    payload=run whnf(&mut c.*,encoded.args[1],&mut fuel.*)
+  }
+  // Lowering event expressions may have written their own operand lists.
+  let at=p.operands.length()
+  run p.operands.appendSlice(topics.asSlice())
+  let bytes=p.operands.length()
+  run p.operands.appendSlice(values.asSlice())
+  drop run p.add(Flat.Log{topics:usize.toU32(at),count:usize.toU32(topics.length()),data:usize.toU32(bytes),words:usize.toU32(values.length())})
 }
 
 effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:usize,selector:u32,
@@ -210,9 +285,9 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
   if payload.b!=r.unit {fail ProjectionError.Unsupported}
   let mut program=Program.make()
   program.parameters=arity
-  let mut symbols=List<u32>.make()
+  let mut symbols=List<Symbol>.make()
   i=0
-  while i<arity {run symbols.append(run program.add(Flat.Parameter{index:usize.toU32(i)}))
+  while i<arity {run symbols.append(Symbol{id:run program.add(Flat.Parameter{index:usize.toU32(i)}),mapping:false})
     i=i+1}
   let mut slots=List<usize>.make()
   let mut keys=List<u32>.make()
@@ -220,8 +295,15 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
   while i<r.count {
     run slots.append(run c.put(K.VAR,1,arity+i,0,0))
     let key=run program.add(Flat.Constant{value:Word.fromU64(usize.toU64(i))})
-    run keys.append(key)
-    run symbols.append(run program.add(Flat.Load{slot:key}))
+    let mapping=r.maps.get(i)
+    let physical=if mapping {
+      let caller=run program.add(Flat.Environment{fact:Fact.Caller})
+      run program.add(Flat.MappingSlot{key:caller,base:key})
+    } else {key}
+    run keys.append(physical)
+    // Snapshot the pre-write cell for any subsequently used lexical value.
+    let id=run program.add(Flat.Load{slot:physical})
+    run symbols.append(Symbol{id:id,mapping:mapping})
     i=i+1
   }
   let mut record=run data(&mut c.*,r.tag,r.unit,slots.asSlice())
@@ -234,7 +316,7 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
     run envFields.append(run c.put(K.VAR,1,if i==1 {base} else {base+1+i},0,0))
     i=i+1
   }
-  run symbols.append(run program.add(Flat.Environment{fact:Fact.Value}))
+  run symbols.append(Symbol{id:run program.add(Flat.Environment{fact:Fact.Value}),mapping:false})
   let envTag=run c.put(K.LAB,1,W.nameId(b,b"chain_3a_Env"),0,0)
   let env=run data(&mut c.*,envTag,r.unit,envFields.asSlice())
   let bal=run c.put(K.VAR,1,base+8,0,0)
@@ -245,7 +327,8 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
     let term=run whnf(&mut c.*,tx,&mut fuel.*)
     let mut head=term
     while c.nodes.get(head).op==K.APP {head=c.nodes.get(head).a}
-    if !named(&c.*,b,head,K.REF,b"uniform_3a_write") {
+    let emitting=named(&c.*,b,head,K.REF,b"uniform_3a_emit")
+    if !emitting && !named(&c.*,b,head,K.REF,b"uniform_3a_write") {
       let done=run spine(&c.*,term,3)
       if done.root!=k || !(run same(&mut c.*,done.args[1],record,&mut fuel.*)) ||
          !(run same(&mut c.*,done.args[2],bal,&mut fuel.*)) {fail ProjectionError.Unsupported}
@@ -259,25 +342,37 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
       }
       return Method{selector:selector,payable:payable,value:move program,result:result}
     }
-    let step=run application(&c.*,b,term,b"uniform_3a_write",6)
+    let step=run spine(&c.*,term,6)
     if step.args[0]!=r.state || !(run same(&mut c.*,step.args[2],env,&mut fuel.*)) ||
        !(run same(&mut c.*,step.args[3],record,&mut fuel.*)) || !(run same(&mut c.*,step.args[4],bal,&mut fuel.*)) || writes>=256 {fail ProjectionError.Unsupported}
-    let updated=run apply(&mut c.*,step.args[1],&[record])
-    let next=run fields(&mut c.*,r,updated,&mut fuel.*)
-    let mut change=r.count
-    i=0
-    while i<r.count {
-      if !(run same(&mut c.*,slots.get(i),next.get(i),&mut fuel.*)) {
-        if change!=r.count {fail ProjectionError.Unsupported}
-        change=i
+    if emitting {
+      run log(&mut c.*,b,step.args[1],r,symbols.asSlice(),&mut fuel.*,&mut program)
+    } else {
+      let updated=run apply(&mut c.*,step.args[1],&[record])
+      let next=run fields(&mut c.*,r,updated,&mut fuel.*)
+      let mut change=r.count
+      i=0
+      while i<r.count {
+        if !(run same(&mut c.*,slots.get(i),next.get(i),&mut fuel.*)) {
+          if change!=r.count {fail ProjectionError.Unsupported}
+          change=i
+        }
+        i=i+1
       }
-      i=i+1
+      if change==r.count {fail ProjectionError.Unsupported}
+      let expression=if r.maps.get(change) {
+        let target=run whnf(&mut c.*,next.get(change),&mut fuel.*)
+        let update=run application(&c.*,b,target,b"map__words_3a_put",3)
+        if !(run same(&mut c.*,update.args[0],slots.get(change),&mut fuel.*)) {fail ProjectionError.Unsupported}
+        let key=run whnf(&mut c.*,update.args[1],&mut fuel.*)
+        if !variable(&c.*,key,symbols.length()) {fail ProjectionError.Unsupported}
+        update.args[2]
+      } else {next.get(change)}
+      let value=run arithmetic(&mut c.*,b,expression,symbols.asSlice(),r.width,0,&mut fuel.*,&mut program)
+      drop run program.add(Flat.Store{slot:keys.get(change),value:value})
+      slots=move next
+      record=run data(&mut c.*,r.tag,r.unit,slots.asSlice())
     }
-    if change==r.count {fail ProjectionError.Unsupported}
-    let value=run arithmetic(&mut c.*,b,next.get(change),symbols.asSlice(),r.width,0,&mut fuel.*,&mut program)
-    drop run program.add(Flat.Store{slot:keys.get(change),value:value})
-    slots=move next
-    record=run data(&mut c.*,r.tag,r.unit,slots.asSlice())
     let unitTag=run c.put(K.LAB,1,W.nameId(b,b"Unit"),0,0)
     let completed=run data(&mut c.*,unitTag,r.unit,&[])
     tx=run apply(&mut c.*,step.args[5],&[completed,record,bal])
@@ -296,6 +391,10 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
   let state=entry.args[0]
   let record=run shape(&mut c,book,state,&mut fuel)
   if W.nameId(book,b"uniform_3a_write")!=K.NONE {run stop(&mut c,book,b"uniform_3a_write")}
+  if W.nameId(book,b"uniform_3a_emit")!=K.NONE {run stop(&mut c,book,b"uniform_3a_emit")}
+  if W.nameId(book,b"runtime_3a_wide")!=K.NONE {run stop(&mut c,book,b"runtime_3a_wide")}
+  if W.nameId(book,b"map__words_3a_get")!=K.NONE {run stop(&mut c,book,b"map__words_3a_get")}
+  if W.nameId(book,b"map__words_3a_put")!=K.NONE {run stop(&mut c,book,b"map__words_3a_put")}
   let initializer=run body(&c,book,b"init")
   if c.nodes.get(initializer).op==K.LAM {
     let ctor=run application(&c,book,c.nodes.get(initializer).a,b"uniform_3a_entry",5)
@@ -309,7 +408,11 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
     if checked.payable || checked.result!=EMPTY_RESULT {fail ProjectionError.Unsupported}
     let mut i:usize=0
     while i<checked.value.nodes.length() {
-      if let Flat.Store{..}=checked.value.nodes.get(i) {fail ProjectionError.Unsupported}
+      match checked.value.nodes.get(i) {
+        Flat.Store{..} => {fail ProjectionError.Unsupported}
+        Flat.Log{..} => {fail ProjectionError.Unsupported}
+        _ => {}
+      }
       i=i+1
     }
   } else if (run application(&c,book,initializer,b"runtime_3a_init",1)).args[0]!=state {fail ProjectionError.Unsupported}

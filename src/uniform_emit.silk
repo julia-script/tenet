@@ -47,7 +47,24 @@ effect fn action(m:&Method,code:&mut List<Instruction>) -> () ! AssemblyError | 
     match p.nodes.get(i) {
       Flat.Parameter{index} => {if u32.toUsize(index)>=p.parameters {fail AssemblyError.InvalidProgram}}
       Flat.Constant{..} => {}
-      Flat.Environment{fact} => {if fact!=Fact.Value {fail AssemblyError.InvalidProgram}}
+      Flat.Environment{fact} => {if fact!=Fact.Value && fact!=Fact.Caller {fail AssemblyError.InvalidProgram}}
+      Flat.MappingSlot{key,base} => {if used {
+        run mark(&mut live,key,i)
+        run mark(&mut live,base,i)
+      }}
+      Flat.Log{topics,count,data,words} => {
+        let t=u32.toUsize(topics)
+        let k=u32.toUsize(count)
+        let d=u32.toUsize(data)
+        let w=u32.toUsize(words)
+        if k>4 || w>256 || t>p.operands.length() || k>p.operands.length()-t || d>p.operands.length() || w>p.operands.length()-d {fail AssemblyError.InvalidProgram}
+        live.set(i,true)
+        let mut j:usize=0
+        while j<k+w {
+          run mark(&mut live,p.operands.get(if j<k {t+j} else {d+(j-k)}),i)
+          j=j+1
+        }
+      }
       Flat.Load{slot} => {if used {run mark(&mut live,slot,i)}}
       Flat.TransientLoad{slot} => {if used {run mark(&mut live,slot,i)}}
       Flat.Store{slot,value} => {
@@ -82,7 +99,36 @@ effect fn action(m:&Method,code:&mut List<Instruction>) -> () ! AssemblyError | 
           run op(&mut code.*,Opcode.Calldataload)
         }
         Flat.Constant{value} => {run code.append(Instruction.Push{value:value})}
-        Flat.Environment{fact:_} => {run op(&mut code.*,Opcode.Callvalue)}
+        Flat.Environment{fact} => {run op(&mut code.*,if fact==Fact.Value {Opcode.Callvalue} else {Opcode.Caller})}
+        Flat.MappingSlot{key,base} => {
+          run readLocal(&mut code.*,key)
+          run push(&mut code.*,n*32)
+          run op(&mut code.*,Opcode.Mstore)
+          run readLocal(&mut code.*,base)
+          run push(&mut code.*,(n+1)*32)
+          run op(&mut code.*,Opcode.Mstore)
+          run push(&mut code.*,64)
+          run push(&mut code.*,n*32)
+          run op(&mut code.*,Opcode.Keccak256)
+        }
+        Flat.Log{topics,count,data,words} => {
+          let k=u32.toUsize(count)
+          let w=u32.toUsize(words)
+          let mut j:usize=0
+          while j<w {
+            run readLocal(&mut code.*,p.operands.get(u32.toUsize(data)+j))
+            run push(&mut code.*,(n+j)*32)
+            run op(&mut code.*,Opcode.Mstore)
+            j=j+1
+          }
+          j=k
+          while j>0 {j=j-1
+            run readLocal(&mut code.*,p.operands.get(u32.toUsize(topics)+j))}
+          run push(&mut code.*,w*32)
+          run push(&mut code.*,n*32)
+          run op(&mut code.*,if k==0 {Opcode.Log0} else if k==1 {Opcode.Log1} else if k==2 {Opcode.Log2} else if k==3 {Opcode.Log3} else {Opcode.Log4})
+          returns=false
+        }
         Flat.Load{slot} => {run readLocal(&mut code.*,slot)
           run op(&mut code.*,Opcode.Sload)}
         Flat.TransientLoad{slot} => {run readLocal(&mut code.*,slot)

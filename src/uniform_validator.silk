@@ -78,7 +78,7 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
     let m=&contract.methods.asSlice()[method]
     expected=run arena.expected(&m.value,m.result,inputs,&mut desired)
   }
-  let staticFailure=readOnly && desired.writes.length()!=0
+  let staticFailure=readOnly && (desired.writes.length()!=0 || desired.logs.length()!=0)
   let mut memory=List<Byte>.make()
   let mut stack=List<usize>.make()
   let mut seen=List<bool>.make()
@@ -118,7 +118,15 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
     } else if op==0x15 {
       let x=run pop(&mut stack)
       run stack.append(run arena.op(0x14,x,zero,inputs))
-    } else if op==0x34 || op==0x36 || op==0x38 {
+    } else if op==0x20 {
+      let offset=run arena.literal(run pop(&mut stack))
+      if (run arena.literal(run pop(&mut stack)))!=64 {fail Refusal.Unsupported}
+      run space(&mut memory,offset,64,zero)
+      let key=run memoryWord(&mut arena,&memory,offset)
+      let base=run memoryWord(&mut arena,&memory,offset+32)
+      run stack.append(run arena.digest(key,base))
+    } else if op==0x33 {run stack.append(run arena.input(W.CALLER,inputs))}
+    else if op==0x34 || op==0x36 || op==0x38 {
       run stack.append(run arena.input(if op==0x34 {W.VALUE} else if op==0x36 {W.SIZE} else {W.IMAGE_SIZE},inputs))
     } else if op==0x35 {
       let offset=run arena.literal(run pop(&mut stack))
@@ -154,7 +162,7 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
       }
     } else if op==0x54 || op==0x55 || op==0x5c || op==0x5d {
       if creating {fail Refusal.Unsupported}
-      let slot=run arena.slot(run pop(&mut stack))
+      let slot=run pop(&mut stack)
       let temporary=op==0x5c || op==0x5d
       if op==0x54 || op==0x5c {run stack.append(run arena.read(&actual,temporary,slot))}
       else {
@@ -162,6 +170,22 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
         if readOnly {return accepts && staticFailure}
         run actual.write(temporary,slot,word)
       }
+    } else if op>=0xa0 && op<=0xa4 {
+      if creating {fail Refusal.Unsupported}
+      let offset=run arena.literal(run pop(&mut stack))
+      let count=run arena.literal(run pop(&mut stack))
+      let topics=u8.toUsize(op)-0xa0
+      if stack.length()<topics {fail Refusal.Unsupported}
+      if readOnly {return accepts && staticFailure}
+      if count%32!=0 {fail Refusal.Unsupported}
+      run actual.beginLog(topics,count/32)
+      if count!=0 {run space(&mut memory,offset,count,zero)}
+      let mut j:usize=0
+      while j<topics {run actual.logs.append(run pop(&mut stack))
+        j=j+1}
+      j=0
+      while j<count {run actual.logs.append(run memoryWord(&mut arena,&memory,offset+j))
+        j=j+32}
     } else if op==0x56 || op==0x57 {
       let destination=run pop(&mut stack)
       if op==0x56 || (run arena.truth(run pop(&mut stack),inputs)) {
