@@ -10,7 +10,7 @@ import library_instances
 import foundation_source
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_MODULES = ("trace", "word_map", "surface", "accounts", "word_exact", "checked_words", "shifts", "division", "debits", "sums", "cancel", "algebra", "abi", "storage", "numbers", "boolean_abi", "map_words")
+SOURCE_MODULES = ("reply_bounds", "trace", "word_map", "surface", "accounts", "word_exact", "checked_words", "shifts", "division", "debits", "sums", "cancel", "algebra", "abi", "storage", "numbers", "boolean_abi", "map_words")
 BASE_SHA256 = "88187bc8e1154f7db5687acf91d93394371470155417732a02aef5c5b8313d18"
 
 
@@ -217,7 +217,14 @@ def main():
     ):
         if filename.endswith(".bendtt"):
             content = foundation_source.remaining(content, foundation)
-            content = "\n\n".join(b for b in content.strip().split("\n\n") if not b.startswith(source_prefixes)) + "\n"
+            blocks = [b for b in content.strip().split("\n\n") if not b.startswith(source_prefixes)]
+            # U32 literals are generated per constant. Keep those still referenced
+            # by the residual book after removing the source-elaborated modules.
+            literals = {value for block in blocks for value in
+                        re.findall(r"\bU32\.lit\d+\b", block.split(" : ", 1)[1])}
+            blocks = [b for b in blocks if not b.startswith("U32.lit")
+                      or b.split(" : ", 1)[0] in literals]
+            content = "\n\n".join(blocks) + "\n"
         if filename in ("library-names.txt", "library-patterns.txt"):
             content = "".join(line for line in content.splitlines(keepends=True) if not line.startswith(source_prefixes))
         target = ROOT / "base/kernel" / filename

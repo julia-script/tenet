@@ -17,6 +17,7 @@ MODULES = [
     ("shifts.tenet", "Shifts", "Sh"),
     ("checked_words.tenet", "CheckedWords", "Ck"),
     ("word_exact.bend", "WordExact", "Ex"),
+    ("reply_bounds.tenet", "ReplyBounds", "RB"),
     ("surface.tenet", "Surface", "Surf"),
     ("word_map.tenet", "WordMap", "WM"),
 ]
@@ -86,7 +87,11 @@ def compare(stem, root, directory, tenet, symbols, definitions, run):
     book = (directory / f"{stem}.bendtt").read_text()
     actual = definitions(book)
     expected = definitions((directory / f"{stem}-reference.bendtt").read_text())
-    comparisons = []
+    # Bend names each U32 literal. Silk emits the literal value directly.
+    # Supply the reference constant when comparing a body that names it.
+    comparisons = [f"{name} : {signature} =\n  {body.strip()}"
+                   for name, (signature, body) in expected.items()
+                   if re.fullmatch(r"U32\.lit\d+", name) and name not in actual]
     for i, name in enumerate(symbols):
         signature, body = expected[name]
         comparisons.append(f"libEq{i} : {{{actual[name][1].strip()} == {body.strip()} : {signature}}} =\n  {{==}}")
@@ -127,6 +132,8 @@ def both_present() -> {sparse(Some{Unit{}},Some{Unit{}}) == True{} : Bool}: {==}
         "def amount() -> {N.Num.low(N.U256.num(N.U256.one())) == True{} : Bool}: {==}",
         "def flag() -> {B.decode(B.word(False{})) == Some{False{}} : Maybe<&2,Bool>}: {==}",
         "def missing() -> {S.child(Unit,False{},Some{S.OnlyRight{Unit{}}}) == None{} : Maybe<&2,Unit>}: {==}",
+        "def exactly() -> {RB.fits(1n,Con{Word.zero(8n),Nil{}}) == True{} : Bool}: {==}",
+        "def excess() -> {RB.fits(0n,Con{Word.zero(8n),Nil{}}) == False{} : Bool}: {==}",
         "def short() -> {A.Abi.word(Nil{}) == None{} : Maybe<&2,N.U256>}: {==}",
         "def erased() -> {M.get_word(1n,M.put_word(1n,None{},Word.zero(1n),Word.zero(256n)),"
         "Word.zero(1n)) == Word.zero(256n) : Word(256n)}: {==}",
