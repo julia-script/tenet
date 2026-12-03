@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# WETH9 behavior after DappHub, Copyright (C) 2015, 2016, 2017, 2019 Dapphub.
+import Base
+
+event Approval{src: indexed Address, guy: indexed Address, wad: U256}
+event Transfer{src: indexed Address, dst: indexed Address, wad: U256}
+event Deposit{dst: indexed Address, wad: U256}
+event Withdrawal{src: indexed Address, wad: U256}
+
+contract WrappedEther:
+  state:
+    balances: Map<Address,U256>
+    allowances: Map<Address,Map<Address,U256>>
+
+  init():
+    do Tx<WrappedEther,Unit>:
+      return Unit{}
+
+  view name() -> String: "Wrapped Ether"
+  view symbol() -> String: "WETH"
+  view decimals() -> U8: 18
+  view totalSupply() -> U256: Tx.balance()
+  view balanceOf(who: Address) -> U256: self.balances[who]
+  view allowance(src: Address, guy: Address) -> U256: self.allowances[src][guy]
+
+  action credit():
+    who = Tx.caller()
+    self.balances[who] := U256.add_wrap(self.balances[who],Tx.value())
+    Tx.emit(Deposit{who,Tx.value()})
+
+  payable receive():
+    do Tx<WrappedEther,Unit>:
+      self.credit()
+
+  payable fallback(data: Bytes):
+    do Tx<WrappedEther,Unit>:
+      self.credit()
+
+  payable entry deposit():
+    do Tx<WrappedEther,Unit>:
+      self.credit()
+
+  entry withdraw(wad: U256):
+    do Tx<WrappedEther,Unit>:
+      who = Tx.caller()
+      old = self.balances[who]
+      Tx.require(wad <= old, Bytes.empty())
+      self.balances[who] := U256.sub_wrap(old,wad)
+      # The recipient receives 2300 gas, also for a zero-value call.
+      reply: Reply <- Tx.try_send_stipend(who,wad,2300)
+      match reply:
+        case Bad{reason}: Tx.revert(reason)
+        case Good{data}: Tx.emit(Withdrawal{who,wad})
+
+  entry approve(guy: Address, wad: U256) -> Bool:
+    do Tx<WrappedEther,Bool>:
+      src = Tx.caller()
+      self.allowances[src][guy] := wad
+      Tx.emit(Approval{src,guy,wad})
+      return True{}
+
+  action move(src: Address, dst: Address, wad: U256):
+    Tx.require(wad <= self.balances[src], Bytes.empty())
+    caller = Tx.caller()
+    if caller != src && self.allowances[src][caller] != U256.max():
+      old = self.allowances[src][caller]
+      Tx.require(wad <= old, Bytes.empty())
+      self.allowances[src][caller] := U256.sub_wrap(old,wad)
+    self.balances[src] := U256.sub_wrap(self.balances[src],wad)
+    self.balances[dst] := U256.add_wrap(self.balances[dst],wad)
+    Tx.emit(Transfer{src,dst,wad})
+
+  entry transfer(dst: Address, wad: U256) -> Bool:
+    do Tx<WrappedEther,Bool>:
+      self.move(Tx.caller(),dst,wad)
+      return True{}
+
+  entry transferFrom(src: Address, dst: Address, wad: U256) -> Bool:
+    do Tx<WrappedEther,Bool>:
+      self.move(src,dst,wad)
+      return True{}
