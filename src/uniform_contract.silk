@@ -3,6 +3,7 @@
 //! value and the uniform library interprets the selected method's payability.
 import contract_abi as ABI
 import contract_interfaces as Interfaces
+import contract_loops as Loops
 import contract_math as Math
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
@@ -301,13 +302,28 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let mut helpers=List<CS.Helper>.make()
   let mut h:usize=0
   while h<tree.nodes.length() {
-    if tree.nodes.get(h).parent==ROOT && CS.generic(source,tree,h) {
+    let pure=CS.bounded(source,tree,h)
+    if tree.nodes.get(h).parent==ROOT && (pure || CS.generic(source,tree,h)) {
       if h>=node {fail ContractError.Unsupported}
-      let instance=run Math.specialize(&mut b.*,source,tree,h,state,&mut at.*)
-      let named=run symbol(prefix,CS.bytes(source,instance.name))
       let region=Span{start:tree.nodes.get(h).start,end:tree.nodes.get(CS.after(tree,h)-1).end}
+      let instance=if pure {
+        let compiled=run Loops.compile(&mut b.*,source,tree,h,prefix,&mut at.*)
+        drop run define(&mut b.*,compiled.name.asSlice(),compiled.signature,compiled.body,region,&mut origins.*)
+        compiled.function
+      } else {run Math.specialize(&mut b.*,source,tree,h,state,&mut at.*)}
+      let named=run symbol(prefix,CS.bytes(source,instance.name))
       let fnTerm=run define(&mut b.*,named.asSlice(),instance.signature,instance.body,region,&mut origins.*)
-      run helpers.append(CS.Helper{name:instance.name,function:fnTerm})
+      let mut callable=fnTerm
+      if pure {
+        if let Term.All{quantity,domain,codomain}=b.terms.get(u32.toUsize(instance.signature.index)) {
+          let x=run variable(&mut b.*,0)
+          let invoke=run add(&mut b.*,Term.App{quantity:quantity,function:fnTerm,argument:x})
+          let function=run lam(&mut b.*,Quantity.Copyable,invoke)
+          let ty=run arrow(&mut b.*,Quantity.Copyable,domain,codomain)
+          callable=run add(&mut b.*,Term.Ann{term:function,annotation:ty})
+        }
+      }
+      run helpers.append(CS.Helper{name:instance.name,function:callable,pure:pure})
     }
     h=h+1
   }
