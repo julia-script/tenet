@@ -1,4 +1,5 @@
 //! Structured contract declarations retain offsets into their original file.
+import map_keys { Key }
 import contract_abi as ABI
 import syntax { Form, Syntax, equal }
 import keccak { keccak256 }
@@ -67,20 +68,35 @@ pub fn bounded(source:&[u8],tree:&Syntax,node:usize) -> bool {
 }
 pub struct Helper {pub name:Span,pub function:TermId,pub pure:bool}
 impl Copy for Helper {}
-pub struct Parameter { pub name:Span, pub typeName:Span, pub quantity:Quantity, pub outer:usize, pub inner:usize }
+pub struct Parameter { pub name:Span, pub typeName:Span, pub quantity:Quantity, pub outer:usize, pub inner:usize, pub path:Span, pub depth:usize, pub transient:bool, pub record:usize }
 impl Copy for Parameter {}
 pub struct Member { pub node:usize, pub limit:usize, pub form:Form, pub name:Span, pub payable:bool,
   pub args:List<Parameter>, pub result:Span, pub inlineBody:Span, pub selector:[u8;4] }
-pub struct Contract { pub name:Span, pub legacyWords:bool, pub solidity:bool, pub fields:List<Parameter>, pub members:List<Member> }
+pub struct RecordDecl {pub name:Span,pub fields:List<Parameter>}
+pub struct Contract { pub records:List<RecordDecl>, pub name:Span, pub legacyWords:bool, pub solidity:bool, pub fields:List<Parameter>, pub members:List<Member> }
 pub fn row<'a>(source:&'a [u8],tree:&Syntax,i:usize) -> Cursor<'a> {
   let n=tree.nodes.get(i)
   return Cursor{source:source,at:n.start,end:n.end}
 }
-effect fn keyWidth(c:&mut Cursor<'_>) -> usize ! ContractError {
-  let key=run ident(&mut c.*)
-  let name=bytes(c.source,key)
-  if equal(name,b"Address") {return 160}
+effect fn mapKey(c:&mut Cursor<'_>) -> Key ! ContractError {
+  let name=bytes(c.source,run ident(&mut c.*))
+  if equal(name,b"Address") {return Key.Address}
+  if equal(name,b"U256") {return Key.U256}
+  if equal(name,b"Bytes32") {return Key.Bytes32}
+  if equal(name,b"I256") {return Key.Signed}
+  if equal(name,b"Bool") {return Key.Flag}
   fail ContractError.Unsupported
+}
+pub effect fn keyTypes(source:&[u8],path:Span) -> List<Key> ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut result=List<Key>.make()
+  let mut c=Cursor{source:source,at:path.start,end:path.end}
+  while c.at<c.end {
+    run need(&mut c,b"Map")
+    run need(&mut c,b"<")
+    run result.append(run mapKey(&mut c))
+    run need(&mut c,b",")
+  }
+  return move result
 }
 pub effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>,storage:bool) -> Parameter ! ContractError {
   let q=if take(&mut c.*,b"+") {Quantity.Copyable} else {Quantity.Affine}
@@ -94,21 +110,23 @@ pub effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>,storage:bool) -
   let mut typeName=run ident(&mut c.*)
   let mut outer:usize=0
   let mut inner:usize=0
+  let mut path=Span{start:typeName.start,end:typeName.start}
+  let mut depth:usize=0
   if storage && equal(bytes(c.source,typeName),b"Map") {
-    run need(&mut c.*,b"<")
-    outer=run keyWidth(&mut c.*)
-    run need(&mut c.*,b",")
-    if take(&mut c.*,b"Map") {
+    while equal(bytes(c.source,typeName),b"Map") {
       run need(&mut c.*,b"<")
-      inner=run keyWidth(&mut c.*)
+      let key=run mapKey(&mut c.*)
+      if depth==0 {outer=key.width()} else if depth==1 {inner=key.width()}
+      depth=depth+1
       run need(&mut c.*,b",")
+      path.end=c.at
+      typeName=run ident(&mut c.*)
     }
-    run need(&mut c.*,b"U256")
-    run need(&mut c.*,b">")
-    if inner!=0 {run need(&mut c.*,b">")}
-    typeName.end=c.at
-  } else if !ABI.known(bytes(c.source,typeName)) {fail ContractError.Unsupported}
-  return Parameter{name:name,typeName:typeName,quantity:q,outer:outer,inner:inner}
+    let mut close=depth
+    while close>0 {run need(&mut c.*,b">")
+      close=close-1}
+  } else if !storage && !ABI.known(bytes(c.source,typeName)) {fail ContractError.Unsupported}
+  return Parameter{name:name,typeName:typeName,quantity:q,outer:outer,inner:inner,path:path,depth:depth,transient:false,record:usize.MAX}
 }
 pub effect fn resultType(c:&mut Cursor<'_>) -> Span ! ContractError {
   skip(&mut c.*)
@@ -144,6 +162,34 @@ pub fn after(tree:&Syntax,node:usize) -> usize {
   while i<tree.nodes.length() && tree.nodes.get(i).indent>indent {i=i+1}
   return i
 }
+effect fn recordDeclarations(source:&[u8],tree:&Syntax,at:&mut Span) -> List<RecordDecl>
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut all=List<RecordDecl>.make()
+  let mut i:usize=0
+  while i<tree.nodes.length() {
+    let n=tree.nodes.get(i)
+    if n.form==Form.Record && n.parent==usize.MAX {
+      at.*=Span{start:n.start,end:n.end}
+      let mut c=row(source,tree,i)
+      run need(&mut c,b"record")
+      let name=run ident(&mut c)
+      if ABI.known(bytes(source,name)) {fail ContractError.Duplicate}
+      run need(&mut c,b"{")
+      let mut fields=List<Parameter>.make()
+      while true {
+        let member=run parameter(&mut c,&fields,false)
+        if ABI.bits(bytes(source,member.typeName))==0 || member.quantity!=Quantity.Affine {fail ContractError.Unsupported}
+        run fields.append(member)
+        if take(&mut c,b"}") {break}
+        run need(&mut c,b",")
+      }
+      run done(&mut c)
+      run all.append(RecordDecl{name:name,fields:move fields})
+    }
+    i=i+1
+  }
+  return move all
+}
 pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contract
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut head=row(source,tree,node)
@@ -167,7 +213,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
     run need(&mut attr,b")")
     run done(&mut attr)
   }
-  let mut out=Contract{name:name,legacyWords:legacyWords,solidity:solidity,fields:List<Parameter>.make(),members:List<Member>.make()}
+  let mut out=Contract{records:run recordDeclarations(source,tree,&mut at.*),name:name,legacyWords:legacyWords,solidity:solidity,fields:List<Parameter>.make(),members:List<Member>.make()}
   let limit=after(tree,node)
   let mut i=node+1
   while i<limit {
@@ -176,8 +222,9 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
     if n.parent!=node {fail ContractError.Syntax}
     let end=after(tree,i)
     let mut c=row(source,tree,i)
-    if n.form==Form.State {
-      run need(&mut c,b"state:")
+    if n.form==Form.State || n.form==Form.Transient {
+      let temporary=n.form==Form.Transient
+      run need(&mut c,if temporary {b"transient:"} else {b"state:"})
       run done(&mut c)
       let mut j=i+1
       while j<end {
@@ -185,8 +232,14 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
         at.*=Span{start:field.start,end:field.end}
         if field.parent!=i {fail ContractError.Syntax}
         let mut child=row(source,tree,j)
-        let value=run parameter(&mut child,&out.fields,true)
-        if value.outer==0 && ABI.bits(bytes(source,value.typeName))==0 {fail ContractError.Unsupported}
+        let mut value=run parameter(&mut child,&out.fields,true)
+        value.transient=temporary
+        if ABI.bits(bytes(source,value.typeName))==0 {
+          let mut r:usize=0
+          while r<out.records.length() && !equal(bytes(source,value.typeName),bytes(source,out.records.asSlice()[r].name)) {r=r+1}
+          if r==out.records.length() {fail ContractError.Unsupported}
+          value.record=r
+        }
         run done(&mut child)
         run out.fields.append(value)
         j=j+1

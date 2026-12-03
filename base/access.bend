@@ -9,6 +9,14 @@ import ./division.bend as Div
 import ./numbers.bend as N
 import ./runtime.bend as R
 
+# A distinct field type keeps the EVM storage bank visible in a checked book.
+type TransientSlot<-A: Data> is Data:
+  TransientSlot{value: A}
+
+def transient_value(-A: Data,slot: TransientSlot<A>) -> A:
+  match slot:
+    case TransientSlot{x}: x
+
 # Pure subexpressions of a statement see one environment and the state
 # at that statement. The next bind observes all preceding writes.
 type Frame is Data:
@@ -133,3 +141,18 @@ def div_or(a: N.U256,b: N.U256,otherwise: N.U256) -> N.U256:
 
 def apply_word(-S: Data,f: @+a: N.U256 -> N.U256,input: C.Tx(S,N.U256)) -> C.Tx(S,N.U256):
   C.Tx.bind(S,N.U256,N.U256,input,a => C.Tx.pure(S,N.U256,f(a)))
+
+# Multiply significant bits before retaining the low 256. Shifting a Positive
+# constructs one bit regardless of how many high bits the 256-bit word has.
+def positive_product(a: N.Positive,+b: N.Positive) -> N.Positive:
+  match a:
+    case N.OneBit{}: b
+    case N.EvenBit{p}: N.EvenBit{positive_product(p,b)}
+    case N.OddBit{p}: N.Positive.add(b,N.EvenBit{positive_product(p,b)})
+def natural_product(a: N.Num,b: N.Num) -> N.Num:
+  match a b:
+    case N.NZero{} other: N.NZero{}
+    case N.NPos{x} N.NZero{}: N.NZero{}
+    case N.NPos{x} N.NPos{y}: N.NPos{positive_product(x,y)}
+def mul_wrap(a: N.U256,b: N.U256) -> N.U256:
+  N.Word.low(256n,natural_product(N.U256.num(a),N.U256.num(b)))

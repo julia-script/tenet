@@ -45,33 +45,32 @@ def probes(module, alias):
                 prefix = parameters + ","
             yield name, f"({prefix}x: {ty}) -> {ty}: x"
             continue
-        # The public signatures of these modules use named parameters and
-        # first-order result types. Cut the body at its outermost colon.
-        text = body[len("def " + name):]
-        start = 1
-        parameters = True
-        depth = 0
-        arguments = []
-        for j, ch in enumerate(text):
-            if ch in "({<":
-                depth += 1
-            elif ch in ")}>":
-                if ch == ">" and j and text[j-1] in "-=":
-                    continue
-                depth -= 1
-                if parameters and depth == 0:
-                    parameters = False
-                    if text[start:j].strip():
-                        arguments.append(text[start:j].split(":")[0].strip().lstrip("+-"))
-            elif parameters and ch == "," and depth == 1:
-                arguments.append(text[start:j].split(":")[0].strip().lstrip("+-"))
-                start = j+1
-            elif ch == ":" and depth == 0:
-                signature = re.sub(r"[A-Za-z_][\w]*(?:\.[\w]+)*", qualify, text[:j])
-                yield name, signature + f": {alias}.{name}({','.join(arguments)})"
-                break
-        else:
-            raise AssertionError(f"missing body of {module}:{name}")
+        signature, arguments = function_signature(body[len("def " + name):])
+        signature = re.sub(r"[A-Za-z_][\w]*(?:\.[\w]+)*", qualify, signature)
+        yield name, signature + f": {alias}.{name}({','.join(arguments)})"
+
+
+def function_signature(text):
+    """Extract a source function's telescope, including nested types and quantities."""
+    start, depth, parameters = 1, 0, True
+    arguments = []
+    for j, ch in enumerate(text):
+        if ch in "({<":
+            depth += 1
+        elif ch in ")}>":
+            if ch == ">" and j and text[j-1] in "-=":
+                continue
+            depth -= 1
+            if parameters and depth == 0:
+                parameters = False
+                if text[start:j].strip():
+                    arguments.append(text[start:j].split(":")[0].strip().lstrip("+-"))
+        elif parameters and ch == "," and depth == 1:
+            arguments.append(text[start:j].split(":")[0].strip().lstrip("+-"))
+            start = j+1
+        elif ch == ":" and depth == 0:
+            return text[:j], arguments
+    raise ValueError(f"missing function body after {text[:80]}")
 
 
 def check(root, directory, tenet, frontend, native_env, run, definitions):

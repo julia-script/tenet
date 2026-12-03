@@ -263,6 +263,13 @@ effect fn expectedLambda(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut Li
 
 effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let head=run primary(&mut st.*,m,&mut c.*,&mut scope.*,depth)
+  if !take(&mut c.*,b"<>") {return head}
+  let tail=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  return run constructor(&mut st.book,b"Con",&[head,tail])
+}
+effect fn primary(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>512 {fail ElabError.Unsupported}
   ws(&mut c.*)
   if take(&mut c.*,b"&0") {return run label(&mut st.book,b"Q0")}
@@ -1218,6 +1225,27 @@ effect fn underBinders(b:&mut Book,value:BoundValue,depth:usize) -> TermId ! Ela
 effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,inputType:TermId,scrutinee:Quantity,scope:&mut List<Binding>,inputs:&[Binding],steps:&mut List<PatternStep>,depth:usize) -> ParsedPattern
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>64 {fail ElabError.Unsupported}
+  // Bend's h <> t pattern is the List.Con constructor with two fields.
+  let mut list=Cursor{text:arm.text,at:arm.at}
+  drop q(&mut list)
+  ws(&mut list)
+  if list.at<list.text.length && letter(list.text[list.at]) {
+    drop run ident(&mut list)
+    let stop=list.at
+    if take(&mut list,b"<>") {
+      let tail=list.at
+      drop q(&mut list)
+      drop run symbolName(&mut list)
+      let mut expanded=run Bytes.copy(b"Con{")
+      run expanded.append(Slice.view(arm.text,arm.at,stop-arm.at))
+      run expanded.append(b",")
+      run expanded.append(Slice.view(arm.text,tail,list.at-tail))
+      run expanded.append(b"}")
+      arm.at=list.at
+      let mut con=Cursor{text:expanded.asSlice(),at:0}
+      return run pattern(&mut st.*,m,&mut con,parent,inputType,scrutinee,&mut scope.*,inputs,&mut steps.*,depth)
+    }
+  }
   let zero=take(&mut arm.*,b"0n")
   let natural=zero || take(&mut arm.*,b"1n+")
   let alias=if natural {run Bytes.copy(if zero {b"Zero"} else {b"Succ"})} else {run ident(&mut arm.*)}
@@ -2182,7 +2210,7 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       if arm.at<arm.text.length && letter(arm.text[arm.at]) {
         drop run ident(&mut arm)
         ws(&mut arm)
-        variable=arm.at<arm.text.length && arm.text[arm.at]!=123 && arm.text[arm.at]!=46
+        variable=arm.at<arm.text.length && arm.text[arm.at]!=123 && arm.text[arm.at]!=46 && !take(&mut arm,b"<>")
       }
       arm.at=saved
       let aliasAt=locals.length()
@@ -3281,12 +3309,14 @@ effect fn load(dir:&Path,name:&[u8],ctx:&mut Trust.Context,root:&[u8],seen:&mut 
         if i+1>=module.tree.nodes.length() {fail ElabError.Invalid}
         let next=module.tree.nodes.get(i+1).form
         if next!=Form.Contract && next!=Form.Interface {fail ElabError.Invalid}
-      } else if node.form==Form.Error || node.form==Form.Event || node.form==Form.Interface || CS.generic(module.source.asSlice(),&module.tree,i) || CS.bounded(module.source.asSlice(),&module.tree,i) {contractDeclarations=true
+      } else if node.form==Form.Error || node.form==Form.Event || node.form==Form.Interface || node.form==Form.Record || CS.generic(module.source.asSlice(),&module.tree,i) || CS.bounded(module.source.asSlice(),&module.tree,i) {contractDeclarations=true
       } else if node.form==Form.Contract {
         if contract {fail ElabError.Invalid}
         contract=true
         run load(dir,b"uniform",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
         run load(dir,b"map_words",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
+        run load(dir,b"signed",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
+        run load(dir,b"bytes32",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
         run load(dir,b"access",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
         run load(dir,b"dispatch",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
       } else if node.form!=Form.Definition && node.form!=Form.Law && node.form!=Form.Type {fail ElabError.Unsupported}
@@ -3537,7 +3567,7 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context,issue
         }
         run state.pending.appendRepeated(false,origins.length())
       }
-      else if mod.tree.nodes.get(i).form!=Form.Import && mod.tree.nodes.get(i).form!=Form.Abi && mod.tree.nodes.get(i).form!=Form.Error && mod.tree.nodes.get(i).form!=Form.Event && mod.tree.nodes.get(i).form!=Form.Interface && !CS.generic(mod.source.asSlice(),&mod.tree,i) && !CS.bounded(mod.source.asSlice(),&mod.tree,i) {run declaration(&mut state,mod,i,last)}
+      else if mod.tree.nodes.get(i).form!=Form.Import && mod.tree.nodes.get(i).form!=Form.Abi && mod.tree.nodes.get(i).form!=Form.Error && mod.tree.nodes.get(i).form!=Form.Event && mod.tree.nodes.get(i).form!=Form.Interface && mod.tree.nodes.get(i).form!=Form.Record && !CS.generic(mod.source.asSlice(),&mod.tree,i) && !CS.bounded(mod.source.asSlice(),&mod.tree,i) {run declaration(&mut state,mod,i,last)}
       if ctx.build {
         let form=mod.tree.nodes.get(i).form
         let comparison=equal(root,b"comparison") && equal(mod.name.asSlice(),root)
@@ -3554,6 +3584,12 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context,issue
       i=last
     }
     m=m+1
+  }
+  // A contract expression can introduce this library without a surface import.
+  // Load its source only when the checked term actually references the digest.
+  let digest=lookupName(&state.book,b"keccak_3a_digest")
+  if digest!=usize.MAX && definition(&state.book,NameId{index:usize.toU32(digest)})==usize.MAX {
+    run sourceModule(&mut state,b"keccak",Source.read("base/keccak.tenet"))
   }
   let mut d:usize=0
   while d<state.pending.length() {if state.pending.get(d) {
