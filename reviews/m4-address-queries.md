@@ -1,0 +1,9 @@
+# Address arguments in checked map queries
+
+The strict decoder consumes a complete 32-byte word, requires its high 96 bits to be zero, and checks the final calldata remainder. The projector reads the actual checked decoder for every argument and marks only `dispatch.account` positions as addresses. The native Base dependency hashes cover the decoder and its address check. Incoming addresses retain their argument identities when selecting a mapping cell or widening an indexed event value.
+
+For each selector and exact calldata length, the verifier partitions each address argument into the intervals `[0, 2^160)` and `[2^160, 2^256)`. Every combination is covered, including two simultaneously malformed inputs. Ordinary U256 positions remain unrestricted. The global instruction allowance limits pathological signatures and rejects when exhausted. The candidate emitter checks against the maximum canonical address. An independently assembled control checks for nonzero high bits by shifting right by 160 and checks the last address first.
+
+Both implementations replay 35 original independent Vault getter cases and 9 generated cases under Cancun. Each also runs 30 concrete single- and mixed-argument queries, including equal addresses, different addresses, absent map keys, wrapping addition, and malformed high bits. Three altered runtime address guards both changed independently observed behavior and failed symbolic refinement. A modified, well-typed primitive that always returns None failed authentication. The explicitly annotated legacy decoder accepts different inputs and falls outside this domain.
+
+The fixture and the original dual-kernel Vault export contain byte-identical checked declarations for `action.owedTo` and `Vault.read.deposits`. This comparison concerns the getter. The original Vault deposit and withdrawal methods include additional checked arithmetic, error branches and a foreign call.
