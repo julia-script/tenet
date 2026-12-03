@@ -462,4 +462,11 @@ No new work on what neither widens the language nor shrinks the trust list:
 
 The three sources, three law files and three exclusion lists were frozen after the S2 spike and reference suites passed. Their SHA-256 digests are checked in CI. [Frozen inputs](https://github.com/julia-script/tenet/blob/a1faa5b/spike/s2/FROZEN.sha256)
 
-No post-freeze edits yet. Each entry: the file, what changed, why, and who reviewed it.
+The reviewed WETH9 source now marks 12 repeatedly used Address and U256 binders with `+`. The ordinary affine binder is consumed at its first live use. Withdrawal reads the amount and sender to check the credit, debit the account, pay the recipient and emit the log. The credit, approval and transfer helpers also reuse data across actions. Removing only the 12 markers reconstructs the original SHA-256, `4036b5dd474fb29366bb47e919040d7a5f1feb7828f2e47b9ceb54dacfd67ea9`. The revised source SHA-256 is `de4f6da300ebf283e84078a1fb0e0fce7918d613caef50a8d7f85cca3e654483`. The independent audit agent reviewed every occurrence and verified byte-for-byte reconstruction. The check below exercises the original withdrawal with the two kernels and verifies that removing each necessary withdrawal marker fails its live check. [WETH source](spike/s2/contracts/weth/weth.tenet) · [Withdrawal check](tools/check-weth-quantities.py)
+
+```sh
+python tools/check-weth-quantities.py --tenet /path/to/tenet
+sha256sum -c spike/s2/FROZEN.sha256
+```
+
+The pinned ds-weth Solidity contract stores its short-string name, symbol and uint8 decimals at physical slots 0, 1 and 2. The Tenet contract returns the same constants from its metadata views. For logical state comparisons, recover the balance for address `a` from the Solidity word at `keccak256(pad32(a) || pad32(3))`. Recover an allowance for owner `a` and spender `b` from `keccak256(pad32(b) || keccak256(pad32(a) || pad32(4)))`. Their corresponding Tenet declarations start at slots 0 and 1. Here `pad32` is the big-endian 32-byte encoding of the integer and `||` concatenates bytes. The reference suite continues to execute the pinned original bytecode and records its original storage observations. [Reference suite](spike/s2/suites/weth/run.py)
