@@ -2,7 +2,7 @@
 import evm as E { AssemblyError, Instruction, Label, Opcode }
 import pipeline { arity, opcode }
 import flat { Flat, Fact, Operator }
-import uniform_semantics { CalldataSize, Contract, Method, EMPTY_RESULT, isAddress }
+import uniform_semantics { CalldataSize, Contract, Method, EMPTY_RESULT, selectorCount, isAddress }
 import word { Word }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
@@ -354,14 +354,36 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
   run push(&mut code,224)
   run op(&mut code,Opcode.Shr)
   let mut labels=usize.toU32(contract.methods.length()+1)
+  let normal=selectorCount(contract)
+  let defaultArm=Label{index:labels}
+  labels=labels+1
+  let special=contract.receive!=usize.MAX || contract.fallback!=usize.MAX
+  if special {
+    run push(&mut code,4)
+    run op(&mut code,Opcode.Calldatasize)
+    run op(&mut code,Opcode.Lt)
+    run branch(&mut code,defaultArm)
+  }
   let mut i:usize=0
-  while i<contract.methods.length() {
+  while i<normal {
     let m=&contract.methods.asSlice()[i]
     run code.append(Instruction.Dup{depth:1})
     run push(&mut code,u32.toUsize(m.selector))
     run op(&mut code,Opcode.Eq)
     run branch(&mut code,Label{index:usize.toU32(i+1)})
     i=i+1
+  }
+  if special {
+    run code.append(Instruction.Mark{label:defaultArm})
+    if contract.receive!=usize.MAX {
+      run op(&mut code,Opcode.Calldatasize)
+      run op(&mut code,Opcode.Iszero)
+      run branch(&mut code,Label{index:usize.toU32(contract.receive+1)})
+    }
+    if contract.fallback!=usize.MAX {
+      run code.append(Instruction.PushLabel{label:Label{index:usize.toU32(contract.fallback+1)}})
+      run op(&mut code,Opcode.Jump)
+    }
   }
   run code.append(Instruction.Mark{label:rejected})
   run push(&mut code,0)
@@ -376,19 +398,21 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
       run op(&mut code,Opcode.Callvalue)
       run branch(&mut code,rejected)
     }
-    if m.size!=CalldataSize.Exact {
-      let minimum=if m.size==CalldataSize.Padded {4} else {4+32*m.value.parameters}
-      run push(&mut code,minimum)
-      run op(&mut code,Opcode.Calldatasize)
-      run op(&mut code,Opcode.Lt)
-    } else {
-      run op(&mut code,Opcode.Calldatasize)
-      run push(&mut code,4+32*m.value.parameters)
-      run op(&mut code,Opcode.Eq)
-      run op(&mut code,Opcode.Iszero)
+    if i<normal {
+      if m.size!=CalldataSize.Exact {
+        let minimum=if m.size==CalldataSize.Padded {4} else {4+32*m.value.parameters}
+        run push(&mut code,minimum)
+        run op(&mut code,Opcode.Calldatasize)
+        run op(&mut code,Opcode.Lt)
+      } else {
+        run op(&mut code,Opcode.Calldatasize)
+        run push(&mut code,4+32*m.value.parameters)
+        run op(&mut code,Opcode.Eq)
+        run op(&mut code,Opcode.Iszero)
+      }
+      run branch(&mut code,rejected)
+      if m.size!=CalldataSize.Padded {run addressChecks(m,&mut code,rejected,false,0)}
     }
-    run branch(&mut code,rejected)
-    run addressChecks(m,&mut code,rejected,false,0)
     run action(m,&mut code,false,0,&mut labels)
     i=i+1
   }

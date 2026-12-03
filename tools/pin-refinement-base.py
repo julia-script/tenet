@@ -17,7 +17,7 @@ access_3a_require__le access_3a_fit checked__words_3a_add checked__words_3a_sub 
 if "--available-send" in sys.argv:
     sys.argv.remove("--available-send")
     roots += """uniform_3a_send uniform_3a_try__send__stipend uniform_3a_guard Cmp.is__le Word.cmp
-                map__words_3a_NestedTable dispatch_3a_load__word""".split()
+                map__words_3a_NestedTable dispatch_3a_load__word dispatch_3a_load__account dispatch_3a_selected__or dispatch_3a_receive""".split()
 records = {}
 variants = {}
 declarations = [

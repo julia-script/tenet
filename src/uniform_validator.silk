@@ -1,7 +1,7 @@
 //! Symbolically execute decoded Cancun instructions over a partition of every
 //! possible input. Successful exits must match a checked scalar expression or
 //! install exactly the validated runtime. No emitter offsets are trusted.
-import uniform_semantics { CalldataSize, Contract, EMPTY_RESULT }
+import uniform_semantics { selectorCount, CalldataSize, Contract, EMPTY_RESULT }
 import validation_words as W { Arena, Bounds, Inputs, Refusal, Store, Reply, ReplySize }
 import word { Word }
 import flat { Flat }
@@ -388,7 +388,7 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
   run insert(&mut cuts,1)
   run insert(&mut cuts,4)
   let mut i:usize=0
-  while i<contract.methods.length() {
+  while i<selectorCount(contract) {
     let m=&contract.methods.asSlice()[i]
     if m.value.parameters>1024 || (m.value.parameters<64 && u64.shiftRight(m.addresses,usize.toU64(m.value.parameters))!=0) {return false}
     let mut j:usize=0
@@ -427,23 +427,22 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
       while cut<cuts.length() {
         let low=cuts.get(cut)
         let high=if cut+1<cuts.length() {cuts.get(cut+1)-1} else {usize.MAX}
-        let sizeOK=if method>=selectors.length() {false} else {
-          let m=&contract.methods.asSlice()[method]
-          let full=4+32*m.value.parameters
-          match m.size {
-            CalldataSize.Exact => low==full && high==low
-            CalldataSize.AtLeast => low>=full
-            CalldataSize.Padded => low>=4
-          }
+        let routed=if low==0 && contract.receive!=usize.MAX {contract.receive}
+          else if low<4 || method==selectors.length() {contract.fallback} else {method}
+        let special=routed!=usize.MAX && routed>=selectors.length()
+        let sizeOK=if special {true} else if routed==usize.MAX {false} else {
+          let m=&contract.methods.asSlice()[routed]
+          let head=4+32*m.value.parameters
+          if m.size==CalldataSize.Padded {low>=4} else if m.size==CalldataSize.AtLeast {low>=head} else {low==head && low==high}
         }
-        let eligible=sizeOK && (paid==0 || contract.methods.asSlice()[method].payable)
-        let addresses=if sizeOK {contract.methods.asSlice()[method].addresses} else {0}
+        let eligible=sizeOK && (paid==0 || contract.methods.asSlice()[routed].payable)
+        let addresses=if sizeOK && contract.methods.asSlice()[routed].size!=CalldataSize.Padded {contract.methods.asSlice()[routed].addresses} else {0}
         let mut dirty:u64=0
         while true {
           let inputs=Inputs{creating:false,addresses:addresses,dirty:dirty,selector:selector,selectors:selectors.asSlice(),size:bounds(low,high),funded:paid!=0,imageSize:bounds(runtime.length,runtime.length)}
           let accept=eligible && dirty==0
-          if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,false,&inputs,&mut work)) {return false}
-          if paid==0 && !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,true,&inputs,&mut work)) {return false}
+          if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,routed,accept,false,&inputs,&mut work)) {return false}
+          if paid==0 && !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,routed,accept,true,&inputs,&mut work)) {return false}
           if dirty==addresses {break}
           // Visit each subset of the address argument positions. Each word is
           // either in [0,2^160) or [2^160,2^256); the sets exhaust all inputs.
