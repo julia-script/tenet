@@ -37,7 +37,6 @@ python tools/weth/record.py --ds-weth-artifact ../weth-reference/WETH9_.json \
 cmp tools/weth/ds-weth9.json.gz /tmp/ds-weth9.json.gz
 ```
 
-
 The complete frozen receipt check reads the original WETH law file byte for byte, adds the source witnesses, and checks all 28 generated typed or raw propositions in both kernels. Withdrawal binds the actual initial CALL and its exact request. The resumption proof checks the captured continuation on success and failure, including every return-data length, the retained failed-call state and every solvent successful callback state. Fifteen changed law clauses exercise storage, events, returns, gas and reply handling. Run `python tools/weth/check-receipts.py --tenet /absolute/path/to/tenet` after building.
 
 The deployed WETH9 project uses the original `weth.tenet` and `LAWS.tenet` together with its authored `PROOF.tenet`. The `execution.stretches` theorem covers every selected frame in a valid execution from creation, including entries reached while withdrawal is suspended. Its opening observation records the debited state and exact request. After a matching payment the same predicate records the actual child reply, state, balance, ordered logs and terminal result. The `execution.observations` theorem proves the authored sum-of-balances bound at the reachable observations. The constructor, gift and step rules cover gifts, wraparound credits, self-transfers, reentry and failure.
@@ -48,3 +47,15 @@ python tools/weth/check-receipts.py --project /tmp/weth-project
 ```
 
 The first command runs the native and pinned kernels, removes the global witness, and changes the authored historical payment amount and Withdrawal log in separate copies. Each mutation must fail and leave the prior checked book intact. The second command writes the project so it can be built or inspected directly.
+
+The full Cancun runtime is built from the frozen source and the source-connected withdrawal and supply proofs. Its image validator checks both outcomes of the allowance test, including the shared token-transfer continuation, against arbitrary account state under the reported storage and gas assumptions. The runtime gate compares every recorded result, storage image, nested account, event and stipend. Two alternate images change the allowance conjunction to a disjunction and fail validation. Independent Cancun execution distinguishes each altered branch.
+
+After compiling the pinned upstream harness as above, run the complete release check from the compiler checkout.
+
+```sh
+python tools/weth/check_runtime.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../weth-input/spike/s2/contracts/weth/weth.tenet \
+  --upstream-harness ../weth-reference/WETH9Test.json
+```
+
+The constructor gate also deploys the original and emitted WETH9 with suffix bytes and nonzero ETH. Separate two-word constructors run against solc 0.4.26 and 0.8.30 to check missing words, address cleanup, trailing words and nonpayable reverts. Canonical Tenet constructors require the exact declared argument length. The self-transfer cases independently compare both runtimes on direct and delegated transfers back to the owner, including insufficient credit, insufficient allowance, unlimited allowance and zero amounts.

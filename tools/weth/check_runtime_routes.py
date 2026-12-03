@@ -65,7 +65,7 @@ def main():
         special = [item for item in artifact["abi"] if item["type"] in ("receive", "fallback")]
         assert special == [{"type": name, "stateMutability": "payable"} for name in ("receive", "fallback")]
         assert all(item.get("name") != "credit" for item in artifact["abi"])
-        state, account, sender, tx, vm, code = deploy(artifact)
+        state, account, sender, tx, vm, code = deploy(artifact, reject_trailing=False)
         state.set_balance(sender, 10**8)
 
         def invoke(data, value=0, static=False):
