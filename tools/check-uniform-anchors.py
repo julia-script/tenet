@@ -292,6 +292,12 @@ def listed(values):
     return tail
 
 
+def save_blob(corpus, value):
+    key = hashlib.sha256(value).hexdigest()
+    corpus["blobs"][key] = value.hex()
+    return key
+
+
 def owned_logs(corpus, case, pool):
     logs = list(case["logs"])
     # The Cancun receipt includes successful descendants' logs. Their own
@@ -580,6 +586,36 @@ def main():
                     pool.flush(out)
                     out.write(goal)
             subprocess.run([tenet, "kernel", book], check=True)
+        def reject_receipt(case, label):
+            book.write_bytes(source_book)
+            pool = BytePool()
+            with book.open("a") as out:
+                goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
+                pool.flush(out)
+                out.write(goal)
+            rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
+            if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
+                raise ValueError(f"{label} did not fail the expected theorem: {rejected.stderr}")
+
+        if config.check_negative and corpus["project"] == "precompiles":
+            # Change the child and caller results together. Simply forwarding a
+            # successful STATICCALL result would accept this inconsistent digest.
+            for address in (2, 3, 4):
+                case = next(c for c in cases if c["status"] == "success" and len(c["children"]) == 1
+                            and int(c["children"][0]["address"],16) == address and blob(corpus,c["children"][0]["output"]))
+                child = case["children"][0]
+                actual = blob(corpus,child["output"])
+                incorrect = bytes([actual[0] ^ 1]) + actual[1:]
+                output = blob(corpus,case["output"])
+                offset = 64 if address == 4 else 0
+                if output[offset:offset+len(actual)] != actual:
+                    raise ValueError("precompile result absent at its declared ABI position")
+                reply = dict(child,output=save_blob(corpus, incorrect))
+                changed = dict(case, children=[reply], output=save_blob(corpus, output[:offset]+incorrect+output[offset+len(actual):]))
+                reject_receipt(changed, f"altered caller and precompile {address} result")
+                other = dict(child,address=f"{address+1:040x}")
+                reject_receipt(dict(case,children=[other]), f"altered precompile {address} target")
+
         if config.check_negative and config.stipend:
             case = next(c for c in cases if any(k["kind"] == "call" for k in c["children"]))
             wrong = Path(d) / "wrong-policy.bendtt"
@@ -599,18 +635,8 @@ def main():
                 raw[-1] ^= 1
             else:
                 raw.append(1)
-            changed["output"] = hashlib.sha256(raw).hexdigest()
-            corpus["blobs"][changed["output"]] = raw.hex()
-            wrong = Path(d) / "changed-result.bendtt"
-            wrong.write_bytes(source_book)
-            pool = BytePool()
-            with wrong.open("a") as out:
-                goal = proposition(corpus,len(cases),changed,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
-                pool.flush(out)
-                out.write(goal)
-            rejected = subprocess.run([tenet, "kernel", wrong], capture_output=True, text=True)
-            if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
-                raise ValueError(f"changed oracle result did not fail the expected theorem: {rejected.stderr}")
+            changed["output"] = save_blob(corpus, raw)
+            reject_receipt(changed, "changed oracle result")
     print(f"Both kernels checked {len(cases)} frozen {corpus['project']} frame outcomes; "
           f"{foreign} frames executed other images")
 

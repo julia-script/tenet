@@ -10,6 +10,7 @@ import tempfile
 
 TOOLS = Path(__file__).resolve().parent
 PROJECTS = {
+    "precompiles": ("crypto", "Crypto", 0, "e15e8616051a884b1fc06d1bfa1d1e931746fa27cdbff43908d59c8de973da26"),
     "conditional-calls": ("router", "Router", 3, "d722d5668e707f3830953504f8a82ccc7ee1944b62512bfdf3254f14f8e01c35"),
     "conditional-writes": ("router", "Router", 4, "a177dfc3caad22d892ce784ff51cbc5b3ac7dcaaea4cb1bb0aa39742047a3d4a"),
     "reply-helpers": ("recorder", "Recorder", 1, "728796f86cdc4b53845c58c2be8053e9b56807ae0117d374a153e778a2ee7a45"),
