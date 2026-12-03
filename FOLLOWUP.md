@@ -510,3 +510,5 @@ Independent review verified the two inserted lines and their position immediatel
 The `Callee` interface now declares the published Solidity 0.5.16 reply policy. Its void flash callback accepts arbitrary success bytes. The same bounded raw-reply and revert propagation applies. SHA-256 changes from `a4ec6ee044a5faf881a76e1394f815d1fc0bdffe0d537ba259659cc37500e212` to `e079f4b61b516768c8e0f1103c818e2c0fc179cfc84582a29ed768231a855b76`.
 
 Independent review confirmed that the single interface annotation changes the published void callback policy. The comparison checks successful nonempty return bytes, the flash repayment and rollback paths, and four nested callback calls. The published Pair also continues after a 4,097-byte void return, where the mandatory Tenet reply cap reverts. Both kernels reject equivalence for that receipt.
+
+An independent replay of the joined frontend and frozen source also passed all 21 complete swap receipts and four nested callback frames, and reproduced the 4,097-byte counterexample.
