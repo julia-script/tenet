@@ -1,0 +1,53 @@
+import Base
+import ./chain.bend as C
+import ./uniform.bend as U
+import ./trace.bend as F
+import ./checked_words.bend as W
+import ./numbers.bend as N
+import ./runtime.bend as R
+
+# Pure subexpressions of a statement see one environment and the state
+# at that statement. The next bind observes all preceding writes.
+type Frame is Data:
+  Frame{env: C.Env, balance: N.U256}
+def environment(frame: Frame) -> C.Env:
+  match frame:
+    case Frame{e,b}: e
+def balance(frame: Frame) -> N.U256:
+  match frame:
+    case Frame{e,b}: b
+def context(-S: Data) -> C.Tx(S,Frame):
+  C.Tx.bind(S,C.Env,Frame,U.environment(S,C.Env,e => e),env =>
+    C.Tx.bind(S,N.U256,Frame,U.balance(S),b => C.Tx.pure(S,Frame,Frame{env,b})))
+def inspect(-S: Data,-A: Type,f: Frame -> S -> A) -> C.Tx(S,A):
+  C.Tx.bind(S,Frame,A,context(S),frame => U.read(S,A,s => f(frame,s)))
+def assign(-S: Data,f: Frame -> S -> S) -> C.Tx(S,Unit):
+  C.Tx.bind(S,Frame,Unit,context(S),frame => U.write(S,s => f(frame,s)))
+def require_le(-S: Data,+lo: N.U256,+hi: N.U256,reason: F.Bytes) -> C.Tx(S,W.Bound(lo,hi)):
+  W.need(C.Tx(S,W.Bound(lo,hi)),lo,hi,U.halt(S,W.Bound(lo,hi),reason),
+    h => C.Tx.pure(S,W.Bound(lo,hi),h))
+def require(-S: Data,test: Frame -> S -> Bool,reason: F.Bytes) -> C.Tx(S,Unit):
+  C.Tx.bind(S,Bool,Unit,inspect(S,Bool,test),ok => U.guard(S,Unit,ok,reason,C.Tx.pure(S,Unit,Unit{})))
+
+def fit(-S: Data,checked: W.GuardedWord) -> C.Tx(S,N.U256):
+  match checked:
+    case W.GuardedWord{result,ok}: U.guard(S,N.U256,ok,R.panic(),C.Tx.pure(S,N.U256,result))
+
+def emit(-S: Data,get: Frame -> S -> F.Log) -> C.Tx(S,Unit):
+  C.Tx.bind(S,F.Log,Unit,inspect(S,F.Log,get),event => U.emit(S,event))
+
+def send(-S: Data,target: Frame -> S -> F.Address,amount: Frame -> S -> N.U256) -> C.Tx(S,Unit):
+  C.Tx.bind(S,F.Address,Unit,inspect(S,F.Address,target),to =>
+    C.Tx.bind(S,N.U256,Unit,inspect(S,N.U256,amount),value => U.send(S,to,value)))
+
+def try_send_stipend(-S: Data,target: Frame -> S -> F.Address,amount: Frame -> S -> N.U256) -> C.Tx(S,F.Reply):
+  C.Tx.bind(S,F.Address,F.Reply,inspect(S,F.Address,target),to =>
+    C.Tx.bind(S,N.U256,F.Reply,inspect(S,N.U256,amount),value => U.try_send_stipend(S,to,value)))
+
+def try_send(-S: Data,target: Frame -> S -> F.Address,amount: Frame -> S -> N.U256) -> C.Tx(S,F.Reply):
+  C.Tx.bind(S,F.Address,F.Reply,inspect(S,F.Address,target),to =>
+    C.Tx.bind(S,N.U256,F.Reply,inspect(S,N.U256,amount),value => U.try_call(S,F.Request{to,value,Nil{}})))
+def reply_case(-S: Data,reply: F.Reply,good: F.Bytes -> C.Tx(S,F.Bytes),bad: F.Bytes -> C.Tx(S,F.Bytes)) -> C.Tx(S,F.Bytes):
+  match reply:
+    case F.Good{data}: good(data)
+    case F.Bad{reason}: bad(reason)

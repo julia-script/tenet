@@ -1,7 +1,9 @@
 //! Bootstrap adapter for the shared Bend surface. Snapshot the import graph
 //! before checking it so the verifier and optional export see the same book.
 import silk.build.source { Source }
-import surface_core as Surface { ElabError }
+import surface_core as Surface { ElabError, Issue, LawContext }
+import contract_syntax { ContractError }
+import decimal { number }
 import trust as Trust
 import trust_native as TrustNative { Mark }
 import silk.json.scanner { JsonError }
@@ -216,7 +218,9 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
         run FileSystem.writeFile(&declarations,specs.asSlice())
       }
     }
-    if isContract {
+    if isContract && !build && index==0 {
+      run prelude.stage(scratch,true,true,true)
+    } else if isContract {
       let mut contract = match move run Effect.result(Views.parseWithDomains(src,domains.asSlice())) {
         Result<Contract, SourceError | OutOfMemoryError>.Success { value } => move value
         Result<Contract, SourceError | OutOfMemoryError>.Failure { error } => { drop error
@@ -522,7 +526,9 @@ effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build
   let comparison=equal(module,b"comparison")
   let ceilingStart=state.ceiling.length()
   let mut sourceTrust=TrustNative.context(build)
-  let attempt=run Effect.result(Surface.projectWithTrust(scratch,module,&mut sourceTrust))
+  let mut issue=Issue.empty()
+  let mut laws=List<LawContext>.make()
+  let attempt=run Effect.result(Surface.projectReporting(scratch,module,&mut sourceTrust,&mut issue,&mut laws))
   match move attempt {
     Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Success{value} => {
       if build {
@@ -535,7 +541,7 @@ effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build
         if !(run policy(scratch,&mut graph,allowUnsafe,comparison,&mut state.*)) {return Option<Bytes>.none()}
       }
       let stack=KernelStack.acquire()
-      let checked=run Effect.result(checkBook(&value))
+      let checked=run Effect.result(checkBook(&value,laws.asSlice()))
       KernelStack.restore(&stack)
       match move checked {
         Result<Bytes,FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Success{value:bytes} =>
@@ -557,6 +563,15 @@ effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build
     }
     Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Failure{error} => match move error {
       ElabError why => {if why!=ElabError.Unsupported {
+          if issue.module.length()!=0 {
+            run location(issue.module.asSlice(),issue.start,issue.end)
+            run write(match issue.why {
+              ContractError.Unsupported => b"unsupported contract construct\n"
+              ContractError.Unknown => b"unbound contract expression\n"
+              ContractError.Duplicate => b"duplicate contract declaration or selector\n"
+              ContractError.Syntax => b"invalid contract declaration\n"
+            },true)
+          }
         run write(b"SOME PROOFS FAIL\ninvalid or unfilled native declaration\n",true)
         return Option<Bytes>.none()
       }}
@@ -671,13 +686,36 @@ effect fn checkAndExport(text: &[u8]) -> Bytes ! FormatError | LiveError | Check
       run write(b"\n",true)
       fail move error }
   }
-  return run checkBook(&book)
+  return run checkBook(&book,&[])
 }
 
-effect fn checkBook(book:&Book) -> Bytes ! FormatError | LiveError | CheckError | WriterError | OutOfMemoryError ? &mut Allocator {
+effect fn location(module:&[u8],start:usize,end:usize) -> () ! WriterError | OutOfMemoryError ? &mut Allocator {
+  let mut message=run Bytes.copy(module)
+  run message.append(b".bend bytes ")
+  run number(&mut message,start)
+  run message.append(b"..")
+  run number(&mut message,end)
+  run message.append(b": ")
+  run write(message.asSlice(),true)
+}
+effect fn sourceLocation(book:&Book,index:usize) -> () ! WriterError | OutOfMemoryError ? &mut Allocator {
+  if index>=book.defs.length() {return}
+  let name=book.defs.get(index).name
+  let mut i:usize=0
+  while i<book.origins.length() {
+    let origin=book.origins.get(i)
+    if origin.name.index==name.index {
+      run location(book.names.asSlice()[u32.toUsize(origin.module.index)].asSlice(),origin.start,origin.end)
+      return
+    }
+    i=i+1
+  }
+}
+effect fn checkBook(book:&Book,laws:&[LawContext]) -> Bytes ! FormatError | LiveError | CheckError | WriterError | OutOfMemoryError ? &mut Allocator {
   let mut index: usize = 0
   let checked = run Effect.result(KernelLive.check(book,&mut index))
   if let Result<(),LiveError | OutOfMemoryError>.Failure {error} = move checked {
+    run sourceLocation(book,index)
     run write(b"native live check rejected ",true)
     run write(book.names.asSlice()[u32.toUsize(book.defs.asSlice()[index].name.index)].asSlice(),true)
     run write(b"\n",true)
@@ -689,9 +727,25 @@ effect fn checkBook(book:&Book) -> Bytes ! FormatError | LiveError | CheckError 
       CheckError why => {if why==CheckError.OutOfFuel {run write(b"native reduction budget exceeded\n",true)}}
       _ => {}
     }
+    run sourceLocation(book,index)
     run write(b"native type check rejected ",true)
     if index<book.defs.length() {run write(book.names.asSlice()[u32.toUsize(book.defs.asSlice()[index].name.index)].asSlice(),true)}
     run write(b"\n",true)
+    if index<book.defs.length() {
+      let symbol=book.defs.asSlice()[index].name
+      let mut i:usize=0
+      while i<laws.length {
+        let law=&laws[i]
+        if law.symbol.index==symbol.index {
+          run write(law.name.asSlice(),true)
+          run write(b"\n",true)
+          run write(law.statement.asSlice(),true)
+          run write(b"\n",true)
+          break
+        }
+        i=i+1
+      }
+    }
     fail move error
   }
   return run KernelExport.encode(book)

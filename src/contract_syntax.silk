@@ -1,0 +1,213 @@
+//! Structured contract declarations retain offsets into their original file.
+import contract_abi as ABI
+import syntax { Form, Syntax, equal }
+import keccak { keccak256 }
+import kernel { Quantity }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+pub enum ContractError { Syntax, Unsupported, Duplicate, Unknown }
+pub struct Span { pub start:usize, pub end:usize }
+impl Copy for Span {}
+pub fn bytes<'a>(source:&'a [u8],span:Span) -> &'a [u8] {
+  return Slice.view(source,span.start,span.end-span.start)
+}
+pub struct Cursor<'a> { pub source:&'a [u8], pub at:usize, pub end:usize }
+pub fn skip(c:&mut Cursor<'_>) -> () {
+  while c.at<c.end && (c.source[c.at]==32 || c.source[c.at]==9 || c.source[c.at]==10 || c.source[c.at]==13) {c.at=c.at+1}
+}
+pub fn take(c:&mut Cursor<'_>,token:&[u8]) -> bool {
+  skip(&mut c.*)
+  if token.length>c.end-c.at || !equal(Slice.view(c.source,c.at,token.length),token) {return false}
+  c.at=c.at+token.length
+  return true
+}
+pub effect fn need(c:&mut Cursor<'_>,token:&[u8]) -> () ! ContractError {
+  if !take(&mut c.*,token) {fail ContractError.Syntax}
+}
+pub effect fn done(c:&mut Cursor<'_>) -> () ! ContractError {
+  skip(&mut c.*)
+  if c.at!=c.end {fail ContractError.Unsupported}
+}
+fn letter(ch:u8) -> bool {return (ch>=65 && ch<=90) || (ch>=97 && ch<=122) || ch==95}
+pub effect fn ident(c:&mut Cursor<'_>) -> Span ! ContractError {
+  skip(&mut c.*)
+  let start=c.at
+  if c.at>=c.end || !letter(c.source[c.at]) {fail ContractError.Syntax}
+  c.at=c.at+1
+  while c.at<c.end && (letter(c.source[c.at]) || (c.source[c.at]>=48 && c.source[c.at]<=57)) {c.at=c.at+1}
+  return Span{start:start,end:c.at}
+}
+pub struct Parameter { pub name:Span, pub typeName:Span, pub quantity:Quantity, pub outer:usize, pub inner:usize }
+impl Copy for Parameter {}
+pub struct Member { pub node:usize, pub limit:usize, pub form:Form, pub name:Span, pub payable:bool,
+  pub args:List<Parameter>, pub result:Span, pub inlineBody:Span, pub selector:[u8;4] }
+pub struct Contract { pub name:Span, pub legacyWords:bool, pub solidity:bool, pub fields:List<Parameter>, pub members:List<Member> }
+pub fn row<'a>(source:&'a [u8],tree:&Syntax,i:usize) -> Cursor<'a> {
+  let n=tree.nodes.get(i)
+  return Cursor{source:source,at:n.start,end:n.end}
+}
+effect fn keyWidth(c:&mut Cursor<'_>) -> usize ! ContractError {
+  let key=run ident(&mut c.*)
+  let name=bytes(c.source,key)
+  if equal(name,b"Address") {return 160}
+  fail ContractError.Unsupported
+}
+effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>,storage:bool) -> Parameter ! ContractError {
+  let q=if take(&mut c.*,b"+") {Quantity.Copyable} else {Quantity.Affine}
+  let name=run ident(&mut c.*)
+  let mut i:usize=0
+  while i<prior.length() {
+    if equal(bytes(c.source,name),bytes(c.source,prior.get(i).name)) {fail ContractError.Duplicate}
+    i=i+1
+  }
+  run need(&mut c.*,b":")
+  let mut typeName=run ident(&mut c.*)
+  let mut outer:usize=0
+  let mut inner:usize=0
+  if storage && equal(bytes(c.source,typeName),b"Map") {
+    run need(&mut c.*,b"<")
+    outer=run keyWidth(&mut c.*)
+    run need(&mut c.*,b",")
+    if take(&mut c.*,b"Map") {
+      run need(&mut c.*,b"<")
+      inner=run keyWidth(&mut c.*)
+      run need(&mut c.*,b",")
+    }
+    run need(&mut c.*,b"U256")
+    run need(&mut c.*,b">")
+    if inner!=0 {run need(&mut c.*,b">")}
+    typeName.end=c.at
+  } else if !ABI.known(bytes(c.source,typeName)) {fail ContractError.Unsupported}
+  return Parameter{name:name,typeName:typeName,quantity:q,outer:outer,inner:inner}
+}
+pub effect fn resultType(c:&mut Cursor<'_>) -> Span ! ContractError {
+  skip(&mut c.*)
+  let start=c.at
+  if !take(&mut c.*,b"(") {return run ident(&mut c.*)}
+  let mut count:usize=0
+  while true {
+    let item=run ident(&mut c.*)
+    let ty=bytes(c.source,item)
+    if !ABI.known(ty) || ABI.dynamic(ty) {fail ContractError.Unsupported}
+    count=count+1
+    if take(&mut c.*,b")") {break}
+    run need(&mut c.*,b",")
+  }
+  if count<2 {fail ContractError.Syntax}
+  return Span{start:start,end:c.at}
+}
+pub fn sameType(source:&[u8],a:Span,b:Span) -> bool {
+  let mut x=Cursor{source:source,at:a.start,end:a.end}
+  let mut y=Cursor{source:source,at:b.start,end:b.end}
+  while true {
+    skip(&mut x)
+    skip(&mut y)
+    if x.at==x.end || y.at==y.end {return x.at==x.end && y.at==y.end}
+    if source[x.at]!=source[y.at] {return false}
+    x.at=x.at+1
+    y.at=y.at+1
+  }
+}
+pub fn after(tree:&Syntax,node:usize) -> usize {
+  let indent=tree.nodes.get(node).indent
+  let mut i=node+1
+  while i<tree.nodes.length() && tree.nodes.get(i).indent>indent {i=i+1}
+  return i
+}
+pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contract
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut head=row(source,tree,node)
+  run need(&mut head,b"contract")
+  let name=run ident(&mut head)
+  run need(&mut head,b":")
+  run done(&mut head)
+  let mut legacyWords=false
+  let mut solidity=false
+  if node>0 && tree.nodes.get(node-1).form==Form.Abi {
+    let mut attr=row(source,tree,node-1)
+    at.*=Span{start:attr.at,end:attr.end}
+    run need(&mut attr,b"@abi(")
+    if take(&mut attr,b"solidity") {solidity=true}
+    else {
+      legacyWords=true
+      run need(&mut attr,b"static_words=calldataload")
+      run need(&mut attr,b",")
+      run need(&mut attr,b"address=low160")
+    }
+    run need(&mut attr,b")")
+    run done(&mut attr)
+  }
+  let mut out=Contract{name:name,legacyWords:legacyWords,solidity:solidity,fields:List<Parameter>.make(),members:List<Member>.make()}
+  let limit=after(tree,node)
+  let mut i=node+1
+  while i<limit {
+    let n=tree.nodes.get(i)
+    at.*=Span{start:n.start,end:n.end}
+    if n.parent!=node {fail ContractError.Syntax}
+    let end=after(tree,i)
+    let mut c=row(source,tree,i)
+    if n.form==Form.State {
+      run need(&mut c,b"state:")
+      run done(&mut c)
+      let mut j=i+1
+      while j<end {
+        let field=tree.nodes.get(j)
+        at.*=Span{start:field.start,end:field.end}
+        if field.parent!=i {fail ContractError.Syntax}
+        let mut child=row(source,tree,j)
+        let value=run parameter(&mut child,&out.fields,true)
+        if value.outer==0 && ABI.bits(bytes(source,value.typeName))==0 {fail ContractError.Unsupported}
+        run done(&mut child)
+        run out.fields.append(value)
+        j=j+1
+      }
+    } else {
+      let pay=take(&mut c,b"payable ")
+      if n.form!=Form.View && n.form!=Form.Entry && n.form!=Form.Init && n.form!=Form.Receive {fail ContractError.Unsupported}
+      if n.form==Form.View && pay {fail ContractError.Syntax}
+      if n.form!=Form.Init && n.form!=Form.Receive {run need(&mut c,if n.form==Form.View {b"view "} else {b"entry "})}
+      let member=run ident(&mut c)
+      run need(&mut c,b"(")
+      let mut signature=run Bytes.copy(bytes(source,member))
+      run signature.append(b"(")
+      let mut args=List<Parameter>.make()
+      if !take(&mut c,b")") {
+        while true {
+          let arg=run parameter(&mut c,&args,false)
+          if legacyWords && !equal(bytes(source,arg.typeName),b"Address") && !equal(bytes(source,arg.typeName),b"U256") {fail ContractError.Unsupported}
+          run args.append(arg)
+          run ABI.signature(&mut signature,bytes(source,arg.typeName))
+          if take(&mut c,b")") {break}
+          run need(&mut c,b",")
+          run signature.append(b",")
+        }
+      }
+      if n.form==Form.Receive && args.length()!=0 {fail ContractError.Syntax}
+      run signature.append(b")")
+      let hash=keccak256(signature.asSlice())
+      let mut result=Span{start:c.at,end:c.at}
+      if take(&mut c,b"->") {result=run resultType(&mut c)}
+      if n.form==Form.View && (result.start==result.end || (source[result.start]!=40 && !ABI.known(bytes(source,result)))) {fail ContractError.Unsupported}
+      run need(&mut c,b":")
+      skip(&mut c)
+      let inlineBody=Span{start:c.at,end:c.end}
+      if inlineBody.start!=inlineBody.end && (n.form!=Form.View || end!=i+1) {fail ContractError.Syntax}
+      let mut j:usize=0
+      while j<out.members.length() {
+        let old=&out.members.asSlice()[j]
+        if equal(bytes(source,old.name),bytes(source,member)) ||
+          (old.form!=Form.Init && old.form!=Form.Receive && n.form!=Form.Init && n.form!=Form.Receive && equal(&old.selector,Slice.view(&hash,0,4))) {fail ContractError.Duplicate}
+        j=j+1
+      }
+      run out.members.append(Member{node:i,limit:end,form:n.form,name:member,payable:pay,args:move args,result:result,inlineBody:inlineBody,
+        selector:[hash[0],hash[1],hash[2],hash[3]]})
+    }
+    i=end
+  }
+  return move out
+}

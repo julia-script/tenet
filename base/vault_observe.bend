@@ -8,6 +8,7 @@ import ./numbers.bend as N
 # initial account and discards logs. Replies here have no nested transactions.
 type Payment<-S: Data> is Data:
   Payment{to: F.Address, amount: N.U256, input: F.Bytes, exposed: S, balance: N.U256}
+  StipendPayment{to: F.Address, amount: N.U256, input: F.Bytes, exposed: S, balance: N.U256}
 
 type Snapshot<-S: Data> is Data:
   Exhausted{}
@@ -52,4 +53,9 @@ def collect(-S: Data,fuel: Nat,t: F.Run<S>,+initial: S,+prior: N.U256,+b: N.U256
           +r = effective(pay,b,can,answer)
           +after = resume_balance(b,pay,r)
           record(S,pay,b,can,Payment{to,pay,input,s,D.minus(b,pay)},collect(S,p,next(s,after,r),initial,prior,after,answer))
+        case F.Yield{+s,F.Stipend{to,+pay,input},next}:
+          +can = D.check_le(pay,b)
+          +r = effective(pay,b,can,answer)
+          +after = resume_balance(b,pay,r)
+          record(S,pay,b,can,StipendPayment{to,pay,input,s,D.minus(b,pay)},collect(S,p,next(s,after,r),initial,prior,after,answer))
         case F.Ask{+s,query,next}: collect(S,p,next(s,b,answer),initial,prior,b,answer)
