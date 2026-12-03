@@ -6,17 +6,20 @@ import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Cursor, Member, Span }
 import kernel { Book, Quantity, TermId }
-import kernel_terms { apply, call, constructor, lam, literalWord, nat, reference, variable }
+import kernel_terms { arrow, apply, call, constructor, lam, literalWord, nat, reference, variable }
 import syntax { Form, Syntax, equal }
 import silk.collections.bytes { Bytes }
 import silk.num.u8
 import silk.num.u32
 import silk.collections.list { List }
+import silk.collections.slice { Slice }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
 pub struct Lens {pub name:Span,pub read:TermId,pub write:TermId,pub outer:usize,pub inner:usize}
 impl Copy for Lens {}
+pub struct Continuation { pub statement:usize, pub source:Span, pub typeId:TermId, pub body:TermId }
+impl Copy for Continuation {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
 impl Copy for Step {}
 struct Context<'a> {source:&'a [u8],fields:&'a [Lens],errors:&'a [CustomError],events:&'a [Decl],state:TermId,word:TermId,bytes:TermId,unit:TermId,width:TermId}
@@ -408,7 +411,31 @@ effect fn pureBranch(b:&mut Book,ctx:&Context<'_>,tree:&Syntax,m:&Member,locals:
   let select=run Branch.choose(&mut b.*,yes,no)
   return run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,bool,ctx.bytes,inspected,select],3)
 }
-pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span) -> TermId
+// A proof may name the actual source continuation following a statement. A
+// separate closed definition captures the existing term, so no capture changes
+// the source action's affine uses or the operation lowered by the backend.
+effect fn continuation(b:&mut Book,ctx:&Context<'_>,m:&Member,steps:&[Step],term:TermId,span:Span) -> Continuation
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut signature=run call(&mut b.*,b"chain_3a_Tx",&[ctx.state,ctx.bytes],0)
+  let mut body=term
+  let mut j=steps.length
+  while j>0 {
+    j=j-1
+    let slot=steps[j]
+    signature=run arrow(&mut b.*,slot.binder,slot.result,signature)
+    body=run lam(&mut b.*,slot.binder,body)
+  }
+  j=m.args.length()
+  while j>0 {
+    j=j-1
+    let slot=m.args.get(j)
+    let domain=run ABI.representation(&mut b.*,CS.bytes(ctx.source,slot.typeName))
+    signature=run arrow(&mut b.*,slot.quantity,domain,signature)
+    body=run lam(&mut b.*,slot.quantity,body)
+  }
+  return Continuation{statement:steps.length,source:span,typeId:signature,body:body}
+}
+pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span,suffixes:&mut List<Continuation>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let ctx=Context{source:source,fields:fields,errors:errors,events:events,state:state,word:run reference(&mut b.*,b"numbers_3a_U256"),
     bytes:run reference(&mut b.*,b"trace_3a_Bytes"),unit:run reference(&mut b.*,b"Unit"),width:run nat(&mut b.*,256)}
@@ -445,12 +472,14 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
     let nil=run constructor(&mut b.*,b"Nil",&[])
     let mut term=run call(&mut b.*,b"chain_3a_Tx.pure",&[state,ctx.bytes,nil],2)
     let mut steps=List<Step>.make()
+    let mut locations=List<Span>.make()
     let mut returned=false
     i=if inlineStatement {first} else {first+1}
     while i<m.limit {
       if (i!=first && tree.nodes.get(i).parent!=first) || returned {fail ContractError.Unsupported}
       let mut row=if i==first {Cursor{source:source,at:c.at,end:c.end}} else {CS.row(source,tree,i)}
       at.*=Span{start:row.at,end:row.end}
+      run locations.append(at.*)
       if CS.take(&mut row,b"return ") {
         term=run result(&mut b.*,&ctx,&mut row,&locals,m,unit)
         returned=true
@@ -526,6 +555,7 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
     if !returned && !unit {fail ContractError.Syntax}
     i=steps.length()
     while i>0 {
+      run suffixes.append(run continuation(&mut b.*,&ctx,m,Slice.view(steps.asSlice(),0,i),term,locations.get(i-1)))
       i=i-1
       let step=steps.get(i)
       let k=run lam(&mut b.*,step.binder,term)
