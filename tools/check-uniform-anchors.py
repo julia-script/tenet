@@ -4,7 +4,6 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
-from functools import lru_cache
 import re
 import subprocess
 import tempfile
@@ -12,37 +11,10 @@ import tempfile
 from uniform_packed_state import scalar_fields
 from uniform_banked_layout import Layout
 import uniform_map_values
+import uniform_sha256
 
 
-def data(tag, *fields):
-    tail = "()"
-    for field in reversed(fields):
-        tail = f"({field},{tail})"
-    return f"(.{tag},{tail})"
-
-
-def applications(fn, *args):
-    for arg in args:
-        fn = f"({fn} {arg})"
-    return fn
-
-
-@lru_cache(maxsize=2048)
-def word(n, width):
-    if n < 0 or n.bit_length() > width:
-        raise ValueError("frozen input exceeds its declared width")
-    tail = data("WNil")
-    for i in reversed(range(width)):
-        tail = data("WCon", data("True" if (n >> i) & 1 else "False"), tail)
-    return tail
-
-
-@lru_cache(maxsize=8)
-def natural(value):
-    term = data("Zero")
-    for _ in range(value):
-        term = data("Succ", term)
-    return term
+from uniform_words import applications, data, natural, word
 
 
 class BytePool:
@@ -318,7 +290,7 @@ def owned_logs(corpus, case, pool):
     return result
 
 
-def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False, constants=None):
+def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False, constants=None, source_book=None):
     if case["status"] not in ("success", "Revert", "WriteProtection"):
         raise ValueError("unsupported frame termination")
     if case["status"] == "WriteProtection" and (not case["static"] or blob(corpus, case["output"])):
@@ -359,7 +331,8 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     environment = data("chain_3a_Env", word(int(case["sender"],16),160), word(integer(case,"value"),256),
                        word(integer(env,"timestamp"),256), word(integer(env,"block"),256),
                        word(int(address,16),160), word(integer(env,"chain"),256), data("True" if case["static"] else "False"))
-    left = applications("observed__init" if create else "observed__entry", initial, word(funded,256), environment, pool.bytes(payload))
+    frame = (initial, word(funded,256), environment, pool.bytes(payload))
+    execution = applications("observed__init" if create else "observed__entry", *frame)
     # U.write maps write protection to an empty failure. The independent JSON
     # preserves its exceptional-halt status, which includes a gas consequence.
     done = data("AnchorReverted", pool.bytes(output)) if reverted else data("AnchorComplete",expected_state,pool.bytes(output))
@@ -393,8 +366,17 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     fuel = data("Zero")
     for _ in range(4 + len(requests) + len(logs)):
         fuel = data("Succ",fuel)
-    left = applications("anchor__observe","-"+state_name,fuel,left,replies)
+    def observe(run):
+        return applications("anchor__observe","-"+state_name,fuel,run,replies)
+
+    left = observe(execution)
     right = data("AnchorReceipt",done,listed(requests),listed(logs))
+    if source_book is not None and corpus["project"] == "precompiles" and len(case["children"]) == 1:
+        child = case["children"][0]
+        if child["kind"] == "staticcall" and int(child["address"],16) == 2:
+            message = blob(corpus,child["data"])
+            if len(message) >= 1024:
+                return uniform_sha256.prove_receipt(idx,message,pool,source_book,state_name,frame,observe,right)
     return f"Anchor{idx} : {{{left} == {right} : (AnchorReceipt -{state_name})}} = {{==}}\n"
 
 
@@ -582,7 +564,7 @@ def main():
             pool = BytePool()
             with book.open("a") as out:
                 for i in range(start, min(start + batch_size, len(cases))):
-                    goal = proposition(corpus,i,cases[i],config.state,config.fields,mapping,paths,pool,config.stipend,constants)
+                    goal = proposition(corpus,i,cases[i],config.state,config.fields,mapping,paths,pool,config.stipend,constants,source_book)
                     pool.flush(out)
                     out.write(goal)
             subprocess.run([tenet, "kernel", book], check=True)
