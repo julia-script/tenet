@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Check the Lender deployment, its lock, its settlement and three source counterexamples."""
 import argparse
+import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+
+from refinement_anchors import read, replay
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,6 +35,25 @@ def main():
             if ok:
                 assert b"Lean-built BendTT checked book" in result.stdout + result.stderr
 
+        artifact = project / "lender.json"
+        published = []
+        for flags, kernels in (([], ["silk"]), (["--release"], ["silk", "lean-bendtt"])):
+            subprocess.run([tool, "build", *flags, "PROOF.tenet", "-o", artifact], env=env, cwd=project, check=True)
+            doc = json.loads(artifact.read_bytes())
+            assert doc["manifest"]["kernels"] == kernels
+            assert doc["storageLayout"]["storage"] == []
+            assert [(entry["label"], entry["slot"], entry["offset"]) for entry in
+                    doc["transientStorageLayout"]["storage"]] == [("held", "0", 0)]
+            names = [record["name"] for record in doc["manifest"]["executionTheorems"]]
+            assert any(name.endswith("execution.observations") for name in names)
+            assert any(name.endswith("execution.stretches.held__while__lending") for name in names)
+            published.append(tuple(bytes.fromhex(doc[key][2:]) for key in ("bytecode", "deployedBytecode")))
+        assert published[0] == published[1]
+        release = artifact.read_bytes()
+        for label in ("flash-loan.json.gz", "generated/flash-loan.json.gz"):
+            frozen = read("flash-loan", ROOT / "tools/fixtures/anchors" / label)
+            assert not replay("lender", frozen, *published[1], nested=True)
+
         verify("PROOF.tenet")
         saved = book.read_bytes()
         required = (b"repaid__or__rejected :", b"held__lock__refuses :", b"committed__balance__covers__loan :",
@@ -46,6 +68,8 @@ def main():
         check = "U256.LE(before, after) <- Tx.need(U256.check_le(before, after)"
         assert original.count(check) == 1
         source.write_text(original.replace(check, check.replace("before, after", "after, after")))
+        refused = subprocess.run([tool, "build", "PROOF.tenet", "-o", artifact], cwd=project, env=env, capture_output=True)
+        assert refused.returncode and artifact.read_bytes() == release
         verify("settlement.tenet", ok=False)
         assert book.read_bytes() == saved
         verify("unpaid.tenet")
