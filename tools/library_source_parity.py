@@ -13,6 +13,8 @@ MODULES = [
     ("cancel.bend", "Cancel", "Can"),
     ("sums.bend", "Sums", "Su"),
     ("debits.bend", "Debits", "D"),
+    ("chain.bend", "Chain", "C"),
+    ("observations.bend", "Observations", "O"),
 ]
 
 
@@ -45,6 +47,8 @@ def probes(module, alias):
                 prefix = parameters + ","
             yield name, f"({prefix}x: {ty}) -> {ty}: x"
             continue
+        if re.match(r"def [\w.]+\(\s*~", body):
+            continue
         # The public signatures of these modules use named parameters and
         # first-order result types. Cut the body at its outermost colon.
         text = body[len("def " + name):]
@@ -76,6 +80,8 @@ def probes(module, alias):
 
 def check(root, directory, tenet, frontend, native_env, run, definitions):
     native_imports, reference_imports, wrappers, symbols = ["import Base"], ["import Base"], [], []
+    native_imports.append("import Tenet.Frame as F")
+    reference_imports.append("import ./trace.bend as F")
     for filename, public, alias in MODULES:
         module = root / "base" / filename
         local = module.with_suffix(".bend").name
