@@ -82,6 +82,12 @@ def run_stretches(artifact):
     assert not deposited.is_error and read("balanceOf(address)", who) == 23
     assert deposited.get_log_entries() == ((token, (int.from_bytes(keccak(b"Deposit(address,uint256)"),"big"),
                                                     int.from_bytes(sender,"big")), word(23)),)
+    # solc 0.4.26 loads fixed ABI words with CALLDATALOAD and masks addresses.
+    assert read("balanceOf(address)", b"\xff"*12 + sender) == 23
+    assert read("balanceOf(address)") == 0
+    assert not call(token, selector("withdraw(uint256)")).is_error
+    assert not call(token, selector("withdraw(uint256)") + word(0) + b"\xa5").is_error
+    assert read("balanceOf(address)", who) == 23
     # A balance transfer by SELFDESTRUCT invokes no receiver.
     state.set_balance(donor, 7)
     state.set_code(donor, b"\x73" + token + b"\xff")
