@@ -1,6 +1,7 @@
 //! Elaborate each source statement using the uniform read, write and bind
 //! operations. Locals are de Bruijn binders in source order.
 import contract_abi as ABI
+import contract_interfaces as Interfaces
 import contract_branches as Branch
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
@@ -12,6 +13,7 @@ import silk.collections.bytes { Bytes }
 import silk.collections.slice { Slice }
 import silk.num.u8
 import silk.num.u32
+import silk.num.usize
 import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -20,7 +22,7 @@ pub struct Lens {pub name:Span,pub read:TermId,pub write:TermId,pub outer:usize,
 impl Copy for Lens {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
 impl Copy for Step {}
-struct Context<'a> {source:&'a [u8],fields:&'a [Lens],errors:&'a [CustomError],events:&'a [Decl],state:TermId,word:TermId,bytes:TermId,unit:TermId,width:TermId}
+struct Context<'a> {source:&'a [u8],fields:&'a [Lens],errors:&'a [CustomError],events:&'a [Decl],interfaces:&'a [Interfaces.Method],state:TermId,word:TermId,bytes:TermId,unit:TermId,width:TermId}
 impl<'a> Copy for Context<'a> {}
 effect fn field(ctx:&Context<'_>,to:Span) -> Lens ! ContractError {
   let mut i:usize=0
@@ -139,9 +141,9 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
     if equal(accessor,b"balance") {return run call(&mut b.*,b"access_3a_balance",&[frame],0)}
     let fnName=if equal(accessor,b"caller") {b"uniform_3a_caller"}
       else if equal(accessor,b"value") {b"chain_3a_pay"}
-      else if equal(accessor,b"now") {b"runtime_3a_timestamp"}
+      else if equal(accessor,b"now") || equal(accessor,b"timestamp") {b"runtime_3a_timestamp"}
       else if equal(accessor,b"block") {b"runtime_3a_height"}
-      else if equal(accessor,b"self") {b"runtime_3a_address__of"}
+      else if equal(accessor,b"self") || equal(accessor,b"address") {b"runtime_3a_address__of"}
       else if equal(accessor,b"chainid") {b"runtime_3a_chain"}
       else {fail ContractError.Unsupported}
     let env=run call(&mut b.*,b"access_3a_environment",&[frame],0)
@@ -302,6 +304,51 @@ effect fn fit(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span
   let computed=run inspect(&mut b.*,ctx,checked,guarded)
   let get=run call(&mut b.*,b"access_3a_fit",&[ctx.state],1)
   return run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,guarded,ctx.word,computed,get],3)
+}
+// Evaluate the declared ABI arguments and recipient against one frame/state.
+// The uniform Ask continuation validates the reply and restores that state.
+effect fn query(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let owner=run CS.ident(&mut row.*)
+  run CS.need(&mut row.*,b".")
+  let name=run CS.ident(&mut row.*)
+  let index=Interfaces.lookup(ctx.source,ctx.interfaces,owner,name)
+  if index==usize.MAX {fail ContractError.Unknown}
+  let method=&ctx.interfaces[index]
+  if !method.view {fail ContractError.Unsupported}
+  run CS.need(&mut row.*,b"(")
+  let mut values=List<TermId>.make()
+  let mut i:usize=0
+  while i<method.args.length() {
+    if i!=0 {run CS.need(&mut row.*,b",")}
+    if ABI.dynamic(CS.bytes(ctx.source,method.args.get(i).typeName)) {fail ContractError.Unsupported}
+    run values.append(run expression(&mut b.*,&mut row.*,ctx,locals,2,0))
+    i=i+1
+  }
+  run CS.need(&mut row.*,b")")
+  run CS.need(&mut row.*,b",")
+  let to=run expression(&mut b.*,&mut row.*,ctx,locals,2,0)
+  run CS.need(&mut row.*,b")")
+  run CS.done(&mut row.*)
+  let mut data=run constructor(&mut b.*,b"Nil",&[])
+  while i>0 {i=i-1
+    data=run ABI.output(&mut b.*,CS.bytes(ctx.source,method.args.get(i).typeName),values.get(i),data)
+  }
+  let bits=run literalWord(&mut b.*,&method.selector)
+  let selector=run constructor(&mut b.*,b"U32",&[bits])
+  data=run call(&mut b.*,b"runtime_3a_prefix",&[selector,data],0)
+  let request=run constructor(&mut b.*,b"trace_3a_Query",&[to,data])
+  let queryType=run reference(&mut b.*,b"trace_3a_Query")
+  let checked=run inspect(&mut b.*,ctx,request,queryType)
+  let resultName=CS.bytes(ctx.source,method.result)
+  let ty=run ABI.representation(&mut b.*,resultName)
+  let decoder=if equal(resultName,b"U256") {run reference(&mut b.*,b"abi_3a_Abi.word")}
+    else if equal(resultName,b"Address") {run reference(&mut b.*,b"runtime_3a_address__result")}
+    else {fail ContractError.Unsupported}
+  let q=run variable(&mut b.*,0)
+  let ask=run call(&mut b.*,b"uniform_3a_ask",&[ctx.state,ty,q,decoder],2)
+  let k=run lam(&mut b.*,Quantity.Affine,ask)
+  return run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,queryType,ty,checked,k],3)
 }
 effect fn boundArguments(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>) -> [TermId;2]
   ! ContractError | OutOfMemoryError ? &mut Allocator {
@@ -698,6 +745,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
         run CS.need(&mut row,b"<-")
       }
       let read=if CS.take(&mut row,b"Tx.fit(") {run fit(&mut b.*,&mut row,&ctx,&locals)}
+        else if CS.take(&mut row,b"Tx.ask(") {run query(&mut b.*,&mut row,&ctx,&locals)}
         else {
           let value=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
           run CS.done(&mut row)
@@ -719,9 +767,9 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
   return term
 }
 
-pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span,prefix:&[u8],members:&[Member]) -> TermId
+pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],interfaces:&[Interfaces.Method],at:&mut Span,prefix:&[u8],members:&[Member]) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
-  let ctx=Context{source:source,fields:fields,errors:errors,events:events,state:state,word:run reference(&mut b.*,b"numbers_3a_U256"),
+  let ctx=Context{source:source,fields:fields,errors:errors,events:events,interfaces:interfaces,state:state,word:run reference(&mut b.*,b"numbers_3a_U256"),
     bytes:run reference(&mut b.*,b"trace_3a_Bytes"),unit:run reference(&mut b.*,b"Unit"),width:run nat(&mut b.*,256)}
   let mut locals=List<Span>.make()
   let mut i:usize=0
