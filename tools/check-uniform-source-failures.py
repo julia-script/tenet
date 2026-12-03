@@ -32,6 +32,30 @@ def main():
             p = subprocess.run([binary, "prove", "--check-only", bad], env=env, capture_output=True, text=True)
             if p.returncode == 0 or diagnostic not in p.stderr or "module0.bend bytes " not in p.stderr:
                 raise ValueError(f"wrong diagnostic for {name}: {p.stderr}")
+        register = (examples / "register/register.tenet").read_text()
+        proof = """
+def saved(s: Register) -> Word(256n): s.previous
+def inspect(c: Call) -> Word(256n):
+  match c:
+    case Call.advance{x}: x
+    case Call.credit{}: Word.zero(256n)
+    case Call.current{}: Word.zero(256n)
+    case Call.last{}: Word.zero(256n)
+def previous_value(x: Word(256n),+y: Word(256n)) -> {saved(Register{x,y}) == y : Word(256n)}: {==}
+def advance_amount(+x: Word(256n)) -> {inspect(Call.advance{x}) == x : Word(256n)}: {==}
+"""
+        def verify(text):
+            bad.write_text(register + "\n" + text)
+            return subprocess.run([binary, "prove", "--check-only", bad], env=env,
+                                  capture_output=True, text=True)
+        accepted = verify(proof)
+        if accepted.returncode:
+            raise ValueError(accepted.stderr)
+        for old, new in [("s.previous", "s.missing"), ("Call.advance{x})", "Call.advance{})"),
+                         ("s.previous", "s.value")]:
+            rejected = verify(proof.replace(old,new))
+            if rejected.returncode == 0:
+                raise ValueError(f"accepted wrong contract proof: {new}")
     print(f"{len(changes)} invalid source programs rejected at the original byte spans")
 
 
