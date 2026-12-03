@@ -61,7 +61,7 @@ effect fn addressChecks(m:&Method,code:&mut List<Instruction>,rejected:Label,cre
 }
 // Keep live SSA values in frame-private memory. A resumed read of an old
 // slot must survive any intervening store to the same physical location.
-effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let p=&m.value
   let n=p.nodes.length()
   if n>2048 {fail AssemblyError.InvalidProgram}
@@ -80,6 +80,18 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
         run mark(&mut live,key,i)
         run mark(&mut live,base,i)
       }}
+      Flat.Guard{failure,words,count,..} => {
+        let at=u32.toUsize(words)
+        let k=u32.toUsize(count)
+        if k>256 || at>p.operands.length() || k>p.operands.length()-at {fail AssemblyError.InvalidProgram}
+        live.set(i,true)
+        run mark(&mut live,failure,i)
+        let mut j:usize=0
+        while j<k {
+          run mark(&mut live,p.operands.get(at+j),i)
+          j=j+1
+        }
+      }
       Flat.Log{topics,count,data,words} => {
         let t=u32.toUsize(topics)
         let k=u32.toUsize(count)
@@ -137,6 +149,29 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           run push(&mut code.*,64)
           run push(&mut code.*,n*32)
           run op(&mut code.*,Opcode.Keccak256)
+        }
+        Flat.Guard{failure,selector,words,count} => {
+          let ok=Label{index:labels.*}
+          labels.*=labels.*+1
+          run readLocal(&mut code.*,failure)
+          run op(&mut code.*,Opcode.Iszero)
+          run branch(&mut code.*,ok)
+          let scratch=n*32
+          run push(&mut code.*,u32.toUsize(selector))
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Mstore)
+          let mut j:usize=0
+          while j<u32.toUsize(count) {
+            run readLocal(&mut code.*,p.operands.get(u32.toUsize(words)+j))
+            run push(&mut code.*,scratch+32+j*32)
+            run op(&mut code.*,Opcode.Mstore)
+            j=j+1
+          }
+          run push(&mut code.*,4+j*32)
+          run push(&mut code.*,scratch+28)
+          run op(&mut code.*,Opcode.Revert)
+          run code.append(Instruction.Mark{label:ok})
+          returns=false
         }
         Flat.Log{topics,count,data,words} => {
           let k=u32.toUsize(count)
@@ -206,6 +241,7 @@ effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfM
       Flat.Store{..} => {effects=true}
       Flat.TransientStore{..} => {effects=true}
       Flat.Log{..} => {effects=true}
+      Flat.Guard{..} => {effects=true}
       _ => {}
     }
     i=i+1
@@ -227,7 +263,8 @@ effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfM
   run op(&mut code,Opcode.Iszero)
   run branch(&mut code,rejected)
   run addressChecks(m,&mut code,rejected,true,runtime.length)
-  run action(m,&mut code,true,runtime.length)
+  let mut labels:u32=2
+  run action(m,&mut code,true,runtime.length,&mut labels)
   run push(&mut code,runtime.length)
   run push(&mut code,1)
   run code.append(Instruction.PushLabel{label:data})
@@ -255,6 +292,7 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
   run op(&mut code,Opcode.Calldataload)
   run push(&mut code,224)
   run op(&mut code,Opcode.Shr)
+  let mut labels=usize.toU32(contract.methods.length()+1)
   let mut i:usize=0
   while i<contract.methods.length() {
     let m=&contract.methods.asSlice()[i]
@@ -283,7 +321,7 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
     run op(&mut code,Opcode.Iszero)
     run branch(&mut code,rejected)
     run addressChecks(m,&mut code,rejected,false,0)
-    run action(m,&mut code,false,0)
+    run action(m,&mut code,false,0,&mut labels)
     i=i+1
   }
   let runtime=run E.assemble(&code)
