@@ -11,6 +11,7 @@ import tempfile
 
 TOOLS = Path(__file__).resolve().parent
 SCHEMAS = [
+    ("map-values", "values.tenet", "Values", ["160", "256", "256", "160:256"]),
     ("word-keys", "keys.tenet", "KeyBooks", ["256", "256", "160:256", "256:160"]),
     ("signed-map-keys", "sides.tenet", "Sides", ["256:1", "1:256"]),
     ("bytes32", "digest.tenet", "Digest", ["slot:0:256"]),
@@ -27,6 +28,7 @@ SOLIDITY_LAYOUTS = [
 ]
 
 SOURCE_HASHES = {
+    "map-values": "b294d15b58af25fe4b01e277902663c2f2cf639897d06f4c9b9b810bdfe0c28a",
     "records": "5242368f2d893f94958c05686ee7425e05cceb34d724f91828784fb9f72894eb",
     "nominal-storage": "3345388d4867b6b9920729696addcb2451984747b8b35fc46af62f111e391749",
     "packed-fields": "605458a133444d6fada26f613feb9b5e9c5ce81da23d68aef66ec5a5214e2e97",
@@ -57,6 +59,8 @@ def main():
                 options.extend(["--mapping", f"{i}:{len(parts)}", "--keys", f"{i}:{item}"])
             else:
                 options.extend(["--scalar", f"{i}:{item}"])
+        if name == "map-values":
+            options.extend(["--mapping-layout", args.anchors / "generated" / "map-values.json.gz"])
         projects.append((name, filename, state, len(schema), options))
     for name, filename, state, count, extra in SOLIDITY_LAYOUTS:
         layout = args.anchors / "generated" / (name + ".json.gz")
@@ -112,6 +116,12 @@ def main():
             rejected = subprocess.run([tenet, "prove", "--check-only", wrong], capture_output=True, text=True)
             if rejected.returncode != 1 or f"native type check rejected action.{action}" not in rejected.stderr:
                 raise ValueError(f"wrong key representation in {action} was accepted")
+        original = (TOOLS.parent / "examples/map-values/values.tenet").read_text()
+        wrong.write_text(original.replace("self.digests[index] := digest", "self.digests[index] := delta")
+                         .replace("self.deltas[account][tag] := delta", "self.deltas[account][tag] := digest"))
+        rejected = subprocess.run([tenet, "prove", "--check-only", wrong], capture_output=True, text=True)
+        if rejected.returncode != 1 or "native type check rejected action.save" not in rejected.stderr:
+            raise ValueError("exchanging bytes32 and signed map values must fail type checking")
         ledger = (TOOLS.parent / "examples/records/ledger.tenet").read_text()
         # Two fields with the same record type must keep separate storage.
         # Prove a nonzero, non-default sibling survives reconstruction.
