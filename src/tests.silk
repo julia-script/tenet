@@ -17,7 +17,7 @@ import kernel_eval as Eval
 import kernel_words as Words
 import kernel_text as KernelText { FormatError }
 import silk.num.usize
-import flat { Program, Flat, Operator }
+import flat { Program, Flat, Operator, Fact }
 import views as Views { SourceError }
 import initializer as Init
 import validator as Validator
@@ -1135,4 +1135,43 @@ effect fn fixedSlotTranslation() -> () ! AssertionError<'static> | OutOfMemoryEr
 test effect fn generalStateTranslation() -> () ! AssertionError<'static> | OutOfMemoryError {
   let mut allocator=Allocator.systemAllocatorProvider()
   run fixedSlotTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn mappingLogTranslation() -> () ! AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut p=Program.make()
+  p.parameters=1
+  let delta=run p.add(Flat.Parameter{index:0})
+  let caller=run p.add(Flat.Environment{fact:Fact.Caller})
+  let base=run p.add(Flat.Constant{value:Word.fromU64(7)})
+  let slot=run p.add(Flat.MappingSlot{key:caller,base:base})
+  let old=run p.add(Flat.Load{slot:slot})
+  let sum=run p.apply(Operator.Add,&[old,delta])
+  drop run p.add(Flat.Store{slot:slot,value:sum})
+  let event=run p.add(Flat.Constant{value:Word.fromU64(33)})
+  let at=usize.toU32(p.operands.length())
+  run p.operands.appendSlice(&[event,caller,old])
+  drop run p.add(Flat.Log{topics:at,count:2,data:at+2,words:1})
+  let mut contract=US.Contract{methods:List<US.Method>.make()}
+  run contract.methods.append(US.Method{selector:270544960,payable:false,value:move p,result:US.EMPTY_RESULT})
+  // Independent assembly writes its arbitrary caller and the declaration slot
+  // to unaligned offsets 3 and 35. Its log carries the pre-write value.
+  let code=b"\x34\x61\x00\x50\x57\x60\x24\x36\x14\x15\x61\x00\x50\x57\x63\x10\x20\x30\x40\x5f\x35\x60\xe0\x1c\x14\x15\x61\x00\x50\x57\x33\x60\x03\x52\x60\x07\x60\x23\x52\x60\x40\x60\x03\x20\x60\x60\x52\x60\x60\x51\x54\x60\x80\x52\x60\x04\x35\x60\x80\x51\x01\x60\x60\x51\x55\x60\x80\x51\x60\x10\x52\x33\x60\x21\x60\x20\x60\x10\xa2\x00\x5b\x5f\x5f\xfd"
+  let init=run creationForViews(code)
+  run Testing.expect(run UniformValidator.verify(&contract,init.asSlice(),code),"mapping location and ordered receipt fields")
+  let offsets:[usize;7]=[30,35,40,50,64,71,78]
+  let altered:[u8;7]=[0x34,8,32,0x5c,0x5d,0x34,0xa1]
+  let mut i:usize=0
+  while i<offsets.length {
+    let mut candidate=run Bytes.copy(code)
+    let bytes=candidate.asMutSlice()
+    bytes[offsets[i]]=altered[i]
+    let image=run creationForViews(candidate.asSlice())
+    run Testing.expect(!(run UniformValidator.verify(&contract,image.asSlice(),candidate.asSlice())),"changed map or event observation")
+    i=i+1
+  }
+}
+
+test effect fn generalMappingLogTranslation() -> () ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run mappingLogTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
 }

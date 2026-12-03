@@ -6,6 +6,7 @@ import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
 import silk.num.u64
 import silk.num.usize
+import keccak { keccak256 }
 import word { Word }
 import flat { Flat, Program, Operator, Fact }
 import uniform_semantics { EMPTY_RESULT }
@@ -19,6 +20,10 @@ pub const SELECTOR:u8=0xf4
 pub const IMAGE_SIZE:u8=0xf5
 const INITIAL_STORAGE:u8=0xf6
 const INITIAL_TRANSIENT:u8=0xf7
+pub const CALLER:u8=0xf8
+const DIGEST:u8=0xf9
+const ALTERNATIVES:u8=0xfa
+const CONDITIONAL:u8=0xfb
 pub const OTHER:usize=usize.MAX
 pub struct Node {pub op:u8,pub value:Word,pub a:usize,pub b:usize}
 impl Copy for Node {}
@@ -27,24 +32,23 @@ impl Copy for Bounds {}
 pub struct Inputs<'a> {
   pub size:Bounds,pub imageSize:Bounds,pub funded:bool,pub selector:usize,pub selectors:&'a [u32],
 }
-pub struct Assignment {pub temporary:bool,pub slot:Word,pub value:usize}
+pub struct Assignment {pub temporary:bool,pub slot:usize,pub value:usize}
 impl Copy for Assignment {}
-pub struct Store {pub writes:List<Assignment>}
+pub struct Store {
+  pub writes:List<Assignment>,
+  // An event encodes topic count, data word count, then both ordered ranges.
+  pub logs:List<usize>,
+}
 impl Store {
-  pub fn empty() -> Store {return Store{writes:List<Assignment>.make()}}
-  fn index(self:&Self,temporary:bool,slot:Word) -> usize {
-    let mut i:usize=0
-    while i<self.writes.length() {
-      let item=self.writes.get(i)
-      if item.temporary==temporary && item.slot.compare(slot)==0 {break}
-      i=i+1
-    }
-    return i
+  pub fn empty() -> Store {return Store{writes:List<Assignment>.make(),logs:List<usize>.make()}}
+  pub effect fn write(self:&mut Self,temporary:bool,slot:usize,value:usize) -> () ! Refusal | OutOfMemoryError ? &mut Allocator {
+    if self.writes.length()>=256 {fail Refusal.Unsupported}
+    run self.writes.append(Assignment{temporary:temporary,slot:slot,value:value})
   }
-  pub effect fn write(self:&mut Self,temporary:bool,slot:Word,value:usize) -> () ! OutOfMemoryError ? &mut Allocator {
-    let i=self.index(temporary,slot)
-    let item=Assignment{temporary:temporary,slot:slot,value:value}
-    if i==self.writes.length() {run self.writes.append(item)} else {self.writes.set(i,item)}
+  pub effect fn beginLog(self:&mut Self,topics:usize,words:usize) -> () ! Refusal | OutOfMemoryError ? &mut Allocator {
+    if topics>4 || words>256 || self.logs.length()>8192 {fail Refusal.Unsupported}
+    run self.logs.append(topics)
+    run self.logs.append(words)
   }
 }
 pub struct Arena {pub nodes:List<Node>}
@@ -71,18 +75,55 @@ impl Arena {
   pub effect fn atom(self:&mut Self,op:u8,n:usize) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
     return run self.node(op,Word.zero(),n,0)
   }
-  pub effect fn slot(self:&Self,id:usize) -> Word ! Refusal {
-    let n=self.nodes.get(id)
-    if n.op!=CONSTANT {fail Refusal.Unsupported}
-    return n.value
+  pub effect fn digest(self:&mut Self,key:usize,base:usize) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
+    let a=self.nodes.get(key)
+    let b=self.nodes.get(base)
+    if a.op==CONSTANT && b.op==CONSTANT {
+      let mut preimage:[u8;64]=[0;64]
+      let mut i:usize=0
+      while i<32 {
+        preimage[i]=a.value.lowByte(31-i)
+        preimage[32+i]=b.value.lowByte(31-i)
+        i=i+1
+      }
+      let hash=keccak256(&preimage)
+      return run self.value(Word.fromBytes(&hash))
+    }
+    // Equal preimages have equal hashes. Different preimages can alias.
+    return run self.node(DIGEST,Word.zero(),key,base)
   }
-  pub effect fn read(self:&mut Self,store:&Store,temporary:bool,key:Word) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
-    let at=store.index(temporary,key)
-    if at<store.writes.length() {return store.writes.get(at).value}
-    return run self.node(if temporary {INITIAL_TRANSIENT} else {INITIAL_STORAGE},key,0,0)
+  pub effect fn read(self:&mut Self,store:&Store,temporary:bool,key:usize) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
+    let mut result=run self.atom(if temporary {INITIAL_TRANSIENT} else {INITIAL_STORAGE},key)
+    let a=self.nodes.get(key)
+    let mut i:usize=0
+    while i<store.writes.length() {
+      let change=store.writes.get(i)
+      if change.temporary==temporary {
+        if change.slot==key {result=change.value}
+        else if result!=change.value {
+          let b=self.nodes.get(change.slot)
+          if a.op!=CONSTANT || b.op!=CONSTANT {
+            let first=if key<change.slot {key} else {change.slot}
+            let second=if key<change.slot {change.slot} else {key}
+            let cond=run self.node(0x14,Word.zero(),first,second)
+            let cases=run self.node(ALTERNATIVES,Word.zero(),change.value,result)
+            result=run self.node(CONDITIONAL,Word.zero(),cond,cases)
+          }
+        }
+      }
+      i=i+1
+    }
+    return result
   }
   pub effect fn sameStore(self:&mut Self,x:&Store,y:&Store) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
     let mut i:usize=0
+    if x.logs.length()!=y.logs.length() {return false}
+    while i<x.logs.length() {
+      if x.logs.get(i)!=y.logs.get(i) {return false}
+      i=i+1
+    }
+    i=0
+    // Only journaled positions can differ from the shared arbitrary prestate.
     while i<x.writes.length()+y.writes.length() {
       let item=if i<x.writes.length() {x.writes.get(i)} else {y.writes.get(i-x.writes.length())}
       let left=run self.read(x,item.temporary,item.slot)
@@ -179,23 +220,39 @@ impl Arena {
           run self.atom(DATA,4+32*k)
         }
         Flat.Environment{fact} => {
-          if fact!=Fact.Value {fail Refusal.Unsupported}
-          run self.input(VALUE,inputs)
+          if fact!=Fact.Value && fact!=Fact.Caller {fail Refusal.Unsupported}
+          run self.input(if fact==Fact.Value {VALUE} else {CALLER},inputs)
+        }
+        Flat.MappingSlot{key,base} => run self.digest(run previous(&ids,key),run previous(&ids,base))
+        Flat.Log{topics,count,data,words} => {
+          let n=u32.toUsize(count)
+          let m=u32.toUsize(words)
+          let t=u32.toUsize(topics)
+          let d=u32.toUsize(data)
+          if t>p.operands.length() || n>p.operands.length()-t || d>p.operands.length() || m>p.operands.length()-d {fail Refusal.Unsupported}
+          run store.beginLog(n,m)
+          let mut j:usize=0
+          while j<n+m {
+            let at=if j<n {t+j} else {d+(j-n)}
+            run store.logs.append(run previous(&ids,p.operands.get(at)))
+            j=j+1
+          }
+          OTHER
         }
         Flat.Load{slot} => {
-          let key=run self.slot(run previous(&ids,slot))
+          let key=run previous(&ids,slot)
           run self.read(&store.*,false,key)
         }
         Flat.TransientLoad{slot} => {
-          let key=run self.slot(run previous(&ids,slot))
+          let key=run previous(&ids,slot)
           run self.read(&store.*,true,key)
         }
         Flat.Store{slot,value} => {
-          run store.write(false,run self.slot(run previous(&ids,slot)),run previous(&ids,value))
+          run store.write(false,run previous(&ids,slot),run previous(&ids,value))
           OTHER
         }
         Flat.TransientStore{slot,value} => {
-          run store.write(true,run self.slot(run previous(&ids,slot)),run previous(&ids,value))
+          run store.write(true,run previous(&ids,slot),run previous(&ids,value))
           OTHER
         }
         Flat.Primitive{operator,arguments,count} => {
