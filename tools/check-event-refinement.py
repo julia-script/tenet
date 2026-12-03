@@ -20,7 +20,7 @@ SOLIDITY = ("328071feff5dfd63911bbc75be5af5ecf78bce362bc50524e44f0f6ad8409e81",
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("tenet", "book", "caller-book", "anchors"):
+    for name in ("tenet", "frontend", "book", "caller-book", "anchors"):
         parser.add_argument("--" + name, required=True, type=Path)
     args = parser.parse_args()
     anchors = args.anchors.resolve()
@@ -60,6 +60,28 @@ def main():
                 scalar["verify"](tool, book, directory, prefix + mutant, mutant, False)
                 observed += 1
         assert observed == 4, observed
+
+        # Produce valid programs with the same ABI and the same number of
+        # topics. Their deployment images must validate against their own
+        # checked books and fail against the original ordered observations.
+        source = (Path(__file__).resolve().parents[1] / "examples/event-history/journal.tenet").read_text()
+        first = "      Tx.emit(Changed{before, self.value, delta, before, Tx.value()})"
+        checkpoint = "      Tx.emit(Checkpoint{})"
+        for label, old, new in (
+            ("topic order", first, first.replace("before, self.value, delta", "delta, self.value, before")),
+            ("data order", first, first.replace("self.value, delta, before", "before, delta, self.value")),
+            ("log order", first + "\n" + checkpoint, checkpoint + "\n" + first),
+        ):
+            assert source.count(old) == 1, label
+            variant = directory / "variant.tenet"
+            variant.write_text(source.replace(old, new))
+            checked = directory / "variant.bendtt"
+            process(args.frontend.resolve(), ["prove", "--verdict", variant, "-o", checked], True)
+            c_variant, r_variant = image(checked)
+            scalar["verify"](tool, checked, directory, c_variant, r_variant, True)
+            assert any(differences(cohort, c_variant, r_variant) for cohort in inputs), label
+            scalar["verify"](tool, book, directory, c_variant, r_variant, False)
+
         caller = args.caller_book.resolve()
         c, r = image(caller)
         scalar["verify"](tool, caller, directory, c, r, True)
@@ -69,7 +91,7 @@ def main():
             changed = r[:pc] + bytes([0x34]) + r[pc + 1:]
             scalar["verify"](tool, caller, directory, c[:-len(r)] + changed, changed, False)
         print(f"Journal: {sum(len(x['cases']) for x in inputs)} frozen Cancun roots, "
-              f"{observed} changed logs; caller-indexed source replayed symbolically")
+              f"{observed} changed LOG opcodes and three independently checked ordering controls; caller-indexed source replayed symbolically")
 
 
 if __name__ == "__main__":
