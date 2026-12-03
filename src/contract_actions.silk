@@ -17,7 +17,7 @@ import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
-pub struct Lens {pub name:Span,pub member:Span,pub leaf:Span,pub read:TermId,pub write:TermId,pub valueType:TermId,pub outer:usize,pub inner:usize,pub outerKey:Key,pub innerKey:Key}
+pub struct Lens {pub name:Span,pub member:Span,pub leaf:Span,pub read:TermId,pub write:TermId,pub valueType:TermId,pub outer:usize,pub inner:usize,pub path:Span,pub depth:usize}
 impl Copy for Lens {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
 impl Copy for Step {}
@@ -84,12 +84,12 @@ effect fn decimalWord(b:&mut Book,c:&mut Cursor<'_>,width:usize) -> TermId ! Con
 effect fn mapKeys(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>,f:Lens,depth:usize) -> List<TermId>
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut args=List<TermId>.make()
-  let widths=[f.outer,f.inner]
+  let path=run CS.keyTypes(ctx.source,f.path)
   let mut i:usize=0
-  while i<2 && widths[i]!=0 {
+  while i<path.length() {
     run CS.need(&mut c.*,b"[")
     let value=run expression(&mut b.*,&mut c.*,ctx,locals,2,depth+1)
-    let key=if i==0 {f.outerKey} else {f.innerKey}
+    let key=path.get(i)
     let raw=match key {
       Key.Flag => {let nil=run constructor(&mut b.*,b"WNil",&[])
         run constructor(&mut b.*,b"WCon",&[value,nil])}
@@ -103,39 +103,61 @@ effect fn mapKeys(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Sp
   }
   return move args
 }
-effect fn typedMapAccess(b:&mut Book,leaf:&[u8],f:Lens,keys:&List<TermId>,table:TermId,value:TermId,write:bool) -> TermId
+effect fn typedMapAccess(b:&mut Book,leaf:&[u8],widths:&List<Key>,keys:&List<TermId>,table:TermId,value:TermId,write:bool) -> TermId
   ! OutOfMemoryError ? &mut Allocator {
+  let mut children=List<TermId>.make()
   let ty=run ABI.representation(&mut b.*,leaf)
-  let n=run nat(&mut b.*,f.outer)
+  run children.append(ty)
+  let mut i=widths.length()-1
+  while i>0 {
+    let n=run nat(&mut b.*,widths.get(i).width())
+    let child=children.get(children.length()-1)
+    run children.append(run call(&mut b.*,b"storage_3a_Trie",&[n,child],0))
+    i=i-1
+  }
   let width=run nat(&mut b.*,ABI.bits(leaf))
   let rawZero=run call(&mut b.*,b"Word.zero",&[width],0)
   let flag=equal(leaf,b"Bool")
-  let zero=if flag {run constructor(&mut b.*,b"False",&[])} else {run ABI.fromWord(&mut b.*,leaf,rawZero)}
-  let mut args=List<TermId>.make()
-  run args.append(ty)
-  run args.append(n)
-  if f.inner!=0 {run args.append(run nat(&mut b.*,f.inner))}
-  run args.append(table)
-  run args.appendSlice(keys.asSlice())
-  run args.append(if write {value} else {zero})
-  if write {
-    let v=run variable(&mut b.*,0)
-    let raw=if ABI.nominal(leaf) {run ABI.toWord(&mut b.*,leaf,v)} else {v}
-    let empty=if flag {run call(&mut b.*,b"Bool.not",&[v],0)} else {
-      let cmp=run call(&mut b.*,b"Word.cmp",&[width,raw,rawZero],0)
-      run call(&mut b.*,b"Cmp.is__eq",&[cmp],0)
+  if !write {
+    let mut current=table
+    let mut i:usize=0
+    while i<keys.length() {
+      let n=run nat(&mut b.*,widths.get(i).width())
+      let remaining=keys.length()-1-i
+      let zero=if remaining!=0 {run constructor(&mut b.*,b"None",&[])}
+        else if flag {run constructor(&mut b.*,b"False",&[])} else {run ABI.fromWord(&mut b.*,leaf,rawZero)}
+      current=run call(&mut b.*,b"map__words_3a_leaf__at",&[children.get(remaining),n,current,keys.get(i),zero],1)
+      i=i+1
     }
-    run args.append(run lam(&mut b.*,Quantity.Affine,empty))
+    return current
   }
-  let fnName=if f.inner==0 {if write {b"map__words_3a_leaf__put"} else {b"map__words_3a_leaf__at"}}
-    else {if write {b"map__words_3a_pair__leaf__put"} else {b"map__words_3a_pair__leaf__at"}}
-  return run call(&mut b.*,fnName,args.asSlice(),1)
+  let v=run variable(&mut b.*,0)
+  let raw=if ABI.nominal(leaf) {run ABI.toWord(&mut b.*,leaf,v)} else {v}
+  let empty=if flag {run call(&mut b.*,b"Bool.not",&[v],0)} else {
+    let cmp=run call(&mut b.*,b"Word.cmp",&[width,raw,rawZero],0)
+    run call(&mut b.*,b"Cmp.is__eq",&[cmp],0)
+  }
+  let predicate=run lam(&mut b.*,Quantity.Affine,empty)
+  i=keys.length()-1
+  let mut n=run nat(&mut b.*,widths.get(i).width())
+  let mut editor=run call(&mut b.*,b"map__words_3a_edit__leaf",&[ty,n,keys.get(i),value,predicate],1)
+  while i>0 {
+    let sub=children.get(keys.length()-1-i)
+    i=i-1
+    let outer=run nat(&mut b.*,widths.get(i).width())
+    editor=run call(&mut b.*,b"map__words_3a_edit__row",&[sub,outer,n,keys.get(i),editor],1)
+    n=outer
+  }
+  return run apply(&mut b.*,editor,&[table],0)
 }
 effect fn mapAccess(b:&mut Book,source:&[u8],f:Lens,keys:&List<TermId>,state:TermId,value:TermId,write:bool) -> TermId
-  ! OutOfMemoryError ? &mut Allocator {
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
   let table=run apply(&mut b.*,f.read,&[state],0)
   let leaf=CS.bytes(source,f.leaf)
-  if !equal(leaf,b"U256") {return run typedMapAccess(&mut b.*,leaf,f,keys,table,value,write)}
+  if f.depth>2 || !equal(leaf,b"U256") {
+    let widths=run CS.keyTypes(source,f.path)
+    return run typedMapAccess(&mut b.*,leaf,&widths,keys,table,value,write)
+  }
   if f.outer!=160 || (f.inner!=0 && f.inner!=160) {
     let n=run nat(&mut b.*,f.outer)
     if f.inner==0 {
