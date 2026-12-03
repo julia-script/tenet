@@ -2082,6 +2082,52 @@ effect fn entryLaw(st:&mut State,m:&Module,modules:&[Module],node:usize,at:&mut 
   run EntryLaws.elaborate(&mut st.book,m.source.asSlice(),&m.tree,node,imported.source.asSlice(),&contract,prefix.asSlice(),law.asSlice(),&mut at.*,&mut origins.*)
 }
 
+effect fn finishEntries(st:&mut State,m:&Module,modules:&[Module],node:usize,at:&mut Span) -> ()
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut c=CS.row(m.source.asSlice(),&m.tree,node)
+  let alias=match move run Effect.result(EntryLaws.owner(&mut c)) {
+    Result<Span,ContractError>.Success{value} => value
+    Result<Span,ContractError>.Failure{error} => {drop error
+      fail ElabError.Invalid}
+  }
+  let dependency=owner(m,CS.bytes(m.source.asSlice(),alias))
+  let mut idx:usize=0
+  while idx<modules.length && !equal(modules[idx].name.asSlice(),dependency) {idx=idx+1}
+  if idx==modules.length {fail ElabError.Invalid}
+  let imported=&modules[idx]
+  let mut section:usize=0
+  while section<imported.tree.nodes.length() && imported.tree.nodes.get(section).form!=Form.Contract {section=section+1}
+  if section==imported.tree.nodes.length() {fail ElabError.Invalid}
+  let contract=match move run Effect.result(CS.parse(imported.source.asSlice(),&imported.tree,section,&mut at.*)) {
+    Result<CS.Contract,ContractError | OutOfMemoryError>.Success{value} => move value
+    Result<CS.Contract,ContractError | OutOfMemoryError>.Failure{error} => match move error {
+      ContractError why => {drop why
+        fail ElabError.Invalid}
+      OutOfMemoryError e => {fail move e}
+    }
+  }
+  let contractKey=run qualified(&st.*,dependency,b"")
+  let laws=run qualified(&st.*,m.name.asSlice(),b"")
+  let mut origins=List<Uniform.Origin>.make()
+  let table=match move run Effect.result(EntryLaws.table(&mut st.book,imported.source.asSlice(),&contract,contractKey.asSlice(),laws.asSlice(),at.*,&mut origins)) {
+    Result<EntryLaws.ViewTable,ContractError | OutOfMemoryError>.Success{value} => move value
+    Result<EntryLaws.ViewTable,ContractError | OutOfMemoryError>.Failure{error} => match move error {
+      ContractError why => {drop why
+        fail ElabError.Invalid}
+      OutOfMemoryError e => {fail move e}
+    }
+  }
+  let module=run intern(&mut st.book,m.name.asSlice())
+  let mut i:usize=0
+  while i<origins.length() {
+    let o=&origins.asSlice()[i]
+    run st.book.origins.append(SourceOrigin{name:o.name,module:module,start:o.span.start,end:o.span.end})
+    i=i+1
+  }
+  run st.pending.appendRepeated(false,origins.length())
+  drop move table
+}
+
 pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let mut issue=Issue.empty()
   return run projectAt(dir,root,&mut issue)
@@ -2161,6 +2207,11 @@ pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabErr
           j=j+1
         }
         run state.pending.appendRepeated(false,origins.length())
+        if mod.tree.nodes.get(i).form==Form.Ensures {
+          let mut following=last
+          while following<mod.tree.nodes.length() && mod.tree.nodes.get(following).form!=Form.Ensures {following=following+1}
+          if following==mod.tree.nodes.length() {run finishEntries(&mut state,mod,modules.asSlice(),i,&mut span)}
+        }
       }
       else if mod.tree.nodes.get(i).form!=Form.Import && mod.tree.nodes.get(i).form!=Form.Error {run declaration(&mut state,mod,i,last)}
       i=last

@@ -29,6 +29,8 @@ def main():
         output = project / "checked.bendtt"
         subprocess.run([binary, "prove", "--verdict", proof, "-o", output], env=env, check=True)
         book = output.read_text()
+        for declaration in ("answers", "claims", "checked"):
+            assert f"module1_3a_view.{declaration} :" in book
         for method in ("difference", "double"):
             line = next(line for line in book.splitlines() if line.startswith(f"module1_3a_ensures.{method} :"))
             assert "module2_3a_decode" in line and "module2_3a_method" in line

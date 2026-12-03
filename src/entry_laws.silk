@@ -2,11 +2,12 @@
 //! Contract and binder identities come from their respective declarations.
 import contract_syntax as CS { Contract, ContractError, Cursor, Span }
 import uniform_contract as Uniform { Origin, symbol }
-import kernel { Book, Quantity, Term, TermId }
-import kernel_terms { add, arrow, call, constructor, lam, nat, reference, variable }
+import kernel { Book, NameId, Quantity, Term, TermId }
+import kernel_terms { add, arrow, call, constructor, intern, lam, lookupName, nat, reference, variable }
 import syntax { Form, Syntax, equal }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
+import silk.num.usize
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
 pub effect fn owner(c:&mut Cursor<'_>) -> Span ! ContractError {
@@ -149,13 +150,25 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,contractSr
   let c=run reference(&mut b.*,cn.asSlice())
   let d=run reference(&mut b.*,dn.asSlice())
   let f=run reference(&mut b.*,mn.asSlice())
+  let word=run reference(&mut b.*,b"numbers_3a_U256")
+  let data=run reference(&mut b.*,b"trace_3a_Bytes")
+  let mut declared=bytes
+  let mut answerType=data
+  i=0
+  while i<count {
+    declared=run lam(&mut b.*,Quantity.Copyable,declared)
+    answerType=run arrow(&mut b.*,Quantity.Copyable,word,answerType)
+    i=i+1
+  }
+  let values=run symbol(lawPrefix,b"answer.")
+  let answerName=run symbol(values.asSlice(),spelling)
+  drop run Uniform.define(&mut b.*,answerName.asSlice(),answerType,declared,at.*,&mut origins.*)
   let mut ty=run call(&mut b.*,b"law__receipts_3a_View",&[s,c,d,f,selected,bytes],2)
   let mut same=run add(&mut b.*,Term.Rfl)
   i=0
   while i<3 {same=run lam(&mut b.*,Quantity.Affine,same)
     i=i+1}
   let mut proof=run call(&mut b.*,b"law__receipts_3a_establish",&[s,c,d,f,selected,bytes,same],6)
-  let word=run reference(&mut b.*,b"numbers_3a_U256")
   i=0
   while i<count {
     ty=run arrow(&mut b.*,Quantity.Copyable,word,ty)
@@ -165,4 +178,85 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,contractSr
   let family=run symbol(lawPrefix,b"ensures.")
   let name=run symbol(family.asSlice(),spelling)
   drop run Uniform.define(&mut b.*,name.asSlice(),ty,proof,at.*,&mut origins.*)
+}
+
+pub struct ViewTable {pub state:TermId,pub callType:TermId,pub decode:TermId,pub method:TermId,pub entry:TermId,pub init:TermId,pub empty:TermId,
+  pub answers:TermId,pub claims:TermId,pub checked:TermId}
+
+effect fn named(b:&mut Book,prefix:&[u8],name:&[u8]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let key=run symbol(prefix,name)
+  return run reference(&mut b.*,key.asSlice())
+}
+effect fn matched(b:&mut Book,tag:NameId,body:TermId,rest:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  return run add(&mut b.*,Term.Mat{label:tag,handler:body,otherwise:rest})
+}
+pub effect fn table(b:&mut Book,source:&[u8],contract:&Contract,prefix:&[u8],law:&[u8],at:Span,origins:&mut List<Origin>) -> ViewTable
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let s=run named(&mut b.*,prefix,CS.bytes(source,contract.name))
+  let c=run named(&mut b.*,prefix,b"Call")
+  let decode=run named(&mut b.*,prefix,b"decode")
+  let method=run named(&mut b.*,prefix,b"method")
+  let entry=run named(&mut b.*,prefix,b"observed__entry")
+  let init=run named(&mut b.*,prefix,b"init")
+  let empty=run named(&mut b.*,prefix,b"empty__state")
+  let bytes=run reference(&mut b.*,b"trace_3a_Bytes")
+  let boolean=run reference(&mut b.*,b"Bool")
+  let answerPrefix=run symbol(law,b"answer.")
+  let tags=run symbol(prefix,b"Call.")
+  let none=run add(&mut b.*,Term.Efq)
+  let mut values=none
+  let mut flags=none
+  let mut proofs=none
+  let mut same=run add(&mut b.*,Term.Rfl)
+  let mut k:usize=0
+  while k<3 {same=run lam(&mut b.*,Quantity.Affine,same)
+    k=k+1}
+  let mut i=contract.members.length()
+  while i>0 {
+    i=i-1
+    let m=&contract.members.asSlice()[i]
+    if m.form==Form.Init {continue}
+    if m.form!=Form.View {fail ContractError.Unsupported}
+    let key=CS.bytes(source,m.name)
+    let name=run symbol(answerPrefix.asSlice(),key)
+    let known=lookupName(&b.*,name.asSlice())!=usize.MAX
+    let tagName=run symbol(tags.asSlice(),key)
+    let tag=run intern(&mut b.*,tagName.asSlice())
+    let mut fields=List<TermId>.make()
+    k=0
+    while k<m.args.length() {run fields.append(run variable(&mut b.*,m.args.length()-1-k))
+      k=k+1}
+    let output=if known {
+      let mut result=run reference(&mut b.*,name.asSlice())
+      k=0
+      while k<fields.length() {
+        result=run add(&mut b.*,Term.App{quantity:Quantity.Copyable,function:result,argument:fields.get(k)})
+        k=k+1
+      }
+      result
+    } else {
+      let incoming=run constructor(&mut b.*,tagName.asSlice(),fields.asSlice())
+      run call(&mut b.*,b"law__receipts_3a_sample",&[s,c,method,incoming,empty],2)
+    }
+    let claim=run constructor(&mut b.*,if known {b"True"} else {b"False"},&[])
+    let outputArm=run Uniform.destruct(&mut b.*,m.args.asSlice(),output)
+    values=run matched(&mut b.*,tag,outputArm,values)
+    let claimArm=run Uniform.destruct(&mut b.*,m.args.asSlice(),claim)
+    flags=run matched(&mut b.*,tag,claimArm,flags)
+    let sameArm=run Uniform.destruct(&mut b.*,m.args.asSlice(),same)
+    proofs=run matched(&mut b.*,tag,sameArm,proofs)
+  }
+  let answerFn=run add(&mut b.*,Term.Prj{handler:values})
+  let claimFn=run add(&mut b.*,Term.Prj{handler:flags})
+  let proofFn=run add(&mut b.*,Term.Prj{handler:proofs})
+  let answerName=run symbol(law,b"view.answers")
+  let claimName=run symbol(law,b"view.claims")
+  let proofName=run symbol(law,b"view.checked")
+  let answerType=run arrow(&mut b.*,Quantity.Affine,c,bytes)
+  let claimType=run arrow(&mut b.*,Quantity.Affine,c,boolean)
+  let answers=run Uniform.define(&mut b.*,answerName.asSlice(),answerType,answerFn,at,&mut origins.*)
+  let claims=run Uniform.define(&mut b.*,claimName.asSlice(),claimType,claimFn,at,&mut origins.*)
+  let checkedType=run call(&mut b.*,b"law__receipts_3a_Checked",&[s,c,method,answers],4)
+  let checked=run Uniform.define(&mut b.*,proofName.asSlice(),checkedType,proofFn,at,&mut origins.*)
+  return ViewTable{state:s,callType:c,decode:decode,method:method,entry:entry,init:init,empty:empty,answers:answers,claims:claims,checked:checked}
 }
