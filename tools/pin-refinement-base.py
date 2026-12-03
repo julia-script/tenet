@@ -40,6 +40,9 @@ if transient:
 if "--v1-account" in sys.argv:
     sys.argv.remove("--v1-account")
     roots = ["dispatch_3a_v1__account"]
+if "--checked-multiply" in sys.argv:
+    sys.argv.remove("--checked-multiply")
+    roots = ["checked__words_3a_multiply"]
 binary = "--binary-blob" in sys.argv
 if binary:
     sys.argv.remove("--binary-blob")
