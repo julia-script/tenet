@@ -2822,6 +2822,28 @@ def check_lsp(exe):
     assert shutdown == {"jsonrpc": "2.0", "id": -2, "result": None}
 
 
+EQUATION_LAW = """import Base
+import ./math.tenet as Math
+law double_is_add:
+  for +x: Word(256n)
+  {Math.double(x) == Word.add(256n, x, x) : Word(256n)}
+"""
+EQUATION_PROOF = """import Base
+import ./LAWS.tenet as Laws
+def Laws.double_is_add(x):
+  {==}
+"""
+
+
+# These controls exercise explicit, separately supplied equation proofs and
+# their dependency reports. The published Math project uses entry receipts.
+def equation_project(path):
+    path.mkdir()
+    shutil.copyfile(ROOT / "examples/word-views/math.tenet", path / "math.tenet")
+    (path / "LAWS.tenet").write_text(EQUATION_LAW)
+    (path / "PROOF.tenet").write_text(EQUATION_PROOF)
+
+
 def main():
     if not os.environ.get("TENET_BEND"):
         raise SystemExit("set TENET_BEND to the pinned Bend checkout")
@@ -2832,7 +2854,7 @@ def main():
         shutil.copy2(ROOT / "build/x86_64-unknown-linux-gnu/dev/tenet", exe)
         check_lsp(exe)
         project = work / "project with spaces"
-        shutil.copytree(ROOT / "examples/word-views", project)
+        equation_project(project)
 
         def run(*args, success=True, env=None):
             result = subprocess.run([exe, *args], cwd=project, capture_output=True, text=True, env=env)
@@ -3656,7 +3678,7 @@ law empty_sum:
             assert artifact.read_bytes() == previous
 
         project = work / "trust"
-        shutil.copytree(ROOT / "examples/word-views", project)
+        equation_project(project)
         proof = project / "PROOF.tenet"
         laws = project / "LAWS.tenet"
         sources = project / "oracles.tenet"
@@ -3791,9 +3813,9 @@ def preserve?(~A: Data,x: A) -> A: x
         assert artifact.read_bytes() == accepted
         run("prove", "--allow-unsafe", "PROOF.tenet", success=False)
         # A direct prelude dependency has no project-local marker to trigger discovery.
-        laws.write_text((ROOT / "examples/word-views/LAWS.tenet").read_text() +
+        laws.write_text(EQUATION_LAW +
                         '\nlaw builtin_effect:\n  {IO.print("") == IO.print("") : IO(Unit)}\n')
-        proof.write_text((ROOT / "examples/word-views/PROOF.tenet").read_text() +
+        proof.write_text(EQUATION_PROOF +
                          "\ndef Laws.builtin_effect(): {==}\n")
         assert "--allow-unsafe" in run("build", success=False)
         assert artifact.read_bytes() == accepted

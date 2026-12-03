@@ -32,7 +32,7 @@ def check(tool, directory):
     source = directory / "math.tenet"
     original = ROOT / "examples/word-views"
     shutil.copyfile(original / "math.tenet", source)
-    shutil.copyfile(original / "RECEIPTS.tenet", directory / "LAWS.tenet")
+    shutil.copyfile(original / "LAWS.tenet", directory / "LAWS.tenet")
     proof = directory / "PROOF.tenet"
     # A user can use a similar spelling in a different module. It cannot
     # register a compiler-generated theorem.

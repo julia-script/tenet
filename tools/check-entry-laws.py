@@ -23,9 +23,9 @@ def main():
         source = (fixture / "math.tenet").read_text()
         contract.write_text(source)
         laws = project / "LAWS.tenet"
-        shutil.copyfile(fixture / "RECEIPTS.tenet", laws)
+        shutil.copyfile(fixture / "LAWS.tenet", laws)
         proof = project / "PROOF.tenet"
-        proof.write_text("import Base\nimport ./LAWS.tenet as Laws\n")
+        shutil.copyfile(fixture / "PROOF.tenet", proof)
         output = project / "checked.bendtt"
         subprocess.run([binary, "prove", "--verdict", proof, "-o", output], env=env, check=True)
         book = output.read_text()
