@@ -31,9 +31,37 @@ effect fn readLocal(code:&mut List<Instruction>,id:u32) -> () ! OutOfMemoryError
   run push(&mut code.*,32*u32.toUsize(id))
   run op(&mut code.*,Opcode.Mload)
 }
+// The last marker occupies one byte immediately before the embedded runtime.
+effect fn readArgument(code:&mut List<Instruction>,index:usize,creating:bool,runtimeSize:usize,scratch:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  if !creating {
+    run push(&mut code.*,4+32*index)
+    return run op(&mut code.*,Opcode.Calldataload)
+  }
+  run push(&mut code.*,32)
+  run push(&mut code.*,1+runtimeSize+32*index)
+  run code.append(Instruction.PushLabel{label:Label{index:1}})
+  run op(&mut code.*,Opcode.Add)
+  run push(&mut code.*,scratch)
+  run op(&mut code.*,Opcode.Codecopy)
+  run push(&mut code.*,scratch)
+  run op(&mut code.*,Opcode.Mload)
+}
+effect fn addressChecks(m:&Method,code:&mut List<Instruction>,rejected:Label,creating:bool,runtimeSize:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut arg:usize=0
+  while arg<m.value.parameters {
+    if isAddress(m.addresses,arg) {
+      let maximum=Word.fromU64(1).shiftLeft(Word.fromU64(160)).wrappingSub(Word.fromU64(1))
+      run code.append(Instruction.Push{value:maximum})
+      run readArgument(&mut code.*,arg,creating,runtimeSize,0)
+      run op(&mut code.*,Opcode.Gt)
+      run branch(&mut code.*,rejected)
+    }
+    arg=arg+1
+  }
+}
 // Keep live SSA values in frame-private memory. A resumed read of an old
 // slot must survive any intervening store to the same physical location.
-effect fn action(m:&Method,code:&mut List<Instruction>) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let p=&m.value
   let n=p.nodes.length()
   if n>2048 {fail AssemblyError.InvalidProgram}
@@ -52,6 +80,18 @@ effect fn action(m:&Method,code:&mut List<Instruction>) -> () ! AssemblyError | 
         run mark(&mut live,key,i)
         run mark(&mut live,base,i)
       }}
+      Flat.Guard{failure,words,count,..} => {
+        let at=u32.toUsize(words)
+        let k=u32.toUsize(count)
+        if k>256 || at>p.operands.length() || k>p.operands.length()-at {fail AssemblyError.InvalidProgram}
+        live.set(i,true)
+        run mark(&mut live,failure,i)
+        let mut j:usize=0
+        while j<k {
+          run mark(&mut live,p.operands.get(at+j),i)
+          j=j+1
+        }
+      }
       Flat.Log{topics,count,data,words} => {
         let t=u32.toUsize(topics)
         let k=u32.toUsize(count)
@@ -95,8 +135,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>) -> () ! AssemblyError | 
       let mut returns=true
       match p.nodes.get(i) {
         Flat.Parameter{index} => {
-          run push(&mut code.*,4+32*u32.toUsize(index))
-          run op(&mut code.*,Opcode.Calldataload)
+          run readArgument(&mut code.*,u32.toUsize(index),creating,runtimeSize,i*32)
         }
         Flat.Constant{value} => {run code.append(Instruction.Push{value:value})}
         Flat.Environment{fact} => {run op(&mut code.*,if fact==Fact.Value {Opcode.Callvalue} else {Opcode.Caller})}
@@ -110,6 +149,29 @@ effect fn action(m:&Method,code:&mut List<Instruction>) -> () ! AssemblyError | 
           run push(&mut code.*,64)
           run push(&mut code.*,n*32)
           run op(&mut code.*,Opcode.Keccak256)
+        }
+        Flat.Guard{failure,selector,words,count} => {
+          let ok=Label{index:labels.*}
+          labels.*=labels.*+1
+          run readLocal(&mut code.*,failure)
+          run op(&mut code.*,Opcode.Iszero)
+          run branch(&mut code.*,ok)
+          let scratch=n*32
+          run push(&mut code.*,u32.toUsize(selector))
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Mstore)
+          let mut j:usize=0
+          while j<u32.toUsize(count) {
+            run readLocal(&mut code.*,p.operands.get(u32.toUsize(words)+j))
+            run push(&mut code.*,scratch+32+j*32)
+            run op(&mut code.*,Opcode.Mstore)
+            j=j+1
+          }
+          run push(&mut code.*,4+j*32)
+          run push(&mut code.*,scratch+28)
+          run op(&mut code.*,Opcode.Revert)
+          run code.append(Instruction.Mark{label:ok})
+          returns=false
         }
         Flat.Log{topics,count,data,words} => {
           let k=u32.toUsize(count)
@@ -161,12 +223,66 @@ effect fn action(m:&Method,code:&mut List<Instruction>) -> () ! AssemblyError | 
     }
     i=i+1
   }
+  if creating {if m.result!=EMPTY_RESULT {fail AssemblyError.InvalidProgram}
+    return}
   if m.result==EMPTY_RESULT {run op(&mut code.*,Opcode.Stop)}
   else {
     run push(&mut code.*,32)
     run push(&mut code.*,32*u32.toUsize(m.result))
     run op(&mut code.*,Opcode.Return)
   }
+}
+
+effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let mut effects=false
+  let mut i:usize=0
+  while i<m.value.nodes.length() {
+    match m.value.nodes.get(i) {
+      Flat.Store{..} => {effects=true}
+      Flat.TransientStore{..} => {effects=true}
+      Flat.Log{..} => {effects=true}
+      Flat.Guard{..} => {effects=true}
+      _ => {}
+    }
+    i=i+1
+  }
+  if m.result!=EMPTY_RESULT || m.value.parameters>1024 {fail AssemblyError.InvalidProgram}
+  if !effects && !m.payable && m.value.parameters==0 {return run E.creationForViews(runtime)}
+  let mut code=List<Instruction>.make()
+  let rejected=Label{index:0}
+  let data=Label{index:1}
+  if !m.payable {
+    run op(&mut code,Opcode.Callvalue)
+    run branch(&mut code,rejected)
+  }
+  run push(&mut code,1+runtime.length+32*m.value.parameters)
+  run code.append(Instruction.PushLabel{label:data})
+  run op(&mut code,Opcode.Add)
+  run op(&mut code,Opcode.Codesize)
+  run op(&mut code,Opcode.Eq)
+  run op(&mut code,Opcode.Iszero)
+  run branch(&mut code,rejected)
+  run addressChecks(m,&mut code,rejected,true,runtime.length)
+  let mut labels:u32=2
+  run action(m,&mut code,true,runtime.length,&mut labels)
+  run push(&mut code,runtime.length)
+  run push(&mut code,1)
+  run code.append(Instruction.PushLabel{label:data})
+  run op(&mut code,Opcode.Add)
+  run push(&mut code,0)
+  run op(&mut code,Opcode.Codecopy)
+  run push(&mut code,runtime.length)
+  run push(&mut code,0)
+  run op(&mut code,Opcode.Return)
+  run code.append(Instruction.Mark{label:rejected})
+  run push(&mut code,0)
+  run push(&mut code,0)
+  run op(&mut code,Opcode.Revert)
+  run code.append(Instruction.Mark{label:data})
+  let mut out=run E.assemble(&code)
+  if out.length()+runtime.length+32*m.value.parameters>49152 {fail AssemblyError.InvalidProgram}
+  run out.appendSlice(runtime)
+  return move out
 }
 
 pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryError ? &mut Allocator {
@@ -176,6 +292,7 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
   run op(&mut code,Opcode.Calldataload)
   run push(&mut code,224)
   run op(&mut code,Opcode.Shr)
+  let mut labels=usize.toU32(contract.methods.length()+1)
   let mut i:usize=0
   while i<contract.methods.length() {
     let m=&contract.methods.asSlice()[i]
@@ -203,23 +320,12 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
     run op(&mut code,Opcode.Eq)
     run op(&mut code,Opcode.Iszero)
     run branch(&mut code,rejected)
-    let mut arg:usize=0
-    while arg<m.value.parameters {
-      if isAddress(m.addresses,arg) {
-        let maximum=Word.fromU64(1).shiftLeft(Word.fromU64(160)).wrappingSub(Word.fromU64(1))
-        run code.append(Instruction.Push{value:maximum})
-        run push(&mut code,4+32*arg)
-        run op(&mut code,Opcode.Calldataload)
-        run op(&mut code,Opcode.Gt)
-        run branch(&mut code,rejected)
-      }
-      arg=arg+1
-    }
-    run action(m,&mut code)
+    run addressChecks(m,&mut code,rejected,false,0)
+    run action(m,&mut code,false,0,&mut labels)
     i=i+1
   }
   let runtime=run E.assemble(&code)
   if runtime.length()>24576 {fail AssemblyError.InvalidProgram}
-  let init=run E.creationForViews(runtime.asSlice())
+  let init=run creation(&contract.initializer,runtime.asSlice())
   return Image{creation:move init,runtime:move runtime}
 }

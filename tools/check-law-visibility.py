@@ -34,7 +34,7 @@ def check(exe):
     for name, main in (("vault", "vault"), ("indicator", "indicator"), ("guarded-init", "cap")):
         source = ROOT / "examples" / name / (main + ".tenet")
         snapshot(SNAPSHOTS / (name + ".source"), run(exe, "laws", source, offline=True))
-        snapshot(SNAPSHOTS / (name + ".core"), run(exe, "laws", "--core", source, offline=name == "vault"))
+        snapshot(SNAPSHOTS / (name + ".core"), run(exe, "laws", "--core", source, offline=True))
 
     with tempfile.TemporaryDirectory() as scratch:
         project = Path(scratch) / "project"
@@ -42,6 +42,15 @@ def check(exe):
         vault = project / "vault.tenet"
         laws = project / "LAWS.tenet"
         original = laws.read_text()
+        book = project / "claims.bendtt"
+        run(exe, "laws", "--core", vault, "-o", book, offline=True)
+        checked = book.read_text()
+        assert "Vault.step_7e_statement : *(.Q1)" in checked and "\nVault.step : " not in checked
+        run(exe, "kernel", "--native", book, offline=True)
+        book.write_text(checked + "\nuse_claim : ∀h:Vault.step_7e_statement -> Vault.step_7e_statement = λh => h\n")
+        run(exe, "kernel", "--native", book, offline=True)
+        book.write_text(checked + "\nforge_claim : Vault.step_7e_statement = Vault.step\n")
+        run(exe, "kernel", "--native", book, success=False, offline=True)
         # Keep the original proof intact. A bare U256 universal can never become the ETH balance.
         laws.write_text(original.replace("for balance: U256", "for x: U256")
                         .replace("s.owed, balance", "s.owed, x"))
@@ -74,7 +83,7 @@ def check(exe):
         core = run(exe, "laws", "--core", vault, offline=True)
         assert "# module2 = helper.tenet" in core and "# module3 = leaf.tenet" in core
         predicate = core.split("\nsolvent : ", 1)[1].split("\n\n", 1)[0]
-        assert "module1_3a_field__owed" in predicate and "module2_3a_owed" in predicate
+        assert "module1_3a_Vault.read.owed" in predicate and "module2_3a_owed" in predicate
         dependencies = core.split("obligation LAWS.tenet::Vault.gift ", 1)[1].split("\n\n", 1)[0]
         assert "module2_3a_owed" in dependencies and "module3_3a_zero" in dependencies
 
