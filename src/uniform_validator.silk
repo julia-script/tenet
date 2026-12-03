@@ -1,7 +1,7 @@
 //! Symbolically execute decoded Cancun instructions over a partition of every
 //! possible input. Successful exits must match a checked scalar expression or
 //! install exactly the validated runtime. No emitter offsets are trusted.
-import uniform_semantics { Contract, EMPTY_RESULT }
+import uniform_semantics { selectorCount, CalldataSize, Contract, EMPTY_RESULT }
 import validation_words as W { Arena, Bounds, Inputs, Refusal, Store, Reply, ReplySize }
 import word { Word }
 import flat { Flat }
@@ -148,6 +148,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let base=run memoryWord(&mut arena,&memory,offset+32)
       run stack.append(run arena.digest(key,base))
     } else if op==0x33 {run stack.append(run arena.input(W.CALLER,inputs))}
+    else if op==0x47 {run stack.append(run arena.atom(W.BALANCE,actual.generation))}
     else if op==0x34 || op==0x36 || op==0x38 {
       run stack.append(run arena.input(if op==0x34 {W.VALUE} else if op==0x36 {W.SIZE} else {W.IMAGE_SIZE},inputs))
     } else if op==0x35 {
@@ -189,7 +190,14 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let inputSize=run pop(&mut stack)
       drop run pop(&mut stack)
       let outputSize=run pop(&mut stack)
-      if gas!=(run arena.atom(W.AVAILABLE_GAS,pc-1)) || to!=desired.target || payment!=desired.amount ||
+      let requestGas=if desired.stipend {
+        // Cancun adds 2,300 to nonzero-value CALL. At zero the bytecode
+        // must explicitly request the entire fixed recipient budget.
+        let noPayment=run arena.op(0x14,desired.amount,zero,inputs)
+        let limit=run arena.natural(2300)
+        run arena.op(0x02,noPayment,limit,inputs)
+      } else {run arena.atom(W.AVAILABLE_GAS,pc-1)}
+      if gas!=requestGas || to!=desired.target || payment!=desired.amount ||
          inputSize!=zero || outputSize!=zero || !(run arena.sameStore(&handoff,&actual)) {return false}
       called=true
       replyLength=match reply.size {
@@ -262,7 +270,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       }
     } else if op==0x5b {}
     else if op==0 {
-      return called==(desired.target!=W.OTHER) && !creating && accepts && !desired.rejected && !staticFailure && expected==W.OTHER && (run arena.sameStore(&desired,&actual))
+      return called==(desired.target!=W.OTHER) && !creating && accepts && !desired.rejected && !staticFailure && expected==W.OTHER && contract.methods.asSlice()[method].literalResult.length()==0 && (run arena.sameStore(&desired,&actual))
     } else if op==0xf3 || op==0xfd {
       let offset=run arena.literal(run pop(&mut stack))
       let size=run pop(&mut stack)
@@ -277,7 +285,9 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let count=run arena.literal(size)
       if op==0xfd {
         if !accepts {return count==0}
-        if staticFailure || !desired.rejected || count!=4+32*desired.reason.length() {return false}
+        if staticFailure || !desired.rejected {return false}
+        if !desired.prefixed {return count==0 && desired.reason.length()==0}
+        if count!=4+32*desired.reason.length() {return false}
         run space(&mut memory,offset,count,zero)
         let selector=Word.fromU64(usize.toU64(u32.toUsize(desired.selector)))
         let mut j:usize=0
@@ -291,6 +301,17 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
         return true
       }
       if !accepts || desired.rejected || staticFailure || !(run arena.sameStore(&desired,&actual)) {return false}
+      if !creating && contract.methods.asSlice()[method].literalResult.length()!=0 {
+        let literal=contract.methods.asSlice()[method].literalResult.asSlice()
+        if expected!=W.OTHER || count!=literal.length {return false}
+        run space(&mut memory,offset,count,zero)
+        let mut pos:usize=0
+        while pos<count {
+          if (run octet(&arena,memory.get(offset+pos)))!=literal[pos] {return false}
+          pos=pos+1
+        }
+        return true
+      }
       let required:usize=if creating {runtime.length} else if expected==W.OTHER {0} else {32}
       if count!=required {return false}
       if !creating && required==0 {return true}
@@ -367,7 +388,7 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
   run insert(&mut cuts,1)
   run insert(&mut cuts,4)
   let mut i:usize=0
-  while i<contract.methods.length() {
+  while i<selectorCount(contract) {
     let m=&contract.methods.asSlice()[i]
     if m.value.parameters>1024 || (m.value.parameters<64 && u64.shiftRight(m.addresses,usize.toU64(m.value.parameters))!=0) {return false}
     let mut j:usize=0
@@ -406,15 +427,22 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
       while cut<cuts.length() {
         let low=cuts.get(cut)
         let high=if cut+1<cuts.length() {cuts.get(cut+1)-1} else {usize.MAX}
-        let sizeOK=method<selectors.length() && low==4+32*contract.methods.asSlice()[method].value.parameters && low==high
-        let eligible=sizeOK && (paid==0 || contract.methods.asSlice()[method].payable)
-        let addresses=if sizeOK {contract.methods.asSlice()[method].addresses} else {0}
+        let routed=if low==0 && contract.receive!=usize.MAX {contract.receive}
+          else if low<4 || method==selectors.length() {contract.fallback} else {method}
+        let special=routed!=usize.MAX && routed>=selectors.length()
+        let sizeOK=if special {true} else if routed==usize.MAX {false} else {
+          let m=&contract.methods.asSlice()[routed]
+          let head=4+32*m.value.parameters
+          if m.size==CalldataSize.Padded {low>=4} else if m.size==CalldataSize.AtLeast {low>=head} else {low==head && low==high}
+        }
+        let eligible=sizeOK && (paid==0 || contract.methods.asSlice()[routed].payable)
+        let addresses=if sizeOK && contract.methods.asSlice()[routed].size!=CalldataSize.Padded {contract.methods.asSlice()[routed].addresses} else {0}
         let mut dirty:u64=0
         while true {
           let inputs=Inputs{creating:false,addresses:addresses,dirty:dirty,selector:selector,selectors:selectors.asSlice(),size:bounds(low,high),funded:paid!=0,imageSize:bounds(runtime.length,runtime.length)}
           let accept=eligible && dirty==0
-          if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,false,&inputs,&mut work)) {return false}
-          if paid==0 && !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,true,&inputs,&mut work)) {return false}
+          if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,routed,accept,false,&inputs,&mut work)) {return false}
+          if paid==0 && !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,routed,accept,true,&inputs,&mut work)) {return false}
           if dirty==addresses {break}
           // Visit each subset of the address argument positions. Each word is
           // either in [0,2^160) or [2^160,2^256); the sets exhaust all inputs.

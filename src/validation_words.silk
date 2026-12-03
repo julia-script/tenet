@@ -12,6 +12,7 @@ import flat { Flat, Program, Operator, Fact }
 import uniform_semantics { EMPTY_RESULT, isAddress }
 
 pub enum Refusal { Unsupported }
+pub const BALANCE:u8=0xea
 pub const AVAILABLE_GAS:u8=0xec
 pub const REPLY_SIZE:u8=0xed
 pub const CONSTANT:u8=0xf0
@@ -50,6 +51,8 @@ pub struct Store {
   pub generation:usize,
   pub target:usize,
   pub amount:usize,
+  pub stipend:bool,
+  pub prefixed:bool,
   pub bubble:bool,
   pub callRejected:bool,
   pub conditions:List<Condition>,
@@ -66,7 +69,7 @@ pub struct Store {
   pub logPrefixes:List<usize>,
 }
 impl Store {
-  pub fn empty() -> Store {return Store{generation:0,target:OTHER,amount:OTHER,bubble:false,callRejected:false,conditions:List<Condition>.make(),impossible:false,rejected:false,staticFault:false,selector:0,reason:List<usize>.make(),writes:List<Assignment>.make(),fresh:false,logs:List<usize>.make(),logPrefixes:List<usize>.make()}}
+  pub fn empty() -> Store {return Store{generation:0,target:OTHER,amount:OTHER,stipend:false,prefixed:false,bubble:false,callRejected:false,conditions:List<Condition>.make(),impossible:false,rejected:false,staticFault:false,selector:0,reason:List<usize>.make(),writes:List<Assignment>.make(),fresh:false,logs:List<usize>.make(),logPrefixes:List<usize>.make()}}
   pub effect fn write(self:&mut Self,temporary:bool,slot:usize,value:usize) -> () ! Refusal | OutOfMemoryError ? &mut Allocator {
     if self.writes.length()>=256 {fail Refusal.Unsupported}
     run self.writes.append(Assignment{temporary:temporary,slot:slot,value:value})
@@ -301,13 +304,17 @@ impl Arena {
         Flat.Parameter{index} => {
           let k=u32.toUsize(index)
           if k>=p.parameters {fail Refusal.Unsupported}
-          run self.atom(if inputs.creating {INIT_ARGUMENT} else {DATA},4+32*k)
+          let offset=4+32*k
+          if !inputs.creating && inputs.size.high.compare(Word.fromU64(usize.toU64(offset)))<=0 {run self.natural(0)}
+          else {run self.atom(if inputs.creating {INIT_ARGUMENT} else {DATA},offset)}
         }
         Flat.Environment{fact} => {
-          if fact!=Fact.Value && fact!=Fact.Caller {fail Refusal.Unsupported}
-          run self.input(if fact==Fact.Value {VALUE} else {CALLER},inputs)
+          if fact==Fact.Balance {run self.atom(BALANCE,store.generation)}
+          else if fact==Fact.Value || fact==Fact.Caller {run self.input(if fact==Fact.Value {VALUE} else {CALLER},inputs)}
+          else {fail Refusal.Unsupported}
         }
-        Flat.Send{target,amount} => {
+        Flat.Send{target,amount,stipend} => {
+          store.stipend=stipend
           if store.target!=OTHER || readOnly || inputs.creating {fail Refusal.Unsupported}
           store.target=run previous(&ids,target)
           store.amount=run previous(&ids,amount)
@@ -328,7 +335,7 @@ impl Arena {
           store.generation=1
           OTHER
         }
-        Flat.Guard{failure:predicate,selector,words,count} => {
+        Flat.Guard{failure:predicate,prefixed,selector,words,count} => {
           let cond=run previous(&ids,predicate)
           let fails=i==failure
           let decided=self.decision(cond,inputs,store.conditions.asSlice())
@@ -339,6 +346,7 @@ impl Arena {
           run store.conditions.append(Condition{id:cond,nonzero:fails})
           if fails {
             store.rejected=true
+            store.prefixed=prefixed
             store.selector=selector
             let k=u32.toUsize(count)
             let start=u32.toUsize(words)

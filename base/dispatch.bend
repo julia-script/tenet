@@ -9,6 +9,11 @@ import ./runtime.bend as R
 # once, even when several source methods share the same argument types.
 def selected(-T: Data,data: F.Bytes,k: @+id: Word(32n) -> @+args: F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
   R.selector(Maybe<&2,T>,A.Abi.take(4n,data),k,None{})
+# A fallback receives the complete calldata both for a short selector and
+# for a full unknown selector. A recognized selector keeps its own decoder.
+def selected_or(-T: Data,+data: F.Bytes,methods: F.Bytes -> @+id: Word(32n) -> @+args: F.Bytes -> Maybe<&2,T>,
+                fallback: F.Bytes -> T) -> Maybe<&2,T>:
+  R.selector(Maybe<&2,T>,A.Abi.take(4n,data),methods(data),Some{fallback(data)})
 def arm(-T: Data,id: Word(32n),other: Word(32n),yes: Maybe<&2,T>,no: Maybe<&2,T>) -> Maybe<&2,T>:
   Bool.pick(Maybe<&2,T>,Cmp.is_eq(Word.cmp(32n,id,other)),yes,no)
 def split_word(-T: Data,v: A.Decoded<32n>,k: N.U256 -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
