@@ -12,6 +12,7 @@ import flat { Flat, Program, Operator, Fact }
 import uniform_semantics { EMPTY_RESULT, isAddress }
 
 pub enum Refusal { Unsupported }
+pub const TIMESTAMP:u8=0xe8
 pub const AVAILABLE_GAS:u8=0xec
 pub const NONZERO_WORD:u8=0xe9
 pub const REPLY_WORD:u8=0xea
@@ -305,6 +306,10 @@ impl Arena {
     let b=self.bounds(right,inputs)
     let same=left==right
     if opcode==0x16 || opcode==0x17 {
+      let l=self.nodes.get(left)
+      let r=self.nodes.get(right)
+      if left==right || (l.op==opcode && (l.a==right || l.b==right)) {return left}
+      if r.op==opcode && (r.a==left || r.b==left) {return right}
       if a.high.compare(Word.zero())==0 {return if opcode==0x16 {left} else {right}}
       if b.high.compare(Word.zero())==0 {return if opcode==0x16 {right} else {left}}
       if opcode==0x16 {
@@ -327,7 +332,7 @@ impl Arena {
       let x=a.low
       let y=b.low
       let v=match opcode {
-        0x01 => x.wrappingAdd(y) 0x02 => x.wrappingMul(y) 0x03 => x.wrappingSub(y)
+        0x01 => x.wrappingAdd(y) 0x02 => x.wrappingMul(y) 0x03 => x.wrappingSub(y) 0x04 => x.divMod(y).quotient
         0x10 => flag(x.compare(y)<0) 0x11 => flag(x.compare(y)>0) 0x14 => flag(x.compare(y)==0)
         0x16 => x.bitAnd(y) 0x17 => x.bitOr(y) 0x18 => x.bitXor(y)
         0x1b => x.shiftLeft(y) 0x1c => x.shiftRight(y)
@@ -358,8 +363,8 @@ impl Arena {
           else {run self.atom(if inputs.creating {INIT_ARGUMENT} else {DATA},offset)}
         }
         Flat.Environment{fact} => {
-          if fact!=Fact.Value && fact!=Fact.Caller {fail Refusal.Unsupported}
-          run self.input(if fact==Fact.Value {VALUE} else {CALLER},inputs)
+          if fact!=Fact.Value && fact!=Fact.Caller && fact!=Fact.Timestamp {fail Refusal.Unsupported}
+          run self.input(if fact==Fact.Value {VALUE} else if fact==Fact.Caller {CALLER} else {TIMESTAMP},inputs)
         }
         Flat.OptionalWordCall{target,recipient,amount,selector,reason,size} => {
           let at=u32.toUsize(reason)
@@ -422,6 +427,16 @@ impl Arena {
           }
           store.writes.clear()
           store.generation=store.generation+1
+          OTHER
+        }
+        Flat.Assume{condition,take} => {
+          let cond=run previous(&ids,condition)
+          let decided=self.decision(cond,inputs,store.conditions.asSlice())
+          if decided!=2 && (decided==1)!=take {
+            store.impossible=true
+            return OTHER
+          }
+          run store.conditions.append(Condition{id:cond,nonzero:take})
           OTHER
         }
         Flat.Guard{failure:predicate,prefixed,selector,words,count} => {
@@ -496,7 +511,7 @@ impl Arena {
             y=run previous(&ids,p.operands.get(at+1))
           }
           let opcode:u8=match operator {
-            Operator.Add => 1 Operator.Mul => 2 Operator.Sub => 3 Operator.Less => 0x10 Operator.Greater => 0x11
+            Operator.Add => 1 Operator.Mul => 2 Operator.Sub => 3 Operator.Div => 4 Operator.Less => 0x10 Operator.Greater => 0x11
             Operator.Equal => 0x14 Operator.IsZero => 0x14 Operator.And => 0x16 Operator.Or => 0x17 Operator.Xor => 0x18
             Operator.ShiftLeft => 0x1b Operator.ShiftRight => 0x1c _ => {fail Refusal.Unsupported}
           }

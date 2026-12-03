@@ -80,7 +80,7 @@ effect fn addressChecks(m:&Method,code:&mut List<Instruction>,rejected:Label,cre
 }
 // Keep live SSA values in frame-private memory. A resumed read of an old
 // slot must survive any intervening store to the same physical location.
-effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32,alternate:Label,split:usize,start:usize) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let p=&m.value
   let n=p.nodes.length()
   if n>2048 {fail AssemblyError.InvalidProgram}
@@ -90,11 +90,12 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
   let mut i=n
   while i>0 {
     i=i-1
+    if i<split {live.set(i,true)}
     let used=live.get(i)
     match p.nodes.get(i) {
       Flat.Parameter{index} => {if u32.toUsize(index)>=p.parameters {fail AssemblyError.InvalidProgram}}
       Flat.Constant{..} => {}
-      Flat.Environment{fact} => {if fact!=Fact.Value && fact!=Fact.Caller {fail AssemblyError.InvalidProgram}}
+      Flat.Environment{fact} => {if fact!=Fact.Value && fact!=Fact.Caller && fact!=Fact.Timestamp {fail AssemblyError.InvalidProgram}}
       Flat.MappingSlot{key,base} => {if used {
         run mark(&mut live,key,i)
         run mark(&mut live,base,i)
@@ -116,6 +117,11 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
         live.set(i,true)
         run mark(&mut live,target,i)
         run mark(&mut live,amount,i)
+      }
+      Flat.Assume{condition,take} => {
+        if creating {fail AssemblyError.InvalidProgram}
+        live.set(i,take)
+        if take {run mark(&mut live,condition,i)}
       }
       Flat.Guard{failure,words,count,..} => {
         let at=u32.toUsize(words)
@@ -167,6 +173,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
       _ => {fail AssemblyError.InvalidProgram}
     }
   }
+  i=start
   while i<n {
     if live.get(i) {
       let mut returns=true
@@ -175,7 +182,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           run readArgument(&mut code.*,u32.toUsize(index),creating,runtimeSize,i*32)
         }
         Flat.Constant{value} => {run code.append(Instruction.Push{value:value})}
-        Flat.Environment{fact} => {run op(&mut code.*,if fact==Fact.Value {Opcode.Callvalue} else {Opcode.Caller})}
+        Flat.Environment{fact} => {run op(&mut code.*,if fact==Fact.Value {Opcode.Callvalue} else if fact==Fact.Caller {Opcode.Caller} else {Opcode.Timestamp})}
         Flat.MappingSlot{key,base} => {
           run readLocal(&mut code.*,key)
           run push(&mut code.*,n*32)
@@ -333,6 +340,13 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           run bubbleFailure(&mut code.*,bounded,success)
           returns=false
         }
+        Flat.Assume{condition,take} => {
+          if !take || alternate.index==u32.MAX {fail AssemblyError.InvalidProgram}
+          run readLocal(&mut code.*,condition)
+          run op(&mut code.*,Opcode.Iszero)
+          run branch(&mut code.*,alternate)
+          returns=false
+        }
         Flat.Guard{failure,prefixed,selector,words,count} => {
           let ok=Label{index:labels.*}
           labels.*=labels.*+1
@@ -447,7 +461,7 @@ effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfM
   run branch(&mut code,rejected)
   run addressChecks(m,&mut code,rejected,true,runtime.length)
   let mut labels:u32=2
-  run action(m,&mut code,true,runtime.length,&mut labels)
+  run action(m,&mut code,true,runtime.length,&mut labels,Label{index:u32.MAX},0,0)
   run push(&mut code,runtime.length)
   run push(&mut code,1)
   run code.append(Instruction.PushLabel{label:data})
@@ -510,7 +524,30 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
     }
     run branch(&mut code,rejected)
     run addressChecks(m,&mut code,rejected,false,0)
-    run action(m,&mut code,false,0,&mut labels)
+    if m.alternate==usize.MAX {
+      run action(m,&mut code,false,0,&mut labels,Label{index:u32.MAX},0,0)
+    } else {
+      if m.alternate>=contract.branches.length() {fail AssemblyError.InvalidProgram}
+      let other=&contract.branches.asSlice()[m.alternate]
+      let tag=Label{index:labels}
+      labels=labels+1
+      let mut split:usize=0
+      while split<m.value.nodes.length() {
+        if let Flat.Assume{take,..}=m.value.nodes.get(split) {
+          if !take {fail AssemblyError.InvalidProgram}
+          break
+        }
+        split=split+1
+      }
+      if split>=m.value.nodes.length() || split>=other.value.nodes.length() {fail AssemblyError.InvalidProgram}
+      if let Flat.Assume{take,..}=other.value.nodes.get(split) {if take {fail AssemblyError.InvalidProgram}} else {fail AssemblyError.InvalidProgram}
+      // Both arms were specialized up to this same source match. Materialize
+      // every prefix local once so either suffix can use it. Calls, writes and
+      // logs in the common prefix execute exactly once.
+      run action(m,&mut code,false,0,&mut labels,tag,split,0)
+      run code.append(Instruction.Mark{label:tag})
+      run action(other,&mut code,false,0,&mut labels,Label{index:u32.MAX},0,split+1)
+    }
     i=i+1
   }
   let runtime=run E.assemble(&code)

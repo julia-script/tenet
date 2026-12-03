@@ -1,7 +1,7 @@
 //! Symbolically execute decoded Cancun instructions over a partition of every
 //! possible input. Successful exits must match a checked scalar expression or
 //! install exactly the validated runtime. No emitter offsets are trusted.
-import uniform_semantics { Contract, EMPTY_RESULT }
+import uniform_semantics { Contract, Method, EMPTY_RESULT }
 import validation_words as W { Arena, Bounds, Inputs, Refusal, Store, Reply, ReplySize, Handoff, CallKind }
 import word { Word }
 import flat { Flat }
@@ -79,8 +79,8 @@ pub fn copiedAt(copied:Option<usize>,offset:usize) -> bool {
   }
 }
 
-effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
-               method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,replies:&[Reply],failure:usize,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+effect fn outcome(m:&Method,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
+               accepts:bool,readOnly:bool,inputs:&Inputs<'_>,replies:&[Reply],failure:usize,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
   let mut arena=Arena.make()
   let zero=run arena.natural(0)
   let mut desired=Store.empty()
@@ -90,7 +90,6 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
   actual.fresh=creating
   let mut expected=zero
   if accepts {
-    let m=if creating {&contract.initializer} else {&contract.methods.asSlice()[method]}
     expected=run arena.expected(&m.value,m.result,inputs,&mut desired,&mut handoffs,readOnly,replies,failure)
     if desired.impossible {return true}
   }
@@ -134,7 +133,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let other=stack.get(n-1-depth)
       stack.set(n-1,other)
       stack.set(n-1-depth,top)
-    } else if op==1 || op==2 || op==3 || op==0x10 || op==0x11 || op==0x14 || op==0x16 || op==0x17 || op==0x18 || op==0x1b || op==0x1c {
+    } else if op==1 || op==2 || op==3 || op==4 || op==0x10 || op==0x11 || op==0x14 || op==0x16 || op==0x17 || op==0x18 || op==0x1b || op==0x1c {
       let top=run pop(&mut stack)
       let next=run pop(&mut stack)
       let shift=op==0x1b || op==0x1c
@@ -149,6 +148,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let key=run memoryWord(&mut arena,&memory,offset)
       let base=run memoryWord(&mut arena,&memory,offset+32)
       run stack.append(run arena.digest(key,base))
+    } else if op==0x42 {run stack.append(run arena.input(W.TIMESTAMP,inputs))
     } else if op==0x30 {run stack.append(run arena.atom(W.SELF_ADDRESS,0))
     } else if op==0x33 {run stack.append(run arena.input(W.CALLER,inputs))}
     else if op==0x34 || op==0x36 || op==0x38 {
@@ -371,12 +371,12 @@ enum Foreign { Absent, Send, Word, Address, Optional, Prefix }
 
 // One execution partition per first failing guard, plus the all-successful
 // partition. Later guards impose no conditions on an earlier failure.
-effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
-               method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+effect fn checkedPath(m:&Method,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
+               accepts:bool,readOnly:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
   let mut classes:[Foreign;8]=[Foreign.Absent;8]
   let mut count:usize=0
   if accepts && !creating {
-    let program=&contract.methods.asSlice()[method].value
+    let program=&m.value
     let mut i:usize=0
     while i<program.nodes.length() {
       let kind=match program.nodes.get(i) {
@@ -417,16 +417,15 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
     }
     let selected=Slice.view(&replies,0,n)
     if accepts {
-      let m=if creating {&contract.initializer} else {&contract.methods.asSlice()[method]}
       let mut i:usize=0
       while i<m.value.nodes.length() {
         if let Flat.Guard{..}=m.value.nodes.get(i) {
-          if !(run outcome(contract,code,jumps,runtime,creating,method,accepts,readOnly,inputs,selected,i,&mut work.*)) {return false}
+          if !(run outcome(m,code,jumps,runtime,creating,accepts,readOnly,inputs,selected,i,&mut work.*)) {return false}
         }
         i=i+1
       }
     }
-    if !(run outcome(contract,code,jumps,runtime,creating,method,accepts,readOnly,inputs,selected,W.OTHER,&mut work.*)) {return false}
+    if !(run outcome(m,code,jumps,runtime,creating,accepts,readOnly,inputs,selected,W.OTHER,&mut work.*)) {return false}
     let mut more=false
     while n>0 {n=n-1
       counters[n]=counters[n]+1
@@ -438,6 +437,18 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
     if !more {return true}
   }
   fail Refusal.Unsupported
+}
+
+effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
+               method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+  let m=if !accepts || creating {&contract.initializer} else {&contract.methods.asSlice()[method]}
+  if !(run checkedPath(m,code,jumps,runtime,creating,accepts,readOnly,inputs,&mut work.*)) {return false}
+  if accepts && m.alternate!=usize.MAX {
+    if creating || m.alternate>=contract.branches.length() {return false}
+    let other=&contract.branches.asSlice()[m.alternate]
+    return run checkedPath(other,code,jumps,runtime,false,true,readOnly,inputs,&mut work.*)
+  }
+  return true
 }
 
 effect fn insert(cuts:&mut List<usize>,n:usize) -> () ! OutOfMemoryError ? &mut Allocator {
