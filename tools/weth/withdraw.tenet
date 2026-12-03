@@ -1,0 +1,260 @@
+import Base
+import ./weth.tenet as W
+import ./solvency.tenet as Sol
+import Tenet.Debits as D
+import Tenet.Frame as F
+import Tenet.Chain as C
+import Tenet.Maps as M
+import Tenet.Numbers as N
+import Tenet.Runtime as R
+import Tenet.Uniform as U
+import Tenet.ReplyBounds as B
+
+def zero() -> N.U256: Word.zero(256n)
+
+# This is the complete writable, zero-call-value class of chain environments.
+def wallet(a: F.Address,t: N.U256,n: N.U256,self: F.Address,chain: N.U256) -> C.Env:
+  C.Env{a,zero(),t,n,self,chain,False{}}
+def credited(s: W.WrappedEther,a: F.Address) -> N.U256: M.get(W.WrappedEther.read.balances(s),a)
+def debited(+s: W.WrappedEther,+a: F.Address,v: N.U256,old: N.U256) -> W.WrappedEther:
+  W.WrappedEther.write.balances(M.put(W.WrappedEther.read.balances(s),a,Word.sub(256n,old,v)),s)
+def continuation(+e: C.Env,+a: F.Address,+v: N.U256,old: N.U256,r: F.Reply,s: W.WrappedEther,b: N.U256) -> F.Run<W.WrappedEther>:
+  W.reply.withdraw(v,a,old,Unit{},Unit{},r)(e,s,b,x => back => funds => F.Over{back,x})
+def liquid(ok: Bool,e: C.Env,+a: F.Address,+v: N.U256,+old: N.U256,s: W.WrappedEther,b: N.U256) -> F.Run<W.WrappedEther>:
+  U.affordable(W.WrappedEther,ok,False{},debited(s,a,v,old),b,F.Stipend{a,v,Nil{}},r => st => funds => continuation(e,a,v,old,r,st,funds))
+def after_credit(ok: Bool,+e: C.Env,+a: F.Address,+v: N.U256,+old: N.U256,s: W.WrappedEther,b: N.U256) -> F.Run<W.WrappedEther>:
+  U.guard(W.WrappedEther,Unit,ok,Nil{},C.Tx.pure(W.WrappedEther,Unit,Unit{}))(e,s,b,
+    u => st => +funds => liquid(Cmp.is_lt(Word.cmp(256n,funds,v)),e,a,v,old,st,funds))
+
+def calculation(+a: F.Address,+v: N.U256,+s: W.WrappedEther,+b: N.U256,+time: N.U256,+n: N.U256,+self: F.Address,+chain: N.U256) ->
+  {C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),wallet(a,time,n,self,chain),s,b) ==
+   after_credit(Cmp.is_le(Word.cmp(256n,v,credited(s,a))),wallet(a,time,n,self,chain),a,v,credited(s,a),s,b) : F.Run<W.WrappedEther>}:
+  {==}
+
+def chosen(call: Maybe<&2,W.Call>,s: W.WrappedEther,b: N.U256,e: C.Env) -> F.Run<W.WrappedEther>:
+  C.Tx.run(W.WrappedEther,U.decoded(W.WrappedEther,W.Call,call,W.method),e,s,b)
+# Selection witnesses admit every raw input the genuine legacy ABI decodes to
+# this method, including short zero-padded and long calldata.
+def from_calldata(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+e: C.Env,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>}) ->
+    {W.observed_entry(s,b,e,d) == C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),e,s,b) : F.Run<W.WrappedEther>}:
+  %selected : {chosen(_,s,b,e) == C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),e,s,b) : F.Run<W.WrappedEther>}
+  {==}
+
+# The continuation comes from the original exhaustive source match.
+def issued(+e: C.Env,+a: F.Address,+v: N.U256,+old: N.U256,s: W.WrappedEther) -> F.Run<W.WrappedEther>:
+  F.Yield{debited(s,a,v,old),F.Stipend{a,v,Nil{}},back => funds => r =>
+    U.resume(W.WrappedEther,r,back,funds,ack => st => b => continuation(e,a,v,old,ack,st,b))}
+
+def from_credit(+e: C.Env,+a: F.Address,+v: N.U256,+old: N.U256,+s: W.WrappedEther,+b: N.U256,
+    enough: {True{} == Cmp.is_le(Word.cmp(256n,v,old)) : Bool},
+    funds: {False{} == Cmp.is_lt(Word.cmp(256n,b,v)) : Bool}) ->
+    {after_credit(Cmp.is_le(Word.cmp(256n,v,old)),e,a,v,old,s,b) == issued(e,a,v,old,s) : F.Run<W.WrappedEther>}:
+  %enough : {after_credit(_,e,a,v,old,s,b) == issued(e,a,v,old,s) : F.Run<W.WrappedEther>}
+  %funds : {liquid(_,e,a,v,old,s,b) == issued(e,a,v,old,s) : F.Run<W.WrappedEther>}
+  {==}
+
+
+def step_ok(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+chain: N.U256,
+    enough: {True{} == Cmp.is_le(Word.cmp(256n,v,credited(s,a))) : Bool},
+    funds: {False{} == Cmp.is_lt(Word.cmp(256n,b,v)) : Bool}) ->
+    {C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),wallet(a,t,n,self,chain),s,b) == issued(wallet(a,t,n,self,chain),a,v,credited(s,a),s) : F.Run<W.WrappedEther>}:
+  Equal.trans(F.Run<W.WrappedEther>,C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),wallet(a,t,n,self,chain),s,b),
+    after_credit(Cmp.is_le(Word.cmp(256n,v,credited(s,a))),wallet(a,t,n,self,chain),a,v,credited(s,a),s,b),
+    issued(wallet(a,t,n,self,chain),a,v,credited(s,a),s),calculation(a,v,s,b,t,n,self,chain),
+    from_credit(wallet(a,t,n,self,chain),a,v,credited(s,a),s,b,enough,funds))
+
+# The opening has no preceding logs and debits only the caller’s balance.
+# Its hypotheses explicitly account for token credit and available ether.
+def opens(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+chain: N.U256,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},
+    enough: {True{} == Cmp.is_le(Word.cmp(256n,v,credited(s,a))) : Bool},
+    funds: {False{} == Cmp.is_lt(Word.cmp(256n,b,v)) : Bool}) ->
+    {W.observed_entry(s,b,wallet(a,t,n,self,chain),d) == issued(wallet(a,t,n,self,chain),a,v,credited(s,a),s) : F.Run<W.WrappedEther>}:
+  Equal.trans(F.Run<W.WrappedEther>,W.observed_entry(s,b,wallet(a,t,n,self,chain),d),
+    C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),wallet(a,t,n,self,chain),s,b),
+    issued(wallet(a,t,n,self,chain),a,v,credited(s,a),s),from_calldata(v,s,b,wallet(a,t,n,self,chain),d,selected),
+    step_ok(v,s,b,a,t,n,self,chain,enough,funds))
+def resume(tree: F.Run<W.WrappedEther>,back: W.WrappedEther,b: N.U256,reply: F.Reply) -> F.Run<W.WrappedEther>:
+  match tree:
+    case F.Yield{s,request,k}: k(back,b,reply)
+    case F.Stop{x}: F.Stop{x}
+    case F.Over{s,x}: F.Over{s,x}
+    case F.Logged{log,rest}: F.Logged{log,rest}
+    case F.Ask{s,q,k}: F.Ask{s,q,k}
+# Decode the independent Keccak256("Withdrawal(address,uint256)") topic in eight uint32 limbs.
+def join(n: Nat,-m: Nat,lo: Word(n),hi: Word(m)) -> Word(Nat.add(n,m)):
+  match n:
+    case 0n: hi
+    case 1n+p:
+      match lo:
+        case WCon{bit,tail}: WCon{bit,join(p,m,tail,hi)}
+
+def topic() -> N.U256:
+  join(32n,224n,R.bits(4110949221),join(32n,192n,R.bits(1919461723),
+    join(32n,160n,R.bits(3649876927),join(32n,128n,R.bits(819464391),
+      join(32n,96n,R.bits(952018717),join(32n,64n,R.bits(198627552),
+        join(32n,32n,R.bits(368092891),R.bits(2144293676))))))))
+
+def note(a: F.Address,v: N.U256) -> F.Log:
+  sig = topic()
+  F.Log{Con{sig,Con{R.wide(a),Nil{}}},R.bytes(v,Nil{})}
+def expected(ok: Bool,r: F.Reply,a: F.Address,v: N.U256,s: W.WrappedEther) -> F.Run<W.WrappedEther>:
+  match ok r:
+    case False{} any: F.Stop{Nil{}}
+    case True{} F.Bad{reason}: F.Stop{reason}
+    case True{} F.Good{data}: F.Logged{note(a,v),F.Over{s,Nil{}}}
+
+
+def bounded_actual(flag: Bool,r: F.Reply,e: C.Env,a: F.Address,v: N.U256,old: N.U256,s: W.WrappedEther,b: N.U256) -> F.Run<W.WrappedEther>:
+  B.choose(W.WrappedEther,flag,r,ack => continuation(e,a,v,old,ack,s,b))
+
+def closes(+flag: Bool,+r: F.Reply,+a: F.Address,+v: N.U256,old: N.U256,+s: W.WrappedEther,b: N.U256,
+           t: N.U256,n: N.U256,self: F.Address,chain: N.U256) ->
+    {bounded_actual(flag,r,wallet(a,t,n,self,chain),a,v,old,s,b) == expected(flag,r,a,v,s) : F.Run<W.WrappedEther>}:
+  match flag r:
+    case False{} any: {==}
+    case True{} F.Good{data}: {==}
+    case True{} F.Bad{reason}: {==}
+
+def after_issue(+e: C.Env,+a: F.Address,+v: N.U256,+old: N.U256,s: W.WrappedEther,+back: W.WrappedEther,+b: N.U256,+r: F.Reply) ->
+    {resume(issued(e,a,v,old,s),back,b,r) == bounded_actual(B.acceptable(B.limit(),r),r,e,a,v,old,back,b) : F.Run<W.WrappedEther>}:
+  {==}
+
+def all_replies(+a: F.Address,+v: N.U256,+old: N.U256,+s: W.WrappedEther,+back: W.WrappedEther,+b: N.U256,+r: F.Reply,
+                +t: N.U256,+n: N.U256,+self: F.Address,+chain: N.U256) ->
+    {resume(issued(wallet(a,t,n,self,chain),a,v,old,s),back,b,r) == expected(B.acceptable(B.limit(),r),r,a,v,back) : F.Run<W.WrappedEther>}:
+  Equal.trans(F.Run<W.WrappedEther>,resume(issued(wallet(a,t,n,self,chain),a,v,old,s),back,b,r),
+    bounded_actual(B.acceptable(B.limit(),r),r,wallet(a,t,n,self,chain),a,v,old,back,b),
+    expected(B.acceptable(B.limit(),r),r,a,v,back),after_issue(wallet(a,t,n,self,chain),a,v,old,s,back,b,r),
+    closes(B.acceptable(B.limit(),r),r,a,v,old,back,b,t,n,self,chain))
+
+# Reentry may change the subject account and its ether balance. Both reply
+# variants are checked at the same 4096-byte limit before any event or return.
+def withdrawal(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+chain: N.U256,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},
+    enough: {True{} == Cmp.is_le(Word.cmp(256n,v,credited(s,a))) : Bool},
+    funds: {False{} == Cmp.is_lt(Word.cmp(256n,b,v)) : Bool},
+    +back: W.WrappedEther,+liquid: N.U256,+r: F.Reply) ->
+    {resume(W.observed_entry(s,b,wallet(a,t,n,self,chain),d),back,liquid,r) ==
+     expected(B.acceptable(B.limit(),r),r,a,v,back) : F.Run<W.WrappedEther>}:
+  Equal.trans(F.Run<W.WrappedEther>,resume(W.observed_entry(s,b,wallet(a,t,n,self,chain),d),back,liquid,r),
+    resume(issued(wallet(a,t,n,self,chain),a,v,credited(s,a),s),back,liquid,r),expected(B.acceptable(B.limit(),r),r,a,v,back),
+    Equal.cong(F.Run<W.WrappedEther>,F.Run<W.WrappedEther>,tree => resume(tree,back,liquid,r),
+      W.observed_entry(s,b,wallet(a,t,n,self,chain),d),issued(wallet(a,t,n,self,chain),a,v,credited(s,a),s),
+      opens(v,s,b,a,t,n,self,chain,d,selected,enough,funds)),
+    all_replies(a,v,credited(s,a),s,back,liquid,r,t,n,self,chain))
+
+def one() -> N.U256: Word.inc(256n,zero())
+def who() -> F.Address: Word.inc(160n,Word.zero(160n))
+def env(value: N.U256,ro: Bool) -> C.Env: C.Env{who(),value,zero(),zero(),Word.zero(160n),zero(),ro}
+def raw(v: N.U256) -> F.Bytes: R.prefix(773487949,R.bytes(v,Nil{}))
+def start() -> W.WrappedEther: W.WrappedEther{M.put(M.empty(),who(),one()),None{}}
+def paid() -> W.WrappedEther: W.empty_state()
+def recorded(s: W.WrappedEther,b: N.U256,e: C.Env,d: F.Bytes) -> F.Run<W.WrappedEther>: W.observed_entry(s,b,e,d)
+def funded() -> F.Run<W.WrappedEther>: recorded(start(),one(),env(zero(),False{}),raw(one()))
+
+def decoded() -> {W.decode(raw(one())) == Some{W.Call.withdraw{one()}} : Maybe<&2,W.Call>}: {==}
+
+type PaidBoundary is Data:
+  Handoff{state: W.WrappedEther, request: F.Request}
+
+def first(tree: F.Run<W.WrappedEther>) -> Maybe<&2,PaidBoundary>:
+  match tree:
+    case F.Yield{s,request,k}: Some{Handoff{s,request}}
+    case F.Stop{x}: None{}
+    case F.Over{s,x}: None{}
+    case F.Logged{log,rest}: None{}
+    case F.Ask{s,q,k}: None{}
+def handoff() -> {first(funded()) == Some{Handoff{paid(),F.Stipend{who(),one(),Nil{}}}} : Maybe<&2,PaidBoundary>}: {==}
+
+
+def supply_data() -> F.Bytes: R.prefix(404098525,Nil{})
+def supply(+s: W.WrappedEther,+b: N.U256,a: F.Address,time: N.U256,number: N.U256,self: F.Address,chain: N.U256,ro: Bool) ->
+    {recorded(s,b,C.Env{a,zero(),time,number,self,chain,ro},supply_data()) == F.Over{s,R.bytes(b,Nil{})} : F.Run<W.WrappedEther>}:
+  {==}
+
+def call_rejected(s: W.WrappedEther,b: N.U256) -> {recorded(s,b,env(one(),False{}),raw(one())) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}: {==}
+# Insufficient ether with sufficient book credit provides an unreachable
+# counterexample to a handoff law that forgets its solvency hypothesis.
+def short_credit() -> {recorded(paid(),one(),env(zero(),False{}),raw(one())) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}: {==}
+def dry_balance() -> {recorded(start(),zero(),env(zero(),False{}),raw(one())) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}: {==}
+def static_withdraw() -> {recorded(start(),one(),env(zero(),True{}),raw(one())) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}: {==}
+
+def action(-S: Data,m: U.Method<S>) -> C.Tx(S,F.Bytes):
+  match m:
+    case U.Payable{x}: x
+    case U.Nonpayable{x}: x
+def before_fee(allow: Bool,v: N.U256,s: W.WrappedEther,b: N.U256,e: C.Env) -> F.Run<W.WrappedEther>:
+  U.guard(W.WrappedEther,F.Bytes,allow,Nil{},action(W.WrappedEther,W.action.withdraw(v)))(e,s,b,x => st => bal => F.Over{st,x})
+def fee_step(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+e: C.Env) ->
+    {C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),e,s,b) == before_fee(Cmp.is_eq(Word.cmp(256n,C.pay(e),zero())),v,s,b,e) : F.Run<W.WrappedEther>}:
+  {==}
+def fee_guard(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+e: C.Env,
+    nonzero: {False{} == Cmp.is_eq(Word.cmp(256n,C.pay(e),zero())) : Bool}) ->
+    {before_fee(Cmp.is_eq(Word.cmp(256n,C.pay(e),zero())),v,s,b,e) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}:
+  %nonzero : {before_fee(_,v,s,b,e) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}
+  {==}
+
+def nonpayable_refusal(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+e: C.Env,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},
+    nonzero: {False{} == Cmp.is_eq(Word.cmp(256n,C.pay(e),zero())) : Bool}) ->
+    {W.observed_entry(s,b,e,d) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}:
+  Equal.trans(F.Run<W.WrappedEther>,W.observed_entry(s,b,e,d),C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),e,s,b),
+    F.Stop{Nil{}},from_calldata(v,s,b,e,d,selected),
+    Equal.trans(F.Run<W.WrappedEther>,C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),e,s,b),
+      before_fee(Cmp.is_eq(Word.cmp(256n,C.pay(e),zero())),v,s,b,e),F.Stop{Nil{}},fee_step(v,s,b,e),fee_guard(v,s,b,e,nonzero)))
+
+def stopped(ok: Bool,e: C.Env,s: W.WrappedEther,b: N.U256) -> F.Run<W.WrappedEther>:
+  U.guard(W.WrappedEther,Unit,ok,Nil{},C.Tx.pure(W.WrappedEther,Unit,Unit{}))(e,s,b,u => st => funds => F.Stop{Nil{}})
+def always_stop(ok: Bool,e: C.Env,s: W.WrappedEther,b: N.U256) ->
+    {stopped(ok,e,s,b) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}:
+  match ok:
+    case True{}: {==}
+    case False{}: {==}
+def readonly(a: F.Address,t: N.U256,n: N.U256,self: F.Address,chain: N.U256) -> C.Env:
+  C.Env{a,zero(),t,n,self,chain,True{}}
+def static_step(+a: F.Address,+v: N.U256,+s: W.WrappedEther,+b: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+chain: N.U256) ->
+    {C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),readonly(a,t,n,self,chain),s,b) ==
+     stopped(Cmp.is_le(Word.cmp(256n,v,credited(s,a))),readonly(a,t,n,self,chain),s,b) : F.Run<W.WrappedEther>}:
+  {==}
+def readonly_refusal(+a: F.Address,+v: N.U256,+s: W.WrappedEther,+b: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+chain: N.U256,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>}) ->
+    {W.observed_entry(s,b,readonly(a,t,n,self,chain),d) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}:
+  Equal.trans(F.Run<W.WrappedEther>,W.observed_entry(s,b,readonly(a,t,n,self,chain),d),C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),readonly(a,t,n,self,chain),s,b),
+    F.Stop{Nil{}},from_calldata(v,s,b,readonly(a,t,n,self,chain),d,selected),
+    Equal.trans(F.Run<W.WrappedEther>,C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),readonly(a,t,n,self,chain),s,b),
+      stopped(Cmp.is_le(Word.cmp(256n,v,credited(s,a))),readonly(a,t,n,self,chain),s,b),F.Stop{Nil{}},static_step(a,v,s,b,t,n,self,chain),
+      always_stop(Cmp.is_le(Word.cmp(256n,v,credited(s,a))),readonly(a,t,n,self,chain),s,b)))
+
+def credit_guard(+e: C.Env,+a: F.Address,+v: N.U256,+old: N.U256,+s: W.WrappedEther,+b: N.U256,poor: {False{} == Cmp.is_le(Word.cmp(256n,v,old)) : Bool}) ->
+    {after_credit(Cmp.is_le(Word.cmp(256n,v,old)),e,a,v,old,s,b) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}:
+  %poor : {after_credit(_,e,a,v,old,s,b) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}
+  {==}
+def credit_refusal(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+chain: N.U256,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},
+    poor: {False{} == Cmp.is_le(Word.cmp(256n,v,credited(s,a))) : Bool}) ->
+    {W.observed_entry(s,b,wallet(a,t,n,self,chain),d) == F.Stop{Nil{}} : F.Run<W.WrappedEther>}:
+  Equal.trans(F.Run<W.WrappedEther>,W.observed_entry(s,b,wallet(a,t,n,self,chain),d),
+    C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),wallet(a,t,n,self,chain),s,b),F.Stop{Nil{}},from_calldata(v,s,b,wallet(a,t,n,self,chain),d,selected),
+    Equal.trans(F.Run<W.WrappedEther>,C.Tx.run(W.WrappedEther,W.step(W.Call.withdraw{v}),wallet(a,t,n,self,chain),s,b),
+      after_credit(Cmp.is_le(Word.cmp(256n,v,credited(s,a))),wallet(a,t,n,self,chain),a,v,credited(s,a),s,b),
+      F.Stop{Nil{}},calculation(a,v,s,b,t,n,self,chain),credit_guard(wallet(a,t,n,self,chain),a,v,credited(s,a),s,b,poor)))
+
+# The frozen invariant is the unbounded sum of token credits at most the
+# subject's physical balance. It entails affordability for every valid claim.
+def solvent(s: W.WrappedEther,b: N.U256) -> Type: Sol.solvent(W.WrappedEther.read.balances(s),b)
+def solvent_open(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+chain: N.U256,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},
+    +enough: {True{} == Cmp.is_le(Word.cmp(256n,v,credited(s,a))) : Bool},inv: solvent(s,b)) ->
+    {W.observed_entry(s,b,wallet(a,t,n,self,chain),d) == issued(wallet(a,t,n,self,chain),a,v,credited(s,a),s) : F.Run<W.WrappedEther>}:
+  opens(v,s,b,a,t,n,self,chain,d,selected,enough,Sol.funds(W.WrappedEther.read.balances(s),b,a,v,inv,enough))
+def solvent_resume(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+chain: N.U256,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},
+    +enough: {True{} == Cmp.is_le(Word.cmp(256n,v,credited(s,a))) : Bool},inv: solvent(s,b),
+    back: W.WrappedEther,liquid: N.U256,r: F.Reply) ->
+    {resume(W.observed_entry(s,b,wallet(a,t,n,self,chain),d),back,liquid,r) == expected(B.acceptable(B.limit(),r),r,a,v,back) : F.Run<W.WrappedEther>}:
+  withdrawal(v,s,b,a,t,n,self,chain,d,selected,enough,Sol.funds(W.WrappedEther.read.balances(s),b,a,v,inv,enough),back,liquid,r)
+def funded_solvent() -> solvent(start(),one()): D.Gap{N.NZero{},{==}}
+def unfunded_impossible(inv: solvent(start(),zero())) -> Empty:
+  Sol.no_successor(N.NZero{},inv)

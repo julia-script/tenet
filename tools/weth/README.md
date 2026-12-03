@@ -9,11 +9,15 @@ git worktree add --detach ../weth-input ee169859efc9a476e4e8fa3e45ea4022d0246993
 silk build
 python tools/weth/check.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
   --source ../weth-input/spike/s2/contracts/weth/weth.tenet
+python tools/weth/check_laws.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../weth-input/spike/s2/contracts/weth/weth.tenet
 ```
 
 Both kernels evaluate the exported source entry against the recorded inputs, outputs, storage, logs and handoffs. The receiver cases include a successful payment, a reverting recipient that returns four bytes and a storage-writing recipient whose zero-value call exhausts the stipend. Separate tests change finite-allowance handling and the withdrawal debit in the source and check the affected receipt equations fail.
 
 The comparison verifies the reference metadata in physical slots 0, 1 and 2. It recovers balance and allowance entries from Keccak-derived physical slots rooted at 3 and 4, projecting them into the Tenet state’s two map fields. The stored reference snapshots retain their original slot indices and values. Frozen input hashes protect the source, bytecode, calldata, outputs and raw account snapshots.
+
+The withdrawal proofs import the frozen contract and use its actual `observed_entry`, typed selector, state and reply handler. For every raw input decoding to a withdrawal in a writable zero-value frame, sufficient token credit and the authored map-sum solvency invariant imply the exact debited handoff with a 2300 stipend. The arithmetic proof bounds the caller’s credit by the whole map sum and derives the ETH affordability check. The amount, caller, source state, environment metadata and funded balance are arbitrary. Its resumption theorem quantifies over every returned logical state, balance and raw success or failure payload. The funded one-token witness also checks the concrete selector and outgoing state. Accepted success emits one Withdrawal and preserves the resumed state. Accepted failure propagates its exact bytes. Either oversized reply reverts empty. The original decoded entry rejects any nonpayable value, static withdrawal or insufficient book credit. A separate insolvent-state witness checks insufficient physical funds and proves that such a state cannot satisfy the invariant, and the supply view returns the frame’s live ether balance. Two well-typed variants change the stipend to available gas or credit the sender during withdrawal. For each, both kernels prove that the original handoff claim implies `Empty`.
 
 To reproduce the corpus, use an isolated checkout of the reference repository and the same suite patch and compiler settings as the upstream test runner.
 

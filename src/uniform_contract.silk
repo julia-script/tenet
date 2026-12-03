@@ -16,6 +16,7 @@ import silk.num.u32
 import silk.num.usize
 
 pub struct Origin {pub name:NameId,pub span:Span}
+pub struct ConstructorShape {pub family:NameId,pub tag:NameId,pub fields:List<TermId>}
 struct Variant { tag:NameId, fields:List<TermId> }
 effect fn symbol(prefix:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   let mut out=run Bytes.copy(prefix)
@@ -39,14 +40,19 @@ effect fn enumeration(b:&mut Book,tags:&[NameId]) -> TermId ! OutOfMemoryError ?
   run b.labels.appendSlice(tags)
   return run add(&mut b.*,Term.Enu{labels:off,count:usize.toU32(tags.length)})
 }
-effect fn datatype(b:&mut Book,name:&[u8],variants:&List<Variant>,src:Span,origins:&mut List<Origin>) -> TermId
+effect fn datatype(b:&mut Book,name:&[u8],variants:&List<Variant>,src:Span,origins:&mut List<Origin>,shapes:&mut List<ConstructorShape>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let unit=run intern(&mut b.*,b"()")
   let end=run enumeration(&mut b.*,&[unit])
+  let family=run intern(&mut b.*,name)
   let mut tags=List<NameId>.make()
   let mut i:usize=0
   while i<variants.length() {
-    run tags.append(variants.asSlice()[i].tag)
+    let arm=&variants.asSlice()[i]
+    run tags.append(arm.tag)
+    let mut fields=List<TermId>.make()
+    run fields.appendSlice(arm.fields.asSlice())
+    run shapes.append(ConstructorShape{family:family,tag:arm.tag,fields:move fields})
     i=i+1
   }
   let choices=run enumeration(&mut b.*,tags.asSlice())
@@ -191,7 +197,14 @@ effect fn expose(b:&mut Book,prefix:&[u8],suffix:&[u8],ty:TermId,body:TermId,spa
 }
 effect fn actionArm(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&Member,state:TermId,contract:Span,
                     lenses:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span,origins:&mut List<Origin>,members:&[Member]) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
-  let raw=run Actions.body(&mut b.*,source,tree,m,state,contract,lenses,errors,events,&mut at.*,prefix,members)
+  let mut continuations=List<Actions.Continuation>.make()
+  let raw=run Actions.body(&mut b.*,source,tree,m,state,contract,lenses,errors,events,&mut at.*,prefix,members,&mut continuations)
+  let mut ci:usize=0
+  while ci<continuations.length() {
+    let item=&continuations.asSlice()[ci]
+    drop run define(&mut b.*,item.name.asSlice(),item.ty,item.body,item.span,&mut origins.*)
+    ci=ci+1
+  }
   let returned=if m.form==Form.Action {
     let bytes=run reference(&mut b.*,b"trace_3a_Bytes")
     run call(&mut b.*,b"chain_3a_Tx",&[state,bytes],0)
@@ -262,13 +275,13 @@ effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:T
   return move result
 }
 effect fn initialization(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&Member,state:TermId,contract:Span,solidity:bool,
-                         lenses:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span,origins:&mut List<Origin>,members:&[Member]) -> TermId
+                         lenses:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span,origins:&mut List<Origin>,members:&[Member],shapes:&mut List<ConstructorShape>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let name=run symbol(prefix,b"InitArgs")
   let tag=run symbol(name.asSlice(),b".Build")
   let mut variants=List<Variant>.make()
   run variants.append(run abiVariant(&mut b.*,tag.asSlice(),source,m.args.asSlice()))
-  let ty=run datatype(&mut b.*,name.asSlice(),&variants,m.name,&mut origins.*)
+  let ty=run datatype(&mut b.*,name.asSlice(),&variants,m.name,&mut origins.*,&mut shapes.*)
   let parsed=run arguments(&mut b.*,ty,tag.asSlice(),source,m.args.asSlice(),false,solidity)
   let decode=run lam(&mut b.*,Quantity.Copyable,parsed)
   let arm=run actionArm(&mut b.*,source,tree,prefix,m,state,contract,lenses,errors,events,&mut at.*,&mut origins.*,members)
@@ -279,7 +292,7 @@ effect fn initialization(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&M
   let action=run call(&mut b.*,b"uniform_3a_entry",&[state,ty,decode,selected,data],2)
   return run lam(&mut b.*,Quantity.Affine,action)
 }
-pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:&[u8],at:&mut Span,origins:&mut List<Origin>) -> ()
+pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:&[u8],at:&mut Span,origins:&mut List<Origin>,shapes:&mut List<ConstructorShape>) -> ()
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let events=run Events.declarations(source,tree,&mut at.*)
   let errors=run Errors.declarations(source,tree,&mut at.*)
@@ -294,7 +307,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
     k=k+1
   }
   run records.append(Variant{tag:run intern(&mut b.*,stateName.asSlice()),fields:move fieldTypes})
-  let state=run datatype(&mut b.*,stateName.asSlice(),&records,c.name,&mut origins.*)
+  let state=run datatype(&mut b.*,stateName.asSlice(),&records,c.name,&mut origins.*,&mut shapes.*)
   let access=run lenses(&mut b.*,source,stateName.asSlice(),c.fields.asSlice(),state,&mut origins.*)
   let mut initial=List<TermId>.make()
   let none=run constructor(&mut b.*,b"None",&[])
@@ -339,7 +352,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
     i=i+1
   }
   let callName=run symbol(prefix,b"Call")
-  let callType=run datatype(&mut b.*,callName.asSlice(),&variants,c.name,&mut origins.*)
+  let callType=run datatype(&mut b.*,callName.asSlice(),&variants,c.name,&mut origins.*,&mut shapes.*)
   let mut cases=run add(&mut b.*,Term.Efq)
   let mut choices=run constructor(&mut b.*,b"None",&[])
   let mut fallback=TermId{index:u32.MAX}
@@ -401,7 +414,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let entryBody=run lam(&mut b.*,Quantity.Affine,entered)
   let entry=run expose(&mut b.*,prefix,b"entry",entryType,entryBody,c.name,&mut origins.*)
   let init=if initIndex==usize.MAX {run call(&mut b.*,b"runtime_3a_init",&[state],1)}
-    else {run initialization(&mut b.*,source,tree,prefix,&c.members.asSlice()[initIndex],state,c.name,c.solidity,access.asSlice(),errors.asSlice(),events.asSlice(),&mut at.*,&mut origins.*,c.members.asSlice())}
+    else {run initialization(&mut b.*,source,tree,prefix,&c.members.asSlice()[initIndex],state,c.name,c.solidity,access.asSlice(),errors.asSlice(),events.asSlice(),&mut at.*,&mut origins.*,c.members.asSlice(),&mut shapes.*)}
   let initAction=run expose(&mut b.*,prefix,b"init",entryType,init,c.name,&mut origins.*)
   let initialState=run variable(&mut b.*,3)
   let balance=run variable(&mut b.*,2)

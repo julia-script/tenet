@@ -5,17 +5,22 @@ import contract_branches as Branch
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Cursor, Member, Span }
+import kernel_live as Live { LiveError }
 import kernel { Book, Quantity, Term, TermId }
-import kernel_terms { add, apply, call, constructor, lam, literalWord, nat, reference, variable }
+import kernel_terms { add, apply, arrow, call, constructor, lam, literalWord, nat, reference, variable }
 import syntax { Form, Syntax, equal }
 import silk.collections.bytes { Bytes }
 import silk.collections.slice { Slice }
 import silk.num.u8
+import silk.num.usize
 import silk.num.u32
 import silk.collections.list { List }
 import silk.core.ownership { Copy }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
+pub struct Continuation {pub name:Bytes,pub span:Span,pub ty:TermId,pub body:TermId}
 pub struct Lens {pub name:Span,pub read:TermId,pub write:TermId,pub outer:usize,pub inner:usize}
 impl Copy for Lens {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
@@ -558,8 +563,45 @@ effect fn condition(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&Lis
   }
   return value
 }
+// Lambda-lift the checked reply arms over the exact source bindings. A resume
+// law can refer to this same computation for arbitrary returned bytes/state.
+effect fn replyContinuation(b:&mut Book,ctx:&Context<'_>,m:&Member,prefix:&[u8],steps:&List<Step>,types:&List<TermId>,
+                            body:TermId,span:Span,continuations:&mut List<Continuation>) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut name=run Bytes.copy(prefix)
+  run name.append(b"reply.")
+  run name.append(CS.bytes(ctx.source,m.name))
+  let mut invoked=run reference(&mut b.*,name.asSlice())
+  let mut ty=run call(&mut b.*,b"chain_3a_Tx",&[ctx.state,ctx.bytes],0)
+  let mut value=body
+  let mut quantities=List<Quantity>.make()
+  let mut i:usize=0
+  if types.length()!=m.args.length()+steps.length() {fail ContractError.Syntax}
+  while i<types.length() {
+    let index=usize.toU32(types.length()-1-i)
+    let used=match move run Effect.result(Live.uses(&b.*,body,index,0)) {
+      Result<usize,LiveError>.Success{value:n} => n!=0
+      Result<usize,LiveError>.Failure{error} => {drop error
+        fail ContractError.Unsupported}
+    }
+    let q=if !used {Quantity.Erased}
+      else if i<m.args.length() {m.args.get(i).quantity} else {steps.get(i-m.args.length()).binder}
+    run quantities.append(q)
+    let input=run variable(&mut b.*,types.length()-1-i)
+    invoked=run add(&mut b.*,Term.App{quantity:q,function:invoked,argument:input})
+    i=i+1
+  }
+  while i>0 {
+    i=i-1
+    let q=quantities.get(i)
+    ty=run arrow(&mut b.*,q,types.get(i),ty)
+    value=run lam(&mut b.*,q,value)
+  }
+  run continuations.append(Continuation{name:move name,span:span,ty:ty,body:value})
+  return invoked
+}
 effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&List<Span>,scopeTypes:&List<TermId>,parent:usize,start:usize,end:usize,
-                      inlineStatement:bool,c:&Cursor<'_>,unit:bool,at:&mut Span,prefix:&[u8],members:&[Member],depth:usize) -> TermId
+                      inlineStatement:bool,c:&Cursor<'_>,unit:bool,at:&mut Span,prefix:&[u8],members:&[Member],depth:usize,continuations:&mut List<Continuation>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   if depth>=64 {fail ContractError.Unsupported}
   let source=ctx.source
@@ -584,7 +626,8 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       returned=true
     } else if CS.take(&mut row,b"match ") {
       if depth>0 {fail ContractError.Unsupported}
-      term=run replyEnd(&mut b.*,&mut row,&ctx,tree,m,i,&mut locals,unit)
+      let arms=run replyEnd(&mut b.*,&mut row,&ctx,tree,m,i,&mut locals,unit)
+      term=run replyContinuation(&mut b.*,&ctx,m,prefix,&steps,&types,arms,at.*,&mut continuations.*)
       returned=true
       i=end
       continue
@@ -594,7 +637,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       run CS.done(&mut row)
       let middle=CS.after(tree,i)
       if middle<=i+1 || middle>end {fail ContractError.Syntax}
-      let yes=run actionBlock(&mut b.*,ctx,tree,m,&locals,&types,i,i+1,middle,false,&row,true,&mut at.*,prefix,members,depth+1)
+      let yes=run actionBlock(&mut b.*,ctx,tree,m,&locals,&types,i,i+1,middle,false,&row,true,&mut at.*,prefix,members,depth+1,&mut continuations.*)
       let mut no=run call(&mut b.*,b"chain_3a_Tx.pure",&[state,ctx.bytes,nil],2)
       let mut next=middle
       if middle<end && tree.nodes.get(middle).parent==parent {
@@ -603,7 +646,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
           run CS.done(&mut line)
           next=CS.after(tree,middle)
           if next<=middle+1 || next>end {fail ContractError.Syntax}
-          no=run actionBlock(&mut b.*,ctx,tree,m,&locals,&types,middle,middle+1,next,false,&line,true,&mut at.*,prefix,members,depth+1)
+          no=run actionBlock(&mut b.*,ctx,tree,m,&locals,&types,middle,middle+1,next,false,&line,true,&mut at.*,prefix,members,depth+1,&mut continuations.*)
         }
       }
       let flag=run reference(&mut b.*,b"Bool")
@@ -719,7 +762,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
   return term
 }
 
-pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span,prefix:&[u8],members:&[Member]) -> TermId
+pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span,prefix:&[u8],members:&[Member],continuations:&mut List<Continuation>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let ctx=Context{source:source,fields:fields,errors:errors,events:events,state:state,word:run reference(&mut b.*,b"numbers_3a_U256"),
     bytes:run reference(&mut b.*,b"trace_3a_Bytes"),unit:run reference(&mut b.*,b"Unit"),width:run nat(&mut b.*,256)}
@@ -765,7 +808,7 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
       i=i+1
     }
     run actionBlock(&mut b.*,ctx,tree,m,&locals,&types,if private {m.node} else {first},
-      if private || inlineStatement {first} else {first+1},m.limit,inlineStatement,&c,unit,&mut at.*,prefix,members,0)
+      if private || inlineStatement {first} else {first+1},m.limit,inlineStatement,&c,unit,&mut at.*,prefix,members,0,&mut continuations.*)
   }
   if m.form==Form.Action {return action}
   return run constructor(&mut b.*,if m.payable {b"uniform_3a_Payable"} else {b"uniform_3a_Nonpayable"},&[action])
