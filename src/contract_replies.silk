@@ -1,0 +1,138 @@
+//! Ordinary pure helpers that consume one raw Reply by exhaustive case analysis.
+import contract_actions as Actions
+import contract_branches { Local }
+import contract_syntax as CS { ContractError, Span }
+import kernel { Book, Quantity, Term, TermId }
+import kernel_terms { add, arrow, call, intern, lam, reference, variable }
+import syntax { Syntax, equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+
+pub struct Definition {pub signature:TermId,pub body:TermId}
+
+pub effect fn path(name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out=run Bytes.copy(b"reply_helper.")
+  run out.append(name)
+  return move out
+}
+
+// The tuple tail ends at the unit label. Each constructor in Reply and Maybe
+// binds either one field or none before reaching that terminator.
+effect fn handler(b:&mut Book,value:TermId,field:bool,q:Quantity) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let end=run intern(&mut b.*,b"()")
+  let empty=run add(&mut b.*,Term.Efq)
+  let row=run add(&mut b.*,Term.Mat{label:end,handler:value,otherwise:empty})
+  if !field {return row}
+  let bound=run lam(&mut b.*,q,row)
+  return run add(&mut b.*,Term.Prj{handler:bound})
+}
+
+effect fn cases(b:&mut Book,first:&[u8],a:TermId,second:&[u8],c:TermId) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if a.index==u32.MAX || c.index==u32.MAX {fail ContractError.Syntax}
+  let empty=run add(&mut b.*,Term.Efq)
+  let secondName=run intern(&mut b.*,second)
+  let tail=run add(&mut b.*,Term.Mat{label:secondName,handler:c,otherwise:empty})
+  let firstName=run intern(&mut b.*,first)
+  let head=run add(&mut b.*,Term.Mat{label:firstName,handler:a,otherwise:tail})
+  return run add(&mut b.*,Term.Prj{handler:head})
+}
+
+effect fn decoded(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,payload:Span,scope:&CS.Scope,locals:&mut List<Local>,word:TermId) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut row=CS.row(source,tree,node)
+  run CS.need(&mut row,b"match ")
+  run CS.need(&mut row,b"Bytes.decode_word(")
+  if !equal(CS.bytes(source,run CS.ident(&mut row)),CS.bytes(source,payload)) {fail ContractError.Unknown}
+  run CS.need(&mut row,b"):")
+  run CS.done(&mut row)
+  let mut some=TermId{index:u32.MAX}
+  let mut none=some
+  let end=CS.after(tree,node)
+  let mut i=node+1
+  while i<end {
+    if tree.nodes.get(i).parent!=node || CS.after(tree,i)!=i+1 {fail ContractError.Syntax}
+    let mut branch=CS.row(source,tree,i)
+    run CS.need(&mut branch,b"case ")
+    let bound=CS.take(&mut branch,b"Some")
+    if !bound {run CS.need(&mut branch,b"None")}
+    if (bound && some.index!=u32.MAX) || (!bound && none.index!=u32.MAX) {fail ContractError.Duplicate}
+    run CS.need(&mut branch,b"{")
+    let q=if bound && CS.take(&mut branch,b"+") {Quantity.Copyable} else {Quantity.Affine}
+    if bound {run locals.append(Local{name:run CS.ident(&mut branch),ty:word,quantity:q})}
+    run CS.need(&mut branch,b"}:")
+    let value=run Actions.pureValue(&mut b.*,&mut branch,scope,&locals.*)
+    let arm=run handler(&mut b.*,value,bound,q)
+    if bound {drop locals.pop()
+      some=arm} else {none=arm}
+    i=i+1
+  }
+  let selected=run cases(&mut b.*,b"None",none,b"Some",some)
+  let copyName=run intern(&mut b.*,b"Q2")
+  let copy=run add(&mut b.*,Term.Lab{name:copyName})
+  let maybe=run call(&mut b.*,b"Maybe",&[copy,word],2)
+  let signature=run arrow(&mut b.*,Quantity.Affine,maybe,word)
+  let inspect=run add(&mut b.*,Term.Ann{term:selected,annotation:signature})
+  let bytes=run variable(&mut b.*,0)
+  let actual=run call(&mut b.*,b"abi_3a_Abi.word",&[bytes],0)
+  return run add(&mut b.*,Term.App{quantity:Quantity.Affine,function:inspect,argument:actual})
+}
+
+pub effect fn compile(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,scope:&CS.Scope,at:&mut Span) -> Definition
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut decl=CS.row(source,tree,node)
+  run CS.need(&mut decl,b"def ")
+  drop run CS.ident(&mut decl)
+  run CS.need(&mut decl,b"(")
+  let reply=run CS.ident(&mut decl)
+  run CS.need(&mut decl,b":")
+  run CS.need(&mut decl,b"Reply")
+  run CS.need(&mut decl,b")")
+  run CS.need(&mut decl,b"->")
+  run CS.need(&mut decl,b"U256")
+  run CS.need(&mut decl,b":")
+  run CS.done(&mut decl)
+  let end=CS.after(tree,node)
+  let matching=node+1
+  if matching>=end || CS.after(tree,matching)!=end {fail ContractError.Syntax}
+  let mut inspect=CS.row(source,tree,matching)
+  run CS.need(&mut inspect,b"match ")
+  if !equal(CS.bytes(source,run CS.ident(&mut inspect)),CS.bytes(source,reply)) {fail ContractError.Unknown}
+  run CS.need(&mut inspect,b":")
+  run CS.done(&mut inspect)
+  let word=run reference(&mut b.*,b"numbers_3a_U256")
+  let bytes=run reference(&mut b.*,b"trace_3a_Bytes")
+  let mut good=TermId{index:u32.MAX}
+  let mut bad=good
+  let mut i=matching+1
+  while i<end {
+    if tree.nodes.get(i).parent!=matching {fail ContractError.Syntax}
+    let mut arm=CS.row(source,tree,i)
+    at.*=Span{start:arm.at,end:arm.end}
+    run CS.need(&mut arm,b"case ")
+    let ok=CS.take(&mut arm,b"Good")
+    if !ok {run CS.need(&mut arm,b"Bad")}
+    if (ok && good.index!=u32.MAX) || (!ok && bad.index!=u32.MAX) {fail ContractError.Duplicate}
+    run CS.need(&mut arm,b"{")
+    let q=if CS.take(&mut arm,b"+") {Quantity.Copyable} else {Quantity.Affine}
+    let payload=run CS.ident(&mut arm)
+    run CS.need(&mut arm,b"}:")
+    CS.skip(&mut arm)
+    let mut locals=List<Local>.make()
+    run locals.append(Local{name:payload,ty:bytes,quantity:q})
+    let next=CS.after(tree,i)
+    let value=if arm.at!=arm.end {
+      if next!=i+1 {fail ContractError.Syntax}
+      run Actions.pureValue(&mut b.*,&mut arm,scope,&locals)
+    } else {
+      if i+1>=next || CS.after(tree,i+1)!=next {fail ContractError.Syntax}
+      run decoded(&mut b.*,source,tree,i+1,payload,scope,&mut locals,word)
+    }
+    let bound=run handler(&mut b.*,value,true,q)
+    if ok {good=bound} else {bad=bound}
+    i=next
+  }
+  let ty=run reference(&mut b.*,b"trace_3a_Reply")
+  return Definition{signature:run arrow(&mut b.*,Quantity.Affine,ty,word),body:run cases(&mut b.*,b"trace_3a_Bad",bad,b"trace_3a_Good",good)}
+}

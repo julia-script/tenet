@@ -2,6 +2,7 @@
 //! A project leaves this path as a whole if it needs another surface construct.
 import uniform_contract as Uniform
 import contract_syntax as CS { Span, ContractError }
+import contract_replies as Reply
 import kernel_terms { lookupName, intern, add, label, pair, constructor }
 import kernel_instance as InstanceCore
 import kernel { SourceOrigin, Book, Def, Emission, NameId, Quantity, Term, TermId }
@@ -160,6 +161,11 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
     if module.length!=0 {
       let key=run qualified(st,module,path.asSlice())
       let index=lookupName(&st.book,key.asSlice())
+      if index==usize.MAX {
+        let pathName=run Reply.path(path.asSlice())
+        let helper=run qualified(st,module,pathName.asSlice())
+        if lookupName(&st.book,helper.asSlice())!=usize.MAX {return move helper}
+      }
       if index<st.publicNames.length() && !st.publicNames.get(index) {fail ElabError.Invalid}
       return move key
     }
@@ -183,6 +189,9 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
     if decl>=st.baseCount && decl!=usize.MAX {return move local}
   }
   if baseName(name) {return run Bytes.copy(name)}
+  let pathName=run Reply.path(name)
+  let helper=run qualified(st,m.name.asSlice(),pathName.asSlice())
+  if lookupName(&st.book,helper.asSlice())!=usize.MAX {return move helper}
   fail ElabError.Unsupported
 }
 fn baseCtor(name:&[u8]) -> usize {
@@ -2179,8 +2188,9 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
     run positions.append(at)
     let binding=&scope.asSlice()[at]
     if binding.q==Quantity.Erased || parents.length()>=64 {fail ElabError.Unsupported}
-    let global=run qualified(&st.*,m.name.asSlice(),input.asSlice())
-    if baseName(input.asSlice()) || owner(m,input.asSlice()).length!=0 || lookupName(&st.book,global.asSlice())!=usize.MAX {fail ElabError.Unsupported}
+    // Match already resolved the scrutinee to its lexical binding. A module
+    // function with the same spelling cannot change the selected parameter.
+    if baseName(input.asSlice()) || owner(m,input.asSlice()).length!=0 {fail ElabError.Unsupported}
     run parents.append(run datatypeHead(&mut st.*,binding.typeId))
     at=at+1
     if take(&mut header,b":") {break}
@@ -2309,6 +2319,35 @@ effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding
   return run blockBody(&mut st.*,m,&mut c.*,&mut scope.*,start,last,params)
 }
 
+// Recover a let-bound function's residual telescope after its actual operands.
+// Opening each dependent codomain preserves the indices captured by the partial call.
+effect fn appliedSignature(b:&mut Book,scope:&List<Binding>,value:TermId,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let unknown=TermId{index:u32.MAX}
+  if depth>512 {fail ElabError.Unsupported}
+  return match get(&b.*,value) {
+    Term.Ref{name} => {
+      let d=definition(&b.*,name)
+      if d==usize.MAX {unknown} else {b.defs.get(d).annotation}
+    }
+    Term.Var{index} => {
+      let i=u32.toUsize(index)
+      if i>=scope.length() {return unknown}
+      let ty=scope.asSlice()[scope.length()-i-1].typeId
+      if ty.index==u32.MAX {unknown} else {run rewriteVariables(&mut b.*,ty,VariableChange.Lift{by:index+1},0,0)}
+    }
+    Term.Ann{term:_,annotation} => annotation
+    Term.App{quantity:_,function,argument} => {
+      let signature=run appliedSignature(&mut b.*,scope,function,depth+1)
+      if signature.index==u32.MAX {return unknown}
+      if let Term.All{quantity:_,domain:_,codomain}=get(&b.*,signature) {
+        run rewriteVariables(&mut b.*,codomain,VariableChange.Beta{value:argument},0,0)
+      } else {unknown}
+    }
+    _ => unknown
+  }
+}
+
 effect fn localBinding(st:&mut State,m:&Module,value:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> Local
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let quantity=q(&mut value.*)
@@ -2323,12 +2362,7 @@ effect fn localBinding(st:&mut State,m:&Module,value:&mut Cursor<'_>,scope:&mut 
   else {
     // A known signature supplies the quantities at subsequent applications.
     // The kernel independently checks the full let value and every use.
-    match get(&st.book,rhs) {
-      Term.Ref{name:symbol} => {annotation=st.book.defs.asSlice()[definition(&st.book,symbol)].annotation}
-      Term.Ann{term:_,annotation:ty} => {annotation=ty}
-      Term.Var{index} => {annotation=scope.asSlice()[scope.length()-1-u32.toUsize(index)].typeId}
-      _ => {}
-    }
+    annotation=run appliedSignature(&mut st.book,&scope.*,rhs,0)
   }
   run scope.append(Binding{name:move name,q:quantity,typeId:annotation})
   return Local.Let{q:quantity,value:rhs}
@@ -3508,6 +3542,86 @@ effect fn foundation(st:&mut State,stateful:bool) -> () ! ElabError | OutOfMemor
 /// The staged module graph uses immutable names assigned by the snapshotter.
 /// The prelude contains checked definitions from Bend Base and, for frame
 /// projects, the source-authenticated Tenet library dependency closure.
+// Only declarations visible in this module can become a contract callee.
+// The stored NameId is the same reference the ordinary expression frontend uses.
+effect fn contractScope(st:&State,modules:&[Module],index:usize,contract:usize) -> CS.Scope
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let owner=&modules[index]
+  let mut functions=List<CS.Pure>.make()
+  let mut constructors=List<CS.Pattern>.make()
+  let mut a:usize=0
+  while a<=owner.aliases.length() {
+    let local=a==owner.aliases.length()
+    let ns=if local {Bytes.make()} else {run Bytes.copy(owner.aliases.asSlice()[a].name.asSlice())}
+    let mut mi=index
+    if !local {
+      mi=0
+      while mi<index && !equal(modules[mi].name.asSlice(),owner.aliases.asSlice()[a].module.asSlice()) {mi=mi+1}
+    }
+    if local || mi<index {
+      let m=&modules[mi]
+      let limit=if local {contract} else {m.tree.nodes.length()}
+      let mut i:usize=0
+      while i<limit {
+        if m.tree.nodes.get(i).parent==S.ROOT && m.tree.nodes.get(i).form==Form.Definition {
+          let mut c=Cursor{text:line(m,i),at:0}
+          run keyword(&mut c,b"def")
+          let first=run symbolName(&mut c)
+          if take(&mut c,b"(") && !take(&mut c,b"~") {
+            let spelling=if CS.replyHelper(m.source.asSlice(),&m.tree,i) {run Reply.path(first.asSlice())}
+              else {run Bytes.copy(first.asSlice())}
+            let key=run qualified(st,m.name.asSlice(),spelling.asSlice())
+            let id=lookupName(&st.book,key.asSlice())
+            if id!=usize.MAX && (local || id>=st.publicNames.length() || st.publicNames.get(id)) {
+              let name=NameId{index:usize.toU32(id)}
+              if definition(&st.book,name)!=usize.MAX {
+                let mut same:usize=0
+                while same<functions.length() {
+                  let prior=&functions.asSlice()[same]
+                  if equal(ns.asSlice(),prior.namespace.asSlice()) && equal(first.asSlice(),prior.name.asSlice()) {fail ElabError.Invalid}
+                  same=same+1
+                }
+                run functions.append(CS.Pure{namespace:run Bytes.copy(ns.asSlice()),name:move first,target:name})
+              }
+            }
+          }
+        }
+        if m.tree.nodes.get(i).parent==S.ROOT && m.tree.nodes.get(i).form==Form.Type {
+          let mut header=Cursor{text:line(m,i),at:0}
+          run keyword(&mut header,b"type")
+          drop run symbolName(&mut header)
+          // Parameterized families need their scrutinee indices instantiated in field types.
+          if take(&mut header,b"is") {
+            let stop=CS.after(&m.tree,i)
+            let mut j=i+1
+            while j<stop {
+              let mut c=Cursor{text:line(m,j),at:0}
+              let spelling=run symbolName(&mut c)
+              let key=run qualified(st,m.name.asSlice(),spelling.asSlice())
+              let ci=ctorIndex(st,key.asSlice())
+              if ci!=usize.MAX {
+                let ctor=&st.ctors.asSlice()[ci]
+                let mut fields=List<CS.PatternField>.make()
+                let mut k:usize=0
+                while k<ctor.fields.length() {
+                  let field=ctor.fields.get(k)
+                  run fields.append(CS.PatternField{quantity:field.quantity,ty:field.typeId})
+                  k=k+1
+                }
+                run constructors.append(CS.Pattern{namespace:run Bytes.copy(ns.asSlice()),name:move spelling,tag:ctor.tag,family:ctor.parent,fields:move fields})
+              }
+              j=j+1
+            }
+          }
+        }
+        i=CS.after(&m.tree,i)
+      }
+    }
+    a=a+1
+  }
+  return CS.Scope{functions:move functions,constructors:move constructors}
+}
+
 pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let mut ctx=Trust.context(false)
   let mut issue=Issue.empty()
@@ -3545,11 +3659,35 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context,issue
       let mut last=i+1
       while last<mod.tree.nodes.length() && mod.tree.nodes.get(last).parent!=S.ROOT {last=last+1}
       if mod.tree.nodes.get(i).form==Form.Type {run dataType(&mut state,mod,i,last)}
+      else if CS.replyHelper(mod.source.asSlice(),&mod.tree,i) {
+        let scope=run contractScope(&state,modules.asSlice(),m,i)
+        let mut head=Cursor{text:line(mod,i),at:0}
+        run keyword(&mut head,b"def")
+        let first=run symbolName(&mut head)
+        let hidden=run Reply.path(first.asSlice())
+        let name=run qualified(&state,mod.name.asSlice(),hidden.asSlice())
+        let mut span=Span{start:mod.tree.nodes.get(i).start,end:mod.tree.nodes.get(last-1).end}
+        match move run Effect.result(Reply.compile(&mut state.book,mod.source.asSlice(),&mod.tree,i,&scope,&mut span)) {
+          Result<Reply.Definition,ContractError | OutOfMemoryError>.Success{value} => {
+            run register(&mut state,name.asSlice(),value.signature,value.body,false)
+            let id=run intern(&mut state.book,name.asSlice())
+            let module=run intern(&mut state.book,mod.name.asSlice())
+            run state.book.origins.append(SourceOrigin{name:id,module:module,start:mod.tree.nodes.get(i).start,end:mod.tree.nodes.get(last-1).end})
+          }
+          Result<Reply.Definition,ContractError | OutOfMemoryError>.Failure{error} => match move error {
+            ContractError why => {
+              issue.*=Issue{module:run Bytes.copy(mod.name.asSlice()),start:span.start,end:span.end,why:why}
+              fail ElabError.Invalid}
+            OutOfMemoryError oom => {fail move oom}
+          }
+        }
+      }
       else if mod.tree.nodes.get(i).form==Form.Contract {
         let prefix=run qualified(&state,mod.name.asSlice(),b"")
+        let scope=run contractScope(&state,modules.asSlice(),m,i)
         let mut origins=List<Uniform.Origin>.make()
         let mut span=Span{start:mod.tree.nodes.get(i).start,end:mod.tree.nodes.get(i).end}
-        match move run Effect.result(Uniform.elaborate(&mut state.book,mod.source.asSlice(),&mod.tree,i,prefix.asSlice(),&mut span,&mut origins)) {
+        match move run Effect.result(Uniform.elaborate(&mut state.book,mod.source.asSlice(),&mod.tree,i,prefix.asSlice(),&scope,&mut span,&mut origins)) {
           Result<(),ContractError | OutOfMemoryError>.Success{..} => {}
           Result<(),ContractError | OutOfMemoryError>.Failure{error} => match move error {
             ContractError why => {

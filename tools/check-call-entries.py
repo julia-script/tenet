@@ -10,6 +10,9 @@ import tempfile
 
 TOOLS = Path(__file__).resolve().parent
 PROJECTS = {
+    "conditional-calls": ("router", "Router", 3, "d722d5668e707f3830953504f8a82ccc7ee1944b62512bfdf3254f14f8e01c35"),
+    "conditional-writes": ("router", "Router", 4, "a177dfc3caad22d892ce784ff51cbc5b3ac7dcaaea4cb1bb0aa39742047a3d4a"),
+    "reply-helpers": ("recorder", "Recorder", 1, "728796f86cdc4b53845c58c2be8053e9b56807ae0117d374a153e778a2ee7a45"),
     "interfaces": ("oracle", "Consumer", 1, "f293d745870ab348e47b3b7923433f00982070ce9d63f396d078aefa6ddaa6f2"),
     "entry-results": ("book", "Book", 5, "378b55f91df740182edc944e859a8ef64c4138a281ba6379888baa84d8c7fc06"),
     "composed-calls": ("router", "Router", 1, "09100b85caac2ff87b66cebe3be5399018926486393e23143b2d7c8bb0a4e25b"),
