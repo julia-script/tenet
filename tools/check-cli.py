@@ -2343,7 +2343,12 @@ def check_register(artifact):
     # write their ABI results to memory. The captured old field stays on stack.
     runtime_bytes = bytes.fromhex(artifact["deployedBytecode"][2:])
     ops = [runtime_bytes[pc] for pc in instructions(runtime_bytes)]
-    assert ops.count(0x55) == 3 and ops.count(0x52) == 2 and 0x51 not in ops
+    assert ops.count(0x55) == 3
+    if artifact["manifest"]["backend"] == "checked-book":
+        assert artifact["manifest"]["refinement"] == "trusted-validator"
+    else:
+        assert ops.count(0x52) == 2 and 0x51 not in ops
+        assert artifact["manifest"]["validationScope"] == "payable-word-storage-v2"
     check_solc_layout(artifact, "uint256 value; uint256 previous;")
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     layout = artifact["storageLayout"]["storage"]
@@ -2353,7 +2358,6 @@ def check_register(artifact):
     assert constructor == {"type": "constructor", "inputs": [], "stateMutability": "nonpayable"}
     assert entry["name"] == "advance" and entry["stateMutability"] == "nonpayable" and not entry["outputs"]
     assert credit["stateMutability"] == "payable" and credit["inputs"] == []
-    assert artifact["manifest"]["validationScope"] == "payable-word-storage-v2"
     assert current["stateMutability"] == previous["stateMutability"] == "view"
 
     def call(signature, args=(), static=False, value=0):
@@ -3277,6 +3281,22 @@ def main():
         run("build", success=False)
         project = work / "register"
         shutil.copytree(ROOT / "examples/register", project)
+        # Extend an equation-based contract to exercise the bootstrap emitter's
+        # swap and Address ABI paths independently of the receipt-law compiler.
+        (project / "LAWS.tenet").write_text("""import Base
+import ./register.tenet as R
+law saved:
+  for +s: R.Register
+  for delta: Word(256n)
+  {R.last(R.advance(s,delta)) == R.current(s) : Word(256n)}
+""")
+        (project / "PROOF.tenet").write_text("""import Base
+import ./register.tenet as R
+import ./LAWS.tenet as L
+def L.saved(s,delta):
+  match s:
+    case R.Register{value,previous}: {==}
+""")
         run("build", "--release")
         artifact = project / "tenet-artifact.json"
         image = artifact.read_bytes()

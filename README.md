@@ -45,6 +45,8 @@ git -C ../tenet-bend checkout 6180be5b21c4af6895395b27ad3cde026909364e
 export TENET_BEND="$(cd ../tenet-bend && pwd)"
 ```
 
+The Register project uses four stateful receipt laws. Each successful receipt specifies the entire returned state and bytes, including the previous value, and each rejected case specifies the revert payload. The public clauses quantify over every calldata string that selects the declared call. Their deployed stretch theorem binds the checked initializer and raw entry. This terminal receipt form currently accepts U256 expressions, state field updates, empty logs, and explicit value and read-only rejection cases. A complete case table is needed to derive its aggregate theorem. [Register laws](examples/register/LAWS.tenet)
+
 ## Current language support
 
 At the PR #2 baseline, 10 of the 48 example projects built with an empty executable search path and a fresh home directory on Linux. The other 38 request the pinned Bend source frontend. All builds use the Silk kernel. Release builds additionally run the published BendTT kernel.

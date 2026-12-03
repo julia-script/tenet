@@ -3,7 +3,7 @@ import hashlib
 import re
 
 
-def verify_executions(artifact, book, sources, expected):
+def verify_executions(artifact, book, sources, expected, receipt_table="view.checked"):
     digest = lambda data: hashlib.sha256(data).hexdigest()
     assert artifact["manifest"]["checkedBookSha256"] == digest(book)
     definitions = {
@@ -59,4 +59,4 @@ def verify_executions(artifact, book, sources, expected):
             if family == "transitions":
                 assert args["transitionRule"]["value"].endswith(".moves." + selected[0])
             else:
-                assert "view.checked" in args["receiptRule"]["value"]
+                assert receipt_table in args["receiptRule"]["value"]
