@@ -1,0 +1,124 @@
+import Base
+import ./weth.tenet as W
+import ./withdraw.tenet as V
+import ./guarded.tenet as G
+import ./stretch.tenet as H
+import ./solvency.tenet as S
+import ./payment_model.tenet as PM
+import ./ledger_bounds.tenet as B
+import ./transfer_row_model.tenet as A
+import ./transfers.tenet as T
+import ./orders.tenet as O
+import Tenet.Frame as F
+import Tenet.Chain as C
+import Tenet.Numbers as N
+import Tenet.Debits as D
+import Tenet.Maps as M
+import Tenet.Uniform as U
+import Tenet.Runtime as RT
+import Tenet.TerminalReceipts as R
+import Tenet.ReplyBounds as RB
+
+def empty(+b: N.U256) -> V.solvent(W.empty_state(),b): D.Gap{N.U256.num(b),{==}}
+def Keeps(b: N.U256,t: F.Run<W.WrappedEther>) -> Type:
+  F.Keeps(W.WrappedEther,Unit,V.solvent,H.mark,Unit{},b,t)
+def Initial(b: N.U256,-t: F.Run<W.WrappedEther>) -> Type:
+  (C.LocalInit(W.WrappedEther,t) & Keeps(b,t))
+def init_case(ok: Bool,+b: N.U256,e: C.Env) ->
+    Initial(b,U.run(W.WrappedEther,U.guard(W.WrappedEther,F.Bytes,ok,Nil{},R.body(W.WrappedEther,W.init_method(W.InitArgs.Build{}))),e,W.empty_state(),b)):
+  match ok:
+    case True{}: (Unit{},(empty(b),{==}))
+    case False{}: (Unit{},Unit{})
+def initialized() -> C.InitRule(W.WrappedEther,Unit,V.solvent,H.mark,Unit{},W.empty_state(),W.init):
+  +pre => +e => raw => fit => init_case(RT.zero(C.pay(e)),N.U256.add_wrap(pre,C.pay(e)),e)
+
+def Needs(b: N.U256,r: R.Receipt<W.WrappedEther>) -> Type:
+  match r:
+    case R.Reverted{reason}: Unit
+    case R.Returned{s,data}: V.solvent(s,b)
+    case R.Emitted{log,rest}: Needs(b,rest)
+def successful(+b: N.U256,r: R.Receipt<W.WrappedEther>,h: Needs(b,r)) -> Keeps(b,R.tree(W.WrappedEther,r)):
+  match r:
+    case R.Reverted{data}: Unit{}
+    case R.Returned{s,data}: (h,{==})
+    case R.Emitted{log,+rest}: successful(b,rest,h)
+def when(deny: Bool,b: N.U256,+r: R.Receipt<W.WrappedEther>,ok: Needs(b,r)) ->
+    Needs(b,R.reject_if(W.WrappedEther,deny,r)):
+  match deny:
+    case True{}: Unit{}
+    case False{}: ok
+def finished(+b: N.U256,-t: F.Run<W.WrappedEther>,+r: R.Receipt<W.WrappedEther>,h: {t == R.tree(W.WrappedEther,r) : F.Run<W.WrappedEther>},ok: Needs(b,r)) -> Keeps(b,t):
+  %Equal.sym(F.Run<W.WrappedEther>,t,R.tree(W.WrappedEther,r),h) : Keeps(b,_)
+  successful(b,r,ok)
+
+def success_state(spend: Bool,+m: T.Move,+s: W.WrappedEther,+b: N.U256,
+    cover: {True{} == G.credit(T.wad(m),s,T.src(m)) : Bool},inv: V.solvent(s,b)) ->
+    Needs(b,A.emitted(spend,m,s)):
+  B.move(W.WrappedEther.read.balances(s),T.src(m),T.dst(m),T.wad(m),b,cover,inv)
+def allowance(+spend: Bool,under: Bool,+ro: Bool,+m: T.Move,+s: W.WrappedEther,+b: N.U256,
+    cover: {True{} == G.credit(T.wad(m),s,T.src(m)) : Bool},inv: V.solvent(s,b)) ->
+    Needs(b,A.guards(True{},False{},spend,under,ro,m,s)):
+  when(Bool.and(spend,under),b,R.reject_if(W.WrappedEther,ro,A.emitted(spend,m,s)),when(ro,b,A.emitted(spend,m,s),success_state(spend,m,s,b,cover,inv)))
+def restored(+m: T.Move,+s: W.WrappedEther,short: {False{} == A.short(m,s) : Bool}) ->
+    {True{} == G.credit(T.wad(m),s,T.src(m)) : Bool}:
+  Equal.trans(Bool,True{},Bool.not(A.short(m,s)),G.credit(T.wad(m),s,T.src(m)),Equal.cong(Bool,Bool,Bool.not,False{},A.short(m,s),short),
+    Equal.sym(Bool,G.credit(T.wad(m),s,T.src(m)),Bool.not(A.short(m,s)),O.enough(256n,T.wad(m),V.credited(s,T.src(m)))))
+def transfers(free: Bool,short: Bool,spend: Bool,under: Bool,ro: Bool,+m: T.Move,+s: W.WrappedEther,+b: N.U256,
+    test: {short == A.short(m,s) : Bool},inv: V.solvent(s,b)) ->
+    Needs(b,A.guards(free,short,spend,under,ro,m,s)):
+  match free short:
+    case False{} a: Unit{}
+    case True{} True{}: Unit{}
+    case True{} False{}: allowance(spend,under,ro,m,s,b,restored(m,s,test),inv)
+def transfer(+m: T.Move,+s: W.WrappedEther,+e: C.Env,b: N.U256,inv: V.solvent(s,b)) -> Needs(b,A.predicted(m,s,e)):
+  transfers(RT.zero(C.pay(e)),A.short(m,s),A.spending(m,s),A.under(m,s),U.static(e),m,s,b,{==},inv)
+
+def good(ok: Bool,+x: F.Bytes,+a: F.Address,+wad: N.U256,+s: W.WrappedEther,+b: N.U256,inv: V.solvent(s,b)) ->
+    Keeps(b,V.expected(ok,F.Good{x},a,wad,s)):
+  match ok:
+    case True{}: (inv,{==})
+    case False{}: Unit{}
+def bad(ok: Bool,+x: F.Bytes,+a: F.Address,+wad: N.U256,s: W.WrappedEther,b: N.U256) ->
+    Keeps(b,V.expected(ok,F.Bad{x},a,wad,s)):
+  match ok:
+    case True{}: Unit{}
+    case False{}: Unit{}
+def callback(+a: F.Address,+v: N.U256,+s: W.WrappedEther,+back: W.WrappedEther,+b: N.U256,+r: F.Reply,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,
+    keep: Keeps(b,V.expected(RB.acceptable(RB.limit(),r),r,a,v,back))) ->
+    Keeps(b,V.resume(V.issued(V.wallet(a,t,n,self,id),a,v,V.credited(s,a),s),back,b,r)):
+  %Equal.sym(F.Run<W.WrappedEther>,V.resume(V.issued(V.wallet(a,t,n,self,id),a,v,V.credited(s,a),s),back,b,r),V.expected(RB.acceptable(RB.limit(),r),r,a,v,back),V.all_replies(a,v,V.credited(s,a),s,back,b,r,t,n,self,id)) : Keeps(b,_)
+  keep
+def issued(+v: N.U256,+a: F.Address,+s: W.WrappedEther,+b: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,
+    cover: {True{} == G.credit(v,s,a) : Bool},inv: V.solvent(s,b)) -> Keeps(b,V.issued(V.wallet(a,t,n,self,id),a,v,V.credited(s,a),s)):
+  (can => H.state_after(s,a,v,b,inv,cover,can),
+   can => +back => +funds => h => same => +x => callback(a,v,s,back,funds,F.Good{x},t,n,self,id,good(RB.allowed(RB.limit(),x),x,a,v,back,funds,h)),
+   +x => callback(a,v,s,H.paid(s,a,v),b,F.Bad{x},t,n,self,id,bad(RB.allowed(RB.limit(),x),x,a,v,H.paid(s,a,v),b)))
+def budget(enough: Bool,+v: N.U256,+a: F.Address,+s: W.WrappedEther,+b: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,
+    cover: {enough == G.credit(v,s,a) : Bool},inv: V.solvent(s,b)) ->
+    Keeps(b,PM.source(enough,v,s,V.wallet(a,t,n,self,id))):
+  match enough:
+    case False{}: Unit{}
+    case True{}: issued(v,a,s,b,t,n,self,id,cover,inv)
+def accessible(ro: Bool,+v: N.U256,+a: F.Address,+s: W.WrappedEther,+b: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,
+    inv: V.solvent(s,b)) ->
+    Keeps(b,PM.source(G.permit(True{},ro,G.credit(v,s,a)),v,s,C.Env{a,V.zero(),t,n,self,id,ro})):
+  match ro:
+    case True{}: Unit{}
+    case False{}: budget(G.credit(v,s,a),v,a,s,b,t,n,self,id,{==},inv)
+def nonpayable(ok: Bool,+p: N.U256,+ro: Bool,+v: N.U256,+a: F.Address,+s: W.WrappedEther,+b: N.U256,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,
+    fee: {ok == G.fee(p) : Bool},inv: V.solvent(s,b)) ->
+    Keeps(b,PM.source(G.permit(ok,ro,G.credit(v,s,a)),v,s,C.Env{a,p,t,n,self,id,ro})):
+  match ok:
+    case False{}: Unit{}
+    case True{}:
+      %Equal.sym(N.U256,p,V.zero(),G.no_value(p,fee)) : Keeps(b,PM.source(G.permit(True{},ro,G.credit(v,s,a)),v,s,C.Env{a,_,t,n,self,id,ro}))
+      accessible(ro,v,a,s,b,t,n,self,id,inv)
+def withdrawal_model(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+e: C.Env,inv: V.solvent(s,b)) ->
+    Keeps(b,PM.source(G.permit(G.fee(C.pay(e)),U.static(e),G.credit(v,s,U.caller(e))),v,s,e)):
+  match e:
+    case C.Env{a,+p,t,n,self,id,ro}: nonpayable(G.fee(p),p,ro,v,a,s,b,t,n,self,id,{==},inv)
+def withdrawal(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+e: C.Env,+raw: F.Bytes,
+    choice: {Some{W.Call.withdraw{v}} == W.decode(raw) : Maybe<&2,W.Call>},+inv: V.solvent(s,b)) ->
+    Keeps(b,W.observed_entry(s,b,e,raw)):
+  %Equal.sym(F.Run<W.WrappedEther>,W.observed_entry(s,b,e,raw),PM.source(G.permit(G.fee(C.pay(e)),U.static(e),G.credit(v,s,U.caller(e))),v,s,e),PM.agreement(v,s,b,e,raw,choice,inv)) : Keeps(b,_)
+  withdrawal_model(v,s,b,e,inv)

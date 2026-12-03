@@ -23,11 +23,12 @@ def main():
         ("Numbers", "N"), ("Maps", "M"), ("Uniform", "U"), ("PaymentReceipts", "PR"), ("ReplyBounds", "B")))
     imports += "import ./transfers.tenet as T\nimport ./transfer_row_model.tenet as P\n"
     imports += "import ./payment_model.tenet as PM\nimport ./withdraw.tenet as V\nimport ./guarded.tenet as G\n"
+    imports += "import ./keeps.tenet as KP\nimport ./ledger_bounds.tenet as LB\nimport ./stretch.tenet as H\n"
     laws = (imports + text + "\n" +
             "\n".join(Path(__file__).with_name(f"{group}.tenet.inc").read_text()
-                      for group in ("constructor", "getters", "credits", "approval", "transfer-rows", "payment-rows")))
+                      for group in ("constructor", "getters", "credits", "approval", "transfer-rows", "payment-rows", "chain-rows")))
     dependencies = [Path(__file__).with_name(f"{name}.tenet") for name in (
-        "orders", "ledger", "transfers", "transfer_row_model", "payment_model", "solvency", "guarded", "stretch", "withdraw")]
+        "orders", "ledger", "transfers", "transfer_row_model", "payment_model", "ledger_bounds", "keeps", "solvency", "guarded", "stretch", "withdraw")]
     check(tool, FROZEN / "weth.tenet", laws, METHODS, [
         ("Returned{0x,[],empty}", "Returned{Abi.word(balance),[],empty}", "row__init"),
         ('Abi.string("Wrapped Ether")', 'Abi.string("Other")', "name"),
@@ -44,8 +45,10 @@ def main():
         ("Bytes.length(reply.data) > 4096", "Bytes.length(reply.data) > 4095", "after__good"),
         ("Bad{reason} => Reverted{reason}", "Bad{reason} => Reverted{0x}", "relays__raw"),
         ("[W.Withdrawal{ctx.caller,wad}],resumed", "[],resumed", "after__good"),
-    ], dependencies, [("ensures.withdraw.open", "raw__open"), ("ensures.withdraw.resume", "raw__resume")])
-    print("Both kernels checked all 28 WETH9 typed and raw receipts, including the single-payment history and both reply outcomes.")
+    ], dependencies, [("ensures.withdraw.open", "raw__open"), ("ensures.withdraw.resume", "raw__resume"),
+                      ("WrappedEther.init", "init__holds"), ("WrappedEther.gift", "gift__holds"),
+                      ("WrappedEther.step", "step")])
+    print("Both kernels checked all 28 WETH9 typed and raw receipts, and the actual initialization, gift and complete execution solvency rules.")
 
 
 if __name__ == "__main__":
