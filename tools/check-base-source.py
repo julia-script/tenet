@@ -61,15 +61,15 @@ def main():
             if "\n" not in body:
                 symbols.append(symbol + ".efq")
         else:
-            header = body.split(":\n", 1)[0]
-            params = re.search(r"\((.*)\) ->", header)[1]
-            args = ",".join(arg.split(":")[0].strip().lstrip("+-") for arg in params.split(","))
-            probes.append(header.replace("def " + name + "(", f"def probe{i}(") + f": {name}({args})")
+            header, arguments = library_source_parity.function_signature(body[len("def " + name):])
+            probes.append(f"def probe{i}" + header + f": {name}({','.join(arguments)})")
             wrapper_probes[symbol] = f"probe{i}"
     probes.extend([
         "def sub() -> {Nat.sub(4n,2n) == 2n : Nat}: {==}",
         "def underflow() -> {Nat.sub(1n,3n) == 0n : Nat}: {==}",
         "def mul() -> {Nat.mul(3n,3n) == 9n : Nat}: {==}",
+        "def literal() -> {U32.is_eq(4294967295,0) == False{} : Bool}: {==}",
+        "def size() -> {List.length(&2,Bool,Con{True{},Nil{}}) == 1n : Nat}: {==}",
     ])
     native_env = {k: v for k, v in os.environ.items() if k != "TENET_BEND"}
     native_env["PATH"] = "/nonexistent"
