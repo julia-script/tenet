@@ -93,8 +93,12 @@ fn contains(text:&[u8],part:&[u8]) -> bool {
 
 struct Snapshots { properties:List<Declaration>, trustSyntax:bool, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
 
+struct ProofContract {index:usize, source:Bytes, domains:List<Domain>}
+
 effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Path, build: bool) -> bool
   ! FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let mut proofContracts=List<ProofContract>.make()
+  let mut entryLaws=false
   let mut structured=List<usize>.make()
   let mut helperRoots=List<usize>.make()
   let mut libraryModules=List<bool>.make()
@@ -155,6 +159,7 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
           i=i+1
         }
       }
+      if line==start && visible.length>8 && equal(Slice.view(visible,0,8),b"ensures ") {entryLaws=true}
       if Laws.structured(Slice.view(src,line,end-line)) {safety=true}
       if end - line > 8 && equal(Slice.view(src, line, 8), b"contract") && space(src[line + 8]) { isContract = true }
       if end - line >= 7 && equal(Slice.view(src, line, 6), b"import") && space(src[line + 6]) {
@@ -214,8 +219,9 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
         run FileSystem.writeFile(&declarations,specs.asSlice())
       }
     }
-    if isContract && !build && index==0 {
+    if isContract && !build {
       run prelude.stage(scratch,true,true,true)
+      if index!=0 {run proofContracts.append(ProofContract{index:index,source:run Bytes.copy(src),domains:move domains})}
     } else if isContract {
       let mut contract = match move run Effect.result(Views.parseWithDomains(src,domains.asSlice())) {
         Result<Contract, SourceError | OutOfMemoryError>.Success { value } => move value
@@ -257,6 +263,30 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
     run dependencies.append(move imports)
     run libraryModules.append(library)
     index = index + 1
+  }
+  // Keep the rewritten local imports and original declarations until the full
+  // graph is known. An entry-scoped law always checks the actual uniform entry.
+  if !build && entryLaws {return true}
+  let mut proof:usize=0
+  while proof<proofContracts.length() {
+    let item=&proofContracts.asSlice()[proof]
+    let mut contract=match move run Effect.result(Views.parseWithDomains(item.source.asSlice(),item.domains.asSlice())) {
+      Result<Contract,SourceError | OutOfMemoryError>.Success{value} => move value
+      Result<Contract,SourceError | OutOfMemoryError>.Failure{error} => {drop error
+        run write(b"unsupported contract syntax in ",true)
+        run write(files.asSlice()[item.index].rawBytes(),true)
+        run write(b"\n",true)
+        return false}
+    }
+    let staged=run name(item.index)
+    let path=run Path.joinBytes(scratch,staged.asSlice())
+    let source=run FileSystem.readFile(&path)
+    contract.imports=run Views.importsOf(source.asSlice())
+    let model=run chain_model.book(&contract)
+    run FileSystem.writeFile(&path,model.asSlice())
+    run inputs.contracts.append(move contract)
+    run inputs.indices.append(item.index)
+    proof=proof+1
   }
   // Built-in storage folds can enter a deployed expression through a source
   // helper importing a library. Run the resolved graph check on that path.
