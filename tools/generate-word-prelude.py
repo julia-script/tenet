@@ -10,7 +10,7 @@ import library_instances
 import foundation_source
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_MODULES = ("numbers", "boolean_abi", "map_words")
+SOURCE_MODULES = ("abi", "storage", "numbers", "boolean_abi", "map_words")
 BASE_SHA256 = "88187bc8e1154f7db5687acf91d93394371470155417732a02aef5c5b8313d18"
 
 
