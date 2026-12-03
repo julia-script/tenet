@@ -20,7 +20,7 @@ import silk.num.u8
 import silk.num.u32
 
 pub enum Search { Unknown, Ambiguous, Unsupported, Exhausted }
-pub struct Hit {pub reverted:bool,pub args:List<u8>,pub input:Bytes,pub actual:List<u8>,pub specified:List<u8>,pub specifiedRevert:bool,pub field:Bytes,pub before:List<u8>,pub payment:u8,pub readOnly:bool,pub actualField:Word,pub specifiedField:Word}
+pub struct Hit {pub reverted:bool,pub args:List<u8>,pub input:Bytes,pub actual:List<u8>,pub specified:List<u8>,pub specifiedRevert:bool,pub field:Bytes,pub before:List<u8>,pub transient:List<bool>,pub payment:u8,pub readOnly:bool,pub actualField:Word,pub specifiedField:Word}
 struct Schema {creating:bool,terminal:bool,arity:usize,claim:TermId,state:TermId,empty:TermId,entry:NameId,answers:NameId,selector:[u8;4]}
 impl Copy for Schema {}
 effect fn name(b:&Book,key:&[u8]) -> NameId ! Search {
@@ -173,7 +173,9 @@ effect fn proof(b:&mut Book,s:Schema,hit:&Hit) -> () ! Search | OutOfMemoryError
     let mut fields=List<TermId>.make()
     i=0
     while i<hit.before.length() {
-      run fields.append(run word(&mut b.*,hit.before.get(i),256))
+      let raw=run word(&mut b.*,hit.before.get(i),256)
+      let stored=if hit.transient.get(i) {run constructor(&mut b.*,b"access_3a_TransientSlot",&[raw])} else {raw}
+      run fields.append(stored)
       i=i+1
     }
     let spelling=&b.names.asSlice()[u32.toUsize(stateName.index)]
@@ -231,6 +233,8 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
   let empty=run refName(&b.*,s.empty)
   let state=run core.put(Core.REF,1,u32.toUsize(empty.index),0,0)
   let mut getters=List<NameId>.make()
+  let mut transient=List<bool>.make()
+  let wrapper=lookupName(&b.*,b"access_3a_TransientSlot")
   let stateConstructor=if s.terminal {
     let id=run refName(&b.*,s.state)
     let mut prefix=run Bytes.copy(b.names.asSlice()[u32.toUsize(id.index)].asSlice())
@@ -248,7 +252,15 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
     let mut field:usize=0
     while field<getters.length() {
       let item=run Eval.take(&mut core,&mut emptyRecord.fields,&mut budget)
-      drop run Eval.decodeWord(&mut core,&labels,item,256,&mut budget)
+      let mut shape=run Eval.tagged(&mut core,item,&mut budget)
+      let tagged=shape.tag==wrapper
+      run transient.append(tagged)
+      let underlying=if tagged {
+        let value=run Eval.take(&mut core,&mut shape.fields,&mut budget)
+        run Eval.end(&mut core,&labels,shape.fields,&mut budget)
+        value
+      } else {item}
+      drop run Eval.decodeWord(&mut core,&labels,underlying,256,&mut budget)
       field=field+1
     }
     run Eval.end(&mut core,&labels,emptyRecord.fields,&mut budget)
@@ -262,10 +274,14 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
   // Round-robin the argument vectors, storage seeds and admissible EVM contexts.
   let seeds=if s.terminal && !s.creating {1+(if getters.length()<4 {getters.length()} else {4})} else {1}
   let contexts:usize=if s.creating {2} else if s.terminal {3} else {1}
+  // Try the first argument's small values on fresh storage before introducing
+  // a nonzero input field. Higher argument digits still rotate through seeds.
+  let first=if count<3 {count} else {3}
   let mut trial:usize=0
   while trial<count*seeds*contexts && trial<243 {
     let mode=trial%contexts
-    let seed=trial/contexts%seeds
+    let frame=trial/contexts
+    let seed=frame/first%seeds
     let mut context=Context.empty()
     let payment:u8=if mode==1 {1} else {0}
     context.value=Word.fromU64(u8.toU64(payment))
@@ -278,7 +294,9 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
       while field<getters.length() {
         let value:u8=if seed==field+1 {1} else {0}
         run values.append(value)
-        run terms.append(run Eval.encodeWord(&mut core,&labels,Word.fromU64(u8.toU64(value)),256))
+        let word=run Eval.encodeWord(&mut core,&labels,Word.fromU64(u8.toU64(value)),256)
+        let stored=if transient.get(field) {run Eval.data(&mut core,&labels,wrapper,&[word])} else {word}
+        run terms.append(stored)
         field=field+1
       }
       if s.creating {state} else {run Eval.data(&mut core,&labels,stateConstructor,terms.asSlice())}
@@ -286,7 +304,7 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
     let mut args=List<u8>.make()
     let mut data=if s.creating {Bytes.make()} else {run Bytes.copy(&s.selector)}
     let mut expected=run core.put(Core.REF,1,u32.toUsize(s.answers.index),0,0)
-    let mut digits=trial/(contexts*seeds)
+    let mut digits=frame/(first*seeds)*first+frame%first
     i=0
     while i<s.arity {
       let n=usize.toU8(digits%3)
@@ -316,7 +334,7 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
     }
     let wanted=run Eval.decodeBytes(&mut core,&labels,expected,&mut budget)
     let mut hit=Hit{reverted:result.reverted,args:move args,input:move data,actual:move result.output,specified:move wanted,
-      specifiedRevert:expectedRevert,field:Bytes.make(),before:move values,payment:payment,readOnly:context.readOnly,actualField:Word.zero(),specifiedField:Word.zero()}
+      specifiedRevert:expectedRevert,field:Bytes.make(),before:move values,transient:List<bool>.make(),payment:payment,readOnly:context.readOnly,actualField:Word.zero(),specifiedField:Word.zero()}
     let disagree=hit.reverted!=expectedRevert || !equal(hit.actual.asSlice(),hit.specified.asSlice())
     if s.terminal && !disagree && !hit.reverted {
       i=0
@@ -337,6 +355,7 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
       }
     }
     if disagree || hit.field.length()!=0 {
+      run hit.transient.appendSlice(transient.asSlice())
       run proof(&mut b.*,s,&hit)
       return move hit
     }
