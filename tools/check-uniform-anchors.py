@@ -137,9 +137,15 @@ def check_scalar_projection(specs, fields, mapping, base_slots, constants):
         raise ValueError("each scalar field needs an explicit reference source")
     occupied = list(base_slots.values()) + list(constants)
     for spec in specs.values():
+        if "type" in spec:
+            if spec["type"] not in ("I256", "Bytes32") or spec["bits"] != 256:
+                raise ValueError("invalid nominal scalar storage type")
+            spec = {key: value for key, value in spec.items() if key != "type"}
         if not 1 <= spec["bits"] <= 256:
             raise ValueError("invalid scalar projection width")
-        if set(spec) == {"slot", "bits"} and spec["slot"] >= 0:
+        if set(spec) == {"transient", "bits"} and spec["transient"] >= 0:
+            occupied.append(("transient", spec["transient"]))
+        elif set(spec) == {"slot", "bits"} and spec["slot"] >= 0:
             occupied.append(spec["slot"])
         elif set(spec) != {"immutableOffsets", "bits"} or not spec["immutableOffsets"]:
             raise ValueError("invalid scalar slot or immutable projection")
@@ -148,21 +154,23 @@ def check_scalar_projection(specs, fields, mapping, base_slots, constants):
 
 
 def source_state(name, fields, account, mapping, paths, layout=None, constants=None, scalar_specs=None, code=b""):
-    if layout is not None and not mapping:
+    if layout is not None and not mapping and not scalar_specs:
         return data(name, *(word(value, bits) for value, bits in scalar_fields(layout, fields, account)))
     slots = {int(k, 16): int(v, 16) for k, v in account.get("storage", {}).items() if int(v, 16)}
     for slot, expected in (constants or {}).items():
         if (slot in slots or account.get("code")) and slots.pop(slot, 0) != expected:
             raise ValueError(f"reference metadata at slot {slot} differs from the source constant")
-    if account.get("transient"):
-        raise ValueError("unexpected transient storage in persistent fixture")
+    transient = {int(k, 16): int(v, 16) for k, v in account.get("transient", {}).items() if int(v, 16)}
     values = []
     for i in range(fields):
         if i in mapping:
             values.append(data("None"))
             continue
         spec = (scalar_specs or {}).get(str(i), {"slot": i, "bits": 256})
-        if set(spec) == {"slot", "bits"}:
+        scalar_type = spec.get("type")
+        if "transient" in spec:
+            value = transient.pop(spec["transient"], 0)
+        elif "slot" in spec:
             value = slots.pop(spec["slot"], 0)
         elif set(spec) == {"immutableOffsets", "bits"}:
             offsets = spec["immutableOffsets"]
@@ -174,7 +182,12 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
             value = copies.pop()
         else:
             raise ValueError(f"unknown scalar projection for field {i}")
-        values.append(word(value, spec["bits"]))
+        encoded = word(value, spec["bits"])
+        if scalar_type:
+            encoded = data({"I256": "signed_3a_Signed", "Bytes32": "bytes32_3a_Bytes32"}[scalar_type], encoded)
+        values.append(data("access_3a_TransientSlot", encoded) if "transient" in spec else encoded)
+    if transient:
+        raise ValueError("unaccounted reference transient storage")
     for index, value in sorted(slots.items()):
         if index not in paths:
             raise ValueError(f"missing declared mapping preimage for storage slot {index:#x}")
@@ -335,6 +348,8 @@ def main():
                       help="require every CALL to deliver exactly 2300 gas and expose the fixed policy in its checked request")
     args.add_argument("--mapping", action="append", default=[], metavar="FIELD:DEPTH[:PHYSICAL_SLOT]",
                       help="logical field number and nesting depth; an optional physical mapping slot locates reference state")
+    args.add_argument("--scalar", action="append", default=[], metavar="FIELD:BANK:SLOT:BITS[:TYPE]",
+                      help="physical reference layout for scalar fields in persistent or transient storage")
     args.add_argument("--constant-slot", action="append", default=[], metavar="SLOT:VALUE",
                       help="verify a stored reference constant represented by a source view")
     config = args.parse_args()
@@ -359,12 +374,27 @@ def main():
                  (spec.split(":") for spec in config.constant_slot)}
     if any(k < 0 or k >= config.fields or depth not in (1,2) for k,depth in mapping.items()):
         raise ValueError("invalid mapping schema")
+    if config.scalar:
+        if "projectedScalars" in corpus:
+            raise ValueError("explicit field layout conflicts with the recorded scalar projection")
+        specs = {}
+        for specification in config.scalar:
+            field, bank, slot, bits, *nominal = specification.split(":")
+            if len(nominal) > 1:
+                raise ValueError("unexpected fields in scalar layout")
+            if field in specs or bank not in ("slot", "transient"):
+                raise ValueError("duplicate field or unsupported storage bank")
+            specs[field] = {bank: int(slot, 0), "bits": int(bits)}
+            if nominal:
+                specs[field]["type"] = nominal[0]
+        corpus["projectedScalars"] = specs
     check_scalar_projection(corpus.get("projectedScalars"), config.fields, mapping, base_slots, constants)
     paths = mapping_paths(corpus, mapping, base_slots)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
         export_observer(tenet, config.source, source, book)
+        source_book = book.read_bytes() if config.check_negative else b""
         pool = BytePool()
         with book.open("a") as out:
             for i, case in enumerate(cases):
@@ -375,7 +405,8 @@ def main():
         if config.check_negative and config.stipend:
             case = next(c for c in cases if any(k["kind"] == "call" for k in c["children"]))
             wrong = Path(d) / "wrong-policy.bendtt"
-            wrong.write_bytes(book.read_bytes())
+            wrong.write_bytes(source_book)
+            pool = BytePool()
             with wrong.open("a") as out:
                 goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,False,constants)
                 pool.flush(out)
@@ -392,11 +423,14 @@ def main():
                 raw.append(1)
             changed["output"] = hashlib.sha256(raw).hexdigest()
             corpus["blobs"][changed["output"]] = raw.hex()
-            with book.open("a") as out:
+            wrong = Path(d) / "changed-result.bendtt"
+            wrong.write_bytes(source_book)
+            pool = BytePool()
+            with wrong.open("a") as out:
                 goal = proposition(corpus,len(cases),changed,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
                 pool.flush(out)
                 out.write(goal)
-            rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
+            rejected = subprocess.run([tenet, "kernel", wrong], capture_output=True, text=True)
             if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError(f"changed oracle result did not fail the expected theorem: {rejected.stderr}")
     print(f"Both kernels checked {len(cases)} frozen {corpus['project']} frame outcomes; "
