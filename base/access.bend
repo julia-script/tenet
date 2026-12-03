@@ -6,6 +6,14 @@ import ./checked_words.bend as W
 import ./numbers.bend as N
 import ./runtime.bend as R
 
+# A distinct field type keeps the EVM storage bank visible in a checked book.
+type TransientSlot<-A: Data> is Data:
+  TransientSlot{value: A}
+
+def transient_value(-A: Data,slot: TransientSlot<A>) -> A:
+  match slot:
+    case TransientSlot{x}: x
+
 # Pure subexpressions of a statement see one environment and the state
 # at that statement. The next bind observes all preceding writes.
 type Frame is Data:
