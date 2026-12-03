@@ -31,3 +31,15 @@ git worktree add --detach ../pair-transfer-input 4ab38a3acc4d4c3b9008ea18d20e5e7
 python tools/pair/check-transfer.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
   --source ../pair-transfer-input/spike/s2/contracts/pair/pair.tenet
 ```
+
+## Guarded skim
+
+Eleven complete executions start from the original mint's persisted account, including both nonzero LP balances and distinct packed reserves. Each run holds the reserve lock across the balance queries and token transfers. The 28 child frames expose the request kind, target, value, bytes and state at every handoff. The two-kernel replay covers zero and nonzero surpluses, each subtraction failure, both transfers refusing, malformed token replies, a locked pair and a static parent. The successful frames restore the lock to one. The failed frames keep the original state.
+
+```sh
+git worktree add --detach ../pair-skim-input b1dc55eac1c630754ee14cdd629734af686f25fe
+python tools/pair/skim.py check --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-skim-input/spike/s2/contracts/pair/pair.tenet
+python tools/pair/skim.py record --anchor-tools ../pair-skim-input/tools --output /tmp/uniswap-skim.json.gz
+cmp /tmp/uniswap-skim.json.gz tools/pair/uniswap-skim.json.gz
+```

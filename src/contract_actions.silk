@@ -166,6 +166,23 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
     let name=run CS.ident(&mut c.*)
     let op=CS.bytes(c.source,name)
     run CS.need(&mut c.*,b"(")
+    if equal(op,b"from") {
+      run CS.need(&mut c.*,b"self.")
+      let f=run field(ctx,run CS.ident(&mut c.*))
+      run CS.need(&mut c.*,b")")
+      if extra==0 {fail ContractError.Unsupported}
+      if let Term.App{quantity:_,function,argument}=b.terms.get(u32.toUsize(f.valueType.index)) {
+        if let Term.Ref{name:wordName}=b.terms.get(u32.toUsize(function.index)) {
+          if equal(b.names.asSlice()[u32.toUsize(wordName.index)].asSlice(),b"Word") {
+            let st=run variable(&mut b.*,0)
+            let narrow=run apply(&mut b.*,f.read,&[st],0)
+            let number=run call(&mut b.*,b"numbers_3a_Word.num",&[argument,narrow],0)
+            return run call(&mut b.*,b"numbers_3a_Word.low",&[ctx.width,number],0)
+          }
+        }
+      }
+      fail ContractError.Unsupported
+    }
     if equal(op,b"max") {run CS.need(&mut c.*,b")")
       return run reference(&mut b.*,b"numbers_3a_U256.max")}
     if equal(op,b"zero") || equal(op,b"one") {
@@ -602,8 +619,8 @@ effect fn replyEnd(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,tree:&Syntax
   if !haveGood || !haveBad {fail ContractError.Syntax}
   return run call(&mut b.*,b"access_3a_reply__case",&[ctx.state,reply,good,bad],1)
 }
-// Evaluate a private call's arguments against the same frame and state, then
-// run its transaction. Internal calls bypass public ABI and payability checks.
+// Capture private call arguments from left to right. A failed argument stops the call.
+// Internal calls use the active frame and skip the public ABI and payability wrappers.
 effect fn privateCall(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>,
                       prefix:&[u8],members:&[Member],name:Span) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
@@ -615,21 +632,35 @@ effect fn privateCall(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&L
   let mut path=run Bytes.copy(prefix)
   run path.append(b"private.")
   run path.append(key)
+  let mut scope=List<Span>.make()
+  run scope.appendSlice(locals.asSlice())
+  let mut args=List<Step>.make()
   let mut invoked=run reference(&mut b.*,path.asSlice())
   let mut i:usize=0
   while i<target.args.length() {
     if i!=0 {run CS.need(&mut row.*,b",")}
-    let value=run expression(&mut b.*,&mut row.*,ctx,locals,2,0)
-    invoked=run add(&mut b.*,Term.App{quantity:target.args.get(i).quantity,function:invoked,argument:value})
+    let parameter=target.args.get(i)
+    let ty=run ABI.representation(&mut b.*,CS.bytes(ctx.source,parameter.typeName))
+    let action=if (run helper(&row.*,ctx))!=usize.MAX {run helperValue(&mut b.*,&mut row.*,ctx,&scope,0)}
+      else {
+        let value=run expression(&mut b.*,&mut row.*,ctx,&scope,2,0)
+        run inspect(&mut b.*,ctx,value,ty)
+      }
+    run args.append(Step{action:action,result:ty,binder:parameter.quantity})
+    run scope.append(Span{start:row.at,end:row.at})
+    let captured=run variable(&mut b.*,target.args.length()-1-i)
+    invoked=run add(&mut b.*,Term.App{quantity:parameter.quantity,function:invoked,argument:captured})
     i=i+1
   }
   run CS.need(&mut row.*,b")")
   run CS.done(&mut row.*)
-  let tx=run call(&mut b.*,b"chain_3a_Tx",&[ctx.state,ctx.bytes],0)
-  let captured=run inspect(&mut b.*,ctx,invoked,tx)
-  let result=run variable(&mut b.*,0)
-  let resume=run lam(&mut b.*,Quantity.Affine,result)
-  return run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,tx,ctx.bytes,captured,resume],3)
+  while i>0 {
+    i=i-1
+    let step=args.get(i)
+    let k=run lam(&mut b.*,step.binder,invoked)
+    invoked=run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,step.result,ctx.bytes,step.action,k],3)
+  }
+  return invoked
 }
 
 // Word comparison uses the source operand width. An Address parameter or
