@@ -116,3 +116,22 @@ def establish(-S: Data,-Call: Data,-decode: F.Bytes -> Maybe<&2,Call>,-method: C
   +e => +s => +b => +d => chosen =>
     %Equal.sym(Maybe<&2,Call>,decode(d),Some{selected},chosen) : {U.run(S,U.decoded(S,Call,_,method),e,s,b) == tree(S,answer(e,s,b)) : F.Run<S>}
     agrees(e,s,b)
+
+# CREATE starts writable, with the contract's empty storage. The selected
+# constructor arguments come from decoding the raw creation argument bytes.
+def creation(e: C.Env) -> C.Env:
+  match e:
+    case C.Env{who,value,time,height,account,chain,ro}: C.Env{who,value,time,height,account,chain,False{}}
+def CreateRow(-S: Data,-Args: Data,empty: S,method: Args -> U.Method<S>,selected: Args,answer: C.Env -> S -> N.U256 -> Receipt<S>) -> Type:
+  @e: C.Env -> @b: N.U256 ->
+    {U.run(S,U.step(S,Args,method,selected),creation(e),empty,b) == tree(S,answer(creation(e),empty,b)) : F.Run<S>}
+def Created(-S: Data,-Args: Data,empty: S,init: C.Ctor(S),decode: F.Bytes -> Maybe<&2,Args>,selected: Args,answer: C.Env -> S -> N.U256 -> Receipt<S>) -> Type:
+  @pre: N.U256 -> @e: C.Env -> @d: F.Bytes -> N.U256.Fits(pre,C.pay(e)) -> {decode(d) == Some{selected} : Maybe<&2,Args>} ->
+    {U.run(S,init(d),creation(e),empty,N.U256.add_wrap(pre,C.pay(e))) == tree(S,answer(creation(e),empty,N.U256.add_wrap(pre,C.pay(e)))) : F.Run<S>}
+def created_from(-S: Data,-Args: Data,-empty: S,-decode: F.Bytes -> Maybe<&2,Args>,-method: Args -> U.Method<S>,-selected: Args,
+                 -answer: C.Env -> S -> N.U256 -> Receipt<S>,agrees: CreateRow(S,Args,empty,method,selected,answer)) ->
+  Created(S,Args,empty,U.entry(S,Args,decode,method),decode,selected,answer):
+  +pre => +e => +d => fits => chosen =>
+    +b = N.U256.add_wrap(pre,C.pay(e))
+    %Equal.sym(Maybe<&2,Args>,decode(d),Some{selected},chosen) : {U.run(S,U.decoded(S,Args,_,method),creation(e),empty,b) == tree(S,answer(creation(e),empty,b)) : F.Run<S>}
+    agrees(e,b)

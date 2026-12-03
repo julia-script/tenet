@@ -9,7 +9,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from frozen_receipts import check
 
 FROZEN = ROOT / "spike/s2/contracts/weth"
-METHODS = ("name", "symbol", "decimals", "totalSupply", "balanceOf", "allowance",
+METHODS = ("init", "name", "symbol", "decimals", "totalSupply", "balanceOf", "allowance",
            "receive", "fallback", "deposit", "approve", "transfer", "transferFrom")
 
 
@@ -23,12 +23,13 @@ def main():
         ("Numbers", "N"), ("Maps", "M"), ("Uniform", "U")))
     imports += "import ./transfers.tenet as T\nimport ./transfer_row_model.tenet as P\n"
     laws = (imports + text[:text.index("invariant ")] +
-            text[text.index("for view,answer in ["):text.index("ensures W.WrappedEther.withdraw")] +
+            text[text.index("ensures W.WrappedEther.init"):text.index("ensures W.WrappedEther.withdraw")] +
             "\n".join(Path(__file__).with_name(f"{group}.tenet.inc").read_text()
-                       for group in ("getters", "credits", "approval", "transfer-rows")))
+                       for group in ("constructor", "getters", "credits", "approval", "transfer-rows")))
     dependencies = [Path(__file__).with_name(f"{name}.tenet") for name in (
         "orders", "ledger", "transfers", "transfer_row_model", "solvency", "guarded", "stretch", "withdraw")]
     check(tool, FROZEN / "weth.tenet", laws, METHODS, [
+        ("Returned{0x,[],empty}", "Returned{Abi.word(balance),[],empty}", "row__init"),
         ('Abi.string("Wrapped Ether")', 'Abi.string("Other")', "name"),
         ("Abi.word(balance)", "Abi.word(U256.zero())", "totalSupply"),
         ("s.allowances[src][guy]", "s.allowances[guy][src]", "allowance"),
@@ -38,7 +39,7 @@ def main():
         ("debited[dst]+wad", "s.balances[dst]+wad", "direct"),
         ("src != ctx.caller && limit != U256.max()", "src == ctx.caller && limit != U256.max()", "direct"),
     ], dependencies)
-    print("Both kernels checked the twelve frozen WETH9 getter, credit, approval and transfer rows and their raw-entry claims.")
+    print("Both kernels checked the thirteen frozen WETH9 constructor, getter, credit, approval and transfer rows and their raw-entry claims.")
 
 
 if __name__ == "__main__":

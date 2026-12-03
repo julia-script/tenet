@@ -20,8 +20,8 @@ import silk.num.u8
 import silk.num.u32
 
 pub enum Search { Unknown, Ambiguous, Unsupported, Exhausted }
-pub struct Hit {pub reverted:bool,pub args:List<u8>,pub input:Bytes,pub actual:List<u8>,pub specified:List<u8>}
-struct Schema {arity:usize,claim:TermId,state:TermId,empty:TermId,entry:NameId,answers:NameId,selector:[u8;4]}
+pub struct Hit {pub reverted:bool,pub args:List<u8>,pub input:Bytes,pub actual:List<u8>,pub specified:List<u8>,pub specifiedRevert:bool,pub field:Bytes,pub before:List<u8>,pub payment:u8,pub readOnly:bool,pub actualField:Word,pub specifiedField:Word}
+struct Schema {creating:bool,terminal:bool,arity:usize,claim:TermId,state:TermId,empty:TermId,entry:NameId,answers:NameId,selector:[u8;4]}
 impl Copy for Schema {}
 effect fn name(b:&Book,key:&[u8]) -> NameId ! Search {
   let index=lookupName(b,key)
@@ -84,12 +84,17 @@ effect fn setup(b:&mut Book,method:&[u8]) -> Schema ! Search | OutOfMemoryError 
     f=head
   }
   let head=run refName(&b.*,f)
-  if inputs.length()!=6 || !equal(b.names.asSlice()[u32.toUsize(head.index)].asSlice(),b"law__receipts_3a_View") {fail Search.Unsupported}
-  let decoder=run refName(&b.*,inputs.get(3))
+  let headName=b.names.asSlice()[u32.toUsize(head.index)].asSlice()
+  let creating=equal(headName,b"terminal__receipts_3a_Created")
+  let terminal=creating || equal(headName,b"terminal__receipts_3a_Bound")
+  let inputCount:usize=if creating {7} else {6}
+  if inputs.length()!=inputCount || (!terminal && !equal(headName,b"law__receipts_3a_View")) {fail Search.Unsupported}
+  let decoder=run refName(&b.*,inputs.get(if creating {2} else {3}))
   let path=b.names.asSlice()[u32.toUsize(decoder.index)].asSlice()
-  if path.length<6 || !equal(Slice.view(path,path.length-6,6),b"decode") {fail Search.Unsupported}
-  let prefix=Slice.view(path,0,path.length-6)
-  let entry=run named(&b.*,prefix,b"observed__entry")
+  let suffixName=if creating {b"init__decode"} else {b"decode"}
+  if path.length<suffixName.length || !equal(Slice.view(path,path.length-suffixName.length,suffixName.length),suffixName) {fail Search.Unsupported}
+  let prefix=Slice.view(path,0,path.length-suffixName.length)
+  let entry=run named(&b.*,prefix,if creating {b"observed__init"} else {b"observed__entry"})
   let emptyId=run named(&b.*,prefix,b"empty__state")
   let empty=run ref(&mut b.*,emptyId)
   let level=run label(&mut b.*,b"Q1")
@@ -113,15 +118,18 @@ effect fn setup(b:&mut Book,method:&[u8]) -> Schema ! Search | OutOfMemoryError 
   }
   run signature.append(b")")
   let hash=keccak256(signature.asSlice())
-  return Schema{arity:args.length(),claim:claim,state:inputs.get(5),empty:empty,entry:entry,answers:answers,selector:[hash[0],hash[1],hash[2],hash[3]]}
+  return Schema{creating:creating,terminal:terminal,arity:args.length(),claim:claim,state:inputs.get(if creating {6} else {5}),empty:empty,entry:entry,answers:answers,selector:[hash[0],hash[1],hash[2],hash[3]]}
 }
 effect fn word(b:&mut Book,value:u8,width:usize) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  return run wordValue(&mut b.*,Word.fromU64(u8.toU64(value)),width)
+}
+effect fn wordValue(b:&mut Book,value:Word,width:usize) -> TermId ! OutOfMemoryError ? &mut Allocator {
   let yes=run constructor(&mut b.*,b"True",&[])
   let no=run constructor(&mut b.*,b"False",&[])
   let mut w=run constructor(&mut b.*,b"WNil",&[])
   let mut i=width
   while i>0 {i=i-1
-    let bit=if i<8 && u8.shiftRight(value,usize.toU8(i))%2!=0 {yes} else {no}
+    let bit=if value.bit(i) {yes} else {no}
     w=run constructor(&mut b.*,b"WCon",&[bit,w])
   }
   return w
@@ -134,6 +142,13 @@ effect fn byteList(b:&mut Book,raw:&[u8]) -> TermId ! OutOfMemoryError ? &mut Al
     tail=run constructor(&mut b.*,b"Con",&[h,tail])
   }
   return tail
+}
+effect fn observation(b:&mut Book,key:&[u8],term:TermId,result:bool) -> TermId ! Search | OutOfMemoryError ? &mut Allocator {
+  let flag=run constructor(&mut b.*,if result {b"True"} else {b"False"},&[])
+  let boolean=run reference(&mut b.*,b"Bool")
+  let ty=run add(&mut b.*,Term.Eql{left:term,right:flag,annotation:boolean})
+  let refl=run add(&mut b.*,Term.Rfl)
+  return run append(&mut b.*,key,ty,refl)
 }
 effect fn proof(b:&mut Book,s:Schema,hit:&Hit) -> () ! Search | OutOfMemoryError ? &mut Allocator {
   let mut answer=run ref(&mut b.*,s.answers)
@@ -151,26 +166,56 @@ effect fn proof(b:&mut Book,s:Schema,hit:&Hit) -> () ! Search | OutOfMemoryError
   let env=run constructor(&mut b.*,b"chain_3a_Env",&[a,z,z,z,a,z,no])
   let payload=run byteList(&mut b.*,hit.input.asSlice())
   let entry=run ref(&mut b.*,s.entry)
-  let actual=run apply(&mut b.*,entry,&[s.empty,z,env,payload],0)
-  let spec=run call(&mut b.*,b"law__receipts_3a_expected",&[s.state,answer],1)
-  let expected=run call(&mut b.*,b"uniform_3a_run",&[s.state,spec,env,s.empty,z],1)
-  let refl=run add(&mut b.*,Term.Rfl)
   let assumption=run variable(&mut b.*,0)
-  let eq=run apply(&mut b.*,assumption,&[s.empty,z,env,payload,refl],0)
-  let mut pos:usize=0
-  while !hit.reverted && pos<hit.actual.length() && pos<hit.specified.length() && hit.actual.get(pos)==hit.specified.get(pos) {pos=pos+1}
-  if pos>=hit.specified.length() {fail Search.Unsupported}
-  let offset=run nat(&mut b.*,pos)
-  let wanted=run word(&mut b.*,hit.specified.get(pos),8)
-  let read=run call(&mut b.*,b"receipt__refutation_3a_returned",&[s.state,offset,wanted,actual],1)
-  let claim=run call(&mut b.*,b"receipt__refutation_3a_returned",&[s.state,offset,wanted,expected],1)
-  let boolType=run reference(&mut b.*,b"Bool")
-  let yes=run constructor(&mut b.*,b"True",&[])
-  let missType=run add(&mut b.*,Term.Eql{left:read,right:no,annotation:boolType})
-  let hitType=run add(&mut b.*,Term.Eql{left:claim,right:yes,annotation:boolType})
-  let miss=run append(&mut b.*,b"Refuted.actual_byte",missType,refl)
-  let matching=run append(&mut b.*,b"Refuted.specified_byte",hitType,refl)
-  let conclusion=run call(&mut b.*,b"receipt__refutation_3a_conflict",&[s.state,actual,expected,offset,wanted,eq,miss,matching],5)
+  let refl=run add(&mut b.*,Term.Rfl)
+  let conclusion=if s.terminal {
+    let stateName=run refName(&b.*,s.state)
+    let mut fields=List<TermId>.make()
+    i=0
+    while i<hit.before.length() {
+      run fields.append(run word(&mut b.*,hit.before.get(i),256))
+      i=i+1
+    }
+    let spelling=&b.names.asSlice()[u32.toUsize(stateName.index)]
+    let mut stateConstructor=run Bytes.copy(spelling.asSlice())
+    let state=if s.creating {s.empty} else {run constructor(&mut b.*,stateConstructor.asSlice(),fields.asSlice())}
+    let before=run append(&mut b.*,b"Refuted.initial_state",s.state,state)
+    let pay=run word(&mut b.*,hit.payment,256)
+    let mode=run constructor(&mut b.*,if hit.readOnly {b"True"} else {b"False"},&[])
+    let context=run constructor(&mut b.*,b"chain_3a_Env",&[a,pay,z,z,a,z,mode])
+    let actual=run apply(&mut b.*,entry,&[before,pay,context,payload],0)
+    let receipt=run apply(&mut b.*,answer,&[context,before,pay],0)
+    let expected=run call(&mut b.*,b"terminal__receipts_3a_tree",&[s.state,receipt],1)
+    let eq=if s.creating {run apply(&mut b.*,assumption,&[z,context,payload,refl,refl],0)} else {run apply(&mut b.*,assumption,&[context,before,pay,payload,refl],0)}
+    let test=if hit.field.length()!=0 {
+      let getter=run reference(&mut b.*,hit.field.asSlice())
+      let w=run wordValue(&mut b.*,hit.specifiedField,256)
+      run constructor(&mut b.*,b"receipt__refutation_3a_Field",&[getter,w])
+    } else {
+      let allowed=run byteList(&mut b.*,hit.specified.asSlice())
+      run constructor(&mut b.*,if hit.specifiedRevert {b"receipt__refutation_3a_Revert"} else {b"receipt__refutation_3a_Return"},&[allowed])
+    }
+    let read=run call(&mut b.*,b"receipt__refutation_3a_matches",&[s.state,test,actual],1)
+    let claim=run call(&mut b.*,b"receipt__refutation_3a_matches",&[s.state,test,expected],1)
+    let miss=run observation(&mut b.*,b"Refuted.actual_observation",read,false)
+    let matching=run observation(&mut b.*,b"Refuted.specified_observation",claim,true)
+    run call(&mut b.*,b"receipt__refutation_3a_conflict__by",&[s.state,actual,expected,test,eq,miss,matching],4)
+  } else {
+    let actual=run apply(&mut b.*,entry,&[s.empty,z,env,payload],0)
+    let spec=run call(&mut b.*,b"law__receipts_3a_expected",&[s.state,answer],1)
+    let expected=run call(&mut b.*,b"uniform_3a_run",&[s.state,spec,env,s.empty,z],1)
+    let eq=run apply(&mut b.*,assumption,&[s.empty,z,env,payload,refl],0)
+    let mut pos:usize=0
+    while !hit.reverted && pos<hit.actual.length() && pos<hit.specified.length() && hit.actual.get(pos)==hit.specified.get(pos) {pos=pos+1}
+    if pos>=hit.specified.length() {fail Search.Unsupported}
+    let offset=run nat(&mut b.*,pos)
+    let wanted=run word(&mut b.*,hit.specified.get(pos),8)
+    let read=run call(&mut b.*,b"receipt__refutation_3a_returned",&[s.state,offset,wanted,actual],1)
+    let claim=run call(&mut b.*,b"receipt__refutation_3a_returned",&[s.state,offset,wanted,expected],1)
+    let miss=run observation(&mut b.*,b"Refuted.actual_byte",read,false)
+    let matching=run observation(&mut b.*,b"Refuted.specified_byte",claim,true)
+    run call(&mut b.*,b"receipt__refutation_3a_conflict",&[s.state,actual,expected,offset,wanted,eq,miss,matching],5)
+  }
   let empty=run reference(&mut b.*,b"Empty")
   let ty=run arrow(&mut b.*,Quantity.Affine,statement,empty)
   let body=run lam(&mut b.*,Quantity.Affine,conclusion)
@@ -185,17 +230,63 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
   let labels=Eval.labels(&b.*)
   let empty=run refName(&b.*,s.empty)
   let state=run core.put(Core.REF,1,u32.toUsize(empty.index),0,0)
-  let context=Context.empty()
+  let mut getters=List<NameId>.make()
+  let stateConstructor=if s.terminal {
+    let id=run refName(&b.*,s.state)
+    let mut prefix=run Bytes.copy(b.names.asSlice()[u32.toUsize(id.index)].asSlice())
+    run prefix.append(b".read.")
+    let mut at:usize=0
+    while at<b.defs.length() {
+      let getter=b.defs.get(at).name
+      let key=b.names.asSlice()[u32.toUsize(getter.index)].asSlice()
+      if key.length>prefix.length() && equal(Slice.view(key,0,prefix.length()),prefix.asSlice()) {run getters.append(getter)}
+      at=at+1
+    }
+    let mut budget:usize=1000000
+    let mut emptyRecord=run Eval.tagged(&mut core,state,&mut budget)
+    if emptyRecord.tag!=u32.toUsize(id.index) {fail Search.Unsupported}
+    let mut field:usize=0
+    while field<getters.length() {
+      let item=run Eval.take(&mut core,&mut emptyRecord.fields,&mut budget)
+      drop run Eval.decodeWord(&mut core,&labels,item,256,&mut budget)
+      field=field+1
+    }
+    run Eval.end(&mut core,&labels,emptyRecord.fields,&mut budget)
+    emptyRecord.tag
+  } else {0}
+
   let mut count:usize=1
   let mut i:usize=0
   while i<s.arity && count<81 {count=count*3
     i=i+1}
+  // Round-robin the argument vectors, storage seeds and admissible EVM contexts.
+  let seeds=if s.terminal && !s.creating {1+(if getters.length()<4 {getters.length()} else {4})} else {1}
+  let contexts:usize=if s.creating {2} else if s.terminal {3} else {1}
   let mut trial:usize=0
-  while trial<count {
+  while trial<count*seeds*contexts && trial<243 {
+    let mode=trial%contexts
+    let seed=trial/contexts%seeds
+    let mut context=Context.empty()
+    let payment:u8=if mode==1 {1} else {0}
+    context.value=Word.fromU64(u8.toU64(payment))
+    context.balance=context.value
+    context.readOnly=mode==2
+    let mut values=List<u8>.make()
+    let start=if s.terminal {
+      let mut terms=List<usize>.make()
+      let mut field:usize=0
+      while field<getters.length() {
+        let value:u8=if seed==field+1 {1} else {0}
+        run values.append(value)
+        run terms.append(run Eval.encodeWord(&mut core,&labels,Word.fromU64(u8.toU64(value)),256))
+        field=field+1
+      }
+      if s.creating {state} else {run Eval.data(&mut core,&labels,stateConstructor,terms.asSlice())}
+    } else {state}
     let mut args=List<u8>.make()
-    let mut data=run Bytes.copy(&s.selector)
+    let mut data=if s.creating {Bytes.make()} else {run Bytes.copy(&s.selector)}
     let mut expected=run core.put(Core.REF,1,u32.toUsize(s.answers.index),0,0)
-    let mut digits=trial
+    let mut digits=trial/(contexts*seeds)
     i=0
     while i<s.arity {
       let n=usize.toU8(digits%3)
@@ -208,11 +299,44 @@ pub effect fn find(b:&mut Book,method:&[u8]) -> Hit ! CheckError | Search | OutO
       expected=run core.put(Core.APP,2,expected,w,0)
       i=i+1
     }
-    let result=run Eval.evaluate(&b.*,&mut core,s.entry,state,&context,data.asSlice(),&[])
+    let result=run Eval.evaluate(&b.*,&mut core,s.entry,start,&context,data.asSlice(),&[])
     let mut budget:usize=10000000
+    let mut expectedState=start
+    let mut expectedRevert=false
+    if s.terminal {
+      let env=run Eval.environment(&mut core,&labels,&context)
+      let balance=run Eval.encodeWord(&mut core,&labels,context.balance,256)
+      let receipt=run Eval.apply(&mut core,expected,&[env,start,balance])
+      let mut tagged=run Eval.tagged(&mut core,receipt,&mut budget)
+      if tagged.tag==lookupName(&b.*,b"terminal__receipts_3a_Returned") {expectedState=run Eval.take(&mut core,&mut tagged.fields,&mut budget)}
+      else if tagged.tag==lookupName(&b.*,b"terminal__receipts_3a_Reverted") {expectedRevert=true}
+      else {fail Search.Unsupported}
+      expected=run Eval.take(&mut core,&mut tagged.fields,&mut budget)
+      run Eval.end(&mut core,&labels,tagged.fields,&mut budget)
+    }
     let wanted=run Eval.decodeBytes(&mut core,&labels,expected,&mut budget)
-    if result.reverted || !equal(result.output.asSlice(),wanted.asSlice()) {
-      let hit=Hit{reverted:result.reverted,args:move args,input:move data,actual:move result.output,specified:move wanted}
+    let mut hit=Hit{reverted:result.reverted,args:move args,input:move data,actual:move result.output,specified:move wanted,
+      specifiedRevert:expectedRevert,field:Bytes.make(),before:move values,payment:payment,readOnly:context.readOnly,actualField:Word.zero(),specifiedField:Word.zero()}
+    let disagree=hit.reverted!=expectedRevert || !equal(hit.actual.asSlice(),hit.specified.asSlice())
+    if s.terminal && !disagree && !hit.reverted {
+      i=0
+      while i<getters.length() {
+        let index=u32.toUsize(getters.get(i).index)
+        let getter=run core.put(Core.REF,1,index,0,0)
+        let actual=run Eval.apply(&mut core,getter,&[result.state])
+        let specified=run Eval.apply(&mut core,getter,&[expectedState])
+        let x=run Eval.decodeWord(&mut core,&labels,actual,256,&mut budget)
+        let y=run Eval.decodeWord(&mut core,&labels,specified,256,&mut budget)
+        if x.compare(y)!=0 {
+          hit.actualField=x
+          hit.specifiedField=y
+          hit.field=run Bytes.copy(b.names.asSlice()[index].asSlice())
+          break
+        }
+        i=i+1
+      }
+    }
+    if disagree || hit.field.length()!=0 {
       run proof(&mut b.*,s,&hit)
       return move hit
     }
