@@ -1110,7 +1110,7 @@ effect fn patternBinding(st:&State,m:&Module,name:Bytes) -> Bytes ! ElabError | 
   return move name
 }
 
-effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scope:&mut List<Binding>,inputs:&[Binding],steps:&mut List<PatternStep>,depth:usize) -> usize
+effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scrutinee:Quantity,scope:&mut List<Binding>,inputs:&[Binding],steps:&mut List<PatternStep>,depth:usize) -> usize
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>64 {fail ElabError.Unsupported}
   let zero=take(&mut arm.*,b"0n")
@@ -1145,16 +1145,19 @@ effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scop
     if j!=0 {run need(&mut arm.*,b",")}
     run steps.append(project)
     let saved=arm.at
-    let quantity=q(&mut arm.*)
+    let mark=q(&mut arm.*)
+    let field=st.ctors.asSlice()[index].fields.get(j)
+    let quantity=if field.quantity==Quantity.Erased || mark==Quantity.Erased {Quantity.Erased}
+      else if scrutinee==Quantity.Copyable || field.quantity==Quantity.Copyable {Quantity.Copyable}
+      else {mark}
     let name=run symbolName(&mut arm.*)
     ws(&mut arm.*)
     let nested=arm.at<arm.text.length && (arm.text[arm.at]==123 || arm.text[arm.at]==46)
     if nested {
-      let field=st.ctors.asSlice()[index].fields.get(j)
-      if quantity!=Quantity.Affine || field.typeId.index==u32.MAX {fail ElabError.Unsupported}
+      if mark!=Quantity.Affine || quantity==Quantity.Erased || field.typeId.index==u32.MAX {fail ElabError.Unsupported}
       arm.at=saved
       let owner=run datatypeHead(&mut st.*,field.typeId)
-      drop run pattern(&mut st.*,m,&mut arm.*,owner,&mut scope.*,inputs,&mut steps.*,depth+1)
+      drop run pattern(&mut st.*,m,&mut arm.*,owner,quantity,&mut scope.*,inputs,&mut steps.*,depth+1)
       j=j+1
       continue
     }
@@ -1322,8 +1325,31 @@ effect fn pushBinding(scope:&mut List<Binding>,binding:&Binding) -> () ! OutOfMe
   run scope.append(Binding{name:run Bytes.copy(binding.name.asSlice()),typeId:binding.typeId,q:binding.q})
 }
 
+// An empty match eliminates the empty constructor tag. The kernel checks the
+// scrutinee in the refined branch, where e.g. a dependent family can reduce
+// to Empty even when its unreduced head is an ordinary source function.
+effect fn emptyMatch(st:&mut State,m:&Module,scope:&List<Binding>,start:usize,bound:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut header=Cursor{text:line(m,start),at:0}
+  run keyword(&mut header,b"match")
+  let input=run symbolName(&mut header)
+  run need(&mut header,b":")
+  run end(&mut header)
+  let mut i=bound
+  while i<scope.length() && !equal(scope.asSlice()[i].name.asSlice(),input.asSlice()) {i=i+1}
+  if i==scope.length() || scope.asSlice()[i].q==Quantity.Erased {fail ElabError.Unsupported}
+  let empty=run add(&mut st.book,Term.Efq)
+  let mut term=run add(&mut st.book,Term.Prj{handler:empty})
+  while i>bound {
+    i=i-1
+    term=run add(&mut st.book,Term.Lam{quantity:scope.asSlice()[i].q,body:term})
+  }
+  return term
+}
+
 effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize,last:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
+  if last==start+1 {return run emptyMatch(&mut st.*,m,&scope.*,start,0)}
   let mut header=Cursor{text:line(m,start),at:0}
   run keyword(&mut header,b"match")
   let mut at:usize=0
@@ -1378,7 +1404,7 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
         let unit=run intern(&mut st.book,b"()")
         run steps.append(PatternStep{action:PatternAction.Match,quantity:Quantity.Affine,tag:unit})
         usize.MAX
-      } else {run pattern(&mut st.*,m,&mut arm,parents.get(j),&mut locals,inputs,&mut steps,0)}
+      } else {run pattern(&mut st.*,m,&mut arm,parents.get(j),scope.asSlice()[positions.get(j)].q,&mut locals,inputs,&mut steps,0)}
       if j+1<positions.length() {
         let mut between=positions.get(j)+1
         while between<positions.get(j+1) {
@@ -1404,10 +1430,18 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       run pushBinding(&mut locals,binding)
       j=j+1
     }
-    let mut value=run blockBody(&mut st.*,m,&mut arm,&mut locals,i+1,armEnd,0)
-    j=scope.length()
-    while j>suffix {j=j-1
-      value=run add(&mut st.book,Term.Lam{quantity:scope.asSlice()[j].q,body:value})
+    let mut nested=Cursor{text:if i+1<armEnd {line(m,i+1)} else {b""},at:0}
+    ws(&mut arm)
+    let empty=arm.at==arm.text.length && armEnd==i+2 && take(&mut nested,b"match") &&
+      nested.at<nested.text.length && white(nested.text[nested.at])
+    let value=if empty {run emptyMatch(&mut st.*,m,&locals,i+1,bindings)} else {
+      let mut term=run blockBody(&mut st.*,m,&mut arm,&mut locals,i+1,armEnd,0)
+      j=scope.length()
+      while j>suffix {
+        j=j-1
+        term=run add(&mut st.book,Term.Lam{quantity:scope.asSlice()[j].q,body:term})
+      }
+      term
     }
     run selected.append(rows.length())
     run rows.append(CaseRow{patterns:move patterns,term:value,bindings:bindings})
@@ -1981,16 +2015,16 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
   run keyword(&mut c,b"def")
   let symbol=run symbolName(&mut c)
   let continuation=c.at
-  if owner(m,symbol.asSlice()).length!=0 && take(&mut c,b".") {
-    let name=run symbolName(&mut c)
-    let module=owner(m,symbol.asSlice())
-    if module.length==0 {fail ElabError.Unsupported}
-    let path=run dotted(&mut c,name.asSlice())
-    let key=run qualified(&st.*,module,path.asSlice())
-    let ix=lookupName(&st.book,key.asSlice())
-    if ix==usize.MAX {fail ElabError.Unsupported}
-    let d=definition(&st.book,NameId{index:usize.toU32(ix)})
-    if d==usize.MAX || !st.pending.get(d) {fail ElabError.Invalid}
+  let module=owner(m,symbol.asSlice())
+  let imported=module.length!=0 && take(&mut c,b".")
+  let first=if imported {run symbolName(&mut c)} else {run Bytes.copy(symbol.asSlice())}
+  let proofPath=run dotted(&mut c,first.asSlice())
+  let candidate=run qualified(&st.*,if imported {module} else {m.name.asSlice()},proofPath.asSlice())
+  let ix=lookupName(&st.book,candidate.asSlice())
+  let d=if ix==usize.MAX {usize.MAX} else {definition(&st.book,NameId{index:usize.toU32(ix)})}
+  if imported || (d!=usize.MAX && st.pending.get(d)) {
+    if d==usize.MAX {fail ElabError.Unsupported}
+    if !st.pending.get(d) {fail ElabError.Invalid}
     let mut ty=st.book.defs.asSlice()[d].annotation
     run need(&mut c,b"(")
     if !take(&mut c,b")") {
