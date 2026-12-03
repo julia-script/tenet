@@ -24,23 +24,25 @@ pub const CALLER:u8=0xf8
 const DIGEST:u8=0xf9
 const ALTERNATIVES:u8=0xfa
 const CONDITIONAL:u8=0xfb
+pub const INIT_ARGUMENT:u8=0xfc
 pub const OTHER:usize=usize.MAX
 pub struct Node {pub op:u8,pub value:Word,pub a:usize,pub b:usize}
 impl Copy for Node {}
 pub struct Bounds {pub low:Word,pub high:Word}
 impl Copy for Bounds {}
 pub struct Inputs<'a> {
-  pub size:Bounds,pub imageSize:Bounds,pub funded:bool,pub addresses:u64,pub dirty:u64,pub selector:usize,pub selectors:&'a [u32],
+  pub size:Bounds,pub imageSize:Bounds,pub funded:bool,pub addresses:u64,pub dirty:u64,pub creating:bool,pub selector:usize,pub selectors:&'a [u32],
 }
 pub struct Assignment {pub temporary:bool,pub slot:usize,pub value:usize}
 impl Copy for Assignment {}
 pub struct Store {
   pub writes:List<Assignment>,
+  pub fresh:bool,
   // An event encodes topic count, data word count, then both ordered ranges.
   pub logs:List<usize>,
 }
 impl Store {
-  pub fn empty() -> Store {return Store{writes:List<Assignment>.make(),logs:List<usize>.make()}}
+  pub fn empty() -> Store {return Store{writes:List<Assignment>.make(),fresh:false,logs:List<usize>.make()}}
   pub effect fn write(self:&mut Self,temporary:bool,slot:usize,value:usize) -> () ! Refusal | OutOfMemoryError ? &mut Allocator {
     if self.writes.length()>=256 {fail Refusal.Unsupported}
     run self.writes.append(Assignment{temporary:temporary,slot:slot,value:value})
@@ -93,7 +95,7 @@ impl Arena {
     return run self.node(DIGEST,Word.zero(),key,base)
   }
   pub effect fn read(self:&mut Self,store:&Store,temporary:bool,key:usize) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
-    let mut result=run self.atom(if temporary {INITIAL_TRANSIENT} else {INITIAL_STORAGE},key)
+    let mut result=if store.fresh {run self.natural(0)} else {run self.atom(if temporary {INITIAL_TRANSIENT} else {INITIAL_STORAGE},key)}
     let a=self.nodes.get(key)
     let mut i:usize=0
     while i<store.writes.length() {
@@ -146,7 +148,7 @@ impl Arena {
   fn bounds(self:&Self,id:usize,inputs:&Inputs<'_>) -> Bounds {
     let n=self.nodes.get(id)
     if n.op==CONSTANT {return Bounds{low:n.value,high:n.value}}
-    if n.op==DATA && n.a>=4 && (n.a-4)%32==0 && isAddress(inputs.addresses,(n.a-4)/32) {
+    if (n.op==DATA || n.op==INIT_ARGUMENT) && n.a>=4 && (n.a-4)%32==0 && isAddress(inputs.addresses,(n.a-4)/32) {
       let limit=Word.fromU64(1).shiftLeft(Word.fromU64(160))
       if isAddress(inputs.dirty,(n.a-4)/32) {return Bounds{low:limit,high:Word.zero().bitNot()}}
       return Bounds{low:Word.zero(),high:limit.wrappingSub(Word.fromU64(1))}
@@ -154,7 +156,7 @@ impl Arena {
     if n.op==CALLER {
       return Bounds{low:Word.zero(),high:Word.fromU64(1).shiftLeft(Word.fromU64(160)).wrappingSub(Word.fromU64(1))}
     }
-    if n.op==0x1c && self.nodes.get(n.a).op==DATA && self.nodes.get(n.b).op==CONSTANT {
+    if n.op==0x1c && (self.nodes.get(n.a).op==DATA || self.nodes.get(n.a).op==INIT_ARGUMENT) && self.nodes.get(n.b).op==CONSTANT {
       let input=self.bounds(n.a,inputs)
       let shift=self.nodes.get(n.b).value
       return Bounds{low:input.low.shiftRight(shift),high:input.high.shiftRight(shift)}
@@ -230,7 +232,7 @@ impl Arena {
         Flat.Parameter{index} => {
           let k=u32.toUsize(index)
           if k>=p.parameters {fail Refusal.Unsupported}
-          run self.atom(DATA,4+32*k)
+          run self.atom(if inputs.creating {INIT_ARGUMENT} else {DATA},4+32*k)
         }
         Flat.Environment{fact} => {
           if fact!=Fact.Value && fact!=Fact.Caller {fail Refusal.Unsupported}
