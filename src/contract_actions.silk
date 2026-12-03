@@ -17,7 +17,7 @@ import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
-pub struct Lens {pub name:Span,pub member:Span,pub read:TermId,pub write:TermId,pub valueType:TermId,pub outer:usize,pub inner:usize,pub outerKey:Key,pub innerKey:Key}
+pub struct Lens {pub name:Span,pub member:Span,pub leaf:Span,pub read:TermId,pub write:TermId,pub valueType:TermId,pub outer:usize,pub inner:usize,pub outerKey:Key,pub innerKey:Key}
 impl Copy for Lens {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
 impl Copy for Step {}
@@ -103,9 +103,39 @@ effect fn mapKeys(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Sp
   }
   return move args
 }
-effect fn mapAccess(b:&mut Book,f:Lens,keys:&List<TermId>,state:TermId,value:TermId,write:bool) -> TermId
+effect fn typedMapAccess(b:&mut Book,leaf:&[u8],f:Lens,keys:&List<TermId>,table:TermId,value:TermId,write:bool) -> TermId
+  ! OutOfMemoryError ? &mut Allocator {
+  let ty=run ABI.representation(&mut b.*,leaf)
+  let n=run nat(&mut b.*,f.outer)
+  let width=run nat(&mut b.*,ABI.bits(leaf))
+  let rawZero=run call(&mut b.*,b"Word.zero",&[width],0)
+  let flag=equal(leaf,b"Bool")
+  let zero=if flag {run constructor(&mut b.*,b"False",&[])} else {run ABI.fromWord(&mut b.*,leaf,rawZero)}
+  let mut args=List<TermId>.make()
+  run args.append(ty)
+  run args.append(n)
+  if f.inner!=0 {run args.append(run nat(&mut b.*,f.inner))}
+  run args.append(table)
+  run args.appendSlice(keys.asSlice())
+  run args.append(if write {value} else {zero})
+  if write {
+    let v=run variable(&mut b.*,0)
+    let raw=if ABI.nominal(leaf) {run ABI.toWord(&mut b.*,leaf,v)} else {v}
+    let empty=if flag {run call(&mut b.*,b"Bool.not",&[v],0)} else {
+      let cmp=run call(&mut b.*,b"Word.cmp",&[width,raw,rawZero],0)
+      run call(&mut b.*,b"Cmp.is__eq",&[cmp],0)
+    }
+    run args.append(run lam(&mut b.*,Quantity.Affine,empty))
+  }
+  let fnName=if f.inner==0 {if write {b"map__words_3a_leaf__put"} else {b"map__words_3a_leaf__at"}}
+    else {if write {b"map__words_3a_pair__leaf__put"} else {b"map__words_3a_pair__leaf__at"}}
+  return run call(&mut b.*,fnName,args.asSlice(),1)
+}
+effect fn mapAccess(b:&mut Book,source:&[u8],f:Lens,keys:&List<TermId>,state:TermId,value:TermId,write:bool) -> TermId
   ! OutOfMemoryError ? &mut Allocator {
   let table=run apply(&mut b.*,f.read,&[state],0)
+  let leaf=CS.bytes(source,f.leaf)
+  if !equal(leaf,b"U256") {return run typedMapAccess(&mut b.*,leaf,f,keys,table,value,write)}
   if f.outer!=160 || (f.inner!=0 && f.inner!=160) {
     let n=run nat(&mut b.*,f.outer)
     if f.inner==0 {
@@ -150,7 +180,7 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
     let st=run variable(&mut b.*,0)
     if f.outer!=0 {
       let keys=run mapKeys(&mut b.*,&mut c.*,ctx,locals,f,depth)
-      return run mapAccess(&mut b.*,f,&keys,st,st,false)
+      return run mapAccess(&mut b.*,ctx.source,f,&keys,st,st,false)
     }
     return run apply(&mut b.*,f.read,&[st],0)
   }
@@ -700,7 +730,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       let value=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
       run CS.done(&mut row)
       let st=run variable(&mut b.*,0)
-      let fieldValue=if f.outer==0 {value} else {run mapAccess(&mut b.*,f,&keys,st,value,true)}
+      let fieldValue=if f.outer==0 {value} else {run mapAccess(&mut b.*,ctx.source,f,&keys,st,value,true)}
       let updated=run apply(&mut b.*,f.write,&[fieldValue,st],0)
       let transform=run closure(&mut b.*,updated)
       let assigned=run call(&mut b.*,b"access_3a_assign",&[state,transform],1)

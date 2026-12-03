@@ -11,6 +11,7 @@ import tempfile
 
 from uniform_packed_state import scalar_fields
 from uniform_banked_layout import Layout
+import uniform_map_values
 
 
 def data(tag, *fields):
@@ -168,7 +169,7 @@ def check_scalar_projection(specs, fields, mapping, base_slots, constants):
         raise ValueError("overlapping physical fields in the reference projection")
 
 
-def source_state(name, fields, account, mapping, paths, layout=None, constants=None, scalar_specs=None, code=b"", key_widths=None):
+def source_state(name, fields, account, mapping, paths, layout=None, constants=None, scalar_specs=None, code=b"", key_widths=None, leaf_types=None):
     if layout is not None and not mapping and not scalar_specs:
         return data(name, *(word(value, bits) for value, bits in scalar_fields(layout, fields, account)))
     slots = {int(k, 16): int(v, 16) for k, v in account.get("storage", {}).items() if int(v, 16)}
@@ -203,10 +204,14 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
         values.append(data("access_3a_TransientSlot", encoded) if "transient" in spec else encoded)
     if transient:
         raise ValueError("unaccounted reference transient storage")
+    typed_entries = {field: [] for field in leaf_types or {}}
     for index, value in sorted(slots.items()):
         if index not in paths:
             raise ValueError(f"missing declared mapping preimage for storage slot {index:#x}")
         base, *keys = paths[index]
+        if base in typed_entries:
+            typed_entries[base].append((keys, value))
+            continue
         widths = (key_widths or {}).get(base, [160] * len(keys))
         words = [word(k, n) for k, n in zip(keys, widths)]
         args = [values[base], *words, word(value, 256)]
@@ -219,6 +224,8 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
             action = "map__words_3a_put__word" if len(keys) == 1 else "map__words_3a_put__pair"
             args = ["+" + natural(n) for n in widths] + args
         values[base] = applications(action, *args)
+    for field, entries in typed_entries.items():
+        values[field] = uniform_map_values.trie(entries, key_widths[field], leaf_types[field], word, natural, data, applications)
     return data(name, *values)
 
 
@@ -262,6 +269,9 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     entered = state(corpus, case["at_entry"], address)
     funded = integer(entered, "balance")
     reverted = case["status"] != "success"
+    leaves = corpus.get("leafTypes", {})
+    if leaves and uniform_map_values.padding(before, paths, leaves) != uniform_map_values.padding(after, paths, leaves):
+        raise ValueError("changed unused bits in a typed mapping slot")
     physical = corpus.get("bankedLayout")
     if physical and physical.padding(before) != physical.padding(after):
         raise ValueError("frame changed padding or unrelated physical storage")
@@ -270,7 +280,7 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
             return physical.state(state_name, account, data, word)
         code = blob(corpus, account["code"]) if corpus.get("projectedScalars") and account.get("code") else b""
         return source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"),
-                            constants, corpus.get("projectedScalars"), code, corpus.get("keyWidths"))
+                            constants, corpus.get("projectedScalars"), code, corpus.get("keyWidths"), leaves)
 
     initial = "empty__state" if create else typed(entered)
     expected_state = typed(after)
@@ -350,39 +360,46 @@ def subject_frames(corpus):
     return targets, foreign
 
 
-def check_spare_bit(corpus, cases, config):
-    # Flip one unowned bit in a recorded account and rehash the receipt's
-    # state. The source representation is unchanged; the raw storage check
-    # must still reject, independently for each bank present in the layout.
-    layout = corpus["bankedLayout"]
-    for bank in {bank for bank, _ in layout.fields}:
-        partial = next(((slot, mask) for (transient, slot), mask in layout.used.items()
-                        if transient == bank and mask.bit_count() < 256), None)
-        if not partial:
-            continue
-        slot, mask = partial
-        unused = ((1 << 256) - 1) ^ mask
-        bit = unused & -unused
-        altered = next(c.copy() for c in cases if c["kind"] != "create" and c["status"] == "success")
-        address = altered["address"]
-        accounts = corpus["states"][altered["after"]].copy()
-        account = accounts[address].copy()
-        cells_name = "transient" if bank else "storage"
-        cells = account.get(cells_name, {}).copy()
-        pointer = hex(slot)
-        cells[pointer] = hex(int(cells.get(pointer, "0x0"), 16) ^ bit)
-        account[cells_name] = cells
-        accounts[address] = account
-        encoded = json.dumps(accounts, sort_keys=True, separators=(",", ":")).encode()
-        altered["after"] = hashlib.sha256(encoded).hexdigest()
-        changed = dict(corpus, states={**corpus["states"], altered["after"]: accounts})
-        try:
-            proposition(changed, len(cases), altered, config.state, config.fields, {}, {}, BytePool())
-        except ValueError as error:
-            if str(error) != "frame changed padding or unrelated physical storage":
-                raise
-        else:
-            raise ValueError(f"spare-bit change in {cells_name} passed the receipt check")
+def reject_spare_bit(corpus, cases, config, mapping, paths, bank, slot, mask, diagnostic):
+    unused = ((1 << 256) - 1) ^ mask
+    bit = unused & -unused
+    altered = next(c.copy() for c in cases if c["kind"] != "create" and c["status"] == "success")
+    address = altered["address"]
+    accounts = corpus["states"][altered["after"]].copy()
+    account = accounts[address].copy()
+    cells = account.get(bank, {}).copy()
+    pointer = hex(slot)
+    cells[pointer] = hex(int(cells.get(pointer, "0x0"), 16) ^ bit)
+    account[bank] = cells
+    accounts[address] = account
+    encoded = json.dumps(accounts, sort_keys=True, separators=(",", ":")).encode()
+    altered["after"] = hashlib.sha256(encoded).hexdigest()
+    changed = dict(corpus, states={**corpus["states"], altered["after"]: accounts})
+    try:
+        proposition(changed, len(cases), altered, config.state, config.fields, mapping, paths, BytePool())
+    except ValueError as error:
+        if str(error) != diagnostic:
+            raise
+    else:
+        raise ValueError(f"spare-bit change in {bank} passed the receipt check")
+
+
+def check_spare_bits(corpus, cases, config, mapping, paths):
+    # Flip a physically unowned bit without changing any source observation.
+    if "bankedLayout" in corpus:
+        layout = corpus["bankedLayout"]
+        for bank in {bank for bank, _ in layout.fields}:
+            partial = next(((slot, mask) for (transient, slot), mask in layout.used.items()
+                            if transient == bank and mask.bit_count() < 256), None)
+            if partial:
+                reject_spare_bit(corpus, cases, config, {}, {}, "transient" if bank else "storage",
+                                 *partial, "frame changed padding or unrelated physical storage")
+    for field, kind in corpus.get("leafTypes", {}).items():
+        bits = uniform_map_values.SCALARS[kind][2]
+        if bits < 256:
+            slot = next(k for k, path in paths.items() if path[0] == field)
+            reject_spare_bit(corpus, cases, config, mapping, paths, "storage", slot, (1 << bits) - 1,
+                             "changed unused bits in a typed mapping slot")
 
 
 def export_observer(tenet, original_file, source, book):
@@ -413,6 +430,7 @@ def main():
                       help="frozen generated corpus containing the reference solc layout, including struct members")
     args.add_argument("--transient-member", action="append", default=[], metavar="INDEX:SLOT:OFFSET:TYPE",
                       help="insert a transient field into the source tuple using its independently known Solidity layout")
+    args.add_argument("--mapping-layout", type=Path, help="authenticated Solidity layout for typed map leaves")
     args.add_argument("--keys", action="append", default=[], metavar="FIELD:WIDTH[:WIDTH]",
                       help="trie key widths, in Solidity storage hashing order")
     args.add_argument("--scalar", action="append", default=[], metavar="FIELD:BANK:SLOT:BITS[:TYPE]",
@@ -463,6 +481,9 @@ def main():
             raise ValueError("incorrect trie key widths for the specified mapping")
         widths[field] = parts
     corpus["keyWidths"] = widths
+    if config.mapping_layout:
+        schema = json.loads(gzip.decompress(config.mapping_layout.read_bytes()))["storageLayout"]
+        corpus["leafTypes"] = uniform_map_values.checked_leaves(schema, mapping, base_slots, widths)
     if config.solidity_layout:
         if mapping or constants or config.scalar:
             raise ValueError("mixed physical projections must be described by one schema")
@@ -473,9 +494,9 @@ def main():
         if len(physical.fields) != config.fields:
             raise ValueError("source field count disagrees with the Solidity layout")
         corpus["bankedLayout"] = physical
-        if config.check_negative:
-            check_spare_bit(corpus, cases, config)
     paths = mapping_paths(corpus, mapping, base_slots, widths)
+    if config.check_negative:
+        check_spare_bits(corpus, cases, config, mapping, paths)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
