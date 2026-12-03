@@ -1,0 +1,9 @@
+import Base
+def first(~x: Nat,~y: Nat,k: Unit) -> Nat: x
+def relay(~a: Nat,~b: Nat,k: Unit) -> Nat: first(b,a,k)
+def swap_one() -> {relay(0n,2n,Unit{}) == 2n : Nat}: {==}
+def swap_two() -> {relay(3n,0n,Unit{}) == 0n : Nat}: {==}
+def with_constant(~n: Nat,k: Unit) -> Nat: first(n,4n,k)
+def nested(~n: Nat,k: Unit) -> Nat: relay(n,0n,k)
+def kept_constant() -> {with_constant(7n,Unit{}) == 7n : Nat}: {==}
+def used_nested() -> {nested(3n,Unit{}) == 0n : Nat}: {==}
