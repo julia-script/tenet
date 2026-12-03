@@ -472,7 +472,9 @@ pub effect fn lawsCore(dir:&Path,laws:&Path,contract:&Path) -> i32 ! FileError |
   }
 }
 
-effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path>, verdict: bool, build: bool, allowUnsafe:bool) -> i32
+struct CandidateImage { creation: Bytes, runtimeCode: Bytes }
+
+effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path>, verdict: bool, build: bool, allowUnsafe:bool, candidate:&Option<CandidateImage>) -> i32
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
   run files.append(run Path.fromBytes(source.rawBytes()))
@@ -533,6 +535,26 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
         drop error
         run write(b"checked helper could not be lowered to supported EVM word operations\n",true)
         return 1
+      }
+      if let Option<CandidateImage>.Some {value:image} = &candidate.* {
+        let mut starts=List<usize>.make()
+        let validation=run Effect.result(Artifact.validationGoals(&inputs.contracts.asSlice()[0],module.asSlice(),image.creation.asSlice(),image.runtimeCode.asSlice(),&mut starts))
+        let goals=match move validation {
+          Result<Bytes,BackendError | OutOfMemoryError>.Success{value} => move value
+          Result<Bytes,BackendError | OutOfMemoryError>.Failure{error} => match move error {
+            BackendError why => {drop why
+              run write(b"validator rejected candidate instructions\n",true)
+              return 1}
+            OutOfMemoryError oom => {fail move oom}
+          }
+        }
+        let comparison=run Path.join(scratch,"candidate.bend")
+        run FileSystem.writeFile(&comparison,goals.asSlice())
+        run write(b"checking candidate refinement obligations\n",true)
+        let result=run checkedModule(scratch,dir,b"candidate",false,true,false,inputs.trustSyntax)
+        if !result.isSome() {return 1}
+        run write(b"candidate refinement checked\n",false)
+        return 0
       }
       let uris = run sourceUris(&files)
       let trustReport=run FileSystem.readFile(&reportPath)
@@ -737,6 +759,14 @@ effect fn checkBook(book:&Book) -> Bytes ! FormatError | LiveError | CheckError 
   let mut index: usize = 0
   let checked = run Effect.result(KernelLive.check(book,&mut index))
   if let Result<(),LiveError | OutOfMemoryError>.Failure {error} = move checked {
+    match &error {
+      OutOfMemoryError _ => {
+        run write(b"native kernel exhausted memory\n",true)
+        fail move error}
+      LiveError why => {if why==LiveError.Limit {
+        run write(b"native live traversal budget exceeded\n",true)
+        fail move error}}
+    }
     run write(b"native live check rejected ",true)
     run write(book.names.asSlice()[u32.toUsize(book.defs.asSlice()[index].name.index)].asSlice(),true)
     run write(b"\n",true)
@@ -745,8 +775,12 @@ effect fn checkBook(book:&Book) -> Bytes ! FormatError | LiveError | CheckError 
   let typed = run Effect.result(KernelCheck.book(book,&mut index))
   if let Result<(),CheckError | OutOfMemoryError>.Failure {error} = move typed {
     match &error {
-      CheckError why => {if why==CheckError.OutOfFuel {run write(b"native reduction budget exceeded\n",true)}}
-      _ => {}
+      CheckError why => {if why==CheckError.OutOfFuel {
+        run write(b"native reduction budget exceeded\n",true)
+        fail move error}}
+      OutOfMemoryError _ => {
+        run write(b"native kernel exhausted memory\n",true)
+        fail move error}
     }
     run write(b"native type check rejected ",true)
     if index<book.defs.length() {run write(book.names.asSlice()[u32.toUsize(book.defs.asSlice()[index].name.index)].asSlice(),true)}
@@ -810,6 +844,24 @@ effect fn pinned(dir: &Path) -> bool ! FileError | OutOfMemoryError ? &mut FileS
 
 pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
   ! FileError | OutOfMemoryError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
+  let candidate=Option<CandidateImage>.none()
+  return run runProof(dir,args,build,&candidate)
+}
+
+pub effect fn validateImage(dir:&Path,args:&[Bytes]) -> i32
+  ! FileError | OutOfMemoryError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
+  if args.length!=3 || !(equal(args[0].asSlice(),b"PROOF.tenet") || ends(args[0].asSlice(),b"/PROOF.tenet")) {
+    run write(b"usage: tenet validate-image PROOF.tenet CREATION.bin RUNTIME.bin\n",true)
+    return 2
+  }
+  let creation=run local(dir,args[1].asSlice())
+  let runtimeCode=run local(dir,args[2].asSlice())
+  let candidate=Option<CandidateImage>.some(CandidateImage{creation:run FileSystem.readFile(&creation),runtimeCode:run FileSystem.readFile(&runtimeCode)})
+  return run runProof(dir,Slice.view(args,0,1),true,&candidate)
+}
+
+effect fn runProof(dir:&Path,args:&[Bytes],build:bool,candidate:&Option<CandidateImage>) -> i32
+  ! FileError | OutOfMemoryError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut source = Option<Path>.none()
   let mut output = Option<Path>.none()
   let mut explicitVerdict = false
@@ -862,7 +914,7 @@ pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
     Option<Bytes>.None => run Path.fromBytes(b"/tmp")
   }
   let scratch = run FileSystem.temporaryDirectory(&tmpRoot, "tenet-proof-")
-  let result = run Effect.result(verify(&scratch.path, dir, &input, &output, explicitVerdict || (!build && !checkOnly), build,allowUnsafe))
+  let result = run Effect.result(verify(&scratch.path, dir, &input, &output, explicitVerdict || (!build && !checkOnly), build,allowUnsafe,candidate))
   run FileSystem.releaseIgnored(move scratch)
   return match move result {
     Result<i32, AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError>.Success { value } => value
