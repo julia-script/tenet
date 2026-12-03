@@ -21,3 +21,13 @@ python tools/pair/record.py --artifact /tmp/UniswapV2Pair.json \
   --anchor-tools ../pair-input/tools --output /tmp/uniswap-lp.json.gz
 cmp /tmp/uniswap-lp.json.gz tools/pair/uniswap-lp.json.gz
 ```
+
+## Safe token transfers
+
+The source's private `sendToken` action binds a raw bounded reply to a mutable call. Ten additional cases run the deployed original Pair's `skim` entry against a token with a controlled `transfer` reply. They compare the exact request from that call and the terminal bytes against the source action, including empty successful replies, short and trailing data, noncanonical nonzero words, and callee reverts. The private action omits the enclosing skim operations; the reference's second token always succeeds.
+
+```sh
+git worktree add --detach ../pair-transfer-input 4ab38a3acc4d4c3b9008ea18d20e5e79393dbd21
+python tools/pair/check-transfer.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-transfer-input/spike/s2/contracts/pair/pair.tenet
+```

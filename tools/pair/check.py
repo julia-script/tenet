@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 
-FROZEN = "8209475de1be2c52838aaa4d87f63e251163d863dc6da5ff9e5a28c79040a426"
+FROZEN_LP = "d7a1bf8a773b0a9753cebd2c41d2f8f54a580545137b88f9685c11fc7c4d40b1"
 
 
 def main():
@@ -18,14 +18,13 @@ def main():
     parser.add_argument("--tenet", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     args = parser.parse_args()
-    raw = args.source.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != FROZEN:
-        raise ValueError("expected the reviewed Pair source")
-    source = raw.decode()
+    source = args.source.read_text()
     lp = (source[:source.index("event Mint{")] +
           source[source.index("def add<"):source.index("def sqrt(")] +
           source[source.index("contract LiquidityPair:"):source.index("  action lock(")] +
           source[source.index("  action issue("):source.index("  action sendToken(")])
+    if hashlib.sha256(lp.encode()).hexdigest() != FROZEN_LP:
+        raise ValueError("expected the reviewed Pair LP declarations")
     root = Path(__file__).resolve().parent
     path = root / "uniswap-lp.json.gz"
     with gzip.open(path) as f:
