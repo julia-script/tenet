@@ -13,6 +13,9 @@ MODULES = [
     ("cancel.bend", "Cancel", "Can"),
     ("sums.bend", "Sums", "Su"),
     ("debits.bend", "Debits", "D"),
+    ("chain.bend", "Chain", "C"),
+    ("runtime.tenet", "Runtime", "RT"),
+    ("observations.bend", "Observations", "O"),
     ("division.bend", "Division", "Div"),
     ("shifts.tenet", "Shifts", "Sh"),
     ("checked_words.tenet", "CheckedWords", "Ck"),
@@ -53,6 +56,8 @@ def probes(module, alias):
                 ty += "<" + ",".join(arguments) + ">"
                 prefix = parameters + ","
             yield name, f"({prefix}x: {ty}) -> {ty}: x"
+            continue
+        if re.match(r"def [\w.]+\(\s*~", body):
             continue
         signature, arguments = function_signature(body[len("def " + name):])
         signature = re.sub(r"[A-Za-z_][\w]*(?:\.[\w]+)*", qualify, signature)
