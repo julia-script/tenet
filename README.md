@@ -35,6 +35,8 @@ From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `te
 
 Projects using the Bend source frontend also build offline once Bun and the pinned sources are installed. Release builds and `tenet prove --verdict` fetch a standalone BendTT executable on first use and verify its SHA-256 against the platform digest embedded in Tenet. Tenet performs the HTTPS download, hash check, and launch itself. Run `tenet verifier --install` to populate the cache and print the executable path. Subsequent checks rehash the cached bytes before launch. For offline verification, set `TENET_BENDTT` to the absolute path of the matching release asset. The same digest check applies. Only maintainers rebuilding the verifier assets need a Lean installation. [Verifier binaries](https://github.com/julia-script/tenet/releases/tag/bendtt-6180be5-lean4.34.0) · [Pinned digests](runtime/verifiers.json)
 
+On a failed uniform proof, Tenet can check a sibling `REFUTE.tenet` for a counterexample. The Vault example supplies a closed withdrawal, an inhabitant of `Vault.step -> Empty`, and evidence that the actual ABI entry reaches a payable call which breaks the named invariant. If the active kernels validate both proofs, the diagnostic identifies the contract action, invariant and source proof line. The withdrawal witness applies to the pay-before-debit mutation. [Vault witness](examples/vault/REFUTE.tenet) · [Handoff evidence](base/first_handoff.bend)
+
 To use the supplemental pinned source frontend for other projects, set its checkout path in the shell.
 
 ```sh
