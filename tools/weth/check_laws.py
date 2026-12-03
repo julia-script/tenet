@@ -30,6 +30,9 @@ def main():
         positive = root / "guarded.tenet"
         shutil.copyfile(HERE / positive.name, positive)
         subprocess.run([tenet, "prove", "--verdict", positive], check=True)
+        ledger = root / "ledger.tenet"
+        shutil.copyfile(HERE / ledger.name, ledger)
+        subprocess.run([tenet, "prove", "--verdict", ledger], check=True)
         refuter = root / "refutations.tenet"
         shutil.copyfile(HERE / refuter.name, refuter)
         rejected = subprocess.run([tenet, "prove", "--check-only", refuter], capture_output=True, text=True)
