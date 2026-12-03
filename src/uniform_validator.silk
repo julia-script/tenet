@@ -147,6 +147,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let key=run memoryWord(&mut arena,&memory,offset)
       let base=run memoryWord(&mut arena,&memory,offset+32)
       run stack.append(run arena.digest(key,base))
+    } else if op==0x30 {run stack.append(run arena.atom(W.SELF_ADDRESS,0))
     } else if op==0x33 {run stack.append(run arena.input(W.CALLER,inputs))}
     else if op==0x34 || op==0x36 || op==0x38 {
       run stack.append(run arena.input(if op==0x34 {W.VALUE} else if op==0x36 {W.SIZE} else {W.IMAGE_SIZE},inputs))
@@ -178,14 +179,15 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
         i=i+1
       }
     } else if op==0x5a {
-      if pc>=code.length || code[pc]!=0xf1 {fail Refusal.Unsupported}
+      if pc>=code.length || (code[pc]!=0xf1 && code[pc]!=0xfa) {fail Refusal.Unsupported}
       run stack.append(run arena.atom(W.AVAILABLE_GAS,pc))
-    } else if op==0xf1 {
-      if readOnly || creating || called || desired.target==W.OTHER {return false}
+    } else if op==0xf1 || op==0xfa {
+      let query=op==0xfa
+      if (readOnly && !query) || creating || called || desired.target==W.OTHER || query!=desired.query {return false}
       let gas=run pop(&mut stack)
       let to=run pop(&mut stack)
-      let payment=run pop(&mut stack)
-      drop run pop(&mut stack)
+      let payment=if query {zero} else {run pop(&mut stack)}
+      let input=run pop(&mut stack)
       let inputSize=run pop(&mut stack)
       drop run pop(&mut stack)
       let outputSize=run pop(&mut stack)
@@ -196,18 +198,36 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
         let limit=run arena.natural(2300)
         run arena.op(0x02,noPayment,limit,inputs)
       } else {run arena.atom(W.AVAILABLE_GAS,pc-1)}
-      if gas!=requestGas || to!=desired.target || payment!=desired.amount ||
-         inputSize!=zero || outputSize!=zero || !(run arena.sameStore(&handoff,&actual)) {return false}
+      if gas!=requestGas || to!=desired.target || outputSize!=zero || !(run arena.sameStore(&handoff,&actual)) {return false}
+      if query {
+        let n:usize=if desired.selfArgument {36} else {4}
+        if inputSize!=(run arena.natural(n)) {return false}
+        let offset=run arena.literal(input)
+        run space(&mut memory,offset,n,zero)
+        let selector=Word.fromU64(usize.toU64(u32.toUsize(desired.querySelector)))
+        let mut j:usize=0
+        while j<4 {
+          if (run octet(&arena,memory.get(offset+j)))!=selector.lowByte(3-j) {return false}
+          j=j+1
+        }
+        if desired.selfArgument {
+          let argument=run memoryWord(&mut arena,&memory,offset+4)
+          if argument!=(run arena.atom(W.SELF_ADDRESS,0)) {return false}
+        }
+      } else if payment!=desired.amount || inputSize!=zero {return false}
       called=true
       replyLength=match reply.size {
         ReplySize.Empty => zero
         ReplySize.Bounded => run arena.atom(W.REPLY_SIZE,1)
+        ReplySize.Short => run arena.atom(W.REPLY_SIZE,3)
+        ReplySize.Word => run arena.natural(32)
+        ReplySize.Long => run arena.atom(W.REPLY_SIZE,4)
         ReplySize.Oversize => run arena.atom(W.REPLY_SIZE,2)
       }
       run stack.append(run arena.natural(if reply.success {1} else {0}))
       actual.logs.clear()
       actual.logPrefixes.clear()
-      if reply.success {
+      if !query && reply.success {
         // Mutable callback storage is independent of every pre-call cell.
         actual.writes.clear()
         actual.generation=1
@@ -218,7 +238,15 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let source=run pop(&mut stack)
       let count=run pop(&mut stack)
       if source!=zero || count!=replyLength || !called || reply.size==ReplySize.Oversize {fail Refusal.Unsupported}
-      if count!=zero {
+      if desired.query && reply.success && reply.size==ReplySize.Word {
+        run space(&mut memory,destination,32,zero)
+        let value=run arena.atom(W.REPLY_WORD,if reply.dirty {1} else {0})
+        let mut j:usize=0
+        while j<32 {
+          memory.set(destination+j,Byte{id:value,part:j})
+          j=j+1
+        }
+      } else if count!=zero {
         if destination>LIMIT-4096 {fail Refusal.Unsupported}
         copied=Option<usize>.some(destination)
       }
@@ -321,17 +349,18 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
 effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
                method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
   let mut replies:usize=1
-  if accepts && !readOnly && !creating {
+  if accepts && !creating {
     let program=&contract.methods.asSlice()[method].value
     let mut i:usize=0
     while i<program.nodes.length() {
-      if let Flat.Send{..}=program.nodes.get(i) {replies=6}
+      if let Flat.Send{..}=program.nodes.get(i) {if !readOnly {replies=6}}
+      if let Flat.StaticQuery{..}=program.nodes.get(i) {replies=12}
       i=i+1
     }
   }
   let mut reply:usize=0
   while reply<replies {
-    let response=W.replyClass(reply)
+    let response=if replies==12 {W.queryReply(reply)} else {W.replyClass(reply)}
     if accepts {
       let m=if creating {&contract.initializer} else {&contract.methods.asSlice()[method]}
       let mut i:usize=0
