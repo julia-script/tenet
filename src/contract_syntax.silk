@@ -82,8 +82,36 @@ effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>,storage:bool) -> Pa
     run need(&mut c.*,b">")
     if inner!=0 {run need(&mut c.*,b">")}
     typeName.end=c.at
-  } else if ABI.spelling(bytes(c.source,typeName)).length==0 {fail ContractError.Unsupported}
+  } else if !ABI.known(bytes(c.source,typeName)) {fail ContractError.Unsupported}
   return Parameter{name:name,typeName:typeName,quantity:q,outer:outer,inner:inner}
+}
+pub effect fn resultType(c:&mut Cursor<'_>) -> Span ! ContractError {
+  skip(&mut c.*)
+  let start=c.at
+  if !take(&mut c.*,b"(") {return run ident(&mut c.*)}
+  let mut count:usize=0
+  while true {
+    let item=run ident(&mut c.*)
+    let ty=bytes(c.source,item)
+    if !ABI.known(ty) || ABI.dynamic(ty) {fail ContractError.Unsupported}
+    count=count+1
+    if take(&mut c.*,b")") {break}
+    run need(&mut c.*,b",")
+  }
+  if count<2 {fail ContractError.Syntax}
+  return Span{start:start,end:c.at}
+}
+pub fn sameType(source:&[u8],a:Span,b:Span) -> bool {
+  let mut x=Cursor{source:source,at:a.start,end:a.end}
+  let mut y=Cursor{source:source,at:b.start,end:b.end}
+  while true {
+    skip(&mut x)
+    skip(&mut y)
+    if x.at==x.end || y.at==y.end {return x.at==x.end && y.at==y.end}
+    if source[x.at]!=source[y.at] {return false}
+    x.at=x.at+1
+    y.at=y.at+1
+  }
 }
 pub fn after(tree:&Syntax,node:usize) -> usize {
   let indent=tree.nodes.get(node).indent
@@ -128,7 +156,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
         if field.parent!=i {fail ContractError.Syntax}
         let mut child=row(source,tree,j)
         let value=run parameter(&mut child,&out.fields,true)
-        if value.outer==0 && !equal(bytes(source,value.typeName),b"U256") {fail ContractError.Unsupported}
+        if value.outer==0 && ABI.bits(bytes(source,value.typeName))==0 {fail ContractError.Unsupported}
         run done(&mut child)
         run out.fields.append(value)
         j=j+1
@@ -146,9 +174,9 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
       if !take(&mut c,b")") {
         while true {
           let arg=run parameter(&mut c,&args,false)
-          if legacyWords && ABI.dynamic(bytes(source,arg.typeName)) {fail ContractError.Unsupported}
+          if legacyWords && !equal(bytes(source,arg.typeName),b"Address") && !equal(bytes(source,arg.typeName),b"U256") {fail ContractError.Unsupported}
           run args.append(arg)
-          run signature.append(ABI.spelling(bytes(source,arg.typeName)))
+          run ABI.signature(&mut signature,bytes(source,arg.typeName))
           if take(&mut c,b")") {break}
           run need(&mut c,b",")
           run signature.append(b",")
@@ -158,8 +186,8 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
       run signature.append(b")")
       let hash=keccak256(signature.asSlice())
       let mut result=Span{start:c.at,end:c.at}
-      if take(&mut c,b"->") {result=run ident(&mut c)}
-      if n.form==Form.View && ABI.spelling(bytes(source,result)).length==0 {fail ContractError.Unsupported}
+      if take(&mut c,b"->") {result=run resultType(&mut c)}
+      if n.form==Form.View && (result.start==result.end || (source[result.start]!=40 && !ABI.known(bytes(source,result)))) {fail ContractError.Unsupported}
       run need(&mut c,b":")
       skip(&mut c)
       let inlineBody=Span{start:c.at,end:c.end}

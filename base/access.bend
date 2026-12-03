@@ -26,6 +26,8 @@ def assign(-S: Data,f: Frame -> S -> S) -> C.Tx(S,Unit):
 def require_le(-S: Data,+lo: N.U256,+hi: N.U256,reason: F.Bytes) -> C.Tx(S,W.Bound(lo,hi)):
   W.need(C.Tx(S,W.Bound(lo,hi)),lo,hi,U.halt(S,W.Bound(lo,hi),reason),
     h => C.Tx.pure(S,W.Bound(lo,hi),h))
+def require(-S: Data,test: Frame -> S -> Bool,reason: F.Bytes) -> C.Tx(S,Unit):
+  C.Tx.bind(S,Bool,Unit,inspect(S,Bool,test),ok => U.guard(S,Unit,ok,reason,C.Tx.pure(S,Unit,Unit{})))
 
 def fit(-S: Data,checked: W.GuardedWord) -> C.Tx(S,N.U256):
   match checked:

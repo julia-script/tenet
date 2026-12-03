@@ -9,6 +9,8 @@ import re
 import subprocess
 import tempfile
 
+from uniform_packed_state import scalar_fields
+
 
 def data(tag, *fields):
     tail = "()"
@@ -127,7 +129,9 @@ def mapping_paths(corpus, mapping):
     return paths
 
 
-def source_state(name, fields, account, mapping, paths):
+def source_state(name, fields, account, mapping, paths, layout=None):
+    if layout is not None and not mapping:
+        return data(name, *(word(value, bits) for value, bits in scalar_fields(layout, fields, account)))
     slots = {int(k, 16): int(v, 16) for k, v in account.get("storage", {}).items() if int(v, 16)}
     if account.get("transient"):
         raise ValueError("unexpected transient storage in persistent fixture")
@@ -185,7 +189,7 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     entered = state(corpus, case["at_entry"], address)
     funded = integer(entered, "balance")
     reverted = case["status"] != "success"
-    typed = lambda account: source_state(state_name, field_count, account, mapping, paths)
+    typed = lambda account: source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"))
     initial = "empty__state" if create else typed(entered)
     expected_state = typed(after)
     if reverted and (after.get("storage", {}) != before.get("storage", {}) or
@@ -278,6 +282,9 @@ def main():
         corpus = json.load(f)
     if corpus["format"] != 1 or not corpus["cases"]:
         raise ValueError("expected nonempty v1 frozen Cancun corpus")
+    expected_source = corpus.get("tenet_source_sha256")
+    if expected_source and hashlib.sha256(config.source.read_bytes()).hexdigest() != expected_source:
+        raise ValueError("candidate Tenet source differs from the frozen Solidity control")
     cases, foreign = subject_frames(corpus)
     mapping = dict(tuple(map(int, pair.split(":"))) for pair in config.mapping)
     if any(k < 0 or k >= config.fields or depth not in (1,2) for k,depth in mapping.items()):

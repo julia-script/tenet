@@ -85,3 +85,9 @@ def receive(-T: Data,input: F.Bytes,empty: T,methods: F.Bytes -> Maybe<&2,T>) ->
   match input:
     case Nil{}: Some{empty}
     case Con{head,tail}: methods(Con{head,tail})
+
+def small_value(-T: Data,+n: Nat,+w: N.U256,rest: F.Bytes,k: Word(n) -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  +value = N.Word.low(n,N.U256.num(w))
+  Bool.pick(Maybe<&2,T>,Cmp.is_eq(Word.cmp(256n,w,N.Word.low(256n,N.Word.num(n,value)))),k(value,rest),None{})
+def small(-T: Data,+n: Nat,bs: F.Bytes,k: Word(n) -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  word(T,bs,w => rest => small_value(T,n,w,rest,k))

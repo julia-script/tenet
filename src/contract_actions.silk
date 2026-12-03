@@ -1,12 +1,15 @@
-import contract_abi as ABI
 //! Elaborate each source statement using the uniform read, write and bind
 //! operations. Locals are de Bruijn binders in source order.
+import contract_abi as ABI
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Cursor, Member, Span }
 import kernel { Book, Quantity, TermId }
-import kernel_terms { apply, call, constructor, lam, nat, reference, variable }
+import kernel_terms { apply, call, constructor, lam, literalWord, nat, reference, variable }
 import syntax { Form, Syntax, equal }
+import silk.collections.bytes { Bytes }
+import silk.num.u8
+import silk.num.u32
 import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -48,6 +51,22 @@ effect fn hex(b:&mut Book,c:&mut Cursor<'_>) -> TermId ! ContractError | OutOfMe
   }
   return value
 }
+effect fn decimalWord(b:&mut Book,c:&mut Cursor<'_>) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut bytes:[u8;32]=[0;32]
+  while c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {
+    let mut carry=u8.toU32(c.source[c.at]-48)
+    c.at=c.at+1
+    let mut i:usize=32
+    while i>0 {
+      i=i-1
+      let v=u8.toU32(bytes[i])*10+carry
+      bytes[i]=u32.toU8(v%256)
+      carry=v/256
+    }
+    if carry!=0 {fail ContractError.Syntax}
+  }
+  return run literalWord(&mut b.*,&bytes)
+}
 effect fn mapKeys(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>,f:Lens,depth:usize) -> List<TermId>
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut args=List<TermId>.make()
@@ -75,6 +94,7 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   if depth>=64 {fail ContractError.Unsupported}
   if CS.take(&mut c.*,b"0x") {return run hex(&mut b.*,&mut c.*)}
+  if c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {return run decimalWord(&mut b.*,&mut c.*)}
   let token=run CS.ident(&mut c.*)
   let key=CS.bytes(c.source,token)
   if equal(key,b"self") {
@@ -156,15 +176,36 @@ effect fn result(b:&mut Book,ctx:&Context<'_>,c:&mut Cursor<'_>,locals:&List<Spa
     return run call(&mut b.*,b"chain_3a_Tx.pure",&[ctx.state,ctx.bytes,nil],2)
   }
   let ty=CS.bytes(ctx.source,m.result)
-  let value=if ABI.dynamic(ty) {
-    let name=run CS.ident(&mut c.*)
-    let mut j:usize=0
-    while j<m.args.length() && !equal(CS.bytes(ctx.source,name),CS.bytes(ctx.source,m.args.get(j).name)) {j=j+1}
-    if j==m.args.length() || !equal(ty,CS.bytes(ctx.source,m.args.get(j).typeName)) {fail ContractError.Unsupported}
-    run variable(&mut b.*,locals.length()-j-1+2)
-  } else {run expression(&mut b.*,&mut c.*,ctx,locals,2,0)}
+  let mut output=nil
+  if ty.length!=0 && ty[0]==40 {
+    let mut types=Cursor{source:ctx.source,at:m.result.start+1,end:m.result.end}
+    run CS.need(&mut c.*,b"(")
+    let mut values=List<TermId>.make()
+    let mut names=List<Span>.make()
+    while true {
+      run names.append(run CS.ident(&mut types))
+      run values.append(run expression(&mut b.*,&mut c.*,ctx,locals,2,0))
+      if CS.take(&mut types,b")") {break}
+      run CS.need(&mut types,b",")
+      run CS.need(&mut c.*,b",")
+    }
+    run CS.need(&mut c.*,b")")
+    let mut i=values.length()
+    while i>0 {
+      i=i-1
+      output=run ABI.output(&mut b.*,CS.bytes(ctx.source,names.get(i)),values.get(i),output)
+    }
+  } else {
+    let value=if ABI.dynamic(ty) {
+      let name=run CS.ident(&mut c.*)
+      let mut j:usize=0
+      while j<m.args.length() && !equal(CS.bytes(ctx.source,name),CS.bytes(ctx.source,m.args.get(j).name)) {j=j+1}
+      if j==m.args.length() || !equal(ty,CS.bytes(ctx.source,m.args.get(j).typeName)) {fail ContractError.Unsupported}
+      run variable(&mut b.*,locals.length()-j-1+2)
+    } else {run expression(&mut b.*,&mut c.*,ctx,locals,2,0)}
+    output=run ABI.output(&mut b.*,ty,value,nil)
+  }
   run CS.done(&mut c.*)
-  let output=run ABI.output(&mut b.*,ty,value,nil)
   return run inspect(&mut b.*,ctx,output,ctx.bytes)
 }
 effect fn eventAction(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>) -> TermId
@@ -223,9 +264,47 @@ effect fn boundArguments(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals
   run CS.need(&mut row.*,b")")
   return [lo,hi]
 }
+effect fn quoted(row:&mut Cursor<'_>) -> Bytes ! ContractError | OutOfMemoryError ? &mut Allocator {
+  run CS.need(&mut row.*,b"\"")
+  let mut data=Bytes.make()
+  while row.at<row.end {
+    let mut ch=row.source[row.at]
+    row.at=row.at+1
+    if ch==34 {return move data}
+    if ch==92 {
+      if row.at>=row.end {fail ContractError.Syntax}
+      ch=row.source[row.at]
+      row.at=row.at+1
+      if ch==120 {
+        if row.end-row.at<2 {fail ContractError.Syntax}
+        let hi=digit(row.source[row.at])
+        let lo=digit(row.source[row.at+1])
+        if hi>=16 || lo>=16 {fail ContractError.Syntax}
+        ch=hi*16+lo
+        row.at=row.at+2
+      } else if ch==110 {ch=10} else if ch==114 {ch=13}
+      else if ch==116 {ch=9} else if ch==48 {ch=0}
+      else if ch!=34 && ch!=92 {fail ContractError.Unsupported}
+    }
+    run data.append(&[ch])
+  }
+  fail ContractError.Syntax
+}
 effect fn reason(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let tag=run CS.ident(&mut row.*)
+  if equal(CS.bytes(ctx.source,tag),b"Error") {
+    let mut look=Cursor{source:row.source,at:row.at,end:row.end}
+    if CS.take(&mut look,b"{") {
+      CS.skip(&mut look)
+      if look.at<look.end && look.source[look.at]==34 {
+        let bytes=run quoted(&mut look)
+        run CS.need(&mut look,b"}")
+        row.at=look.at
+        return run ABI.errorString(&mut b.*,bytes.asSlice())
+      }
+    }
+  }
   let mut index:usize=0
   while index<ctx.errors.length && !equal(CS.bytes(ctx.source,ctx.errors[index].name),CS.bytes(ctx.source,tag)) {index=index+1}
   if index==ctx.errors.length {fail ContractError.Unknown}
@@ -281,24 +360,40 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
     let stateType=run CS.ident(&mut c)
     if !equal(CS.bytes(source,stateType),CS.bytes(source,contract)) {fail ContractError.Syntax}
     run CS.need(&mut c,b",")
-    let res=run CS.ident(&mut c)
+    let res=run CS.resultType(&mut c)
     let unit=equal(CS.bytes(source,res),b"Unit")
-    if (!unit && ABI.spelling(CS.bytes(source,res)).length==0) || (m.result.start==m.result.end && !unit) ||
-      (m.result.start!=m.result.end && !equal(CS.bytes(source,res),CS.bytes(source,m.result))) {fail ContractError.Syntax}
+    if (!unit && source[res.start]!=40 && !ABI.known(CS.bytes(source,res))) || (m.result.start==m.result.end && !unit) ||
+      (m.result.start!=m.result.end && !CS.sameType(source,res,m.result)) {fail ContractError.Syntax}
     run CS.need(&mut c,b">:")
-    run CS.done(&mut c)
+    CS.skip(&mut c)
+    let inlineStatement=c.at!=c.end
+    if inlineStatement && first+1!=m.limit {fail ContractError.Syntax}
     let nil=run constructor(&mut b.*,b"Nil",&[])
     let mut term=run call(&mut b.*,b"chain_3a_Tx.pure",&[state,ctx.bytes,nil],2)
     let mut steps=List<Step>.make()
     let mut returned=false
-    i=first+1
+    i=if inlineStatement {first} else {first+1}
     while i<m.limit {
-      if tree.nodes.get(i).parent!=first || returned {fail ContractError.Unsupported}
-      let mut row=CS.row(source,tree,i)
+      if (i!=first && tree.nodes.get(i).parent!=first) || returned {fail ContractError.Unsupported}
+      let mut row=if i==first {Cursor{source:source,at:c.at,end:c.end}} else {CS.row(source,tree,i)}
       at.*=Span{start:row.at,end:row.end}
       if CS.take(&mut row,b"return ") {
         term=run result(&mut b.*,&ctx,&mut row,&locals,m,unit)
         returned=true
+      } else if CS.take(&mut row,b"Tx.require(") {
+        let left=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
+        run CS.need(&mut row,b"<")
+        let right=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
+        run CS.need(&mut row,b",")
+        let why=run reason(&mut b.*,&mut row,&ctx,&locals)
+        run CS.need(&mut row,b")")
+        run CS.done(&mut row)
+        let cmp=run call(&mut b.*,b"Word.cmp",&[ctx.width,left,right],0)
+        let flag=run call(&mut b.*,b"Cmp.is__lt",&[cmp],0)
+        let pred=run closure(&mut b.*,flag)
+        let checked=run call(&mut b.*,b"access_3a_require",&[state,pred,why],1)
+        run steps.append(Step{action:checked,result:ctx.unit,binder:Quantity.Affine})
+        run locals.append(Span{start:row.at,end:row.at})
       } else if CS.take(&mut row,b"Tx.emit(") {
         let action=run eventAction(&mut b.*,&mut row,&ctx,&locals)
         run steps.append(Step{action:action,result:ctx.unit,binder:Quantity.Affine})
@@ -328,17 +423,21 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
           if equal(CS.bytes(source,locals.get(j)),CS.bytes(source,name)) {fail ContractError.Duplicate}
           j=j+1
         }
-        run CS.need(&mut row,b":")
-        let address=CS.take(&mut row,b"Address")
-        if !address {run CS.need(&mut row,b"U256")}
-        if !address && CS.take(&mut row,b".LE") {
-          run steps.append(run proofStep(&mut b.*,&mut row,&ctx,&locals,q))
-          run locals.append(name)
-          i=i+1
-          continue
+        let mut ty=ctx.word
+        if !CS.take(&mut row,b"=") {
+          run CS.need(&mut row,b":")
+          let typeName=run CS.ident(&mut row)
+          let typeBytes=CS.bytes(source,typeName)
+          if equal(typeBytes,b"U256") && CS.take(&mut row,b".LE") {
+            run steps.append(run proofStep(&mut b.*,&mut row,&ctx,&locals,q))
+            run locals.append(name)
+            i=i+1
+            continue
+          }
+          if !ABI.known(typeBytes) {fail ContractError.Unsupported}
+          ty=run ABI.representation(&mut b.*,typeBytes)
+          run CS.need(&mut row,b"<-")
         }
-        run CS.need(&mut row,b"<-")
-        let ty=if address {run reference(&mut b.*,b"trace_3a_Address")} else {ctx.word}
         let read=if CS.take(&mut row,b"Tx.fit(") {run fit(&mut b.*,&mut row,&ctx,&locals)}
           else {
             let value=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
