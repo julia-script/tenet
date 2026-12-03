@@ -134,6 +134,26 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
             run([tenet, "prove", "--check-only", source], directory, native_env, False)
             run(["bun", frontend / "main.ts", source, "--check-only"], directory, success=False)
         library_source_parity.check(ROOT, directory, tenet, frontend, native_env, run, definitions)
+        trace = (ROOT / "base/trace.bend").read_text()
+        # Keep every trace declaration at the root so the dependency slicer
+        # cannot skip an unreferenced theorem, including the recursive ones.
+        source.write_text(trace.replace("./numbers.bend", "Tenet.Numbers")
+                              .replace("./debits.bend", "Tenet.Debits"))
+        run([tenet, "prove", "--check-only", source], directory, native_env)
+        run([tenet, "prove", "--verdict", source, "-o", "trace.bendtt"], directory)
+        checked = definitions((directory / "trace.bendtt").read_text())
+        roots = {n.replace("_", "__") for _, n, _ in foundation_source.declarations(trace)}
+        assert roots <= checked.keys()
+        # An Over frame requires its invariant and restoration proof.
+        bad = "case any Over{s, data}: Unit{}"
+        original = "case any Over{s, data}: h"
+        assert trace.count(original) == 1
+        source.write_text(source.read_text().replace(original, bad))
+        output = run([tenet, "prove", "--check-only", source], directory, native_env, False)
+        assert "rejected Frame.sound" in output, output
+        source.write_text(trace.replace(original, bad))
+        run(["bun", frontend / "main.ts", source, "--check-only"], directory, success=False)
+        print(f"{len(roots)} original frame declarations and the Frame.sound negative checked")
     print(f"{len(declarations)} upstream source declarations, {len(symbols)} kernel definitions, both kernels agree")
     for path in sorted((ROOT / "base/kernel").glob("*.bendtt")):
         residual = definitions(path.read_text())

@@ -10,7 +10,7 @@ import library_instances
 import foundation_source
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_MODULES = ("word_map", "surface", "accounts", "word_exact", "checked_words", "shifts", "division", "debits", "sums", "cancel", "algebra", "abi", "storage", "numbers", "boolean_abi", "map_words")
+SOURCE_MODULES = ("trace", "word_map", "surface", "accounts", "word_exact", "checked_words", "shifts", "division", "debits", "sums", "cancel", "algebra", "abi", "storage", "numbers", "boolean_abi", "map_words")
 BASE_SHA256 = "88187bc8e1154f7db5687acf91d93394371470155417732a02aef5c5b8313d18"
 
 
@@ -158,7 +158,6 @@ def main():
             pending.extend(re.findall(r"^import \./([^./]+)\.bend as", body.decode(), re.MULTILINE))
         return "".join(f"{digest} {name}.bend\n" for name, digest in sorted(fingerprints.items()))
     frame_modules = ["runtime", "trace", "abi", "chain", "numbers"]
-    fingerprint_text = fingerprints(frame_modules)
     result = export(source)
     imports = ["import ./runtime.bend as R", "import ./abi.bend as A", "import ./trace.bend as F",
                "import ./chain.bend as C", "import ./boolean_abi.bend as BooleanABI"]
@@ -188,7 +187,6 @@ def main():
         "def tenetProbeNext(-T: Data,h: List<&2,Word(256n)>,k: Word(256n) -> List<&2,Word(256n)> -> T,v: T) -> T: R.next_word(T,h,k,v)",
         "def tenetProbeEnd(-T: Data,h: List<&2,Word(256n)>,yes: T,no: T) -> T: R.end_words(T,h,yes,no)",
     ]
-    entry = export(frame_roots, stateful=True, extra_symbols=[h for _, h, _ in templates if h.startswith("runtime_3a_")])
     proof_modules = ["segments", "observations", "affine_segments", "algebra", "cancel", "debits", "checked_words", "word_exact", "word_map",
                      "storage", "sums", "surface", "shifts", "boolean_abi", "reply_bounds"]
     proof_imports = [f"import ./{name}.bend as Library{i}" for i, name in enumerate(proof_modules)]
@@ -211,7 +209,6 @@ def main():
         raise SystemExit("word dependency slice contains terms that were not compiled from Base source")
     source_prefixes = tuple(module.replace("_", "__") + "_3a_" for module in SOURCE_MODULES)
     for filename, content in (
-        ("stateful.bendtt", entry), ("stateful-sources.txt", fingerprint_text),
         ("library-instances.txt", "\n".join(instances) + "\n"),
         ("library-templates.txt", "".join(f"{public} {helper} {count}\n" for public, helper, count in templates)),
         ("library.bendtt", proof), ("library-sources.txt", proof_versions),
