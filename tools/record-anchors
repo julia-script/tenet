@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Record the baseline compiler's existing Cancun fixture inputs and outcomes."""
+import argparse
+from functools import partial
+import gzip
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+from anchor_observations import Corpus, canonical, digest, restore
+from eth.vm.message import Message
+from eth.vm.transaction_context import BaseTransactionContext
+from eth_abi import encode
+from eth_hash.auto import keccak
+
+ROOT = Path(__file__).resolve().parents[1]
+PROJECTS = {p.parent.name for p in (ROOT / "examples").glob("*/PROOF.tenet")}
+
+
+def load_suite(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def small_views(suite, project, artifact):
+    state, account, sender, tx, vm, runtime = suite.deploy_cancun(artifact)
+    if project == "templates":
+        for x in (0, 1, (1 << 255) + 11, (1 << 256) - 1):
+            data = keccak(b"mirror(uint256)")[:4] + x.to_bytes(32, "big")
+            result = vm.apply_message(state, Message(500_000, account, sender, 0, data, runtime, is_static=True), tx)
+            assert not result.is_error and result.output == data[4:]
+    else:
+        for static, value in ((True, 0), (False, 0), (False, 1)):
+            state.set_balance(sender, 1)
+            state.set_storage(account, 0, 7)
+            msg = Message(500_000, account, sender, value, keccak(b"clear()")[:4], runtime, is_static=static)
+            result = vm.apply_message(state, msg, tx)
+            assert result.is_error == (static or value > 0)
+            assert state.get_storage(account, 0) == (7 if result.is_error else 0)
+
+
+def walk(cases):
+    for case in cases:
+        yield case
+        yield from walk(case["children"])
+
+
+def selector_cases(suite, corpus, artifact):
+    # Some construction fixtures assert the initial state without executing
+    # the installed getter. Probe every authored ABI selector from that state.
+    created = next(c for c in walk(corpus.data["cases"])
+                   if "constructor_args" in c and c["status"] == "success")
+    account = bytes.fromhex(created["address"])
+    sender = (0xabcd).to_bytes(20, "big")
+    env = corpus.data["cases"][0]["environment"]
+    state = restore(suite.CancunVM, corpus.data, created["after"], env)
+    state.set_balance(sender, 10**18)
+    values = {"uint256": 11, "int256": -3, "bool": True, "address": sender,
+              "bytes32": bytes(range(32)), "bytes": bytes(range(33))}
+    for entry in artifact["abi"]:
+        if entry["type"] not in ("function", "receive"):
+            continue
+        kinds = [v["type"] for v in entry.get("inputs", ())]
+        payload = b""
+        if entry["type"] == "function":
+            sig = entry["name"] + "(" + ",".join(kinds) + ")"
+            payload = keccak(sig.encode())[:4] + encode(kinds,[values[t] for t in kinds])
+        for static, payment in ((False, 0), (True, 0), (False, 1)):
+            snap = state.snapshot()
+            msg = Message(3_000_000, account, sender, payment, payload, corpus.runtime, is_static=static)
+            state.computation_class.apply_message(state, msg, BaseTransactionContext(0,sender))
+            state.revert(snap)
+
+
+def record(project, artifact):
+    corpus = Corpus(project, artifact)
+    suite = load_suite("check-cli")
+    suite.CancunVM = corpus.vm()
+    if project == "vault":
+        vault = load_suite("check-vault")
+        vault.CancunVM = suite.CancunVM
+        vault.exercise("source", corpus.creation, False, None)
+    elif project in ("templates", "indicator"):
+        small_views(suite, project, artifact)
+    else:
+        exceptions = {"word-views": suite.run_cancun, "batch-payments": suite.check_batch,
+                      "checked-add": suite.check_addition, "checked-send": suite.check_kernel_send,
+                      "composed-calls": suite.check_composed, "precompiles": suite.check_precompile_views,
+                      "constructor": partial(suite.check_constructor, payable=True),
+                      "nominal-transient": partial(suite.check_nominal_storage, transient=True)}
+        check = exceptions.get(project) or getattr(suite, "check_" + project.replace("-", "_"))
+        check(artifact)
+    selector_cases(suite, corpus, artifact)
+    frames = list(walk(corpus.data["cases"]))
+    constructors = [c for c in frames if "constructor_args" in c and c["status"] == "success"]
+    calls = [c for c in frames if c["code"] == corpus.data["runtime"] and c["kind"] == "call"]
+    if not constructors or not calls:
+        raise ValueError(f"{project} lacks a successful target deployment or target call")
+    return corpus, {"root_cases": len(corpus.data["cases"]), "all_frames": len(frames),
+                    "successful_deployments":len(constructors), "runtime_calls":len(calls)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--images", type=Path, help="directory of baseline JSON artifacts named by example")
+    parser.add_argument("--tenet", type=Path, help="build artifacts using this baseline executable")
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("projects", nargs="*")
+    args = parser.parse_args()
+    if bool(args.images) == bool(args.tenet):
+        parser.error("specify exactly one of --images and --tenet")
+    selected = set(args.projects) if args.projects else PROJECTS
+    if not selected <= PROJECTS:
+        parser.error("unknown project: " + ", ".join(sorted(selected - PROJECTS)))
+    args.output.mkdir(parents=True, exist_ok=True)
+    index = {}
+    with TemporaryDirectory() as tmp:
+        for project in sorted(selected):
+            path = (args.images or Path(tmp)) / (project + ".json")
+            if args.tenet:
+                subprocess.run([args.tenet.resolve(), "build", ROOT / "examples" / project / "PROOF.tenet", "-o", path], check=True)
+            artifact = json.loads(path.read_bytes())
+            corpus, stats = record(project, artifact)
+            content = canonical(corpus.data) + b"\n"
+            # Stable gzip header on Python 3.11 and 3.12, regardless of OS.
+            with (args.output / (project + ".json.gz")).open("wb") as fp:
+                with gzip.GzipFile(fileobj=fp,filename="",mode="wb",mtime=0) as gz:
+                    gz.write(content)
+            index[project] = {"sha256": digest(content), **stats}
+            print(project, digest(content), json.dumps(stats), flush=True)
+    if selected == PROJECTS:
+        (args.output / "index.json").write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
+
+
+if __name__ == "__main__":
+    main()
