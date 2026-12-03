@@ -168,9 +168,9 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
       }
     } else {
       let pay=take(&mut c,b"payable ")
-      if n.form!=Form.View && n.form!=Form.Entry && n.form!=Form.Init && n.form!=Form.Receive {fail ContractError.Unsupported}
-      if n.form==Form.View && pay {fail ContractError.Syntax}
-      if n.form!=Form.Init && n.form!=Form.Receive {run need(&mut c,if n.form==Form.View {b"view "} else {b"entry "})}
+      if n.form!=Form.View && n.form!=Form.Entry && n.form!=Form.Action && n.form!=Form.Init && n.form!=Form.Receive && n.form!=Form.Fallback {fail ContractError.Unsupported}
+      if (n.form==Form.View || n.form==Form.Action) && pay {fail ContractError.Syntax}
+      if n.form!=Form.Init && n.form!=Form.Receive && n.form!=Form.Fallback {run need(&mut c,if n.form==Form.View {b"view "} else if n.form==Form.Action {b"action "} else {b"entry "})}
       let member=run ident(&mut c)
       run need(&mut c,b"(")
       let mut signature=run Bytes.copy(bytes(source,member))
@@ -179,7 +179,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
       if !take(&mut c,b")") {
         while true {
           let arg=run parameter(&mut c,&args,false)
-          if legacyWords && !equal(bytes(source,arg.typeName),b"Address") && !equal(bytes(source,arg.typeName),b"U256") {fail ContractError.Unsupported}
+          if n.form!=Form.Fallback && legacyWords && !equal(bytes(source,arg.typeName),b"Address") && !equal(bytes(source,arg.typeName),b"U256") {fail ContractError.Unsupported}
           run args.append(arg)
           run ABI.signature(&mut signature,bytes(source,arg.typeName))
           if take(&mut c,b")") {break}
@@ -188,10 +188,15 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
         }
       }
       if n.form==Form.Receive && args.length()!=0 {fail ContractError.Syntax}
+      if n.form==Form.Fallback && (args.length()!=1 || !equal(bytes(source,args.get(0).typeName),b"Bytes")) {fail ContractError.Syntax}
       run signature.append(b")")
       let hash=keccak256(signature.asSlice())
       let mut result=Span{start:c.at,end:c.at}
-      if take(&mut c,b"->") {result=run resultType(&mut c)}
+      if take(&mut c,b"->") {
+        result=run resultType(&mut c)
+        if n.form==Form.Fallback && !equal(bytes(source,result),b"Unit") {fail ContractError.Unsupported}
+      }
+      if n.form==Form.Action && result.start!=result.end {fail ContractError.Unsupported}
       if n.form==Form.View && (result.start==result.end || (source[result.start]!=40 && !ABI.known(bytes(source,result)))) {fail ContractError.Unsupported}
       run need(&mut c,b":")
       skip(&mut c)
@@ -201,7 +206,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
       while j<out.members.length() {
         let old=&out.members.asSlice()[j]
         if equal(bytes(source,old.name),bytes(source,member)) ||
-          (old.form!=Form.Init && old.form!=Form.Receive && n.form!=Form.Init && n.form!=Form.Receive && equal(&old.selector,Slice.view(&hash,0,4))) {fail ContractError.Duplicate}
+          (old.form!=Form.Action && n.form!=Form.Action && old.form!=Form.Init && old.form!=Form.Receive && old.form!=Form.Fallback && n.form!=Form.Init && n.form!=Form.Receive && n.form!=Form.Fallback && equal(&old.selector,Slice.view(&hash,0,4))) {fail ContractError.Duplicate}
         j=j+1
       }
       run out.members.append(Member{node:i,limit:end,form:n.form,name:member,payable:pay,args:move args,result:result,inlineBody:inlineBody,
