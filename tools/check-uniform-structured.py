@@ -51,6 +51,13 @@ def main():
             except RuntimeError as failure:
                 raise RuntimeError(f"{filename} mutation {old!r}: {failure}") from failure
             path.write_text(original)
+    vault = Path(__file__).resolve().parents[1] / "examples/vault/UNIFORM_PROOF.tenet"
+    offline = os.environ.copy()
+    offline.pop("TENET_BEND", None)
+    offline["PATH"] = "/nonexistent"
+    subprocess.run([binary, "prove", "--check-only", vault], check=True, env=offline)
+    subprocess.run([binary, "prove", "--verdict", vault], check=True)
+    print("Both kernels accepted the original vault's uniform constructor, gift and frame proofs.")
     print("Both kernels accepted the structured laws; four invalid variants were rejected.")
 
 
