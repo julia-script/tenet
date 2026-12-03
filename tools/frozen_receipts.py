@@ -1,4 +1,4 @@
-"""Check exact generated getter propositions against source proofs and their mutations."""
+"""Check exact generated receipt propositions against source proofs and their mutations."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,7 +24,7 @@ def check(tool, contract_file, original, methods, mutations):
             for goal, proof in (("row", "row"), ("ensures", "raw")):
                 statement = f"{goal}.{name}_7e_statement"
                 if statement + " :" not in checked:
-                    raise ValueError(f"missing frozen claim {statement}")
+                    raise ValueError(f"missing frozen receipt claim {statement}")
                 checked += f"\nverified__{goal}.{name} : {statement} =\n  {proof}__{name}\n"
         book.write_text(checked)
         for verifier in ([tool, "kernel", book], [independent, book]):

@@ -6,7 +6,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from frozen_getters import check
+from frozen_receipts import check
 
 FROZEN = ROOT / "spike/s2/contracts/erc20"
 METHODS = ("name", "symbol", "decimals", "owner", "totalSupply", "balanceOf", "allowance")
