@@ -44,6 +44,8 @@ def main():
                       "Word.Con": "Word.Con<0n>", "Sigma": "Sigma<&2,&2,Nat,_ => Nat>"}.get(name, name)
             probes.append(f"def probe{i}(x: {sample}) -> {sample}: x")
             symbols.append(symbol + ".arms")
+            if "\n" not in body:
+                symbols.append(symbol + ".efq")
         else:
             header = body.split(":\n", 1)[0]
             params = re.search(r"\((.*)\) ->", header)[1]
@@ -80,6 +82,8 @@ def main():
             "def bad() -> {Nat.sub(2n,3n) == 1n : Nat}: {==}",
             ("def bad(a: Nat,b: Nat) -> Nat:\n  match a b:\n    case 0n _: 0n\n"
              "    case 1n+p 0n: Nat.add(p,p)\n    case 1n+p 1n+q: Nat.sub(p,q)"),
+            ("def bad(n: Nat,b: Bool) -> Nat:\n  match n:\n    case 0n: 0n\n"
+             "    case 1n+p:\n      match b:\n        case False{}: Nat.add(p,p)\n        case True{}: p"),
             "def Nat.sub(n: Nat,m: Nat) -> Nat: n",
         ]:
             source.write_text("import Base\n" + negative + "\n")

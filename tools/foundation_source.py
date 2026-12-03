@@ -22,10 +22,12 @@ def check(source, upstream):
 
 def remaining(text, source):
     replaced = set()
-    for kind, source_name, _ in declarations(source):
+    for kind, source_name, body in declarations(source):
         name = source_name.replace("_", "__")
         replaced.add(name)
         if kind == "type":
             replaced.add(name + ".arms")
+            if "\n" not in body:
+                replaced.add(name + ".efq")
     return "\n\n".join(block for block in text.rstrip("\n").split("\n\n")
                          if block.split(" : ", 1)[0] not in replaced) + "\n"
