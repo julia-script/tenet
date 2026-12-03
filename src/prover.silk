@@ -464,9 +464,16 @@ effect fn lawReport(scratch:&Path,dir:&Path,laws:&Path,contract:&Path,output:&Op
       if !(run pinned(&repository)) {run write(b"TENET_BEND does not match the pinned frontend\n",true)
         return 1}
       let checker=run Path.join(&repository,"bend2/main.ts")
-      let library=Source.read("base/kernel/library.bendtt")
+      let library=match move run Effect.result(inspectionBase(scratch)) {
+        Result<Bytes,ElabError | FormatError | FileError | LiveError | CheckError | OutOfMemoryError>.Success{value} => move value
+        Result<Bytes,ElabError | FormatError | FileError | LiveError | CheckError | OutOfMemoryError>.Failure{error:baseError} => {
+          drop baseError
+          run write(b"could not verify the source Base for law inspection\n",true)
+          return 1
+        }
+      }
       let path=run Path.join(scratch,"library.bendtt")
-      run FileSystem.writeFile(&path,library)
+      run FileSystem.writeFile(&path,library.asSlice())
       let invoke=run Effect.result(frontendExport(scratch,&checker,b"./module0.bend",b"inspect"))
       if let Result<bool,FileError | ProcessError | HostInputError | WriterError | OutOfMemoryError>.Success{value:okay}=move invoke {
         if !okay {return 1}
@@ -484,7 +491,7 @@ effect fn lawReport(scratch:&Path,dir:&Path,laws:&Path,contract:&Path,output:&Op
           return 1}
       }
       info=LawInspection.make()
-      info.digest=Sha256.hash(library)
+      info.digest=Sha256.hash(library.asSlice())
       let imported=run Effect.result(LawCore.importMetadata(&book,metadata.asSlice(),&mut info))
       if let Result<(),FormatError | OutOfMemoryError>.Failure{error:metaError}=move imported {drop metaError
         run write(b"invalid kernel statement inventory\n",true)
@@ -627,6 +634,15 @@ effect fn diagnoseHandoff(scratch:&Path,source:&Path,files:&List<Path>,contractI
   run message.append(ContractSyntax.bytes(raw.asSlice(),spec.method))
   run message.append(b"\n")
   run write(message.asSlice(),true)
+}
+// Establish the common Base definitions for the pinned frontend's report by
+// elaborating the shipped source. It may elide only exact checked matches.
+effect fn inspectionBase(scratch:&Path) -> Bytes ! ElabError | FormatError | FileError | LiveError | CheckError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let src=run Path.join(scratch,"inspection_base.bend")
+  run FileSystem.writeFile(&src,b"import Base\n")
+  let book=run Surface.project(scratch,b"inspection_base")
+  return run silentBook(&book)
 }
 effect fn silentBook(book:&Book) -> Bytes ! LiveError | CheckError | FormatError | OutOfMemoryError ? &mut Allocator {
   let mut index:usize=0
