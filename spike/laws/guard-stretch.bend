@@ -4,10 +4,10 @@ import ../../base/chain.bend as C
 import ../../base/numbers.bend as N
 import ../../base/reply_bounds.bend as B
 import ../certificate/uniform.bend as U
-import ./stretch.bend as L
+import ../../base/stretch.bend as L
 import ./guarded-pair.bend as G
 import ./premises.bend as P
-import ./deep-observations.bend as O
+import ../../base/deep_observations.bend as O
 
 def initial(c: L.Span<G.Pool>) -> G.Mark:
   match c:

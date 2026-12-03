@@ -1,7 +1,7 @@
 import Base
-import ../../base/trace.bend as F
-import ../../base/chain.bend as C
-import ../../base/numbers.bend as N
+import ./trace.bend as F
+import ./chain.bend as C
+import ./numbers.bend as N
 
 # The last element of History is the entry call. Each reply records the
 # preceding request, handoff account and logs and points farther backward.
@@ -22,9 +22,13 @@ type End<-S: Data> is Data:
 def Law(S: Data) -> Type: Span<S> -> End<S> -> Type
 def open(-S: Data,e: C.Env,d: F.Bytes,+s: S,+b: N.U256) -> Span<S>:
   Span{e,d,s,b,s,b,First{},Nil{}}
+def append_log(ls: List<&2,F.Log>,event: F.Log) -> List<&2,F.Log>:
+  match ls:
+    case Nil{}: Con{event,Nil{}}
+    case Con{first,rest}: Con{first,append_log(rest,event)}
 def log(-S: Data,c: Span<S>,l: F.Log) -> Span<S>:
   match c:
-    case Span{e,d,i,f,s,b,h,logs}: Span{e,d,i,f,s,b,h,List.append(&2,F.Log,logs,Con{l,Nil{}})}
+    case Span{e,d,i,f,s,b,h,logs}: Span{e,d,i,f,s,b,h,append_log(logs,l)}
 def resume(-S: Data,c: Span<S>,st: S,edge: Edge,r: F.Reply,back: S,funds: N.U256) -> Span<S>:
   match c:
     case Span{e,d,i,f,s,b,h,logs}: Span{e,d,i,f,back,funds,Resume{h,s,b,logs,st,edge,r},Nil{}}

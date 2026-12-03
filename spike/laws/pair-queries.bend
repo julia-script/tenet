@@ -5,7 +5,7 @@ import ../../base/chain.bend as C
 import ../../base/numbers.bend as N
 import ../../base/abi.bend as ABI
 import ../../base/reply_bounds.bend as B
-import ./stretch.bend as L
+import ../../base/stretch.bend as L
 import ./premises.bend as P
 
 type Reserves is Data:
