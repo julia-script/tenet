@@ -32,9 +32,15 @@ def main():
                 shutil.copyfile(src / file, project / file)
             shutil.copyfile(src / "PROOF.tenet", project / "PROOF.tenet")
             env = {"HOME": tmp, "PATH": "/nonexistent", "TENET_BENDTT": kernel}
+            native_env = dict(env, TENET_BENDTT="/nonexistent/verifier", TENET_BEND="/nonexistent/frontend")
+            subprocess.run([tool, "build"], cwd=project, env=native_env, check=True, timeout=300)
+            native = json.loads((project / "tenet-artifact.json").read_bytes())
+            assert native["manifest"]["kernels"] == ["silk"]
             subprocess.run([tool, "build", "--release", "-o", "release.json"],
                            cwd=project, env=env, check=True, timeout=300)
             artifact = json.loads((project / "release.json").read_bytes())
+            for key in ("bytecode", "deployedBytecode", "sourceMap", "deployedSourceMap", "abi", "storageLayout"):
+                assert native[key] == artifact[key], (name, key)
             manifest = artifact["manifest"]
             assert manifest["backend"] == "checked-book"
             assert manifest["kernels"] == ["silk", "lean-bendtt"] and manifest["unsafe"] == []
