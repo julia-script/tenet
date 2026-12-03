@@ -1,8 +1,10 @@
 # Vault law statement review
 
-The integration reviewer compared the source declarations and the five kernel statements independently of the change author. The SHA-256 digests of the reviewed [source inventory](../tools/fixtures/law-visibility/vault.source) and [kernel report](../tools/fixtures/law-visibility/vault.core) are `65bc2fe50b3d5d9ff62f358f902fd943f2ee517e794be70664eb42435a9b5a38` and `8b13f35c4490c57c40aefab58ec9ac5387eaaad5444c48a3aa250bd886c6a2b0`.
+The integration reviewer compared the source declarations and the five kernel statements independently of the change author. The SHA-256 digests of the reviewed [source inventory](../tools/fixtures/law-visibility/vault.source) and [kernel report](../tools/fixtures/law-visibility/vault.core) are `65bc2fe50b3d5d9ff62f358f902fd943f2ee517e794be70664eb42435a9b5a38` and `b0b838c77b8867d1c4b019c1e91f6afa2a19b1bb45e8c51933532175944a4150`.
 
 On the normal proof cutover, the independent reviewer checked the three updated kernel reports. The obligation lines and human source inventories matched the prior reports byte for byte. The dependency changes reflect the explicit call gas encoding, equivalent continuation applications, and the constructor decoder name. The forged-proof and law-argument controls still reject.
+
+The reviewer also checked the source-only Base cutover. All 14 obligation lines and all 56 reached project definition headers across the three reports stayed byte-identical. The source closure digest covers the upstream and foundation sources and each imported library’s name and source in dependency order. Project specializations remain visible, including erased references in reached declarations. The three snapshots and adversarial law checks passed.
 
 | Source | Kernel meaning |
 | --- | --- |
