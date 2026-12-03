@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Release-build the original structured projects and replay their frozen Cancun outcomes."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+
+from refinement_anchors import read, replay
+
+ROOT = Path(__file__).resolve().parents[1]
+CAP = runpy.run_path(str(ROOT / "tools/check-guard-refinement.py"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tenet", type=Path, required=True)
+    parser.add_argument("--anchors", type=Path, required=True)
+    args = parser.parse_args()
+    tool, anchors = args.tenet.resolve(), args.anchors.resolve()
+    kernel = subprocess.check_output([tool, "verifier", "--install"], text=True).strip()
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, filename in (("guarded-init", "cap.tenet"), ("indicator", "indicator.tenet")):
+            src = ROOT / "examples" / name
+            project = Path(tmp) / name
+            project.mkdir()
+            for file in (filename, "LAWS.tenet"):
+                shutil.copyfile(src / file, project / file)
+            shutil.copyfile(src / "UNIFORM_PROOF.tenet", project / "PROOF.tenet")
+            env = {"HOME": tmp, "PATH": "/nonexistent", "TENET_BENDTT": kernel}
+            subprocess.run([tool, "build", "--release", "-o", "release.json"],
+                           cwd=project, env=env, check=True, timeout=300)
+            artifact = json.loads((project / "release.json").read_bytes())
+            manifest = artifact["manifest"]
+            assert manifest["backend"] == "checked-book"
+            assert manifest["kernels"] == ["silk", "lean-bendtt"] and manifest["unsafe"] == []
+            assert manifest["lawsFileSha256"] == hashlib.sha256((src / "LAWS.tenet").read_bytes()).hexdigest()
+            images = [bytes.fromhex(artifact[field][2:]) for field in ("bytecode", "deployedBytecode")]
+            if name == "guarded-init":
+                cohorts = CAP["cap_cohorts"](anchors)
+                constructor = next(item for item in artifact["abi"] if item["type"] == "constructor")
+                assert constructor["stateMutability"] == "payable"
+                assert constructor["inputs"] == [{"name": n, "type": "uint256"} for n in ("requested", "max")]
+            else:
+                cohorts = [read(name, d / (name + ".json.gz")) for d in (anchors, anchors / "generated")]
+            for cohort in cohorts:
+                differences = replay(name, cohort, *images)
+                if differences:
+                    raise AssertionError((name, differences[:3]))
+            print(f"{name}: release artifact matched {sum(len(c['cases']) for c in cohorts)} frozen frames")
+
+
+if __name__ == "__main__":
+    main()
