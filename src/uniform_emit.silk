@@ -81,9 +81,11 @@ effect fn addressChecks(m:&Method,code:&mut List<Instruction>,rejected:Label,cre
 }
 // Keep live SSA values in frame-private memory. A resumed read of an old
 // slot must survive any intervening store to the same physical location.
-effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32,alternate:Label,split:usize,start:usize) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32,branchBase:u32) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let p=&m.value
   let n=p.nodes.length()
+  let start=m.pathStart
+  let split=if m.forks.length()==0 {0} else {m.forks.get(m.forks.length()-1).node}
   if n>2048 {fail AssemblyError.InvalidProgram}
   let mut live=List<bool>.make()
   run live.appendRepeated(false,n)
@@ -177,6 +179,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
     }
   }
   i=start
+  let mut nextFork:usize=0
   while i<n {
     if live.get(i) {
       let mut returns=true
@@ -344,7 +347,11 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           returns=false
         }
         Flat.Assume{condition,take} => {
-          if !take || alternate.index==u32.MAX {fail AssemblyError.InvalidProgram}
+          if !take || nextFork>=m.forks.length() {fail AssemblyError.InvalidProgram}
+          let target=m.forks.get(nextFork)
+          if target.node!=i {fail AssemblyError.InvalidProgram}
+          nextFork=nextFork+1
+          let alternate=Label{index:branchBase+usize.toU32(target.branch)}
           run readLocal(&mut code.*,condition)
           run op(&mut code.*,Opcode.Iszero)
           run branch(&mut code.*,alternate)
@@ -500,7 +507,7 @@ effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfM
     run addressChecks(m,&mut code,rejected,true,runtime.length)
   }
   let mut labels:u32=2
-  run action(m,&mut code,true,runtime.length,&mut labels,Label{index:u32.MAX},0,0)
+  run action(m,&mut code,true,runtime.length,&mut labels,0)
   run push(&mut code,runtime.length)
   run push(&mut code,1)
   run code.append(Instruction.PushLabel{label:data})
@@ -528,7 +535,8 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
   run op(&mut code,Opcode.Calldataload)
   run push(&mut code,224)
   run op(&mut code,Opcode.Shr)
-  let mut labels=usize.toU32(contract.methods.length()+1)
+  let branchBase=usize.toU32(contract.methods.length()+1)
+  let mut labels=branchBase+usize.toU32(contract.branches.length())
   let normal=selectorCount(contract)
   let defaultArm=Label{index:labels}
   labels=labels+1
@@ -588,29 +596,15 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
       run branch(&mut code,rejected)
       if m.size!=CalldataSize.Padded {run addressChecks(m,&mut code,rejected,false,0)}
     }
-    if m.alternate==usize.MAX {
-      run action(m,&mut code,false,0,&mut labels,Label{index:u32.MAX},0,0)
-    } else {
-      if m.alternate>=contract.branches.length() {fail AssemblyError.InvalidProgram}
-      let other=&contract.branches.asSlice()[m.alternate]
-      let tag=Label{index:labels}
-      labels=labels+1
-      let mut split:usize=0
-      while split<m.value.nodes.length() {
-        if let Flat.Assume{take,..}=m.value.nodes.get(split) {
-          if !take {fail AssemblyError.InvalidProgram}
-          break
-        }
-        split=split+1
+    run action(m,&mut code,false,0,&mut labels,branchBase)
+    if m.branchCount!=0 {
+      if m.alternate>=contract.branches.length() || m.branchCount>contract.branches.length()-m.alternate {fail AssemblyError.InvalidProgram}
+      let mut child=m.alternate
+      while child<m.alternate+m.branchCount {
+        run code.append(Instruction.Mark{label:Label{index:branchBase+usize.toU32(child)}})
+        run action(&contract.branches.asSlice()[child],&mut code,false,0,&mut labels,branchBase)
+        child=child+1
       }
-      if split>=m.value.nodes.length() || split>=other.value.nodes.length() {fail AssemblyError.InvalidProgram}
-      if let Flat.Assume{take,..}=other.value.nodes.get(split) {if take {fail AssemblyError.InvalidProgram}} else {fail AssemblyError.InvalidProgram}
-      // Both arms were specialized up to this same source match. Materialize
-      // every prefix local once so either suffix can use it. Calls, writes and
-      // logs in the common prefix execute exactly once.
-      run action(m,&mut code,false,0,&mut labels,tag,split,0)
-      run code.append(Instruction.Mark{label:tag})
-      run action(other,&mut code,false,0,&mut labels,Label{index:u32.MAX},0,split+1)
     }
     i=i+1
   }
