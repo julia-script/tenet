@@ -8,7 +8,7 @@ import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
-pub struct CustomError {pub name:Span,pub fields:List<Span>,pub selector:[u8;4]}
+pub struct CustomError {pub name:Span,pub fields:List<Span>,pub addresses:List<bool>,pub selector:[u8;4]}
 pub effect fn declarations(source:&[u8],tree:&Syntax,at:&mut Span) -> List<CustomError>
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut out=List<CustomError>.make()
@@ -29,6 +29,7 @@ pub effect fn declarations(source:&[u8],tree:&Syntax,at:&mut Span) -> List<Custo
       run signature.append(b"(")
       run CS.need(&mut c,b"{")
       let mut fields=List<Span>.make()
+      let mut addresses=List<bool>.make()
       if !CS.take(&mut c,b"}") {
         while true {
           let member=run CS.ident(&mut c)
@@ -39,8 +40,11 @@ pub effect fn declarations(source:&[u8],tree:&Syntax,at:&mut Span) -> List<Custo
           }
           run fields.append(member)
           run CS.need(&mut c,b":")
-          run CS.need(&mut c,b"U256")
-          run signature.append(b"uint256")
+          let ty=run CS.ident(&mut c)
+          let address=equal(CS.bytes(source,ty),b"Address")
+          if !address && !equal(CS.bytes(source,ty),b"U256") {fail ContractError.Unsupported}
+          run addresses.append(address)
+          run signature.append(if address {b"address"} else {b"uint256"})
           if CS.take(&mut c,b"}") {break}
           run CS.need(&mut c,b",")
           run signature.append(b",")
@@ -49,7 +53,7 @@ pub effect fn declarations(source:&[u8],tree:&Syntax,at:&mut Span) -> List<Custo
       run CS.done(&mut c)
       run signature.append(b")")
       let h=keccak256(signature.asSlice())
-      run out.append(CustomError{name:name,fields:move fields,selector:[h[0],h[1],h[2],h[3]]})
+      run out.append(CustomError{name:name,fields:move fields,addresses:move addresses,selector:[h[0],h[1],h[2],h[3]]})
     }
     i=i+1
   }
@@ -61,7 +65,8 @@ pub effect fn encode(b:&mut Book,spec:&CustomError,arguments:&[TermId]) -> TermI
   let mut i=arguments.length
   while i>0 {
     i=i-1
-    bytes=run call(&mut b.*,b"runtime_3a_bytes",&[arguments[i],bytes],0)
+    let word=if spec.addresses.get(i) {run call(&mut b.*,b"runtime_3a_wide",&[arguments[i]],0)} else {arguments[i]}
+    bytes=run call(&mut b.*,b"runtime_3a_bytes",&[word,bytes],0)
   }
   let selector=run literalSelector(&mut b.*,&spec.selector)
   let value=run constructor(&mut b.*,b"U32",&[selector])
