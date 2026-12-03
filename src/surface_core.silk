@@ -2037,13 +2037,38 @@ effect fn sourceNames(st:&mut State) -> () ! OutOfMemoryError ? &mut Allocator {
 /// The prelude contains checked definitions from Bend Base and, for frame
 /// projects, the source-authenticated Tenet library dependency closure.
 pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let mut inspection=LawInspection.make()
+  return run elaborateGraph(dir,root,false,&mut inspection)
+}
+
+// Inspection represents an open claim by its *type*, never by an inhabitant.
+// The ordinary compiler still rejects the first unfilled law.
+pub struct Claim { pub title:Bytes, pub statement:TermId }
+pub struct LawInspection {
+  pub obligations:List<Claim>, pub base:List<bool>, pub digest:[u8;32],
+}
+impl LawInspection {
+  pub fn make() -> LawInspection {
+    return LawInspection{obligations:List<Claim>.make(),base:List<bool>.make(),digest:[0;32]}
+  }
+}
+pub effect fn inspectLaws(dir:&Path,root:&[u8],info:&mut LawInspection) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  return run elaborateGraph(dir,root,true,&mut info.*)
+}
+effect fn elaborateGraph(dir:&Path,root:&[u8],inspect:bool,info:&mut LawInspection) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let mut seen=List<Bytes>.make()
   let mut modules=List<Module>.make()
   let mut stateful=false
   let mut advanced=false
   run load(dir,root,&mut seen,&mut modules,&mut stateful,&mut advanced,0)
   let mut offset:usize=0
-  let prelude=run Text.parse(if advanced {Source.read("base/kernel/library.bendtt")} else if stateful {Source.read("base/kernel/stateful.bendtt")} else {Source.read("base/kernel/words.bendtt")},&mut offset)
+  let archive=if advanced {Source.read("base/kernel/library.bendtt")} else if stateful {Source.read("base/kernel/stateful.bendtt")} else {Source.read("base/kernel/words.bendtt")}
+  let prelude=run Text.parse(archive,&mut offset)
+  if inspect {info.digest=Sha256.hash(archive)
+    run info.base.appendRepeated(false,prelude.names.length())
+    let mut d:usize=0
+    while d<prelude.defs.length() {info.base.set(u32.toUsize(prelude.defs.get(d).name.index),true)
+      d=d+1}}
   let baseCount=prelude.defs.length()
   let mut state=State{publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
   if stateful {run sourceNames(&mut state)}
@@ -2087,14 +2112,34 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
       let mut last=i+1
       while last<mod.tree.nodes.length() && mod.tree.nodes.get(last).parent!=S.ROOT {last=last+1}
       if mod.tree.nodes.get(i).form==Form.Type {run dataType(&mut state,mod,i,last)}
-      else if mod.tree.nodes.get(i).form!=Form.Import {run declaration(&mut state,mod,i,last)}
+      else if mod.tree.nodes.get(i).form!=Form.Import {
+        run declaration(&mut state,mod,i,last)
+        if inspect && mod.tree.nodes.get(i).form==Form.Law {
+          let declared=state.book.defs.get(state.book.defs.length()-1)
+          run info.obligations.append(Claim{title:run Bytes.copy(state.book.names.asSlice()[u32.toUsize(declared.name.index)].asSlice()),statement:declared.annotation})
+        }
+      }
       i=last
     }
     m=m+1
   }
   let mut d:usize=0
-  while d<state.pending.length() {if state.pending.get(d) {fail ElabError.Invalid}
-    d=d+1}
+  while d<state.pending.length() {
+    if state.pending.get(d) {
+      if !inspect {fail ElabError.Invalid}
+      let claim=state.book.defs.get(d)
+      let universe=run label(&mut state.book,b"Q1")
+      let kind=run add(&mut state.book,Term.Kind{quantity:universe})
+      // A reference to the missing proof must remain unbound. Giving the
+      // printed type its own name prevents it being used as that proof.
+      let mut carrier=run Bytes.copy(state.book.names.asSlice()[u32.toUsize(claim.name.index)].asSlice())
+      run carrier.append(b"_7e_statement")
+      if lookupName(&state.book,carrier.asSlice())!=usize.MAX {fail ElabError.Invalid}
+      let display=run intern(&mut state.book,carrier.asSlice())
+      state.book.defs.set(d,Def{name:display,annotation:kind,body:claim.annotation,opaque:false,emission:claim.emission})
+    }
+    d=d+1
+  }
   // Each raw template is available only to the elaborator. Export its original
   // signature as a type, so the kernel checks every dependent domain, and
   // export the generic and concrete bodies created above.
@@ -2104,6 +2149,8 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
     let mut j:usize=0
     while j<state.instances.length() && state.instances.asSlice()[j].template.index!=template.name.index {j=j+1}
     let d=definition(&state.book,template.name)
+    if inspect && d==usize.MAX {k=k+1
+      continue}
     if j==state.instances.length() {drop run makeInstance(&mut state,d,template,&[],true)}
     let typeLevel=run label(&mut state.book,b"Q1")
     let ty=run add(&mut state.book,Term.Kind{quantity:typeLevel})
