@@ -28,7 +28,7 @@ def main():
         parser.error("bend2 has local changes")
     env = os.environ.copy()
     # Verify the released checker before giving the upstream CLI its executable path.
-    kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"],
+    kernel = subprocess.check_output([args.tenet.resolve() if args.tenet else "tenet", "verifier", "--install"],
                                      env=env, text=True).strip()
     env["BENDTT"] = kernel
     env.pop("BEND_DIR", None)
