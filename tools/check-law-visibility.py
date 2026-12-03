@@ -97,6 +97,22 @@ def check(exe):
             assert declaration in inventory, declaration
         assert inventory.count("def zero()") == 1
 
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp) / "test contract"
+        shutil.copytree(ROOT / "examples/word-views", project)
+        contract = project / "math.tenet"
+        proof = project / "PROOF.tenet"
+        source = contract.read_text()
+        for word in ("Pair", "Nat", "Type"):
+            contract.write_bytes(("# Pair in a comment\r\n\r\n" + source.replace(
+                "contract Math:", f"contract {word}:").replace("\n", "\r\n")).encode())
+            diagnostic = f"{contract}:4: reserved contract name '{word}'"
+            for args in (("laws", contract), ("laws", "--core", contract),
+                         ("prove", "--check-only", proof), ("build", proof)):
+                assert diagnostic in run(exe, *args, success=False, offline=True), args
+        contract.write_text(source.replace("contract Math:", "contract PairVault:"))
+        run(exe, "prove", "--check-only", proof, offline=True)
+
     print("Three source and kernel snapshots and adversarial law cases passed.")
 
 
