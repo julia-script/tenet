@@ -25,7 +25,9 @@ def main():
         source = root / "weth.tenet"
         source.write_bytes(original)
         shutil.copyfile(HERE / "solvency.tenet", root / "solvency.tenet")
-        positive = root / "withdraw.tenet"
+        shutil.copyfile(HERE / "withdraw.tenet", root / "withdraw.tenet")
+        shutil.copyfile(HERE / "stretch.tenet", root / "stretch.tenet")
+        positive = root / "guarded.tenet"
         shutil.copyfile(HERE / positive.name, positive)
         subprocess.run([tenet, "prove", "--verdict", positive], check=True)
         refuter = root / "refutations.tenet"
@@ -41,7 +43,7 @@ def main():
                 raise ValueError("the withdrawal mutation site must be unique")
             source.write_bytes(original.replace(old, new))
             subprocess.run([tenet, "prove", "--verdict", refuter], check=True)
-    print("Both kernels checked the original withdrawal stretches and two proofs of Claim -> Empty.")
+    print("Both kernels checked the guarded withdrawal and supply stretches and two refutations of an incorrect Local handoff.")
 
 
 if __name__ == "__main__":
