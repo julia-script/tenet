@@ -451,9 +451,8 @@ def check_spare_bits(corpus, cases, config, mapping, paths):
                                  "changed unused bits in a typed mapping slot")
 
 
-def export_observer(tenet, original_file, source, book):
+def export_observer(tenet, original_file, original, source, book):
     observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
-    original = original_file.read_text()
     local = re.compile(r"(?m)^(import\s+)(\.{1,2}/[^\s]+)")
     original = local.sub(lambda m: m[1] + str((original_file.parent / m[2]).resolve()), original)
     observation = observer.read_text().replace("F.", "AnchorFrame.").replace("N.", "AnchorNumbers.")
@@ -508,8 +507,10 @@ def main():
     del content
     if corpus["format"] != 1 or not corpus["cases"]:
         raise ValueError("expected nonempty v1 frozen Cancun corpus")
+    original = config.source.read_bytes()
+    source_digest = hashlib.sha256(original).hexdigest()
     expected_source = corpus.get("tenet_source_sha256")
-    if expected_source and hashlib.sha256(config.source.read_bytes()).hexdigest() != expected_source:
+    if expected_source and source_digest != expected_source:
         raise ValueError("candidate Tenet source differs from the frozen Solidity control")
     if config.replay_tools:
         from uniform_call_opcodes import recover
@@ -570,7 +571,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
-        export_observer(tenet, config.source, source, book)
+        export_observer(tenet, config.source, original.decode(), source, book)
         source_book = book.read_bytes()
         # Large SHA witnesses introduce named compression lemmas in their own book.
         # Keep the ordinary frames batched and each large certificate independent.
@@ -674,7 +675,7 @@ def main():
             reject_receipt(changed, "changed oracle result")
     if report_dir:
         report = {"project": corpus["project"], "corpus_sha256": corpus_digest,
-                  "source_sha256": hashlib.sha256(config.source.read_bytes()).hexdigest(),
+                  "source_sha256": source_digest,
                   "roots": len(corpus["cases"]), "subject": dict(Counter(frame["status"] for frame in cases)),
                   "foreign": foreign, "negative_output": config.check_negative,
                   "termination_controls": config.check_terminations, "batches": batches}
