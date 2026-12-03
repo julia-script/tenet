@@ -18,7 +18,7 @@ import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
-pub struct Lens {pub name:Span,pub read:TermId,pub write:TermId,pub outer:usize,pub inner:usize}
+pub struct Lens {pub name:Span,pub read:TermId,pub write:TermId,pub valueType:TermId,pub outer:usize,pub inner:usize}
 impl Copy for Lens {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
 impl Copy for Step {}
@@ -148,6 +148,11 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
       else {fail ContractError.Unsupported}
     let env=run call(&mut b.*,b"access_3a_environment",&[frame],0)
     return run call(&mut b.*,fnName,&[env],0)
+  }
+  if equal(key,b"Address") {
+    run CS.need(&mut c.*,b".zero()")
+    let width=run nat(&mut b.*,160)
+    return run call(&mut b.*,b"Word.zero",&[width],0)
   }
   if equal(key,b"U256") {
     run CS.need(&mut c.*,b".")
@@ -416,7 +421,7 @@ pub effect fn quoted(row:&mut Cursor<'_>) -> Bytes ! ContractError | OutOfMemory
   }
   fail ContractError.Syntax
 }
-effect fn reason(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>) -> TermId
+effect fn reason(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>,extra:usize) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   if CS.take(&mut row.*,b"Bytes.empty()") {return run constructor(&mut b.*,b"Nil",&[])}
   let tag=run CS.ident(&mut row.*)
@@ -439,7 +444,7 @@ effect fn reason(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<S
   run CS.need(&mut row.*,b"{")
   if !CS.take(&mut row.*,b"}") {
     while true {
-      run args.append(run expression(&mut b.*,&mut row.*,ctx,locals,0,0))
+      run args.append(run expression(&mut b.*,&mut row.*,ctx,locals,extra,0))
       if CS.take(&mut row.*,b"}") {break}
       run CS.need(&mut row.*,b",")
     }
@@ -455,7 +460,7 @@ effect fn proofStep(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&Lis
   run CS.need(&mut row.*,b"U256.check_le")
   let actual=run boundArguments(&mut b.*,&mut row.*,ctx,locals)
   run CS.need(&mut row.*,b",")
-  let error=run reason(&mut b.*,&mut row.*,ctx,locals)
+  let error=run reason(&mut b.*,&mut row.*,ctx,locals,0)
   run CS.need(&mut row.*,b")")
   run CS.done(&mut row.*)
   let action=run call(&mut b.*,b"access_3a_require__le",&[ctx.state,actual[0],actual[1],error],1)
@@ -605,22 +610,29 @@ effect fn comparison(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&Li
     else {return left}
   let right=run expression(&mut b.*,&mut row.*,ctx,locals,2,0)
   let mut width=ctx.width
+  let mut ty=ctx.word
   if let Term.Var{index}=b.terms.get(u32.toUsize(left.index)) {
     // Two surrounding closures bind the frame and current state.
     let k=u32.toUsize(index)
     if k<2 || k-2>=types.length() {fail ContractError.Syntax}
-    let ty=types.get(types.length()-1-(k-2))
-    if let Term.Ref{name}=b.terms.get(u32.toUsize(ty.index)) {
-      if equal(b.names.asSlice()[u32.toUsize(name.index)].asSlice(),b"trace_3a_Address") {width=run nat(&mut b.*,160)}
-    } else if let Term.App{quantity:_,function,argument}=b.terms.get(u32.toUsize(ty.index)) {
-      if let Term.Ref{name}=b.terms.get(u32.toUsize(function.index)) {
-        if equal(b.names.asSlice()[u32.toUsize(name.index)].asSlice(),b"Word") {width=argument}
-      }
-    }
-  } else if let Term.App{quantity:_,function,argument:_}=b.terms.get(u32.toUsize(left.index)) {
+    ty=types.get(types.length()-1-(k-2))
+  } else if let Term.App{quantity:_,function,argument}=b.terms.get(u32.toUsize(left.index)) {
     if let Term.Ref{name}=b.terms.get(u32.toUsize(function.index)) {
       let f=b.names.asSlice()[u32.toUsize(name.index)].asSlice()
+      if equal(f,b"Word.zero") {width=argument}
       if equal(f,b"uniform_3a_caller") || equal(f,b"runtime_3a_address__of") {width=run nat(&mut b.*,160)}
+    }
+    let mut i:usize=0
+    while i<ctx.fields.length {
+      if ctx.fields[i].read.index==function.index {ty=ctx.fields[i].valueType}
+      i=i+1
+    }
+  }
+  if let Term.Ref{name}=b.terms.get(u32.toUsize(ty.index)) {
+    if equal(b.names.asSlice()[u32.toUsize(name.index)].asSlice(),b"trace_3a_Address") {width=run nat(&mut b.*,160)}
+  } else if let Term.App{quantity:_,function,argument}=b.terms.get(u32.toUsize(ty.index)) {
+    if let Term.Ref{name}=b.terms.get(u32.toUsize(function.index)) {
+      if equal(b.names.asSlice()[u32.toUsize(name.index)].asSlice(),b"Word") {width=argument}
     }
   }
   let cmp=run call(&mut b.*,b"Word.cmp",&[width,left,right],0)
@@ -692,18 +704,14 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       run locals.append(Span{start:row.at,end:row.at})
       i=next-1
     } else if CS.take(&mut row,b"Tx.require(") {
-      let left=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
-      let inclusive=CS.take(&mut row,b"<=")
-      if !inclusive {run CS.need(&mut row,b"<")}
-      let right=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
+      let test=run condition(&mut b.*,&mut row,&ctx,&locals,&types)
       run CS.need(&mut row,b",")
-      let why=run reason(&mut b.*,&mut row,&ctx,&locals)
+      let bytes=run reason(&mut b.*,&mut row,&ctx,&locals,2)
       run CS.need(&mut row,b")")
       run CS.done(&mut row)
-      let cmp=run call(&mut b.*,b"Word.cmp",&[ctx.width,left,right],0)
-      let flag=run call(&mut b.*,if inclusive {b"Cmp.is__le"} else {b"Cmp.is__lt"},&[cmp],0)
-      let pred=run closure(&mut b.*,flag)
-      let checked=run call(&mut b.*,b"access_3a_require",&[state,pred,why],1)
+      let pred=run closure(&mut b.*,test)
+      let why=run closure(&mut b.*,bytes)
+      let checked=run call(&mut b.*,b"access_3a_require__from",&[state,pred,why],1)
       run steps.append(Step{action:checked,result:ctx.unit,binder:Quantity.Affine})
       run locals.append(Span{start:row.at,end:row.at})
     } else if CS.take(&mut row,b"Tx.emit(") {
