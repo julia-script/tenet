@@ -65,6 +65,13 @@ At the PR #2 baseline, 10 of the 48 example projects built with an empty executa
 
 The ten standalone projects are `allowances`, `deposits`, `frame-context`, `records`, `register`, `tagged`, `templates`, `typed-events`, `vault`, and `word-views`. The follow-up plan tracks the wider native frontend and changes to laws, lowering, refinement and verification. [Compiler reference](BOOTSTRAP.md) · [Original design](DESIGN.md) · [Follow-up plan](FOLLOWUP.md)
 
+| Law inspection | What it prints |
+| --- | --- |
+| `tenet laws CONTRACT.tenet` | Original declarations reachable through the contract and sibling law file’s imports, including helper bodies, records, interfaces, errors, events and annotations. Contract methods appear by signature. |
+| `tenet laws --core CONTRACT.tenet` | Each obligation’s kernel statement and the transitive types and bodies it reaches outside the SHA-256-pinned Base book. The source map identifies the original files. Inspection works before a proof is written. Projects outside the native frontend use Bun and the pinned Bend checkout. |
+
+A structured invariant binds one state parameter and the contract’s ETH balance, spelled `balance: U256`. Transition `from` and `to` bind their own state parameters, and `for` introduces a universal with its stated quantity. A state projection such as `s.owed` uses the type of `s`. Imported declarations retain their qualified names.
+
 ## Proofs and EVM coverage
 
 | Implementation | Checked behavior |
