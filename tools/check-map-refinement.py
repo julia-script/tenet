@@ -82,7 +82,19 @@ def main():
                 assert not result.is_error and result.output == word(100)
                 assert [state.get_storage(account, k) for k in keys] == [107, 107]
                 assert state.get_storage(account, 0) == 100
-                assert not result.get_log_entries()
+                (log,) = result.get_log_entries()
+                signature = int.from_bytes(keccak(b"Credited(address,uint256,uint256)"), "big")
+                assert log == (account, (signature, users[0]), word(100) + word(107))
+        # The modified definition still has the advertised type; its changed
+        # meaning cannot be interpreted as the authentic trie update.
+        decls = writing.read_text().split("\\n\\n")
+        (i,) = [i for i, decl in enumerate(decls) if decl.startswith("map__words_3a_put : ")]
+        header, _ = decls[i].split(" =\\n", 1)
+        decls[i] = header + " =\\n  λ_v0 => λ_v1 => λ_v2 => _v0"
+        changed_book = d / "changed-map.bendtt"
+        changed_book.write_text("\\n\\n".join(decls))
+        process(tool, ["kernel", changed_book], True)
+        process(tool, ["lower-book", changed_book, "-o", target], False, "unauthenticated")
         assert c.endswith(r) and wc.endswith(wr)
         stores = [pc for pc, op, _ in scalar["instructions"](wr) if op == 0x55]
         assert len(stores) == 3
