@@ -92,3 +92,15 @@ python tools/pair/fee.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
   --solc /tmp/uniswap-math/node_modules/.bin/solcjs \
   --contracts /tmp/uniswap-math/node_modules/@uniswap/v2-core/contracts
 ```
+
+## Liquidity minting
+
+Eighteen complete messages exercise the published Pair's public `mint(address)` entry, from a first deposit and the minimum-liquidity lock to subsequent proportional and limited-side deposits, protocol share minting, zero shares, fee updates, arithmetic failures, malformed foreign replies, static protection and the reserve lock. The check compares the 13 persistent fields, all request and reply bytes, handoff states, ordered LP transfers and reserve/mint logs, and the final success or failure bytes. Each of the seven individual quantity reversions fails the native live check. A scope negative rejects a simultaneous assignment that tries to read its own newly introduced first name.
+
+One further message starts with positive share supply and a zero reserve. The Solidity 0.5.16 runtime executes INVALID on the zero denominator and consumes all remaining gas. The Tenet source's checked quotient returns an empty failure. The gate verifies the public empty output, rollback and query sequence for that message. Its original VM halt kind and gas differ from a source revert. All nineteen messages make 47 child queries.
+
+```sh
+git worktree add --detach ../pair-mint-input 981b97575429429b2019b665b5320d5b9c77403c
+python tools/pair/mint.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-mint-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-mint-input/tools
+```

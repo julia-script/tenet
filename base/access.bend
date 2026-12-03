@@ -133,3 +133,6 @@ def div_or(a: N.U256,b: N.U256,otherwise: N.U256) -> N.U256:
 
 def apply_word(-S: Data,f: @+a: N.U256 -> N.U256,input: C.Tx(S,N.U256)) -> C.Tx(S,N.U256):
   C.Tx.bind(S,N.U256,N.U256,input,a => C.Tx.pure(S,N.U256,f(a)))
+
+def min_word(-S: Data,left: C.Tx(S,N.U256),right: C.Tx(S,N.U256)) -> C.Tx(S,N.U256):
+  C.Tx.bind(S,N.U256,N.U256,left,+a => C.Tx.bind(S,N.U256,N.U256,right,+b => C.Tx.pure(S,N.U256,Bool.pick(N.U256,Cmp.is_le(Word.cmp(256n,a,b)),a,b))))
