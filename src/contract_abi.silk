@@ -22,40 +22,67 @@ pub fn unsignedBits(name:&[u8]) -> usize {
   }
   return if bits<=256 && bits%8==0 {bits} else {0}
 }
-pub fn known(name:&[u8]) -> bool {return unsignedBits(name)!=0 || dynamic(name) || equal(name,b"Address") || equal(name,b"Bool")}
+pub fn nominal(name:&[u8]) -> bool {return equal(name,b"Bytes32") || equal(name,b"I256")}
+pub effect fn fromWord(b:&mut Book,name:&[u8],bits:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  if !nominal(name) {return bits}
+  return run call(&mut b.*,if equal(name,b"I256") {b"signed_3a_from__word"} else {b"bytes32_3a_from__word"},&[bits],0)
+}
+pub effect fn toWord(b:&mut Book,name:&[u8],v:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  return run call(&mut b.*,if equal(name,b"I256") {b"signed_3a_to__word"} else {b"bytes32_3a_to__word"},&[v],0)
+}
+pub fn known(name:&[u8]) -> bool {return unsignedBits(name)!=0 || nominal(name) || dynamic(name) || equal(name,b"Address") || equal(name,b"Bool")}
 pub effect fn signature(out:&mut Bytes,name:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
   if unsignedBits(name)!=0 {
     run out.append(b"uint")
     run out.append(Slice.view(name,1,name.length-1))
-  } else if equal(name,b"String") {run out.append(b"string")}
+  } else if equal(name,b"I256") {run out.append(b"int256")}
+  else if equal(name,b"Bytes32") {run out.append(b"bytes32")}
+  else if equal(name,b"String") {run out.append(b"string")}
   else if equal(name,b"Address") {run out.append(b"address")}
   else if equal(name,b"Bool") {run out.append(b"bool")}
   else {run out.append(b"bytes")}
 }
 pub fn bits(name:&[u8]) -> usize {
+  if nominal(name) {return 256}
   if equal(name,b"Address") {return 160}
   if equal(name,b"Bool") {return 8}
   return unsignedBits(name)
 }
+pub effect fn isZero(b:&mut Book,name:&[u8],value:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  if equal(name,b"Bool") {return run call(&mut b.*,b"Bool.not",&[value],0)}
+  let n=run nat(&mut b.*,bits(name))
+  let zero=run call(&mut b.*,b"Word.zero",&[n],0)
+  let raw=if nominal(name) {run toWord(&mut b.*,name,value)} else {value}
+  let cmp=run call(&mut b.*,b"Word.cmp",&[n,raw,zero],0)
+  return run call(&mut b.*,b"Cmp.is__eq",&[cmp],0)
+}
 pub effect fn representation(b:&mut Book,name:&[u8]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  if nominal(name) {return run reference(&mut b.*,if equal(name,b"I256") {b"signed_3a_I256"} else {b"bytes32_3a_Bytes32"})}
   if equal(name,b"Bool") {return run reference(&mut b.*,b"Bool")}
   if dynamic(name) {return run reference(&mut b.*,b"trace_3a_Bytes")}
   if equal(name,b"Address") {return run reference(&mut b.*,b"trace_3a_Address")}
   let width=run nat(&mut b.*,bits(name))
   return run call(&mut b.*,b"Word",&[width],0)
 }
+pub effect fn unsignedWord(b:&mut Book,width:usize,value:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  if width==256 {return value}
+  let n=run nat(&mut b.*,width)
+  let num=run call(&mut b.*,b"numbers_3a_Word.num",&[n,value],0)
+  let wide=run nat(&mut b.*,256)
+  return run call(&mut b.*,b"numbers_3a_Word.low",&[wide,num],0)
+}
+pub effect fn scalarWord(b:&mut Book,name:&[u8],value:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  if equal(name,b"Address") {return run call(&mut b.*,b"runtime_3a_wide",&[value],0)}
+  if nominal(name) {return run toWord(&mut b.*,name,value)}
+  if equal(name,b"Bool") {return run call(&mut b.*,b"boolean__abi_3a_word",&[value],0)}
+  return run unsignedWord(&mut b.*,unsignedBits(name),value)
+}
 pub effect fn output(b:&mut Book,name:&[u8],value:TermId,tail:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
   if dynamic(name) {return run call(&mut b.*,b"dispatch_3a_encode__blob",&[value],0)}
-  let width=bits(name)
-  let full=if equal(name,b"Bool") {run call(&mut b.*,b"boolean__abi_3a_word",&[value],0)} else if width<256 {
-    let n=run nat(&mut b.*,width)
-    let num=run call(&mut b.*,b"numbers_3a_Word.num",&[n,value],0)
-    let wide=run nat(&mut b.*,256)
-    run call(&mut b.*,b"numbers_3a_Word.low",&[wide,num],0)
-  } else {value}
+  let full=run scalarWord(&mut b.*,name,value)
   return run call(&mut b.*,b"runtime_3a_bytes",&[full,tail],0)
 }
-pub effect fn errorString(b:&mut Book,raw:&[u8]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+pub effect fn literalBytes(b:&mut Book,raw:&[u8]) -> TermId ! OutOfMemoryError ? &mut Allocator {
   let mut data=run constructor(&mut b.*,b"Nil",&[])
   let mut i=raw.length
   while i>0 {
@@ -63,6 +90,11 @@ pub effect fn errorString(b:&mut Book,raw:&[u8]) -> TermId ! OutOfMemoryError ? 
     let byte=run literalWord(&mut b.*,&[raw[i]])
     data=run constructor(&mut b.*,b"Con",&[byte,data])
   }
+  return data
+}
+
+pub effect fn errorString(b:&mut Book,raw:&[u8]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let data=run literalBytes(&mut b.*,raw)
   let payload=run call(&mut b.*,b"dispatch_3a_encode__blob",&[data],0)
   let code=run literalWord(&mut b.*,&[8,195,121,160])
   let selector=run constructor(&mut b.*,b"U32",&[code])

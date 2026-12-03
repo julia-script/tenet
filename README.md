@@ -149,6 +149,8 @@ python3 tools/check-vault.py --compare-model --release
 python3 tools/check-cli.py
 ```
 
-The chain, transition and monad spikes pass both proof checkers. The DAO and double-payment negative controls fail at `?at_the_call` and `?second_payment`. The pinned Bend frontend accepts `spike/erased.bend`. Its exporter omits `cheat` and `main`; Silk and BendTT both accept the partial book. The whole-source kernel verdict remains unresolved. The recorded result includes hashes of the original source and the emitted bytes in [erased-verdict.json](tools/fixtures/erased-verdict.json).
+The standalone checker accepts the original chain, transition and monad spikes with an empty executable search path. CI checks all 44, 23 and 20 named declarations respectively in the native and upstream exports and runs the released BendTT binary directly on each complete book. The DAO and double-payment proofs reach their open goals under eight and three binders respectively.
+
+The native frontend requests external elaboration for the contravariant recursive datatype in the erased-evidence spike. The pinned Bend frontend accepts the source, then omits `cheat` and `main` during export. Silk and BendTT accept those partial bytes. A faithful whole-source kernel verdict remains unresolved. [Recorded source and export hashes](tools/fixtures/erased-verdict.json)
 
 Run `tools/fuzz-kernels --tenet /path/to/tenet --bend "$TENET_BEND" --bendtt "$TENET_BENDTT"` to reproduce these measurements and the differential kernel gate. The harness checks each generated parent book first, then mutates quantities, live recursion, cases, references and proof terms. It reports accepted, rejected and resource-limited mutants separately per family, and fails on disagreement, unexpected verdicts, malformed input or a verifier crash. `--seed` and `--cases` select a reproducible corpus. Both checkers receive the same bytes. `tenet kernel --native BOOK.bendtt` runs the Silk check independently.

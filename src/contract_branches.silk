@@ -1,6 +1,14 @@
 //! Select exactly one branch of an action without duplicating affine inputs.
-import kernel { Book, Term, TermId }
-import kernel_terms { add, intern }
+import kernel { Book, Quantity, Term, TermId }
+import contract_syntax { ContractError, Span }
+import kernel_live as Usage { LiveError }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.num.u32
+import silk.num.usize
+import kernel_terms { add, arrow, call, intern, lam, variable }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 pub effect fn choose(b:&mut Book,yes:TermId,no:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
   let end=run intern(&mut b.*,b"()")
@@ -12,4 +20,112 @@ pub effect fn choose(b:&mut Book,yes:TermId,no:TermId) -> TermId ! OutOfMemoryEr
   let tail=run add(&mut b.*,Term.Mat{label:trueName,handler:truth,otherwise:efq})
   let cases=run add(&mut b.*,Term.Mat{label:falseName,handler:falsity,otherwise:tail})
   return run add(&mut b.*,Term.Prj{handler:cases})
+}
+
+pub struct Local {pub name:Span,pub ty:TermId,pub quantity:Quantity}
+impl Copy for Local {}
+
+pub effect fn uses(book:&Book,body:TermId,index:usize) -> usize ! ContractError {
+  return match move run Effect.result(Usage.uses(book,body,usize.toU32(index),0)) {
+    Result<usize,LiveError>.Success{value} => value
+    Result<usize,LiveError>.Failure{error} => {drop error
+      fail ContractError.Unsupported}
+  }
+}
+
+// Translate an open term into a new lexical environment. The map names every
+// surrounding binder by de Bruijn index, including variables in dependent types.
+effect fn reindex(b:&mut Book,t:TermId,positions:&[usize],level:u32,depth:usize) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if depth>4096 {fail ContractError.Unsupported}
+  let next=depth+1
+  let node=match b.terms.get(u32.toUsize(t.index)) {
+    Term.Var{index} => {
+      if index<level {return t}
+      let at=u32.toUsize(index-level)
+      if at>=positions.length {fail ContractError.Unsupported}
+      return run variable(&mut b.*,u32.toUsize(level)+positions[at])
+    }
+    Term.Ann{term,annotation} => Term.Ann{term:run reindex(&mut b.*,term,positions,level,next),
+      annotation:run reindex(&mut b.*,annotation,positions,level,next)}
+    Term.Let{quantity,value,body} => Term.Let{quantity:quantity,value:run reindex(&mut b.*,value,positions,level,next),
+      body:run reindex(&mut b.*,body,positions,level+1,next)}
+    Term.Kind{quantity} => Term.Kind{quantity:run reindex(&mut b.*,quantity,positions,level,next)}
+    Term.Meet{left,right} => Term.Meet{left:run reindex(&mut b.*,left,positions,level,next),
+      right:run reindex(&mut b.*,right,positions,level,next)}
+    Term.All{quantity,domain,codomain} => Term.All{quantity:quantity,domain:run reindex(&mut b.*,domain,positions,level,next),
+      codomain:run reindex(&mut b.*,codomain,positions,level+1,next)}
+    Term.Lam{quantity,body} => Term.Lam{quantity:quantity,body:run reindex(&mut b.*,body,positions,level+1,next)}
+    Term.App{quantity,function,argument} => Term.App{quantity:quantity,function:run reindex(&mut b.*,function,positions,level,next),
+      argument:run reindex(&mut b.*,argument,positions,level,next)}
+    Term.Sig{quantity,first,second} => Term.Sig{quantity:quantity,first:run reindex(&mut b.*,first,positions,level,next),
+      second:run reindex(&mut b.*,second,positions,level+1,next)}
+    Term.Tup{quantity,first,second} => Term.Tup{quantity:quantity,first:run reindex(&mut b.*,first,positions,level,next),
+      second:run reindex(&mut b.*,second,positions,level,next)}
+    Term.Prj{handler} => Term.Prj{handler:run reindex(&mut b.*,handler,positions,level,next)}
+    Term.Mat{label,handler,otherwise} => Term.Mat{label:label,handler:run reindex(&mut b.*,handler,positions,level,next),
+      otherwise:run reindex(&mut b.*,otherwise,positions,level,next)}
+    Term.Eql{left,right,annotation} => Term.Eql{left:run reindex(&mut b.*,left,positions,level,next),
+      right:run reindex(&mut b.*,right,positions,level,next),
+      annotation:run reindex(&mut b.*,annotation,positions,level,next)}
+    Term.Rwt{proof,motive,body} => Term.Rwt{proof:run reindex(&mut b.*,proof,positions,level,next),
+      motive:run reindex(&mut b.*,motive,positions,level+2,next),
+      body:run reindex(&mut b.*,body,positions,level,next)}
+    _ => {return t}
+  }
+  return run add(&mut b.*,node)
+}
+
+
+// Only values passed to the chosen arm are consumed. The telescope keeps the
+// original binder quantities and closes each dependent domain over its prefix.
+pub effect fn conditional(b:&mut Book,yes:TermId,no:TermId,locals:&[Local],state:TermId,bytes:TermId) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut captures=List<usize>.make()
+  let mut i:usize=0
+  while i<locals.length {
+    let slot=locals.length-i-1
+    if locals[i].name.start!=locals[i].name.end && locals[i].quantity==Quantity.Affine && (run uses(&b.*,yes,slot))!=0 && (run uses(&b.*,no,slot))!=0 {run captures.append(i)}
+    i=i+1
+  }
+  if captures.length()==0 {return run choose(&mut b.*,yes,no)}
+  let mut signature=run call(&mut b.*,b"chain_3a_Tx",&[state,bytes],0)
+  let mut left=yes
+  let mut right=no
+  let mut j=captures.length()
+  let mut before=locals.length
+  // First move both branch bodies under the flag and the new capture binders.
+  // Then build the capture telescope backwards, using the original scope of
+  // each domain. Uncaptured dependencies continue to reference the outer scope.
+  while true {
+    let mut indices=List<usize>.make()
+    i=before
+    while i>0 {i=i-1
+      let mut k:usize=0
+      while k<j && captures.get(k)!=i {k=k+1}
+      let slot=if k<j {j-k-1} else {j+1+locals.length-i-1}
+      run indices.append(slot)
+    }
+    if j==captures.length() {
+      left=run reindex(&mut b.*,yes,indices.asSlice(),0,0)
+      right=run reindex(&mut b.*,no,indices.asSlice(),0,0)
+    } else {
+      let ty=run reindex(&mut b.*,locals[before].ty,indices.asSlice(),0,0)
+      let q=locals[before].quantity
+      signature=run arrow(&mut b.*,q,ty,signature)
+      left=run lam(&mut b.*,q,left)
+      right=run lam(&mut b.*,q,right)
+    }
+    if j==0 {break}
+    j=j-1
+    before=captures.get(j)
+  }
+  let flag=run variable(&mut b.*,0)
+  let mut selected=run call(&mut b.*,b"Bool.pick",&[signature,flag,left,right],1)
+  i=0
+  while i<captures.length() {
+    let ix=captures.get(i)
+    let arg=run variable(&mut b.*,locals.length-ix)
+    selected=run add(&mut b.*,Term.App{quantity:locals[ix].quantity,function:selected,argument:arg})
+    i=i+1
+  }
+  return run lam(&mut b.*,Quantity.Affine,selected)
 }

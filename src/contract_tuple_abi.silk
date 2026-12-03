@@ -1,0 +1,56 @@
+//! Encode a tuple from the checked types and values used by both ABI boundaries.
+import contract_abi as ABI
+import contract_syntax as CS { Parameter }
+import kernel { Book, TermId }
+import kernel_terms { call, constructor, literalWord, nat }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+// Encode the complete parameter tuple from its checked typed values. Comparing
+// it with the supplied argument area enforces ordered offsets and full padding.
+pub effect fn encode(b:&mut Book,source:&[u8],parameters:&[Parameter],values:&[TermId]) -> TermId
+  ! OutOfMemoryError ? &mut Allocator {
+  let empty=run constructor(&mut b.*,b"Nil",&[])
+  let mut tail=empty
+  let mut heads=List<TermId>.make()
+  let mut size=32*parameters.length
+  let mut raw:[u8;32]=[0;32]
+  let mut j:usize=32
+  while size>0 {
+    j=j-1
+    raw[j]=usize.toU8(size%256)
+    size=size/256
+  }
+  let mut offset=run literalWord(&mut b.*,&raw)
+  let mut lastDynamic=parameters.length
+  while lastDynamic>0 && !ABI.dynamic(CS.bytes(source,parameters[lastDynamic-1].typeName)) {lastDynamic=lastDynamic-1}
+  let mut i:usize=0
+  while i<parameters.length {
+    let name=CS.bytes(source,parameters[i].typeName)
+    if ABI.dynamic(name) {
+      run heads.append(offset)
+      if i+1<lastDynamic {
+        let segment=run call(&mut b.*,b"dispatch_3a_append__blob",&[values[i],empty],0)
+        let length=run call(&mut b.*,b"runtime_3a_byte__length",&[segment],0)
+        let width=run nat(&mut b.*,256)
+        offset=run call(&mut b.*,b"Word.add",&[width,offset,length],0)
+      }
+    } else {run heads.append(values[i])}
+    i=i+1
+  }
+  while i>0 {
+    i=i-1
+    if ABI.dynamic(CS.bytes(source,parameters[i].typeName)) {
+      tail=run call(&mut b.*,b"dispatch_3a_append__blob",&[values[i],tail],0)
+    }
+  }
+  i=parameters.length
+  while i>0 {
+    i=i-1
+    let name=CS.bytes(source,parameters[i].typeName)
+    if ABI.dynamic(name) {tail=run call(&mut b.*,b"runtime_3a_bytes",&[heads.get(i),tail],0)}
+    else {tail=run ABI.output(&mut b.*,name,heads.get(i),tail)}
+  }
+  return tail
+}
