@@ -43,3 +43,15 @@ python tools/pair/skim.py check --tenet build/x86_64-unknown-linux-gnu/dev/tenet
 python tools/pair/skim.py record --anchor-tools ../pair-skim-input/tools --output /tmp/uniswap-skim.json.gz
 cmp /tmp/uniswap-skim.json.gz tools/pair/uniswap-skim.json.gz
 ```
+
+## Reserve synchronization
+
+Thirteen executions check the original `sync` entry, 20 real static balance queries, the packed storage, and the `Sync(uint112,uint112)` log. They include maximum reserves, both reserve overflows, both query failure positions, a zero prior reserve, a wrapped 32-bit timestamp, and cumulative prices wrapping at 256 bits. The checked source reads both balances under the reserve lock. Six further checks independently remove its explicit copyable quantities and require a live-check refusal.
+
+```sh
+git worktree add --detach ../pair-sync-input 7e24f5837e1eac6619aeee419d040461fbc39623
+python tools/pair/sync.py check --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-sync-input/spike/s2/contracts/pair/pair.tenet
+python tools/pair/sync.py record --anchor-tools ../pair-sync-input/tools --output /tmp/uniswap-sync.json.gz
+cmp /tmp/uniswap-sync.json.gz tools/pair/uniswap-sync.json.gz
+```
