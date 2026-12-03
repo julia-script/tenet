@@ -155,7 +155,7 @@ fn reservedBase(name:&[u8],constructorName:bool) -> bool {
   return false
 }
 fn baseName(name:&[u8]) -> bool {
-  return equal(name,b"Equal") || equal(name,b"U32") || equal(name,b"Empty") || equal(name,b"Maybe") || equal(name,b"List") || equal(name,b"Pair") || equal(name,b"Exists") || equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
+  return equal(name,b"Sigma") || equal(name,b"Equal") || equal(name,b"U32") || equal(name,b"Empty") || equal(name,b"Maybe") || equal(name,b"List") || equal(name,b"Pair") || equal(name,b"Exists") || equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
 }
 effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! ElabError | OutOfMemoryError ? &mut Allocator {
   if take(&mut c.*,b".") {
@@ -364,7 +364,11 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
   if equal(name.asSlice(),b"Quant") {return run quantType(&mut st.book)}
   if equal(name.asSlice(),b"Kind") {
     run need(&mut c.*,b"(")
-    let rank=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    let mut rank=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    while take(&mut c.*,b"<&>") {
+      let right=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+      rank=run add(&mut st.book,Term.Meet{left:rank,right:right})
+    }
     run need(&mut c.*,b")")
     return run add(&mut st.book,Term.Kind{quantity:rank})
   }
@@ -446,11 +450,18 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
     if family.name.index==ref.index {
       run need(&mut c.*,b"<")
       let mut term=value
+      let mut signature=ty
       let mut j:usize=0
       while j<family.arity {
         if j!=0 {run need(&mut c.*,b",")}
-        let argument=run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
-        term=run add(&mut st.book,Term.App{quantity:Quantity.Erased,function:term,argument:argument})
+        if let Term.All{quantity,domain,codomain}=get(&st.book,signature) {
+          if quantity!=Quantity.Erased {fail ElabError.Invalid}
+          let lambda=run expectedLambda(&mut st.*,m,&mut c.*,&mut scope.*,depth+1,domain)
+          let input=if lambda.index==u32.MAX {run typeExpr(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)} else {lambda}
+          let arg=run functionArgument(&mut st.book,&scope.*,input,domain)
+          term=run add(&mut st.book,Term.App{quantity:quantity,function:term,argument:arg})
+          signature=codomain
+        } else {fail ElabError.Invalid}
         j=j+1
       }
       run need(&mut c.*,b">")
@@ -2144,14 +2155,6 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context) -> B
   let mut state=State{publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
   if stateful {run sourceNames(&mut state)}
   run state.pending.appendRepeated(false,state.book.defs.length())
-  let maybe=run intern(&mut state.book,b"Maybe")
-  let list=run intern(&mut state.book,b"List")
-  run state.families.append(Family{name:maybe,arity:2})
-  run state.families.append(Family{name:list,arity:2})
-  run basePattern(&mut state,b"Maybe",b"None",0)
-  run basePattern(&mut state,b"Maybe",b"Some",1)
-  run basePattern(&mut state,b"List",b"Nil",0)
-  run basePattern(&mut state,b"List",b"Con",2)
   run basePattern(&mut state,b"WCon",b"WCon",2)
   run basePattern(&mut state,b"WNil",b"WNil",0)
   if stateful {run basePattern(&mut state,b"U32",b"U32",1)}

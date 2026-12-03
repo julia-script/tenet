@@ -153,7 +153,7 @@ Each entry in `manifest.unsafe` gives the declaration's kind, source module and 
 
 | Implementation | Checked behavior |
 | --- | --- |
-| Base source elaboration | Silk reads the original definitions of Empty, Unit, Bool, Cmp, Nat, Boolean operations, and natural addition, subtraction and multiplication. Both kernels compare 20 elaborated definitions to the pinned source frontend. [Source declarations](base/foundation.tenet) · [Equivalence check](tools/check-base-source.py) |
+| Base source elaboration | Silk reads the original definitions of Empty, Unit, Bool, Cmp, Nat, Boolean and natural arithmetic, List, Maybe, Sigma, Pair and Exists. Both kernels compare 30 elaborated definitions to the pinned source frontend. [Source declarations](base/foundation.tenet) · [Equivalence check](tools/check-base-source.py) |
 | Build trust report | Silk follows the types and bodies of deployed declarations, law statements and proofs through imports and specialized templates. The native frontend supplies checked terms. Projects that need the pinned Bend frontend supply its resolved graph to the same Silk check. [Parity cases](tools/check-trust.py) |
 | [Binary arithmetic](base/numbers.bend) and [algebra](base/algebra.bend) | Canonical binary naturals, checked U256 addition with live fit evidence, a word-to-number bridge, binary addition commutativity and associativity, and concrete max-word boundaries |
 | [Storage trie](base/storage.bend) and [sum theorem](base/sums.bend) | Sparse depth-indexed lookup, replacement and deletion. For any update, the new sum plus the old value equals the old sum plus the new value |

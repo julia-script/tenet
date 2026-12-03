@@ -40,7 +40,9 @@ def main():
         symbol = name.replace("_", "__")
         symbols.append(symbol)
         if kind == "type":
-            probes.append(f"def probe{i}(x: {name}) -> {name}: x")
+            sample = {"Maybe": "Maybe<&2,Nat>", "List": "List<&2,Nat>",
+                      "Sigma": "Sigma<&2,&2,Nat,_ => Nat>"}.get(name, name)
+            probes.append(f"def probe{i}(x: {sample}) -> {sample}: x")
             symbols.append(symbol + ".arms")
         else:
             header = body.split(":\n", 1)[0]
