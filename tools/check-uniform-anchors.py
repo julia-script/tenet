@@ -451,21 +451,23 @@ def check_spare_bits(corpus, cases, config, mapping, paths):
                                  "changed unused bits in a typed mapping slot")
 
 
-def export_observer(tenet, original_file, original, source, book):
+def export_observer(tenet, original_file, original, source, book, env):
     observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
     local = re.compile(r"(?m)^(import\s+)(\.{1,2}/[^\s]+)")
     original = local.sub(lambda m: m[1] + str((original_file.parent / m[2]).resolve()), original)
     observation = observer.read_text().replace("F.", "AnchorFrame.").replace("N.", "AnchorNumbers.")
     source.write_text("import Tenet.Frame as AnchorFrame\nimport Tenet.Numbers as AnchorNumbers\n" +
                       original + "\n" + observation)
-    env = os.environ.copy()
-    if env.get("TENET_FRAME_REPORTS"):
-        # Every completed inventory book must come from the native source
-        # frontend, including when an upstream checkout exists for other tests.
-        env.pop("TENET_BEND", None)
-        env["TENET_BENDTT"] = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
-        env["PATH"] = ""
     subprocess.run([tenet, "prove", "--verdict", source, "-o", book], env=env, check=True)
+
+
+def kernel_environment(tenet, scratch):
+    if not os.environ.get("TENET_FRAME_REPORTS"):
+        return None
+    verifier = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
+    home = scratch / "home"
+    home.mkdir()
+    return {"HOME": str(home), "PATH": "", "TENET_BENDTT": verifier}
 
 
 def reject_wrong_compression(tenet, book):
@@ -597,7 +599,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
-        export_observer(tenet, config.source, original.decode(), source, book)
+        env = kernel_environment(tenet, Path(d))
+        export_observer(tenet, config.source, original.decode(), source, book, env)
         source_book = book.read_bytes()
         # Large SHA witnesses introduce named compression lemmas in their own book.
         # Keep the ordinary frames batched and each large certificate independent.
@@ -632,7 +635,7 @@ def main():
                     goal = proposition(corpus,i,cases[i],config.state,config.fields,mapping,paths,pool,config.stipend,constants,source_book=source_book)
                     pool.flush(out)
                     out.write(goal)
-            subprocess.run([tenet, "kernel", book], check=True)
+            subprocess.run([tenet, "kernel", book], env=env, check=True)
             if config.check_negative and not checked_wrong_state and needs_certificate(cases[start]):
                 reject_wrong_compression(tenet, book)
                 checked_wrong_state = True
@@ -647,7 +650,7 @@ def main():
                 goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,config.stipend,constants,flip_termination=flip_termination)
                 pool.flush(out)
                 out.write(goal)
-            rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
+            rejected = subprocess.run([tenet, "kernel", book], env=env, capture_output=True, text=True)
             if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError(f"{label} did not fail the expected theorem: {rejected.stderr}")
 
@@ -691,7 +694,7 @@ def main():
                 goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,False,constants)
                 pool.flush(out)
                 out.write(goal)
-            rejected = subprocess.run([tenet, "kernel", wrong], capture_output=True, text=True)
+            rejected = subprocess.run([tenet, "kernel", wrong], env=env, capture_output=True, text=True)
             if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError("an available-gas request passed the fixed-stipend expectation")
         if config.check_negative:
