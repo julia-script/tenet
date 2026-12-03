@@ -140,7 +140,7 @@ def value_agreement(name, kind):
 def check(args):
     previous = inventory(PINS / "available-send.sha256")
     current = inventory(PINS / "source.sha256")
-    reference, native = declarations(args.reference), declarations([args.source])
+    reference, native = declarations(args.reference), declarations(args.source)
     pinned(previous, reference)
     pinned(current, native)
     changes = {n for n in previous if current.get(n) != previous[n]}
@@ -204,7 +204,8 @@ def check(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("source", "tenet", "bendtt"):
+    for name in ("tenet", "bendtt"):
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--source", type=Path, nargs="+", required=True)
     p.add_argument("--reference", type=Path, nargs="+", required=True)
     check(p.parse_args())

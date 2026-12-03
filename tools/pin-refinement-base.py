@@ -26,6 +26,12 @@ if "--optional-result" in sys.argv:
     sys.argv.remove("--optional-result")
     roots += """Bool.and checked__words_3a_div shifts_3a_left Word.mul uniform_3a_try__call Cmp.is__eq Cmp.is__ge Bool.not
                 runtime_3a_byte__length access_3a_prefix__word dispatch_3a_encode__blob access_3a_reply__case access_3a_fit__or""".split()
+wrapper = "--transient-wrapper" in sys.argv
+if wrapper:
+    sys.argv.remove("--transient-wrapper")
+transient = "--transient-source" in sys.argv
+if transient:
+    sys.argv.remove("--transient-source")
 records = {}
 variants = {}
 declarations = [
@@ -40,6 +46,11 @@ for declaration in declarations:
     declaration = (("1" if opaque else "0") + syntax).encode()
     records.setdefault(name, declaration)
     variants.setdefault(name, set()).add(declaration)
+if transient:
+    reviewed = {row.split()[1] for row in (Path(__file__).resolve().parents[1] / "base/refinement/typed-query.sha256").read_text().splitlines()}
+    roots = sorted(reviewed & records.keys()) + ["access_3a_TransientSlot"]
+if wrapper:
+    roots = ["access_3a_TransientSlot"]
 pending = list(roots)
 seen = set()
 while pending:
