@@ -295,6 +295,7 @@ def check_fit(-S: Data,ok: Bool,k: Unit -> F.Run<S>) -> F.Run<S>:
 
 type Returned<-S: Data> is Data:
   Returned{state: S,balance: Word(256n),reply: F.Reply}
+  CodeChecked{present: Bool}
 
 type Seen<-S: Data> is Data:
   Incomplete{}
@@ -302,16 +303,36 @@ type Seen<-S: Data> is Data:
   Refused{error: F.Bytes}
   ObservedCall{state: S,request: F.Request,rest: Seen<S>}
   ObservedQuery{state: S,query: F.Query,rest: Seen<S>}
+  ObservedCode{target: F.Address,present: Bool,rest: Seen<S>}
 
 # Project a finite run for comparison with a concrete bytecode execution.
+def seen_terminal(-S: Data,result: Seen<S>,rest: List<&2,Returned<S>>) -> Seen<S>:
+  match rest:
+    case Nil{}: result
+    case Con{head,tail}: Incomplete{}
+def seen_reply(-S: Data,answer: Returned<S>,k: S -> N.U256 -> F.Reply -> Seen<S>) -> Seen<S>:
+  match answer:
+    case Returned{back,bal,r}: k(back,bal,r)
+    case CodeChecked{bit}: Incomplete{}
+def seen_code(-S: Data,answer: Returned<S>,target: F.Address,k: Bool -> Seen<S>) -> Seen<S>:
+  match answer:
+    case Returned{back,bal,r}: Incomplete{}
+    case CodeChecked{+bit}: ObservedCode{target,bit,k(bit)}
+def seen_step(-S: Data,tree: F.Run<S>,xs: List<&2,Returned<S>>,go: F.Run<S> -> List<&2,Returned<S>> -> Seen<S>) -> Seen<S>:
+  match tree xs:
+    case F.Over{s,out} rest: seen_terminal(S,Completed{s,out},rest)
+    case F.Stop{err} rest: seen_terminal(S,Refused{err},rest)
+    case F.Logged{ev,tail} rest: go(tail,rest)
+    case F.Yield{s,req,k} Con{a,rest}: seen_reply(S,a,back => bal => r => ObservedCall{s,req,go(k(back,bal,r),rest)})
+    case F.Ask{s,q,k} Con{a,rest}: seen_reply(S,a,back => bal => r => ObservedQuery{s,q,go(k(back,bal,r),rest)})
+    case F.InspectCode{target,k} Con{a,rest}: seen_code(S,a,target,bit => go(k(bit),rest))
+    case F.Yield{s,req,k} Nil{}: Incomplete{}
+    case F.Ask{s,q,k} Nil{}: Incomplete{}
+    case F.InspectCode{target,k} Nil{}: Incomplete{}
 def observe(-S: Data,fuel: Nat,tree: F.Run<S>,answers: List<&2,Returned<S>>) -> Seen<S>:
-  match fuel tree answers:
-    case 1n+p F.Over{st,out} Nil{}: Completed{st,out}
-    case 1n+p F.Stop{err} Nil{}: Refused{err}
-    case 1n+p F.Logged{log,tail} xs: observe(S,p,tail,xs)
-    case 1n+p F.Yield{st,req,k} Con{Returned{back,b,reply},xs}: ObservedCall{st,req,observe(S,p,k(back,b,reply),xs)}
-    case 1n+p F.Ask{st,q,k} Con{Returned{back,b,reply},xs}: ObservedQuery{st,q,observe(S,p,k(back,b,reply),xs)}
-    case n t xs: Incomplete{}
+  match fuel:
+    case 0n: Incomplete{}
+    case 1n+p: seen_step(S,tree,answers,t => xs => observe(S,p,t,xs))
 
 # The chosen arm hands the current state and balance to the common suffix.
 # A revert or malformed reply does not reach that suffix.

@@ -10,6 +10,7 @@ import ./stretch.bend as L
 # by receipt laws. A failed payment preserves the prior transition start.
 def At(-S: Data,R: M.Law(S),entry: C.Entry(S),p: L.Path<S>,+b: N.U256,t: F.Run<S>,e: C.Env,d: F.Bytes,a: S) -> Type:
   match p t:
+    case L.CheckedCode{bit,rest} F.InspectCode{target,k}: At(S,R,entry,rest,b,k(bit),e,d,a)
     case L.Here{} F.Over{s,data}: R(e,d,a,s,F.Ended{})
     case L.Here{} F.Yield{s,q,k}: F.CanPay(q,b) -> R(e,d,a,s,F.Called{q})
     case L.Here{} F.Ask{s,q,k}: R(e,d,a,s,F.Asked{q})
@@ -33,6 +34,7 @@ def At(-S: Data,R: M.Law(S),entry: C.Entry(S),p: L.Path<S>,+b: N.U256,t: F.Run<S
 # and last of those operations.
 def depth(-S: Data,p: L.Path<S>) -> Nat:
   match p:
+    case L.CheckedCode{bit,rest}: 1n+depth(S,rest)
     case L.Here{}: 0n
     case L.AfterLog{rest}: 1n+depth(S,rest)
     case L.Paid{sc,s,b,g,d,rest}: 1n+depth(S,rest)
@@ -125,6 +127,21 @@ def at(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~g: S -> T,~R: M.Law(S),~entry:
     case L.StaticEnter{e,d,rest} F.Stop{x}: Unit{}
     case L.StaticEnter{e,d,rest} F.Logged{l,k}: Unit{}
     case L.StaticEnter{e,d,rest} F.Yield{s,q,k}: Unit{}
+    case L.Here{} F.InspectCode{target,next}: Unit{}
+    case L.AfterLog{rest} F.InspectCode{target,next}: Unit{}
+    case L.Paid{sc,s,b,g,x,rest} F.InspectCode{target,next}: Unit{}
+    case L.Refused{x,rest} F.InspectCode{target,next}: Unit{}
+    case L.Answered{r,rest} F.InspectCode{target,next}: Unit{}
+    case L.Fork{sc,s,b,e,d,rest} F.InspectCode{target,next}: Unit{}
+    case L.StaticEnter{e,d,rest} F.InspectCode{target,next}: Unit{}
+    case L.CheckedCode{+bit,+rest} F.InspectCode{target,k}:
+      at(S,T,I,g,R,entry,gifts,keeps,moves,rest,s,b,k(bit),key,e,d,a,
+        A.checked_code(S,T,I,g,R,depth(S,rest),s,b,e,d,a,key,target,k,bit,h))
+    case L.CheckedCode{bit,rest} F.Over{st,data}: Unit{}
+    case L.CheckedCode{bit,rest} F.Stop{data}: Unit{}
+    case L.CheckedCode{bit,rest} F.Logged{log,next}: Unit{}
+    case L.CheckedCode{bit,rest} F.Yield{st,q,k}: Unit{}
+    case L.CheckedCode{bit,rest} F.Ask{st,q,k}: Unit{}
 
 def deployed(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~g: S -> T,~R: M.Law(S),~entry: C.Entry(S),
       ~gifts: C.GiftRule(S,I),~keeps: C.StepRule(S,T,I,g,entry),~moves: M.MoveRule(S,T,I,g,R,entry),

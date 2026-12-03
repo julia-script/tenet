@@ -18,6 +18,7 @@ def at_read(-S: Data,p: O.Point<S>) -> Type:
     case O.AfterCall{sc,s,b,g,d,rest}: at_read(S,rest)
     case O.AfterFailure{d,rest}: at_read(S,rest)
     case O.AfterRead{r,rest}: at_read(S,rest)
+    case O.CheckedCode{present,rest}: at_read(S,rest)
     case other: Empty
 
 type Point<-S: Data> is Data:

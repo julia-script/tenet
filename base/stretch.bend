@@ -48,6 +48,7 @@ def Local(-S: Data,-T: Data,I: S -> N.U256 -> Type,g: S -> T,L: Law(S),t: F.Run<
        ((F.CanPay(q,b) -> @back: S -> @funds: N.U256 -> I(back,funds) -> {g(back) == g(s) : T} ->
          @x: F.Bytes -> Local(S,T,I,g,L,k(back,funds,F.Good{x}),resume(S,c,s,Call{q},F.Good{x},back,funds),funds)) &
         (@x: F.Bytes -> Local(S,T,I,g,L,k(s,b,F.Bad{x}),resume(S,c,s,Call{q},F.Bad{x},s,b),b)))))
+    case F.InspectCode{target,k}: @bit: Bool -> Local(S,T,I,g,L,k(bit),c,b)
     case F.Ask{+s,+q,k}:
       (L(c,Issued{s,Query{q}}) & (I(s,b) & (@r: F.Reply ->
         Local(S,T,I,g,L,k(s,b,r),resume(S,c,s,Query{q},r,s,b),b))))
@@ -61,6 +62,7 @@ def Rule(-S: Data,-T: Data,-I: S -> N.U256 -> Type,-g: S -> T,-L: Law(S),-entry:
 # corresponding view within a static call, previously missing from Focus.
 type Path<-S: Data> is Data:
   Here{}
+  CheckedCode{present: Bool,rest: Path<S>}
   AfterLog{rest: Path<S>}
   Paid{inner: C.Script<S>,mid: S,bal: N.U256,gift: N.U256,data: F.Bytes,rest: Path<S>}
   Refused{bytes: F.Bytes,rest: Path<S>}
@@ -76,6 +78,7 @@ def readonly(e: C.Env) -> C.Env:
     case C.Env{caller,v,time,height,self,id,ro}: C.Env{caller,Word.zero(256n),time,height,self,id,True{}}
 def At(-S: Data,L: Law(S),entry: C.Entry(S),p: Path<S>,c: Span<S>,+b: N.U256,t: F.Run<S>) -> Type:
   match p t:
+    case CheckedCode{bit,rest} F.InspectCode{target,k}: At(S,L,entry,rest,c,b,k(bit))
     case Here{} F.Over{s,d}: L(c,Returned{s,d})
     case Here{} F.Stop{d}: L(c,Reverted{d})
     case Here{} F.Yield{s,q,k}: L(c,Issued{s,Call{q}})
@@ -163,6 +166,20 @@ def at(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~g: S -> T,~L: Law(S),~entry: C
     case StaticEnter{e,d,p} F.Stop{d}: Unit{}
     case StaticEnter{e,d,p} F.Logged{l,k}: Unit{}
     case StaticEnter{e,d,p} F.Yield{s,q,k}: Unit{}
+    case Here{} F.InspectCode{target,next}: Unit{}
+    case AfterLog{p} F.InspectCode{target,next}: Unit{}
+    case Paid{sc,s,b,g,d,p} F.InspectCode{target,next}: Unit{}
+    case Refused{d,p} F.InspectCode{target,next}: Unit{}
+    case Answered{r,p} F.InspectCode{target,next}: Unit{}
+    case Fork{sc,s,b,e,d,p} F.InspectCode{target,next}: Unit{}
+    case StaticEnter{e,d,p} F.InspectCode{target,next}: Unit{}
+    case CheckedCode{+bit,rest} F.InspectCode{target,k}:
+      at(S,T,I,g,L,entry,gifts,steps,local_rule,rest,c,b,k(bit),F.on_code(x => Local(S,T,I,g,L,k(x),c,b),h,bit))
+    case CheckedCode{bit,rest} F.Over{st,data}: Unit{}
+    case CheckedCode{bit,rest} F.Stop{data}: Unit{}
+    case CheckedCode{bit,rest} F.Logged{log,next}: Unit{}
+    case CheckedCode{bit,rest} F.Yield{st,q,k}: Unit{}
+    case CheckedCode{bit,rest} F.Ask{st,q,k}: Unit{}
 
 # Replay deployment and any intervening commits, then the requested frame
 # prefix. The invariant witness may have kind Type. Exactly one path is
