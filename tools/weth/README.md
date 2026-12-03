@@ -36,3 +36,6 @@ python tools/weth/record.py --ds-weth-artifact ../weth-reference/WETH9_.json \
   --anchor-tools ../weth-input/tools --output /tmp/ds-weth9.json.gz
 cmp tools/weth/ds-weth9.json.gz /tmp/ds-weth9.json.gz
 ```
+
+
+The complete frozen receipt check reads the original WETH law file byte for byte, adds the source witnesses, and checks all 28 generated typed or raw propositions in both kernels. Withdrawal binds the actual initial CALL and its exact request. The resumption proof checks the captured continuation on success and failure, including every return-data length, the retained failed-call state and every solvent successful callback state. Fifteen changed law clauses exercise storage, events, returns, gas and reply handling. Run `python tools/weth/check-receipts.py --tenet /absolute/path/to/tenet` after building.

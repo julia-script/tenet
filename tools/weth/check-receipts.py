@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the frozen WETH9 getter, deposit, approval and transfer declarations at their selected raw entries."""
+"""Prove each original WETH9 receipt declaration over the checked initializer, entry and payment continuation."""
 import argparse
 from pathlib import Path
 import sys
@@ -20,14 +20,14 @@ def main():
     text = (FROZEN / "LAWS.tenet").read_text()
     imports = "".join(f"import Tenet.{module} as {alias}\n" for module, alias in (
         ("TerminalReceipts", "R"), ("Runtime", "RT"), ("Frame", "F"), ("Chain", "C"),
-        ("Numbers", "N"), ("Maps", "M"), ("Uniform", "U")))
+        ("Numbers", "N"), ("Maps", "M"), ("Uniform", "U"), ("PaymentReceipts", "PR"), ("ReplyBounds", "B")))
     imports += "import ./transfers.tenet as T\nimport ./transfer_row_model.tenet as P\n"
-    laws = (imports + text[:text.index("invariant ")] +
-            text[text.index("ensures W.WrappedEther.init"):text.index("ensures W.WrappedEther.withdraw")] +
+    imports += "import ./payment_model.tenet as PM\nimport ./withdraw.tenet as V\nimport ./guarded.tenet as G\n"
+    laws = (imports + text + "\n" +
             "\n".join(Path(__file__).with_name(f"{group}.tenet.inc").read_text()
-                       for group in ("constructor", "getters", "credits", "approval", "transfer-rows")))
+                      for group in ("constructor", "getters", "credits", "approval", "transfer-rows", "payment-rows")))
     dependencies = [Path(__file__).with_name(f"{name}.tenet") for name in (
-        "orders", "ledger", "transfers", "transfer_row_model", "solvency", "guarded", "stretch", "withdraw")]
+        "orders", "ledger", "transfers", "transfer_row_model", "payment_model", "solvency", "guarded", "stretch", "withdraw")]
     check(tool, FROZEN / "weth.tenet", laws, METHODS, [
         ("Returned{0x,[],empty}", "Returned{Abi.word(balance),[],empty}", "row__init"),
         ('Abi.string("Wrapped Ether")', 'Abi.string("Other")', "name"),
@@ -38,8 +38,14 @@ def main():
         ("W.Approval{ctx.caller,guy,wad}", "W.Approval{guy,ctx.caller,wad}", "approval"),
         ("debited[dst]+wad", "s.balances[dst]+wad", "direct"),
         ("src != ctx.caller && limit != U256.max()", "src == ctx.caller && limit != U256.max()", "direct"),
-    ], dependencies)
-    print("Both kernels checked the thirteen frozen WETH9 constructor, getter, credit, approval and transfer rows and their raw-entry claims.")
+        (",stipend=2300}", "}", "opening__entry"),
+        ("s.balances[ctx.caller]-wad", "s.balances[ctx.caller]+wad", "opening__entry"),
+        ("Payment{to=ctx.caller,value=wad", "Payment{to=ctx.caller,value=0", "payment__history"),
+        ("Bytes.length(reply.data) > 4096", "Bytes.length(reply.data) > 4095", "after__good"),
+        ("Bad{reason} => Reverted{reason}", "Bad{reason} => Reverted{0x}", "after__bad"),
+        ("[W.Withdrawal{ctx.caller,wad}],resumed", "[],resumed", "after__good"),
+    ], dependencies, [("ensures.withdraw.open", "raw__open"), ("ensures.withdraw.resume", "raw__resume")])
+    print("Both kernels checked all 28 WETH9 typed and raw receipts, including the single-payment history and both reply outcomes.")
 
 
 if __name__ == "__main__":

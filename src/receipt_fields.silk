@@ -1,0 +1,98 @@
+//! Resolve the state updates and ordered events shared by receipt law forms.
+import contract_abi as ABI
+import contract_actions as Actions
+import contract_syntax as CS { ContractError, Cursor }
+import contract_events { Decl }
+import law_terms { Scope, field, prior, word }
+import entry_laws as Entry
+import kernel { Book, TermId }
+import kernel_terms { call, constructor, variable }
+import syntax { equal }
+import contract_events as Events
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+pub effect fn after(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,tag:&[u8]) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  run Entry.expectName(&mut c.*,scope.state)
+  if !CS.take(&mut c.*,b".with(") {return run variable(&mut b.*,1)}
+  let mut values=List<TermId>.make()
+  let mut written=List<bool>.make()
+  let mut i:usize=0
+  while i<scope.contract.fields.length() {
+    run values.append(run prior(&mut b.*,scope,i))
+    run written.append(false)
+    i=i+1
+  }
+  while true {
+    let index=run field(scope,CS.bytes(c.source,run CS.ident(&mut c.*)))
+    if written.get(index) {fail ContractError.Duplicate}
+    written.set(index,true)
+    run CS.need(&mut c.*,b"=")
+    values.set(index,run word(&mut b.*,&mut c.*,scope,0))
+    if CS.take(&mut c.*,b")") {break}
+    run CS.need(&mut c.*,b",")
+  }
+  return run constructor(&mut b.*,tag,values.asSlice())
+}
+pub effect fn eventList(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,alias:&[u8],prefix:&[u8],events:&[Decl]) -> List<TermId>
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut emitted=List<TermId>.make()
+  run CS.need(&mut c.*,b"[")
+  if CS.take(&mut c.*,b"]") {return move emitted}
+  while true {
+    run Entry.expectName(&mut c.*,alias)
+    run CS.need(&mut c.*,b".")
+    let name=CS.bytes(c.source,run CS.ident(&mut c.*))
+    let mut i:usize=0
+    while i<events.length && !equal(CS.bytes(scope.source,events[i].name),name) {i=i+1}
+    if i==events.length {fail ContractError.Unknown}
+    let event=&events[i]
+    run CS.need(&mut c.*,b"{")
+    let mut args=List<TermId>.make()
+    let mut f:usize=0
+    while f<event.fields.length() {
+      if f!=0 {run CS.need(&mut c.*,b",")}
+      CS.skip(&mut c.*)
+      let v=if c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {
+        run Actions.decimalWord(&mut b.*,&mut c.*,if event.fields.get(f).address {160} else {256})
+      } else {run word(&mut b.*,&mut c.*,scope,0)}
+      run args.append(v)
+      f=f+1
+    }
+    run CS.need(&mut c.*,b"}")
+    let encoder=run Events.encoderName(prefix,name)
+    run emitted.append(run call(&mut b.*,encoder.asSlice(),args.asSlice(),0))
+    if CS.take(&mut c.*,b"]") {break}
+    run CS.need(&mut c.*,b",")
+  }
+  return move emitted
+}
+
+pub effect fn answerBytes(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,nil:TermId) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if CS.take(&mut c.*,b"0x") {return nil}
+  run CS.need(&mut c.*,b"Abi.")
+  let shape=CS.bytes(c.source,run CS.ident(&mut c.*))
+  run CS.need(&mut c.*,b"(")
+  let mut abi:&[u8]=b"U256"
+  let value=if equal(shape,b"string") {
+    abi=b"String"
+    let bytes=run Actions.quoted(&mut c.*)
+    run ABI.literalBytes(&mut b.*,bytes.asSlice())
+  } else if equal(shape,b"bool") {
+    abi=b"Bool"
+    let positive=CS.take(&mut c.*,b"True{}")
+    if !positive {run CS.need(&mut c.*,b"False{}")}
+    run constructor(&mut b.*,if positive {b"True"} else {b"False"},&[])
+  } else if equal(shape,b"uint8") {
+    abi=b"U8"
+    CS.skip(&mut c.*)
+    if c.at==c.end || c.source[c.at]<48 || c.source[c.at]>57 {fail ContractError.Syntax}
+    run Actions.decimalWord(&mut b.*,&mut c.*,8)
+  } else {
+    if equal(shape,b"address") {abi=b"Address"} else if !equal(shape,b"word") {fail ContractError.Unsupported}
+    run word(&mut b.*,&mut c.*,scope,0)
+  }
+  run CS.need(&mut c.*,b")")
+  return run ABI.output(&mut b.*,abi,value,nil)
+}
