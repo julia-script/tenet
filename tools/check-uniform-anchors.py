@@ -393,11 +393,23 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     if integer(after,"balance") != (integer(before,"balance") if reverted else liquid):
         raise ValueError("unexplained terminal balance")
     replies = data("AnchorEmpty")
-    for answer in reversed(answers):
-        replies = data("AnchorAnswer",*answer,replies)
+    # Each observation is positioned between two immediate child frames.
+    # The checked observer binds the full address and consumes the bit without
+    # adding a child or changing its account. Several reads may share a position.
+    observations = case.get("codeObservations", [])
+    if any(not 0 <= row["afterChildren"] <= len(answers) or type(row["present"]) is not bool for row in observations):
+        raise ValueError("invalid code observation in the frame")
+    if [row["afterChildren"] for row in observations] != sorted(row["afterChildren"] for row in observations):
+        raise ValueError("unordered code observations")
+    for position in reversed(range(len(answers) + 1)):
+        for row in reversed([item for item in observations if item["afterChildren"] == position]):
+            target = word(int(row["address"], 16), 160)
+            replies = data("AnchorCode", target, data("True" if row["present"] else "False"), replies)
+        if position:
+            replies = data("AnchorAnswer", *answers[position - 1], replies)
     logs = owned_logs(corpus,case,pool)
     fuel = data("Zero")
-    for _ in range(4 + len(requests) + len(logs)):
+    for _ in range(4 + len(requests) + len(logs) + len(observations)):
         fuel = data("Succ",fuel)
     left = applications("anchor__observe","-"+state_name,fuel,left,replies)
     right = data("AnchorReceipt",done,listed(requests),listed(logs))

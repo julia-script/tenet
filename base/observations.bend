@@ -15,6 +15,7 @@ type Point<-S: Data> is Data:
   InsideCall{rest: Point<S>}
   AfterCall{inner: C.Script<S>, mid: S, bal: N.U256, gift: N.U256, data: F.Bytes, rest: Point<S>}
   AfterFailure{bytes: F.Bytes, rest: Point<S>}
+  CheckedCode{present: Bool,rest: Point<S>}
   AtRead{}
   AfterRead{reply: F.Reply, rest: Point<S>}
 
@@ -37,6 +38,7 @@ def Located_body(-S: Data, -entry: C.Entry(S), p: Point<S>, s: S, +b: N.U256, jo
        & (C.Valid_body(S,entry,inner,st,Word.sub(256n,b,F.Request.pay(req)),C.Batch{},mid,bal)
        & (N.U256.Fits(bal,gift) & Located_body(S,entry,rest,mid,N.U256.add_wrap(bal,gift),C.Frame{next(mid,N.U256.add_wrap(bal,gift),F.Good{data})},t,v))))
     case AfterFailure{bytes,rest} C.Frame{F.Yield{+st,req,next}}: Located_body(S,entry,rest,st,b,C.Frame{next(st,b,F.Bad{bytes})},t,v)
+    case CheckedCode{bit,rest} C.Frame{F.InspectCode{target,next}}: Located_body(S,entry,rest,s,b,C.Frame{next(bit)},t,v)
     case AtRead{} C.Frame{F.Ask{st,query,next}}: C.Ends(S,st,b,t,v)
     case AfterRead{r,rest} C.Frame{F.Ask{+st,query,next}}: Located_body(S,entry,rest,st,b,C.Frame{next(st,b,r)},t,v)
     case any work: Empty
@@ -131,6 +133,22 @@ def every(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~entry: C.Entry(
     case AfterRead{r,rest} C.Frame{F.Stop{d}}: C.absurd(I(t,v),ok)
     case AfterRead{r,rest} C.Frame{F.Logged{log,next}}: C.absurd(I(t,v),ok)
     case AfterRead{r,rest} C.Frame{F.Yield{st,req,next}}: C.absurd(I(t,v),ok)
+    case AtReturn{} C.Frame{F.InspectCode{target,next}}: C.absurd(I(t,v),ok)
+    case AfterLog{rest} C.Frame{F.InspectCode{target,next}}: C.absurd(I(t,v),ok)
+    case InsideCall{rest} C.Frame{F.InspectCode{target,next}}: C.absurd(I(t,v),ok)
+    case AfterCall{inner,mid,bal,gift,data,rest} C.Frame{F.InspectCode{target,next}}: C.absurd(I(t,v),ok)
+    case AfterFailure{b,rest} C.Frame{F.InspectCode{target,next}}: C.absurd(I(t,v),ok)
+    case AtRead{} C.Frame{F.InspectCode{target,next}}: C.absurd(I(t,v),ok)
+    case AfterRead{r,rest} C.Frame{F.InspectCode{target,next}}: C.absurd(I(t,v),ok)
+    case CheckedCode{+bit,rest} C.Frame{F.InspectCode{target,next}}:
+      every(S,T,I,tr,entry,gifts,steps,rest,s,b,C.Frame{next(bit)},t0,t,v,
+        F.on_code(x => F.Keeps(S,T,I,tr,t0,b,next(x)),h,bit),ok)
+    case CheckedCode{bit,rest} C.Batch{}: C.absurd(I(t,v),ok)
+    case CheckedCode{bit,rest} C.Frame{F.Over{st,data}}: C.absurd(I(t,v),ok)
+    case CheckedCode{bit,rest} C.Frame{F.Stop{data}}: C.absurd(I(t,v),ok)
+    case CheckedCode{bit,rest} C.Frame{F.Logged{log,next}}: C.absurd(I(t,v),ok)
+    case CheckedCode{bit,rest} C.Frame{F.Yield{st,q,k}}: C.absurd(I(t,v),ok)
+    case CheckedCode{bit,rest} C.Frame{F.Ask{st,q,k}}: C.absurd(I(t,v),ok)
 
 def deployed(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~entry: C.Entry(S),
              ~gifts: C.GiftRule(S,I),~steps: C.StepRule(S,T,I,tr,entry),~clear: T,~empty: S,

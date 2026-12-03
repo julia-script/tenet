@@ -19,6 +19,7 @@ def depth(-S: Data,p: M.Focus<S>) -> Nat:
     case M.Below{rest}: 1n+depth(S,rest)
     case M.Resume{done,mid,b,g,d,rest}: 1n+depth(S,rest)
     case M.Failed{d,rest}: 1n+depth(S,rest)
+    case M.CheckedCode{bit,rest}: 1n+depth(S,rest)
     case M.Reply{r,rest}: 1n+depth(S,rest)
     case other: 0n
 
@@ -115,6 +116,18 @@ def answered(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~R: M.Law(S),
       (left,right) = h
       (answered(S,T,I,tr,R,p,s,b,e,d,a,t0,st,q,next,reply,left),
        answered(S,T,I,tr,R,p,s,b,e,d,a,t0,st,q,next,reply,right))
+
+def checked_code(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~R: M.Law(S),
+    n: Nat,+s: S,+b: N.U256,+e: C.Env,+d: F.Bytes,+a: S,-t0: T,-target: F.Address,-next: Bool -> F.Run<S>,+bit: Bool,
+    h: Copies(1n+n,M.Ready(S,T,I,tr,R,s,b,C.Frame{F.InspectCode{target,next}},t0,e,d,a))) -> Copies(n,M.Ready(S,T,I,tr,R,s,b,C.Frame{next(bit)},t0,e,d,a)):
+  match n:
+    case 0n:
+      (one,two) = h
+      M.checked_code(S,T,I,tr,R,s,b,e,d,a,t0,target,next,bit,one)
+    case 1n++p:
+      (left,right) = h
+      (checked_code(S,T,I,tr,R,p,s,b,e,d,a,t0,target,next,bit,left),
+       checked_code(S,T,I,tr,R,p,s,b,e,d,a,t0,target,next,bit,right))
 
 # Replay the constructor for each required leaf. Only facts are copied.
 def initial(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~entry: C.Entry(S),
@@ -213,7 +226,23 @@ def at(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~R: M.Law(S),~entry
     case M.Reply{r,rest} C.Frame{F.Stop{d}}: Unit{}
     case M.Reply{r,rest} C.Frame{F.Logged{log,next}}: Unit{}
     case M.Reply{r,rest} C.Frame{F.Yield{st,req,next}}: Unit{}
-
+    case M.End{} C.Frame{F.InspectCode{target,next}}: Unit{}
+    case M.Log{rest} C.Frame{F.InspectCode{target,next}}: Unit{}
+    case M.Call{} C.Frame{F.InspectCode{target,next}}: Unit{}
+    case M.Below{rest} C.Frame{F.InspectCode{target,next}}: Unit{}
+    case M.Resume{done,mid,bal,gift,bytes,rest} C.Frame{F.InspectCode{target,next}}: Unit{}
+    case M.Failed{bytes,rest} C.Frame{F.InspectCode{target,next}}: Unit{}
+    case M.Read{} C.Frame{F.InspectCode{target,next}}: Unit{}
+    case M.Reply{r,rest} C.Frame{F.InspectCode{target,next}}: Unit{}
+    case M.CheckedCode{+bit,+rest} C.Frame{F.InspectCode{target,next}}:
+      at(S,T,I,tr,R,entry,gifts,keeps,moves,rest,s,b,C.Frame{next(bit)},t0,e,d,a,
+        checked_code(S,T,I,tr,R,depth(S,rest),s,b,e,d,a,t0,target,next,bit,h))
+    case M.CheckedCode{bit,rest} C.Batch{}: Unit{}
+    case M.CheckedCode{bit,rest} C.Frame{F.Over{st,data}}: Unit{}
+    case M.CheckedCode{bit,rest} C.Frame{F.Stop{data}}: Unit{}
+    case M.CheckedCode{bit,rest} C.Frame{F.Logged{log,next}}: Unit{}
+    case M.CheckedCode{bit,rest} C.Frame{F.Yield{st,q,k}}: Unit{}
+    case M.CheckedCode{bit,rest} C.Frame{F.Ask{st,q,k}}: Unit{}
 
 def deployed(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~tr: S -> T,~R: M.Law(S),~entry: C.Entry(S),
        ~gifts: C.GiftRule(S,I),~keeps: C.StepRule(S,T,I,tr,entry),~moves: M.MoveRule(S,T,I,tr,R,entry),

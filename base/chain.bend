@@ -28,6 +28,7 @@ type Script<-S: Data> is Data:
   PaidBack{mid: S, balance: N.U256, gift: N.U256, bytes: F.Bytes, inner: Script<S>, rest: Script<S>}
   Refused{bytes: F.Bytes, rest: Script<S>}
   ReadBack{reply: F.Reply, rest: Script<S>}
+  SawCode{present: Bool, rest: Script<S>}
 
 # All operational evidence is copyable data. Contract invariants can have
 # arbitrary kind Type and are consumed separately by the soundness proofs.
@@ -60,6 +61,8 @@ def Valid_body(-S: Data, -entry: Entry(S), sc: Script<S>, s: S, +b: N.U256, job:
         Valid_body(S, entry, rest, mid, N.U256.add_wrap(bal, gift), Frame{next(mid, N.U256.add_wrap(bal, gift), F.Good{bytes})}, t, v))))
     case Refused{bytes, rest} Frame{F.Yield{+st, req, next}}:
       Valid_body(S, entry, rest, st, b, Frame{next(st, b, F.Bad{bytes})}, t, v)
+    case SawCode{present, rest} Frame{F.InspectCode{target, next}}:
+      Valid_body(S, entry, rest, s, b, Frame{next(present)}, t, v)
     case ReadBack{r, rest} Frame{F.Ask{+st, query, next}}:
       Valid_body(S, entry, rest, st, b, Frame{next(st, b, r)}, t, v)
     case any work: Empty
@@ -136,6 +139,19 @@ def sound(~S: Data, ~T: Data, ~I: S -> N.U256 -> Type, ~tr: S -> T, ~entry: Entr
     case ReadBack{+r, rest} Frame{F.Ask{+st, query, next}}:
       (seen, resume) = h
       sound(S, T, I, tr, entry, gift_rule, step_rule, rest, st, b, Frame{next(st, b, r)}, t0, t, v, resume(r), ok)
+    case SawCode{+present, rest} Frame{F.InspectCode{target, next}}:
+      sound(S, T, I, tr, entry, gift_rule, step_rule, rest, s, b, Frame{next(present)}, t0, t, v, F.on_code(bit => F.Keeps(S,T,I,tr,t0,b,next(bit)),h,present), ok)
+    case ReturnFrame{} Frame{F.InspectCode{target, next}}: absurd(Good(S, T, I, tr, t0, t, v), ok)
+    case SkipLog{rest} Frame{F.InspectCode{target, next}}: absurd(Good(S, T, I, tr, t0, t, v), ok)
+    case PaidBack{mid, bal, gift, bytes, inner, rest} Frame{F.InspectCode{target, next}}: absurd(Good(S, T, I, tr, t0, t, v), ok)
+    case Refused{bytes, rest} Frame{F.InspectCode{target, next}}: absurd(Good(S, T, I, tr, t0, t, v), ok)
+    case ReadBack{r, rest} Frame{F.InspectCode{target, next}}: absurd(Good(S, T, I, tr, t0, t, v), ok)
+    case SawCode{present, rest} Batch{}: absurd(Good(S, T, I, tr, t0, t, v), ok)
+    case SawCode{present, rest} Frame{F.Over{st, data}}: absurd(Good(S, T, I, tr, t0, t, v), ok)
+    case SawCode{present, rest} Frame{F.Stop{error}}: absurd(Good(S, T, I, tr, t0, t, v), ok)
+    case SawCode{present, rest} Frame{F.Logged{log, next}}: absurd(Good(S, T, I, tr, t0, t, v), ok)
+    case SawCode{present, rest} Frame{F.Yield{st, req, next}}: absurd(Good(S, T, I, tr, t0, t, v), ok)
+    case SawCode{present, rest} Frame{F.Ask{st, query, next}}: absurd(Good(S, T, I, tr, t0, t, v), ok)
     case EndBatch{} Frame{tree}: absurd(Good(S, T, I, tr, t0, t, v), ok)
     case Forced{amount, rest} Frame{tree}: absurd(Good(S, T, I, tr, t0, t, v), ok)
     case RolledBack{rest} Frame{tree}: absurd(Good(S, T, I, tr, t0, t, v), ok)
@@ -185,6 +201,7 @@ def LocalInit(-S: Data, tree: F.Run<S>) -> Type:
     case F.Logged{log, rest}: LocalInit(S, rest)
     case F.Yield{s, req, next}: Empty
     case F.Ask{s, query, next}: Empty
+    case F.InspectCode{target, next}: @bit: Bool -> LocalInit(S, next(bit))
 
 def Ctor(S: Data) -> Type: F.Bytes -> Tx(S, F.Bytes)
 

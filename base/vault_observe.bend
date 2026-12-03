@@ -58,4 +58,6 @@ def collect(-S: Data,fuel: Nat,t: F.Run<S>,+initial: S,+prior: N.U256,+b: N.U256
           +r = effective(pay,b,can,answer)
           +after = resume_balance(b,pay,r)
           record(S,pay,b,can,StipendPayment{to,pay,input,s,D.minus(b,pay)},collect(S,p,next(s,after,r),initial,prior,after,answer))
+        # This vault-specific observer has no world-code schedule.
+        case F.InspectCode{target,k}: Exhausted{}
         case F.Ask{+s,query,next}: collect(S,p,next(s,b,answer),initial,prior,b,answer)
