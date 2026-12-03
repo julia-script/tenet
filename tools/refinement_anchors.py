@@ -7,7 +7,7 @@ from eth.vm.message import Message
 from eth.vm.transaction_context import BaseTransactionContext
 
 
-def replay(project, frozen, creation, runtime, references=(), nested=False):
+def replay(project, frozen, creation, runtime, references=(), nested=False, fixed_gas=False, storage_projection=None):
     from anchor_observations import Corpus, restore
 
     oracle = Corpus(
@@ -24,6 +24,8 @@ def replay(project, frozen, creation, runtime, references=(), nested=False):
         for account in allocation.values():
             if account.get("code") in runtimes:
                 account["code"] = oracle.data["runtime"]
+        if storage_projection is not None:
+            storage_projection(allocation)
         return allocation
 
     def children_match(wanted, actual):
@@ -32,6 +34,8 @@ def replay(project, frozen, creation, runtime, references=(), nested=False):
         for old, new in zip(wanted, actual):
             # Forwarded gas under Available depends on the caller's own code
             # cost. The symbolic CALL check separately verifies the GAS policy.
+            if fixed_gas and new["gas"] != old["gas"]:
+                return False
             for key in ("kind", "address", "code_address", "sender", "value", "static",
                         "transfer_value", "data", "status", "output", "logs"):
                 if old[key] != new[key]:

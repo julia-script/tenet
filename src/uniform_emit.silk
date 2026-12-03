@@ -80,7 +80,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
         run mark(&mut live,key,i)
         run mark(&mut live,base,i)
       }}
-      Flat.Send{target,amount} => {
+      Flat.Send{target,amount,..} => {
         if creating {fail AssemblyError.InvalidProgram}
         live.set(i,true)
         run mark(&mut live,target,i)
@@ -156,7 +156,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           run push(&mut code.*,n*32)
           run op(&mut code.*,Opcode.Keccak256)
         }
-        Flat.Send{target,amount} => {
+        Flat.Send{target,amount,stipend} => {
           let bounded=Label{index:labels.*}
           let success=Label{index:labels.*+1}
           labels.*=labels.*+2
@@ -165,7 +165,12 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
             arg=arg+1}
           run readLocal(&mut code.*,amount)
           run readLocal(&mut code.*,target)
-          run op(&mut code.*,Opcode.Gas)
+          if stipend {
+            run readLocal(&mut code.*,amount)
+            run op(&mut code.*,Opcode.Iszero)
+            run push(&mut code.*,2300)
+            run op(&mut code.*,Opcode.Mul)
+          } else {run op(&mut code.*,Opcode.Gas)}
           run op(&mut code.*,Opcode.Call)
           run push(&mut code.*,4096)
           run op(&mut code.*,Opcode.Returndatasize)
@@ -187,7 +192,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           run code.append(Instruction.Mark{label:success})
           returns=false
         }
-        Flat.Guard{failure,selector,words,count} => {
+        Flat.Guard{failure,prefixed,selector,words,count} => {
           let ok=Label{index:labels.*}
           labels.*=labels.*+1
           run readLocal(&mut code.*,failure)
@@ -204,7 +209,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
             run op(&mut code.*,Opcode.Mstore)
             j=j+1
           }
-          run push(&mut code.*,4+j*32)
+          run push(&mut code.*,if prefixed {4+j*32} else {0})
           run push(&mut code.*,scratch+28)
           run op(&mut code.*,Opcode.Revert)
           run code.append(Instruction.Mark{label:ok})
@@ -352,10 +357,16 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
       run op(&mut code,Opcode.Callvalue)
       run branch(&mut code,rejected)
     }
-    run op(&mut code,Opcode.Calldatasize)
-    run push(&mut code,4+32*m.value.parameters)
-    run op(&mut code,Opcode.Eq)
-    run op(&mut code,Opcode.Iszero)
+    if m.padded {
+      run push(&mut code,4)
+      run op(&mut code,Opcode.Calldatasize)
+      run op(&mut code,Opcode.Lt)
+    } else {
+      run op(&mut code,Opcode.Calldatasize)
+      run push(&mut code,4+32*m.value.parameters)
+      run op(&mut code,Opcode.Eq)
+      run op(&mut code,Opcode.Iszero)
+    }
     run branch(&mut code,rejected)
     run addressChecks(m,&mut code,rejected,false,0)
     run action(m,&mut code,false,0,&mut labels)
