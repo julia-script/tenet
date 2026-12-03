@@ -13,6 +13,8 @@ BOOKS = {
     # The pinned exporter names generic theorem bodies by their template arity.
     "stretch": {"Local", "At", "at.qvvvvvvvvv", "deployed.qvvvvvvvvvvvvv"},
     "deep_observations": {"every.qvvvvvvv", "deployed.qvvvvvvvvvvv"},
+    "relational_stretches": {"At", "handed.qvvvvv", "at.qvvvvvvvvv", "deployed.qvvvvvvvvvvvvv"},
+    "relational-focus": {"concrete", "catches", "refutes__wrong__start"},
     "deep-observations": {"nested__return", "reject__fake"},
     "guard-projection": {"unpack", "transport"},
     "guard-stretch": {"every", "every__observation", "rejects__temporary__change", "free__does__not__freeze", "no__commit__on__bad"},
@@ -43,7 +45,7 @@ def main():
         laws = stage / "spike/laws"
         shutil.copytree(ROOT / "spike/laws", laws)
         for name, roots in BOOKS.items():
-            source = (stage / "base" if name in {"stretch", "deep_observations"} else laws) / (name + ".bend")
+            source = (stage / "base" if name in {"stretch", "deep_observations", "relational_stretches"} else laws) / (name + ".bend")
             book = stage / (name + ".bendtt")
             result = subprocess.run(["bun", bend / "bend2/main.ts", source, "-o", book],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
