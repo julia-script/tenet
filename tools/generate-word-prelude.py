@@ -209,8 +209,9 @@ def main():
         raise SystemExit("word dependency slice contains terms that were not compiled from Base source")
     source_prefixes = tuple(module.replace("_", "__") + "_3a_" for module in SOURCE_MODULES)
     ordinary = set()
-    for module in ("chain", "observations"):
-        source = (ROOT / "base" / (module + ".bend")).read_text()
+    for filename in ("chain.bend", "observations.bend", "runtime.tenet"):
+        module = Path(filename).stem
+        source = (ROOT / "base" / filename).read_text()
         for kind, name, body in foundation_source.declarations(source):
             if re.match(r"def [\w.]+\(\s*~", body):
                 continue

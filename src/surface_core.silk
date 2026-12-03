@@ -427,7 +427,9 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
     let mut tail=run label(&mut st.book,b"()")
     let mut n=args.length()
     while n>0 {n=n-1
-      tail=run add(&mut st.book,Term.Tup{quantity:spec.fields.get(n).quantity,first:args.get(n),second:tail})}
+      let field=spec.fields.get(n)
+      let arg=run functionArgument(&mut st.book,&scope.*,args.get(n),field.typeId)
+      tail=run add(&mut st.book,Term.Tup{quantity:field.quantity,first:arg,second:tail})}
     let tag=run add(&mut st.book,Term.Lab{name:spec.tag})
     return run pair(&mut st.book,tag,tail)
   }
@@ -1889,7 +1891,7 @@ effect fn caseSwitch(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents
     let mut i:usize=0
     while final && i+1<selected.length && rows.asSlice()[selected[i]].patterns.asSlice()[column].ctor!=usize.MAX {i=i+1}
     fallback=final && i+1==selected.length
-    specialized=fallback && column==0 && parents.length==2 && last.patterns.asSlice()[1].ctor==usize.MAX
+    specialized=fallback && rows.asSlice()[selected[0]].refined && column==0 && parents.length==2 && last.patterns.asSlice()[1].ctor==usize.MAX
     if fallback && (column+1==parents.length || specialized) {dispatch=run defaultCase(&mut st.*,last,&mut path.*)}
     else if fallback {
       // A closed final row with only variables consumes every remaining
@@ -2237,20 +2239,30 @@ fn overlappingPrefix(a:&CaseRow,b:&CaseRow,col:usize) -> bool {
 // alias only for explicit first-column constructors that reach column two.
 // Unmentioned constructors still share the original tag/payload branch.
 effect fn refineFinal(st:&mut State,rows:&mut List<CaseRow>,selected:&mut List<usize>,parents:&[NameId]) -> bool ! ElabError | OutOfMemoryError ? &mut Allocator {
-  if parents.length!=2 || selected.length()<2 {return false}
+  if parents.length<2 || selected.length()<2 {return false}
   let total=selected.length()
   let last=selected.get(total-1)
   let row=&rows.asSlice()[last]
-  if row.patterns.asSlice()[0].ctor!=usize.MAX || row.patterns.asSlice()[1].ctor!=usize.MAX {return false}
-  // Closed defaults are already handled by the general column refinement.
+  let mut col:usize=0
+  while col<parents.length {if row.patterns.asSlice()[col].ctor!=usize.MAX {return false}
+    col=col+1}
+  // A closed catch-all can remain the default for nested tags and for the
+  // following column. Its wildcard never needs to be reconstructed.
   match move run Effect.result(Export.closedKey(&st.book,row.term)) {
     Result<Bytes,FormatError | OutOfMemoryError>.Success{value} => {drop value
-      return false}
+      let mut j:usize=0
+      while j<parents.length {if row.patterns.asSlice()[j].steps.length()!=1 {return false}
+        j=j+1}
+      let mut i:usize=0
+      while i+1<total {if rows.asSlice()[selected.get(i)].patterns.asSlice()[0].ctor==usize.MAX {return false}
+        i=i+1}
+      return true}
     Result<Bytes,FormatError | OutOfMemoryError>.Failure{error} => match move error {
       FormatError why => {drop why}
       OutOfMemoryError oom => {fail move oom}
     }
   }
+  if parents.length!=2 {return false}
   let mut used=List<bool>.make()
   run used.appendRepeated(false,st.ctors.length())
   let mut i:usize=0
@@ -2388,7 +2400,7 @@ effect fn closeCase(st:&mut State,rows:&mut List<CaseRow>,selected:&[usize],pare
   return call
 }
 
-effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize,last:usize,bound:usize) -> TermId
+effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize,last:usize,bound:usize,expected:TermId) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if last==start+1 {return run emptyMatch(&mut st.*,m,&scope.*,start,bound)}
   let mut header=Cursor{text:line(m,start),at:0}
@@ -2494,8 +2506,23 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       } else {run outerInPattern(&mut locals,binding,binding.typeId)}
       j=j+1
     }
+    // A branch may return a function whose telescope mentions its patterns.
+    let unknown=TermId{index:u32.MAX}
+    let mut resultType=unknown
+    if functionBinder(&st.book,expected).index!=u32.MAX {
+      let mut values=List<TermId>.make()
+      let mut k=scope.length()
+      while k>0 {k=k-1
+        run values.append(run branchArgument(&mut st.*,&scope.*,&locals,&positions,&patterns,k))}
+      resultType=run rewriteVariables(&mut st.book,expected,VariableChange.Context{values:values.asSlice()},0,0)
+    }
     let mut value=if assignment!=usize.MAX {run assignedCase(&mut st.*,m,&locals,i+1,armEnd,bindings,assignment)}
-      else if nested {run matchBody(&mut st.*,m,&mut locals,i+1,armEnd,bindings)} else {run blockBody(&mut st.*,m,&mut arm,&mut locals,i+1,armEnd,0)}
+      else if nested {run matchBody(&mut st.*,m,&mut locals,i+1,armEnd,bindings,resultType)}
+      else {
+        let lambda=if armEnd==i+1 {run expectedLambda(&mut st.*,m,&mut arm,&mut locals,0,resultType)} else {unknown}
+        if lambda.index!=u32.MAX {run end(&mut arm)
+          lambda} else {run blockBody(&mut st.*,m,&mut arm,&mut locals,i+1,armEnd,0)}
+      }
     j=scope.length()
     while !nested && assignment==usize.MAX && j>suffix {j=j-1
       value=run branchLambda(&mut st.book,scope.asSlice()[j].q,value)
@@ -2539,6 +2566,16 @@ effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding
       run end(&mut expr)
       return run lambdas(&mut st.book,&scope.*,params,term)
     }
+    if functionBinder(&st.book,expected).index!=u32.MAX {
+      let value=run expression(&mut st.*,m,&mut expr,&mut scope.*,0)
+      run end(&mut expr)
+      let expanded=run functionArgument(&mut st.book,&scope.*,value,expected)
+      return run lambdas(&mut st.book,&scope.*,params,expanded)
+    }
+  }
+  if start<last && c.at==c.text.length && m.tree.nodes.get(start).block {
+    let mut header=Cursor{text:line(m,start),at:0}
+    if take(&mut header,b"match") {return run matchBody(&mut st.*,m,&mut scope.*,start,last,0,expected)}
   }
   return run blockBody(&mut st.*,m,&mut c.*,&mut scope.*,start,last,params)
 }
@@ -2808,7 +2845,7 @@ effect fn blockBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
       block.at=0
       if take(&mut block,b"match") {
         if params!=scope.length() {fail ElabError.Unsupported}
-        return run matchBody(&mut st.*,m,&mut scope.*,i,last,0)}
+        return run matchBody(&mut st.*,m,&mut scope.*,i,last,0,TermId{index:u32.MAX})}
       let text=block.text
       if text.length>=2 && text[text.length-2]==61 && text[text.length-1]==62 {
         let before=scope.length()
@@ -3662,9 +3699,9 @@ effect fn sourceModule(st:&mut State,name:&[u8],src:&[u8]) -> () ! ElabError | O
     let mut end=i+1
     while end<module.tree.nodes.length() && module.tree.nodes.get(end).parent!=S.ROOT {end=end+1}
     let form=module.tree.nodes.get(i).form
-    // These two modules keep their parameterized theorem instances in the
+    // Modules still using specialized theorem instances keep them in the
     // authenticated book while their ordinary declarations come from source.
-    if form==Form.Definition && (equal(name,b"chain") || equal(name,b"observations")) {
+    if form==Form.Definition && (equal(name,b"chain") || equal(name,b"observations") || equal(name,b"runtime")) {
       let mut header=Cursor{text:line(&module,i),at:0}
       run keyword(&mut header,b"def")
       let first=run symbolName(&mut header)
@@ -3724,6 +3761,7 @@ effect fn foundation(st:&mut State,stateful:bool) -> () ! ElabError | OutOfMemor
     run sourceModule(&mut st.*,b"word_exact",Source.read("base/word_exact.bend"))
     run sourceModule(&mut st.*,b"map_words",Source.read("base/map_words.tenet"))
     run sourceModule(&mut st.*,b"accounts",Source.read("base/accounts.bend"))
+    run sourceModule(&mut st.*,b"runtime",Source.read("base/runtime.tenet"))
     run sourceModule(&mut st.*,b"reply_bounds",Source.read("base/reply_bounds.tenet"))
     run sourceModule(&mut st.*,b"surface",Source.read("base/surface.tenet"))
     run sourceModule(&mut st.*,b"word_map",Source.read("base/word_map.tenet"))
