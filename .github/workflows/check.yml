@@ -73,6 +73,20 @@ jobs:
           path: frozen-s2
           sparse-checkout: spike/s2/contracts
           persist-credentials: false
+      - name: Check out the pinned ds-weth Solidity suite
+        uses: actions/checkout@v4
+        with:
+          repository: dapphub/ds-weth
+          ref: 72355fbac1755331aeab354b3e4a92ca47d06b35
+          path: upstream-weth
+          submodules: recursive
+          persist-credentials: false
+      - name: Compile the upstream WETH9 test harness
+        working-directory: upstream-weth
+        run: |
+          npm install --prefix "$RUNNER_TEMP/solc-weth" --ignore-scripts --no-audit --no-fund solc@0.4.26
+          git apply "$GITHUB_WORKSPACE/spike/s2/suites/weth/suite.patch"
+          SOLC_JS="$RUNNER_TEMP/solc-weth/node_modules/solc" node "$GITHUB_WORKSPACE/spike/s2/suites/weth/compile.cjs"
       - name: Check frozen token metadata at the actual uniform entry
         run: python3 tools/check-token-metadata.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --bendtt "$TENET_BENDTT" --contracts frozen-s2/spike/s2/contracts
       - name: Check private calls and selector visibility in both kernels
@@ -120,6 +134,26 @@ jobs:
           ref: c285564d3fbc8d69e6ca88b9f60815f0f839ce60
           path: call-policy-frontend
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 3f2ccb4aa9902241ba52fe52234d6e5b1065c4cf
+          path: weth-input-frontend
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ee169859efc9a476e4e8fa3e45ea4022d0246993
+          path: weth-source
+          sparse-checkout: spike/s2/contracts/weth
+          persist-credentials: false
+      - name: Verify the full WETH9 source and its withdrawal projection input
+        working-directory: weth-input-frontend
+        env:
+          TENET_BEND: ${{ github.workspace }}/upstream-bend
+        run: |
+          silk build
+          tenet=build/x86_64-unknown-linux-gnu/dev/tenet
+          "$tenet" prove --verdict "$GITHUB_WORKSPACE/weth-source/spike/s2/contracts/weth/weth.tenet" -o "$RUNNER_TEMP/weth-full.bendtt"
+          "$tenet" prove --verdict "$GITHUB_WORKSPACE/tools/fixtures/checked-weth-withdraw.tenet" -o "$RUNNER_TEMP/weth-withdraw.bendtt"
       - name: Verify the original Vault under the uniform call policy
         working-directory: call-policy-frontend
         env:
@@ -130,7 +164,7 @@ jobs:
           "$tenet" prove --verdict examples/vault/vault.tenet -o "$RUNNER_TEMP/vault-policy.bendtt"
           "$tenet" prove --verdict examples/word-views/math.tenet -o "$RUNNER_TEMP/math-policy.bendtt"
           cd "$GITHUB_WORKSPACE"
-          python3 tools/pin-refinement-base.py --available-send "$RUNNER_TEMP/vault-policy.bendtt" "$RUNNER_TEMP/math-policy.bendtt" > "$RUNNER_TEMP/available-send.sha256"
+          python3 tools/pin-refinement-base.py --available-send "$RUNNER_TEMP/vault-policy.bendtt" "$RUNNER_TEMP/math-policy.bendtt" "$RUNNER_TEMP/weth-full.bendtt" > "$RUNNER_TEMP/available-send.sha256"
           diff -u base/refinement/available-send.sha256 "$RUNNER_TEMP/available-send.sha256"
       - name: Install Solidity 0.8.30 for independent deployment and layout checks
         run: npm install --prefix "$RUNNER_TEMP/solc" --ignore-scripts --no-audit --no-fund solc@0.8.30
@@ -175,6 +209,10 @@ jobs:
           python -m pip install py-evm==0.12.1b1 eth-abi==5.2.0 'eth-hash[pycryptodome]'
           build/x86_64-unknown-linux-gnu/dev/tenet prove --verdict tools/fixtures/reply-scope.tenet
           python tools/weth/check.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --source frozen-s2/spike/s2/contracts/weth/weth.tenet
+          python tools/weth/check_constructors.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --legacy-solc "$RUNNER_TEMP/solc-weth/node_modules/solc" --modern-solc "$RUNNER_TEMP/solc/node_modules/solc"
+          python tools/weth/check_runtime_routes.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --source frozen-s2/spike/s2/contracts/weth/weth.tenet
+          python tools/weth/check_runtime.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --source frozen-s2/spike/s2/contracts/weth/weth.tenet --upstream-harness upstream-weth/WETH9Test.json
+          python tools/weth/check_runtime_views.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --source frozen-s2/spike/s2/contracts/weth/weth.tenet
           python tools/weth/check_laws.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --source frozen-s2/spike/s2/contracts/weth/weth.tenet
           python -m venv "$RUNNER_TEMP/cancun-spec"
           "$RUNNER_TEMP/cancun-spec/bin/pip" install ethereum-execution==2.20.0
@@ -184,8 +222,14 @@ jobs:
           "$tenet" prove examples/word-views/math.tenet -o "$RUNNER_TEMP/uniform-math.bendtt"
           python tools/check-book-projection.py --tenet "$tenet" --book "$RUNNER_TEMP/uniform-math.bendtt"
           "$tenet" prove --verdict examples/vault/UNIFORM_PROOF.tenet -o "$RUNNER_TEMP/full-vault-laws.bendtt"
-          python tools/check-source-refinement-base.py --tenet "$tenet" --bendtt "$TENET_BENDTT" --source "$RUNNER_TEMP/full-vault-laws.bendtt" --reference "$RUNNER_TEMP/vault-policy.bendtt" "$RUNNER_TEMP/math-policy.bendtt"
+          $tenet prove --verdict frozen-s2/spike/s2/contracts/weth/weth.tenet -o "$RUNNER_TEMP/full-weth-source.bendtt"
+          for book in "$RUNNER_TEMP/full-weth-source.bendtt" "$RUNNER_TEMP/weth-full.bendtt"; do
+            python tools/pin-refinement-base.py --nested-maps "$book" > "$RUNNER_TEMP/nested-map-closure.sha256"
+            diff -u base/refinement/nested-address-maps.sha256 "$RUNNER_TEMP/nested-map-closure.sha256"
+          done
+          python tools/check-source-refinement-base.py --tenet "$tenet" --bendtt "$TENET_BENDTT" --source "$RUNNER_TEMP/full-vault-laws.bendtt" "$RUNNER_TEMP/full-weth-source.bendtt" --reference "$RUNNER_TEMP/weth-full.bendtt" "$RUNNER_TEMP/vault-policy.bendtt" "$RUNNER_TEMP/math-policy.bendtt"
           python tools/check-structured-release.py --tenet "$tenet" --anchors original-anchors/tools/fixtures/anchors
+          python tools/check-stipend-refinement.py --tenet "$tenet" --book "$RUNNER_TEMP/weth-withdraw.bendtt" --full "$RUNNER_TEMP/weth-full.bendtt" --reference weth-input-frontend/tools/weth/ds-weth9.json.gz --anchor-tools original-anchors/tools --weth-tools weth-input-frontend/tools --frontend weth-input-frontend/build/x86_64-unknown-linux-gnu/dev/tenet
           python tools/check-event-prefix.py --tenet "$tenet" --book "$RUNNER_TEMP/event-prefix.bendtt"
           python tools/check-send-refinement.py --tenet "$tenet" --book "$RUNNER_TEMP/vault-policy.bendtt" --anchors original-anchors/tools/fixtures/anchors
           python tools/check-guard-refinement.py --tenet "$tenet" --cap "$RUNNER_TEMP/cap.bendtt" --deposit "$RUNNER_TEMP/vault-deposit.bendtt" --vault "$RUNNER_TEMP/input-vault.bendtt" --ordered "$RUNNER_TEMP/ordered-guards.bendtt" --anchors original-anchors/tools/fixtures/anchors
