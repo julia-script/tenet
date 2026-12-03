@@ -109,6 +109,7 @@ def mapping_paths(corpus, mapping, base_slots=None, key_widths=None):
     def slot(key, base):
         return int.from_bytes(keccak(key.to_bytes(32, "big") + base.to_bytes(32, "big")), "big")
     candidates = set()
+    call_words = set()
     for accounts in corpus["states"].values():
         candidates.update(int(address, 16) for address in accounts)
     for root in corpus["cases"]:
@@ -118,17 +119,47 @@ def mapping_paths(corpus, mapping, base_slots=None, key_widths=None):
             pending.extend(case["children"])
             candidates.update(int(case[k], 16) for k in ("address", "sender") if case.get(k))
             raw = blob(corpus, case["data"])[4:]
-            candidates.update(int.from_bytes(raw[j:j + 32], "big") for j in range(0, len(raw) - 31, 32))
+            words = tuple(int.from_bytes(raw[j:j + 32], "big") for j in range(0, len(raw) - 31, 32))
+            candidates.update(words)
+            call_words.add(words)
             for _, topics, _ in case["logs"]:
                 candidates.update(int(t, 16) for t in topics)
+    observed = {}
     for digest, (key, base) in corpus.get("mappingPreimages", {}).items():
         key, base = int(key, 16), int(base, 16)
         if slot(key, base) != int(digest, 16):
             raise ValueError("invalid recorded Keccak mapping preimage")
         candidates.add(key)
+        observed[int(digest, 16)] = key, base
     paths = {}
     for base, depth in mapping.items():
         widths = (key_widths or {}).get(base, [160] * depth)
+        physical = base if base_slots is None else base_slots.get(base, base)
+        if depth > 2:
+            # A recorded preimage chain proves the complete mapping path.
+            # Older recordings omit the preimages. Propose complete key tuples
+            # from calldata; accept their exactly computed physical slot only.
+            for digest in observed:
+                inner = digest
+                path = []
+                while len(path) < depth and inner in observed:
+                    key, inner = observed[inner]
+                    path.append(key)
+                if len(path) == depth and inner == physical:
+                    keys = path[::-1]
+                    if all(key.bit_length() <= bits for key, bits in zip(keys, widths)):
+                        paths[digest] = (base, *keys)
+            for words in call_words:
+                for at in range(len(words) - depth + 1):
+                    keys = words[at:at+depth]
+                    for final in (keys[-1], (keys[-1] + 1) % 2**widths[-1]):
+                        path = (*keys[:-1], final)
+                        if all(key.bit_length() <= bits for key, bits in zip(path, widths)):
+                            digest = physical
+                            for key in path:
+                                digest = slot(key, digest)
+                            paths[digest] = (base, *path)
+            continue
         # Old original fixtures preserve the slot hash without a Keccak
         # preimage. Include adjacent words for source keys such as index+1.
         # A proposed logical path is usable only if its exact digest matches.
@@ -457,7 +488,7 @@ def main():
         base_slots[field] = values[2] if len(values) == 3 else field
     constants = {int(slot, 0): int(value, 0) for slot, value in
                  (spec.split(":") for spec in config.constant_slot)}
-    if any(k < 0 or k >= config.fields or depth not in (1,2) for k,depth in mapping.items()):
+    if any(k < 0 or k >= config.fields or depth < 1 for k,depth in mapping.items()):
         raise ValueError("invalid mapping schema")
     if config.scalar:
         if "projectedScalars" in corpus:

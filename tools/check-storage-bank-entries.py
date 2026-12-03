@@ -11,6 +11,7 @@ import tempfile
 
 TOOLS = Path(__file__).resolve().parent
 SCHEMAS = [
+    ("deep-maps", "registry.tenet", "Registry", ["160:256:256"]),
     ("map-values", "values.tenet", "Values", ["160", "256", "256", "160:256"]),
     ("word-keys", "keys.tenet", "KeyBooks", ["256", "256", "160:256", "256:160"]),
     ("signed-map-keys", "sides.tenet", "Sides", ["256:1", "1:256"]),
@@ -28,6 +29,7 @@ SOLIDITY_LAYOUTS = [
 ]
 
 SOURCE_HASHES = {
+    "deep-maps": "5c4a6efb458aa85dfa2f62f6e9feb0a5806a5762eaa080501d3c14c253d715d6",
     "map-values": "b294d15b58af25fe4b01e277902663c2f2cf639897d06f4c9b9b810bdfe0c28a",
     "records": "5242368f2d893f94958c05686ee7425e05cceb34d724f91828784fb9f72894eb",
     "nominal-storage": "3345388d4867b6b9920729696addcb2451984747b8b35fc46af62f111e391749",
@@ -39,6 +41,38 @@ SOURCE_HASHES = {
     "bytes32": "6a28ac0bb0deaeffc4758d3d1dbbc0d89f116a52fb6715c1b56a5cb2fdf9d1f8",
     "signed": "6581af9d35189ec80fcde660cf714ded5ecccd3a93b3c45a2512d14e20887b79",
 }
+
+
+def four_levels(tenet, folder, terms):
+    from eth_hash.auto import keccak
+    from uniform_map_values import trie
+    source = TOOLS / "fixtures/four-map-keys.tenet"
+    book = folder / "four.bendtt"
+    subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
+    data, word, app = (terms[k] for k in ("data", "word", "applications"))
+    widths = [160, 256, 256, 1]
+    keys = (11, 2**165 + 9, 2**238 + 33, 1)
+    signed = 2**256 - 7
+    typed = trie([(keys, signed)], widths, "I256", word, terms["natural"], data, app)
+    populated = data("Four", typed)
+    empty = "empty__state"
+    env = data("chain_3a_Env", word(1,160), word(0,256), word(0,256), word(1,256),
+               word(2,160), word(1,256), data("False"))
+    pool = terms["BytePool"]()
+    def check(out, label, signature, args, initial, final, returned):
+        raw = keccak(signature.encode())[:4] + b"".join(arg.to_bytes(32, "big") for arg in args)
+        actual = app("observed__entry", initial, word(0,256), env, pool.bytes(raw))
+        expected = data("trace_3a_Over", final, pool.bytes(returned))
+        pool.flush(out)
+        out.write(f"{label} : {{{actual} == {expected} : (trace_3a_Run -Four)}} = {{==}}\n")
+    with book.open("a") as out:
+        save = "remember(address,uint256,bytes32,bool,int256)"
+        read = "recall(address,uint256,bytes32,bool)"
+        check(out, "Insert", save, (*keys, signed), empty, populated, b"")
+        check(out, "Read", read, keys, populated, populated, signed.to_bytes(32, "big"))
+        check(out, "Other", read, (*keys[:-1], 0), populated, populated, bytes(32))
+        check(out, "Delete", save, (*keys, 0), populated, empty, b"")
+    subprocess.run([tenet, "kernel", book], check=True)
 
 
 def main():
@@ -59,8 +93,8 @@ def main():
                 options.extend(["--mapping", f"{i}:{len(parts)}", "--keys", f"{i}:{item}"])
             else:
                 options.extend(["--scalar", f"{i}:{item}"])
-        if name == "map-values":
-            options.extend(["--mapping-layout", args.anchors / "generated" / "map-values.json.gz"])
+        if name in ("map-values", "deep-maps"):
+            options.extend(["--mapping-layout", args.anchors / "generated" / (name + ".json.gz")])
         projects.append((name, filename, state, len(schema), options))
     for name, filename, state, count, extra in SOLIDITY_LAYOUTS:
         layout = args.anchors / "generated" / (name + ".json.gz")
@@ -86,6 +120,7 @@ def main():
     # The initial transaction clears the entire transient bank, while an
     # ordinary call observes whatever transient values its caller supplied.
     with tempfile.TemporaryDirectory() as temp:
+        four_levels(tenet, Path(temp), terms)
         book = Path(temp) / "scratch.bendtt"
         source = TOOLS.parent / "examples/transient/scratch.tenet"
         subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)

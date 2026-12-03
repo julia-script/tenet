@@ -2,6 +2,7 @@
 from collections import defaultdict
 
 SCALARS = {
+    "U256": ("uint256", None, 256),
     "Bool": ("bool", "Bool", 8),
     "Address": ("address", "trace_3a_Address", 160),
     "I256": ("int256", "signed_3a_I256", 256),
@@ -46,6 +47,8 @@ def padding(account, paths, leaves):
 
 def trie(leaves, widths, kind, word, natural, data, app):
     _, target, bits = SCALARS[kind]
+    if target is None:
+        target = app("Word", natural(bits))
 
     def insert(entries, levels):
         ty = target
