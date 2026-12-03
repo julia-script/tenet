@@ -125,13 +125,17 @@ def main():
             run([tenet, "prove", "--check-only", negative], d, offline, "rejected " + name)
             run([*frontend, negative, "--check-only"], d, rejected=name)
 
-        for filename, names in [
-            ("dao.bend", ("at_the_call", "after_the_call")),
-            ("twice.bend", ("second_payment",)),
+        for filename, names, definition, binders in [
+            ("dao.bend", ("at_the_call", "after_the_call"), "bad__keeps.go", 8),
+            ("twice.bend", ("second_payment",), "twice__moves.end", 3),
         ]:
             source = ROOT / "spike" / filename
             lines = source.read_text().splitlines()
             output = run([tenet, "prove", "--check-only", source], d, offline, "unfilled proof hole")
+            assert f"native type check reached ?{names[0]} in {definition} under {binders} binders" in output, output
+            emitted = d / "incomplete.bendtt"
+            run([tenet, "prove", "--verdict", source, "-o", emitted], d, rejected="SOME PROOFS FAIL")
+            assert not emitted.exists()
             for name in names:
                 token = "?" + name
                 line, column = next((n, row.index(token) + 1) for n, row in enumerate(lines, 1) if token in row)
@@ -146,6 +150,11 @@ def main():
         output = run([tenet, "prove", "--check-only", importer], d, offline, "?unfinished")
         assert f"{imported}:4:27: unfilled proof hole ?unfinished" in output, output
         assert output.count("unfilled proof hole") == 1, output
+
+        early = d / "early.bend"
+        early.write_text("import Base\ndef earlier() -> Nat: True{}\ndef later() -> Nat: ?later_goal\n")
+        output = run([tenet, "prove", "--check-only", early], d, offline, "failed before reaching a proof hole")
+        assert "native type check reached" not in output, output
 
     print("Both kernels checked the original monad, polymorphic do-blocks, yield state and both reply outcomes.")
 
