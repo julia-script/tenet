@@ -1,4 +1,5 @@
 import Base
+import ./boolean_abi.bend as Flags
 import ./abi.bend as A
 import ./trace.bend as F
 import ./numbers.bend as N
@@ -91,3 +92,34 @@ def small_value(-T: Data,+n: Nat,+w: N.U256,rest: F.Bytes,k: Word(n) -> F.Bytes 
   Bool.pick(Maybe<&2,T>,Cmp.is_eq(Word.cmp(256n,w,N.Word.low(256n,N.Word.num(n,value)))),k(value,rest),None{})
 def small(-T: Data,+n: Nat,bs: F.Bytes,k: Word(n) -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
   word(T,bs,w => rest => small_value(T,n,w,rest,k))
+
+def flag_result(-T: Data,value: Maybe<&2,Bool>,rest: F.Bytes,k: Bool -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  match value:
+    case None{}: None{}
+    case Some{x}: k(x,rest)
+def flag(-T: Data,bs: F.Bytes,k: Bool -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  word(T,bs,w => rest => flag_result(T,Flags.decode(w),rest,k))
+
+# A canonical dynamic tail contains its length, data and zero padding.
+def concat(xs: F.Bytes,ys: F.Bytes) -> F.Bytes:
+  match xs:
+    case Nil{}: ys
+    case Con{h,t}: Con{h,concat(t,ys)}
+def append_measured(item: Measured,tail: F.Bytes) -> F.Bytes:
+  match item:
+    case Measured{n,bs}: R.bytes(n,concat(bs,tail))
+def append_blob(data: F.Bytes,tail: F.Bytes) -> F.Bytes: append_measured(measure(data,Word.zero(5n)),tail)
+def empty(bs: F.Bytes) -> Bool:
+  match bs:
+    case Nil{}: True{}
+    case Con{h,t}: False{}
+def same_head(x: Word(8n),right: F.Bytes,next: F.Bytes -> Bool) -> Bool:
+  match right:
+    case Nil{}: False{}
+    case Con{y,ys}: Bool.pick(Bool,Cmp.is_eq(Word.cmp(8n,x,y)),next(ys),False{})
+def same(left: F.Bytes,right: F.Bytes) -> Bool:
+  match left:
+    case Nil{}: empty(right)
+    case Con{x,xs}: same_head(x,right,ys => same(xs,ys))
+def canonical(-T: Data,input: F.Bytes,encoding: F.Bytes,value: T) -> Maybe<&2,T>:
+  Bool.pick(Maybe<&2,T>,same(input,encoding),Some{value},None{})
