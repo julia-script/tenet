@@ -15,7 +15,7 @@ from eth.vm.execution_context import ExecutionContext
 from eth.vm.forks.cancun import CancunVM
 from eth.vm.message import Message
 from eth.vm.transaction_context import BaseTransactionContext
-from eth_hash.auto import keccak
+from token_stub import selector, token
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
@@ -23,21 +23,6 @@ anchors = runpy.run_path(str(TOOLS / "check-uniform-anchors.py"))
 data, apps, word = (anchors[k] for k in ("data", "applications", "word"))
 pair, owner, dst, asset0, asset1 = (v.to_bytes(20, "big") for v in range(0xc001, 0xc006))
 amount = 12345
-
-
-def selector(signature):
-    return keccak(signature.encode())[:4]
-
-
-def token(balance, reply, refused):
-    # balanceOf returns a chosen word; transfer returns/reverts with the exact reply.
-    prefix = bytes.fromhex("5f3560e01c63") + selector("balanceOf(address)") + b"\x14"
-    tail = b"\x5b\x61" + balance.to_bytes(2, "big") + bytes.fromhex("5f5260205ff3")
-    # The selector branch has a three-byte jump and a ten-byte return/revert arm.
-    dest = len(prefix) + 3 + 10
-    transfer = bytes([0x60, len(reply), 0x60, dest + len(tail), 0x5f, 0x39,
-                      0x60, len(reply), 0x5f, 0xfd if refused else 0xf3])
-    return prefix + bytes([0x60, dest, 0x57]) + transfer + tail + reply
 
 
 def skim(code, reply, refused):
