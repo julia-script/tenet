@@ -65,8 +65,10 @@ def source_state(name, fields, account):
 
 
 def proposition(corpus, idx, case, state_name, field_count):
-    if case["children"] or case["logs"] or case["status"] not in ("success", "Revert"):
-        raise ValueError("expected one leaf frame terminating normally or with REVERT")
+    if case["children"] or case["logs"] or case["status"] not in ("success", "Revert", "WriteProtection"):
+        raise ValueError("unsupported leaf frame termination")
+    if case["status"] == "WriteProtection" and (not case["static"] or blob(corpus, case["output"])):
+        raise ValueError("malformed static write-protection receipt")
     create = case["kind"] == "create"
     address = case["address"]
     env = case["environment"]
@@ -74,7 +76,10 @@ def proposition(corpus, idx, case, state_name, field_count):
     after = state(corpus, case["after"], address)
     entered = state(corpus, case["at_entry"], address)
     funded = integer(entered, "balance")
-    reverted = case["status"] == "Revert"
+    # U.write represents an attempted static modification by Stop{Nil}.
+    # The source carries the failure and return data; the Cancun receipt
+    # separately records the exceptional halt and its gas consequence.
+    reverted = case["status"] != "success"
     expected_balance = integer(before, "balance") if reverted else funded
     if integer(after, "balance") != expected_balance:
         raise ValueError("unexpected receipt balance for a call-free action")
@@ -99,6 +104,31 @@ def proposition(corpus, idx, case, state_name, field_count):
     return f"Anchor{idx} : {{{left} == {right} : (trace_3a_Run -{state_name})}} = {{==}}\n"
 
 
+def subject_frames(corpus):
+    """A factory or Solidity comparison harness can enclose a subject frame."""
+    targets = []
+    foreign = 0
+    creation = blob(corpus, corpus["creation"])
+    for root in corpus["cases"]:
+        pending = [root]
+        while pending:
+            case = pending.pop()
+            pending.extend(reversed(case["children"]))
+            code = blob(corpus, case["code"])
+            if case["kind"] == "create":
+                matches = ("constructor_args" in case and
+                           code == creation + blob(corpus, case["constructor_args"]))
+            else:
+                matches = case["code"] == corpus["runtime"]
+            if matches:
+                targets.append(dict(case, environment=root["environment"]))
+            else:
+                foreign += 1
+    if not targets:
+        raise ValueError("no frames executed the fixture's recorded creation or runtime image")
+    return targets, foreign
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--tenet", type=Path, required=True)
@@ -114,26 +144,30 @@ def main():
         corpus = json.load(f)
     if corpus["format"] != 1 or not corpus["cases"]:
         raise ValueError("expected nonempty v1 frozen Cancun corpus")
+    cases, foreign = subject_frames(corpus)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
         subprocess.run([tenet, "prove", "--verdict", config.source.resolve(), "-o", book], check=True)
         with book.open("a") as out:
-            for i, case in enumerate(corpus["cases"]):
+            for i, case in enumerate(cases):
                 out.write(proposition(corpus, i, case, config.state, config.fields))
         subprocess.run([tenet, "kernel", book], check=True)
         if config.check_negative:
-            changed = next(c.copy() for c in corpus["cases"] if c["kind"] != "create"
-                           and c["status"] == "success" and blob(corpus, c["output"]))
+            changed = next(c.copy() for c in cases if c["kind"] != "create" and c["status"] == "success")
             raw = bytearray(blob(corpus, changed["output"]))
-            raw[-1] ^= 1
+            if raw:
+                raw[-1] ^= 1
+            else:
+                raw.append(1)
             changed["output"] = hashlib.sha256(raw).hexdigest()
             corpus["blobs"][changed["output"]] = raw.hex()
             with book.open("a") as out:
-                out.write(proposition(corpus, len(corpus["cases"]), changed, config.state, config.fields))
+                out.write(proposition(corpus, len(cases), changed, config.state, config.fields))
             rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
-            if not rejected.returncode or f"native type check rejected Anchor{len(corpus['cases'])}" not in rejected.stderr:
+            if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError(f"changed oracle result did not fail the expected theorem: {rejected.stderr}")
-    print(f"Both kernels checked {len(corpus['cases'])} frozen {corpus['project']} frame outcomes")
+    print(f"Both kernels checked {len(cases)} frozen {corpus['project']} frame outcomes; "
+          f"{foreign} frames executed other images")
 
 
 if __name__ == "__main__":

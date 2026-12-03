@@ -1,0 +1,37 @@
+"""Reject invalid affine use, unbound variables and mismatched dependent guards."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tenet", required=True, type=Path)
+    binary = parser.parse_args().tenet.resolve()
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    changes = [
+        ("word-views/math.tenet", "double(+x", "double(x", "native live check rejected action.double"),
+        ("word-views/math.tenet", "U256.add_wrap(x, x)", "U256.add_wrap(x, y)", "unbound contract expression"),
+        ("guarded-init/cap.tenet", "accepted: U256.LE(requested,max)", "accepted: U256.LE(max,requested)",
+         "native type check rejected action.init"),
+    ]
+    env = os.environ.copy()
+    env.pop("TENET_BEND", None)
+    env["PATH"] = "/nonexistent"
+    with tempfile.TemporaryDirectory(prefix="tenet-ill-typed-") as temp:
+        bad = Path(temp) / "bad.tenet"
+        for name, old, new, diagnostic in changes:
+            source = (examples / name).read_text()
+            if source.count(old) != 1:
+                raise ValueError(f"expected one source mutation site in {name}")
+            bad.write_text(source.replace(old, new))
+            p = subprocess.run([binary, "prove", "--check-only", bad], env=env, capture_output=True, text=True)
+            if p.returncode == 0 or diagnostic not in p.stderr or "module0.bend bytes " not in p.stderr:
+                raise ValueError(f"wrong diagnostic for {name}: {p.stderr}")
+    print("Three invalid source programs rejected at the original byte spans")
+
+
+if __name__ == "__main__":
+    main()
