@@ -38,6 +38,7 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         d = Path(work)
         for source, replacing, replacement, blame in [
+            (ROOT / "tools/fixtures/tuple-assignments.bend", "use(v,w)", "use(v,v)", "choose"),
             (ROOT / "spike/transition.bend", "LE.succ(a1, b1, h)", "match h:", "LE.succ"),
             (ROOT / "spike/chain.bend", "Both{LE.gift(g, owed, bal, inv), same}", "Both{same, inv}", "gift__good"),
             (ROOT / "tools/fixtures/pattern-shadow.bend", "Box{x} Box{x}: x", "Box{x} Box{y}: x", "is__inner"),
