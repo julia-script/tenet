@@ -475,6 +475,7 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--tenet", type=Path, required=True)
     args.add_argument("--corpus", type=Path, required=True)
+    args.add_argument("--replay-tools", type=Path, help="recover exact CALL/STATICCALL opcodes by replaying the original Cancun code")
     args.add_argument("--source", type=Path, required=True)
     args.add_argument("--check-negative", action="store_true",
                       help="check that a changed successful byte result fails its proposition")
@@ -508,6 +509,9 @@ def main():
     expected_source = corpus.get("tenet_source_sha256")
     if expected_source and hashlib.sha256(config.source.read_bytes()).hexdigest() != expected_source:
         raise ValueError("candidate Tenet source differs from the frozen Solidity control")
+    if config.replay_tools:
+        from uniform_call_opcodes import recover
+        recover(config.corpus, corpus, config.replay_tools)
     cases, foreign = subject_frames(corpus)
     mapping, base_slots = {}, {}
     for spec in config.mapping:
