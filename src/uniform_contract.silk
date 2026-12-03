@@ -12,6 +12,7 @@ import syntax { Form, Syntax, equal }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
 import silk.num.usize
 
 pub struct Origin {pub name:NameId,pub span:Span}
@@ -310,6 +311,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let mut methods=List<usize>.make()
   let mut initIndex=usize.MAX
   let mut receiveIndex=usize.MAX
+  let mut fallbackIndex=usize.MAX
   let tags=run symbol(prefix,b"Call.")
   let mut i:usize=0
   while i<c.members.length() {
@@ -321,6 +323,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
       continue
     }
     if m.form==Form.Receive {receiveIndex=i}
+    if m.form==Form.Fallback {fallbackIndex=i}
     run methods.append(i)
     let tag=run symbol(tags.asSlice(),CS.bytes(source,m.name))
     run variants.append(run abiVariant(&mut b.*,tag.asSlice(),source,m.args.asSlice()))
@@ -330,6 +333,17 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let callType=run datatype(&mut b.*,callName.asSlice(),&variants,c.name,&mut origins.*)
   let mut cases=run add(&mut b.*,Term.Efq)
   let mut choices=run constructor(&mut b.*,b"None",&[])
+  let mut fallback=TermId{index:u32.MAX}
+  if fallbackIndex!=usize.MAX {
+    let member=&c.members.asSlice()[fallbackIndex]
+    let tag=run symbol(tags.asSlice(),CS.bytes(source,member.name))
+    let original=run variable(&mut b.*,2)
+    let unknown=run constructor(&mut b.*,tag.asSlice(),&[original])
+    choices=run constructor(&mut b.*,b"Some",&[unknown])
+    let bytesArg=run variable(&mut b.*,0)
+    let value=run constructor(&mut b.*,tag.asSlice(),&[bytesArg])
+    fallback=run lam(&mut b.*,Quantity.Affine,value)
+  }
   let sel=run variable(&mut b.*,1)
   let input=run variable(&mut b.*,0)
   i=methods.length()
@@ -341,7 +355,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
     let id=variants.asSlice()[i].tag
     cases=run add(&mut b.*,Term.Mat{label:id,handler:body,otherwise:cases})
     let tag=run symbol(tags.asSlice(),CS.bytes(source,m.name))
-    if m.form==Form.Receive {continue}
+    if m.form==Form.Receive || m.form==Form.Fallback {continue}
     let decode=run arguments(&mut b.*,callType,tag.asSlice(),source,m.args.asSlice(),c.legacyWords,c.solidity)
     let literal=run literalSelector(&mut b.*,&m.selector)
     choices=run call(&mut b.*,b"dispatch_3a_arm",&[callType,sel,literal,decode,choices],1)
@@ -351,7 +365,10 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let decodeType=run arrow(&mut b.*,Quantity.Affine,bytes,maybe)
   let arms=run lam(&mut b.*,Quantity.Copyable,choices)
   let handler=run lam(&mut b.*,Quantity.Copyable,arms)
-  let decoded=run call(&mut b.*,b"dispatch_3a_selected",&[callType,input,handler],1)
+  let decoded=if fallbackIndex==usize.MAX {run call(&mut b.*,b"dispatch_3a_selected",&[callType,input,handler],1)} else {
+    let methods=run lam(&mut b.*,Quantity.Affine,handler)
+    run call(&mut b.*,b"dispatch_3a_selected__or",&[callType,input,methods,fallback],1)
+  }
   let routed=run lam(&mut b.*,Quantity.Affine,decoded)
   let decodeBody=if receiveIndex==usize.MAX {routed} else {
     let receiver=&c.members.asSlice()[receiveIndex]
