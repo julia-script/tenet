@@ -39,3 +39,15 @@ def emit(-S: Data,get: Frame -> S -> F.Log) -> C.Tx(S,Unit):
 def send(-S: Data,target: Frame -> S -> F.Address,amount: Frame -> S -> N.U256) -> C.Tx(S,Unit):
   C.Tx.bind(S,F.Address,Unit,inspect(S,F.Address,target),to =>
     C.Tx.bind(S,N.U256,Unit,inspect(S,N.U256,amount),value => U.send(S,to,value)))
+
+def try_send_stipend(-S: Data,target: Frame -> S -> F.Address,amount: Frame -> S -> N.U256) -> C.Tx(S,F.Reply):
+  C.Tx.bind(S,F.Address,F.Reply,inspect(S,F.Address,target),to =>
+    C.Tx.bind(S,N.U256,F.Reply,inspect(S,N.U256,amount),value => U.try_send_stipend(S,to,value)))
+
+def try_send(-S: Data,target: Frame -> S -> F.Address,amount: Frame -> S -> N.U256) -> C.Tx(S,F.Reply):
+  C.Tx.bind(S,F.Address,F.Reply,inspect(S,F.Address,target),to =>
+    C.Tx.bind(S,N.U256,F.Reply,inspect(S,N.U256,amount),value => U.try_call(S,F.Request{to,value,Nil{}})))
+def reply_case(-S: Data,reply: F.Reply,good: F.Bytes -> C.Tx(S,F.Bytes),bad: F.Bytes -> C.Tx(S,F.Bytes)) -> C.Tx(S,F.Bytes):
+  match reply:
+    case F.Good{data}: good(data)
+    case F.Bad{reason}: bad(reason)

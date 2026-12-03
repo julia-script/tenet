@@ -252,16 +252,26 @@ effect fn eventAction(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&L
   let get=run closure(&mut b.*,event)
   return run call(&mut b.*,b"access_3a_emit",&[ctx.state,get],1)
 }
-effect fn payment(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>) -> TermId
+enum Payment { Send, Try, Stipend }
+effect fn payment(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>,mode:Payment) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let target=run expression(&mut b.*,&mut row.*,ctx,locals,2,0)
   run CS.need(&mut row.*,b",")
   let amount=run expression(&mut b.*,&mut row.*,ctx,locals,2,0)
+  if mode==Payment.Stipend {
+    run CS.need(&mut row.*,b",")
+    run CS.need(&mut row.*,b"2300")
+  }
   run CS.need(&mut row.*,b")")
   run CS.done(&mut row.*)
   let to=run closure(&mut b.*,target)
   let value=run closure(&mut b.*,amount)
-  return run call(&mut b.*,b"access_3a_send",&[ctx.state,to,value],1)
+  let symbol=match mode {
+    Payment.Send => b"access_3a_send"
+    Payment.Try => b"access_3a_try__send"
+    Payment.Stipend => b"access_3a_try__send__stipend"
+  }
+  return run call(&mut b.*,symbol,&[ctx.state,to,value],1)
 }
 effect fn fit(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
@@ -435,6 +445,52 @@ effect fn continuation(b:&mut Book,ctx:&Context<'_>,m:&Member,steps:&[Step],term
   }
   return Continuation{statement:steps.length,source:span,typeId:signature,body:body}
 }
+effect fn replyEnd(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,tree:&Syntax,m:&Member,node:usize,locals:&mut List<Span>,unit:bool)
+  -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let reply=run expression(&mut b.*,&mut row.*,ctx,&locals.*,0,0)
+  run CS.need(&mut row.*,b":")
+  run CS.done(&mut row.*)
+  let mut good:TermId=reply
+  let mut bad:TermId=reply
+  let mut haveGood=false
+  let mut haveBad=false
+  let end=CS.after(tree,node)
+  if end!=m.limit || end!=node+3 {fail ContractError.Unsupported}
+  let mut i=node+1
+  while i<end {
+    if tree.nodes.get(i).parent!=node {fail ContractError.Syntax}
+    let mut arm=CS.row(ctx.source,tree,i)
+    run CS.need(&mut arm,b"case ")
+    let ok=CS.take(&mut arm,b"Good")
+    if !ok {run CS.need(&mut arm,b"Bad")}
+    if (ok && haveGood) || (!ok && haveBad) {fail ContractError.Duplicate}
+    run CS.need(&mut arm,b"{")
+    run locals.append(run CS.ident(&mut arm))
+    run CS.need(&mut arm,b"}:")
+    let action=if CS.take(&mut arm,b"Tx.revert(") {
+      let bytes=run expression(&mut b.*,&mut arm,ctx,&locals.*,0,0)
+      run CS.need(&mut arm,b")")
+      run CS.done(&mut arm)
+      run call(&mut b.*,b"uniform_3a_halt",&[ctx.state,ctx.bytes,bytes],2)
+    } else if unit && CS.take(&mut arm,b"Tx.emit(") {
+      let event=run eventAction(&mut b.*,&mut arm,ctx,&locals.*)
+      let nil=run constructor(&mut b.*,b"Nil",&[])
+      let pure=run call(&mut b.*,b"chain_3a_Tx.pure",&[ctx.state,ctx.bytes,nil],2)
+      let rest=run lam(&mut b.*,Quantity.Affine,pure)
+      run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,ctx.unit,ctx.bytes,event,rest],3)
+    } else {
+      run CS.need(&mut arm,b"return ")
+      run result(&mut b.*,ctx,&mut arm,&locals.*,m,unit)
+    }
+    drop locals.pop()
+    let handler=run lam(&mut b.*,Quantity.Affine,action)
+    if ok {good=handler
+      haveGood=true} else {bad=handler
+      haveBad=true}
+    i=i+1
+  }
+  return run call(&mut b.*,b"access_3a_reply__case",&[ctx.state,reply,good,bad],1)
+}
 pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span,suffixes:&mut List<Continuation>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let ctx=Context{source:source,fields:fields,errors:errors,events:events,state:state,word:run reference(&mut b.*,b"numbers_3a_U256"),
@@ -483,6 +539,11 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
       if CS.take(&mut row,b"return ") {
         term=run result(&mut b.*,&ctx,&mut row,&locals,m,unit)
         returned=true
+      } else if CS.take(&mut row,b"match ") {
+        term=run replyEnd(&mut b.*,&mut row,&ctx,tree,m,i,&mut locals,unit)
+        returned=true
+        i=m.limit
+        continue
       } else if CS.take(&mut row,b"Tx.require(") {
         let left=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
         run CS.need(&mut row,b"<")
@@ -502,7 +563,7 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
         run steps.append(Step{action:action,result:ctx.unit,binder:Quantity.Affine})
         run locals.append(Span{start:row.at,end:row.at})
       } else if CS.take(&mut row,b"Tx.send(") {
-        let action=run payment(&mut b.*,&mut row,&ctx,&locals)
+        let action=run payment(&mut b.*,&mut row,&ctx,&locals,Payment.Send)
         run steps.append(Step{action:action,result:ctx.unit,binder:Quantity.Affine})
         run locals.append(Span{start:row.at,end:row.at})
       } else if CS.take(&mut row,b"self.") {
@@ -533,6 +594,18 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
           let typeBytes=CS.bytes(source,typeName)
           if equal(typeBytes,b"U256") && CS.take(&mut row,b".LE") {
             run steps.append(run proofStep(&mut b.*,&mut row,&ctx,&locals,q))
+            run locals.append(name)
+            i=i+1
+            continue
+          }
+          if equal(typeBytes,b"Reply") {
+            run CS.need(&mut row,b"<-")
+            let mode=if CS.take(&mut row,b"Tx.try_send_stipend(") {Payment.Stipend}
+              else {run CS.need(&mut row,b"Tx.try_send(")
+                Payment.Try}
+            let raw=run payment(&mut b.*,&mut row,&ctx,&locals,mode)
+            let reply=run reference(&mut b.*,b"trace_3a_Reply")
+            run steps.append(Step{action:raw,result:reply,binder:q})
             run locals.append(name)
             i=i+1
             continue
