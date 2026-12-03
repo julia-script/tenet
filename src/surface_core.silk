@@ -8,7 +8,7 @@ import contract_syntax as CS { Span, ContractError }
 import kernel_terms { lookupName, intern, add, label, pair, constructor }
 import trust_native as Trust { Mark }
 import kernel_instance as InstanceCore
-import kernel { LawDeclaration, ExecutionFamily, ExecutionTheorem, SourceOrigin, Book, Def, Emission, NameId, Quantity, Term, TermId }
+import kernel { LawNote, LawDeclaration, ExecutionFamily, ExecutionTheorem, SourceOrigin, Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_live as Usage { LiveError }
 import kernel_slice as KernelSlice
 import kernel_text as Text { FormatError }
@@ -3406,6 +3406,16 @@ effect fn recursivePair(st:&mut State,law:NameId) -> () ! ElabError | OutOfMemor
   secondDef.body=helperWrapper
 }
 
+// Preserve a bounded source spelling for diagnostics without expanding word
+// literals or retaining the complete module after elaboration.
+effect fn excerpt(text:&[u8],limit:usize) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  if text.length<=limit {return run Bytes.copy(text)}
+  let mut end=limit
+  while end>0 && text[end]>=128 && text[end]<192 {end=end-1}
+  let mut clipped=run Bytes.copy(Slice.view(text,0,end))
+  run clipped.append(b"...")
+  return move clipped
+}
 effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut c=Cursor{text:line(m,i),at:0}
   let mut scope=List<Binding>.make()
@@ -3467,6 +3477,10 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
     // must receive exactly one proof before kernel checking or export.
     let pending=run add(&mut st.book,Term.Rfl)
     run register(&mut st.*,key.asSlice(),ty,pending,true)
+    if authored(m.name.asSlice(),st.root.asSlice()) {
+      let declared=st.book.defs.get(st.book.defs.length()-1).name
+      run st.book.lawNotes.append(LawNote{name:declared,claim:run excerpt(line(m,last-1),1536),proof:Bytes.make()})
+    }
     if count!=0 {
       let name=st.book.defs.asSlice()[st.book.defs.length()-1].name
       run st.templates.append(Template{name:name,count:count})
@@ -3506,6 +3520,15 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
       }
     }
     run need(&mut c,b":")
+    let mut note:usize=0
+    while note<st.book.lawNotes.length() {
+      let item=&mut st.book.lawNotes.asMutSlice()[note]
+      if u32.toUsize(item.name.index)==ix {
+        item.proof=run excerpt(Slice.view(c.text,0,c.at),256)
+        break
+      }
+      note=note+1
+    }
     let mut k:usize=0
     while k<st.templates.length() {
       let template=st.templates.get(k)
