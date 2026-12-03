@@ -10,7 +10,7 @@ import model_properties { Declaration, PropertyError }
 import model_cases as ModelCases
 import core_words
 import kernel_stack as KernelStack
-import proof_report as ProofReport { Status }
+import proof_report as ProofReport { Finding, Status }
 import law_core as LawCore
 import surface_core as Surface { LawInspection }
 import laws as Laws
@@ -480,14 +480,15 @@ effect fn proofJson(scratch:&Path,dir:&Path,files:&List<Path>,laws:usize,officia
   }
   let filename=run name(laws)
   let mut info=LawInspection.make()
-  let inspection=run inspectedBook(scratch,dir,Slice.view(filename.asSlice(),0,filename.length()-5),&mut info)
-  if let Option<Book>.Some{value:book}= &inspection {
+  let mut inspection=run inspectedBook(scratch,dir,Slice.view(filename.asSlice(),0,filename.length()-5),&mut info)
+  if let Option<Book>.Some{value:book}= &mut inspection {
     let mut trust=Trust.build()
-    let mut silk=Status.Limit
-    let checked=run detailedModule(scratch,dir,b"module0",false,false,false,&mut trust,&mut silk)
+    let mut finding=Finding.make()
+    finding.state=Status.Limit
+    let checked=run detailedModule(scratch,dir,b"module0",false,false,false,&mut trust,&mut finding)
     let mut bend=Status.Unchecked
     if let Option<Bytes>.Some{value}= &checked {
-      silk=Status.Checked
+      finding.state=Status.Checked
       if official {
         let proof=run Path.join(scratch,"proof.bendtt")
         run FileSystem.writeFile(&proof,value.asSlice())
@@ -495,9 +496,9 @@ effect fn proofJson(scratch:&Path,dir:&Path,files:&List<Path>,laws:usize,officia
         if (run replayResult(scratch,&proof,&mut bend)) {bend=Status.Checked}
       }
     }
-    let rendered=run Effect.result(ProofReport.render(&book,&info,&catalog,laws,silk,bend))
-    if let Result<Bytes,FormatError | OutOfMemoryError>.Success{value:json}=move rendered {
-      if silk==Status.Checked && (!official || bend==Status.Checked) {
+    let rendered=run Effect.result(ProofReport.render(&mut book,&info,&catalog,laws,&finding,bend))
+    if let Result<Bytes,FormatError | CheckError | OutOfMemoryError>.Success{value:json}=move rendered {
+      if finding.state==Status.Checked && (!official || bend==Status.Checked) {
         if let Option<Path>.Some{value:path}= &output.* {
           if let Option<Bytes>.Some{value:bytes}= &checked {
             run FileSystem.writeFileAtomic(&path,bytes.asSlice(),FileSystem.replaceExisting(),FileSystem.buffered())
@@ -706,10 +707,10 @@ effect fn policy(scratch:&Path,nodes:&mut List<Trust.Node>,allow:bool,comparison
 
 effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build:bool,allowUnsafe:bool,state:&mut Trust.Build) -> Option<Bytes>
   ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
-  let mut issue=Status.Unchecked
+  let mut issue=Finding.make()
   return run detailedModule(scratch,dir,module,official,build,allowUnsafe,&mut state.*,&mut issue)
 }
-effect fn detailedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build:bool,allowUnsafe:bool,state:&mut Trust.Build,issue:&mut Status) -> Option<Bytes>
+effect fn detailedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build:bool,allowUnsafe:bool,state:&mut Trust.Build,issue:&mut Finding) -> Option<Bytes>
   ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let comparison=equal(module,b"comparison")
   let ceilingStart=state.ceiling.length()
@@ -749,7 +750,7 @@ effect fn detailedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,buil
     }
     Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Failure{error} => match move error {
       ElabError why => {if why!=ElabError.Unsupported {
-        issue.*=Status.Incomplete
+        issue.state=Status.Incomplete
         run write(b"SOME PROOFS FAIL\ninvalid or unfilled native declaration\n",true)
         return Option<Bytes>.none()
       }}
@@ -760,7 +761,7 @@ effect fn detailedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,buil
       OutOfMemoryError e => {fail move e}
     }
   }
-  issue.*=Status.Limit
+  issue.state=Status.Limit
   let repository = match move run HostInput.variableNamed("TENET_BEND") {
     Option<Bytes>.Some { value } => run local(dir, value.asSlice())
     Option<Bytes>.None => { run write(b"set TENET_BEND to the pinned bendlang/bend checkout\n", true)
@@ -870,21 +871,22 @@ effect fn checkAndExport(text: &[u8]) -> Bytes ! FormatError | LiveError | Check
 }
 
 effect fn checkBook(book:&Book) -> Bytes ! FormatError | LiveError | CheckError | WriterError | OutOfMemoryError ? &mut Allocator {
-  let mut issue=Status.Unchecked
+  let mut issue=Finding.make()
   return run detailedBook(book,&mut issue)
 }
-effect fn detailedBook(book:&Book,issue:&mut Status) -> Bytes ! FormatError | LiveError | CheckError | WriterError | OutOfMemoryError ? &mut Allocator {
-  issue.*=Status.Rejected
+effect fn detailedBook(book:&Book,issue:&mut Finding) -> Bytes ! FormatError | LiveError | CheckError | WriterError | OutOfMemoryError ? &mut Allocator {
+  issue.state=Status.Rejected
   let mut index: usize = 0
   let checked = run Effect.result(KernelLive.check(book,&mut index))
   if let Result<(),LiveError | OutOfMemoryError>.Failure {error} = move checked {
+    if index<book.defs.length() {issue.kernelName=run Bytes.copy(book.names.asSlice()[u32.toUsize(book.defs.get(index).name.index)].asSlice())}
     match &error {
       OutOfMemoryError _ => {
-        issue.*=Status.Limit
+        issue.state=Status.Limit
         run write(b"native kernel exhausted memory\n",true)
         fail move error}
       LiveError why => {if why==LiveError.Limit {
-        issue.*=Status.Limit
+        issue.state=Status.Limit
         run write(b"native live traversal budget exceeded\n",true)
         fail move error}}
     }
@@ -895,13 +897,14 @@ effect fn detailedBook(book:&Book,issue:&mut Status) -> Bytes ! FormatError | Li
   }
   let typed = run Effect.result(KernelCheck.book(book,&mut index))
   if let Result<(),CheckError | OutOfMemoryError>.Failure {error} = move typed {
+    if index<book.defs.length() {issue.kernelName=run Bytes.copy(book.names.asSlice()[u32.toUsize(book.defs.get(index).name.index)].asSlice())}
     match &error {
       CheckError why => {if why==CheckError.OutOfFuel {
-        issue.*=Status.Limit
+        issue.state=Status.Limit
         run write(b"native reduction budget exceeded\n",true)
         fail move error}}
       OutOfMemoryError _ => {
-        issue.*=Status.Limit
+        issue.state=Status.Limit
         run write(b"native kernel exhausted memory\n",true)
         fail move error}
     }

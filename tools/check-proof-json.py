@@ -63,7 +63,18 @@ def main():
         proof.write_text(imports + fill + "\n")
         bad = report("--check-only", code=1)
         assert bad["status"] == "rejected" and bad["kernels"]["silk"] == "rejected"
+        assert bad["obligations"][0]["status"] == "rejected"
         assert bad["obligations"][0]["goal"] != law["goal"]
+
+        # A named rule hides a dependent function telescope behind a
+        # transparent definition. Preserve its original statement as well.
+        laws.write_text("import Base\ndef Rule() -> Type: @x: Bool -> {x == x : Bool}\n"
+                        "law named:\n  Rule()\n")
+        proof.write_text(imports + "def L.named(): x => {==}\n")
+        named = report("--check-only", offline=True)["obligations"][0]
+        arg, = named["hypotheses"]
+        assert "Rule" in named["statement"]
+        assert arg["type"] == "Bool" and arg["name"] in named["goal"]
 
 
 if __name__ == "__main__":

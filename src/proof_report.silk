@@ -1,5 +1,7 @@
 //! Machine-readable proof obligations derived from checked kernel annotations.
-import kernel { Book, Quantity, Term }
+import kernel { Book, Quantity }
+import proof_telescope as Telescope
+import kernel_core as K { CheckError }
 import kernel_export { binderName, openStatement, statement }
 import kernel_text { FormatError }
 import surface_core { LawInspection }
@@ -37,6 +39,10 @@ effect fn quoted(out:&mut Bytes,t:&[u8]) -> () ! OutOfMemoryError ? &mut Allocat
   }
   run out.append(b"\"")
 }
+pub struct Finding {pub state:Status,pub kernelName:Bytes}
+impl Finding {
+  pub fn make() -> Finding {return Finding{state:Status.Unchecked,kernelName:Bytes.make()}}
+}
 pub struct Source { pub uri:Bytes,pub raw:Bytes,pub staged:Bytes }
 struct Origin {file:usize,start:usize,end:usize,first:usize,last:usize}
 impl Copy for Origin {}
@@ -73,7 +79,13 @@ effect fn catalog(sources:&List<Source>,decls:&mut List<Declaration>,aliases:&mu
         let start=firstSpace(row)
         let stop=finish(row,start)
         let tail=tree.nodes.get(next-1)
-        run decls.append(Declaration{form:n.form,name:run Bytes.copy(Slice.view(row,start,stop-start)),origin:Origin{file:f,start:n.start,end:tail.end,first:n.line,last:tail.line}})
+        let mut last=tail.line
+        let mut off=tail.start
+        while off<tail.end {
+          if src.raw.asSlice()[off]==10 || (src.raw.asSlice()[off]==13 && (off+1==tail.end || src.raw.asSlice()[off+1]!=10)) {last=last+1}
+          off=off+1
+        }
+        run decls.append(Declaration{form:n.form,name:run Bytes.copy(Slice.view(row,start,stop-start)),origin:Origin{file:f,start:n.start,end:tail.end,first:n.line,last:last}})
       }
       i=next
     }
@@ -162,8 +174,11 @@ effect fn location(out:&mut Bytes,o:Origin,src:&List<Source>) -> () ! OutOfMemor
   run number(&mut out.*,o.last)
   run out.append(b"}")
 }
-pub effect fn render(book:&Book,info:&LawInspection,src:&List<Source>,root:usize,silk:Status,bend:Status) -> Bytes
-  ! FormatError | OutOfMemoryError ? &mut Allocator {
+pub effect fn render(book:&mut Book,info:&LawInspection,src:&List<Source>,root:usize,finding:&Finding,bend:Status) -> Bytes
+  ! FormatError | CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut telescope=run Telescope.make(&book.*)
+  let silk=finding.state
+  let rejected=run identity(finding.kernelName.asSlice(),0,src.length())
   let mut defs=List<Declaration>.make()
   let mut aliases=List<Alias>.make()
   run catalog(src,&mut defs,&mut aliases)
@@ -195,15 +210,21 @@ pub effect fn render(book:&Book,info:&LawInspection,src:&List<Source>,root:usize
     run items.append(b"],\"proof_source\":")
     if proof==usize.MAX {run items.append(b"null")} else {run location(&mut items,defs.asSlice()[proof].origin,src)}
     run items.append(b",\"statement\":")
-    let original=run statement(book,claim.statement)
+    let original=run statement(&book.*,claim.statement)
     run quoted(&mut items,original.asSlice())
     run items.append(b",\"hypotheses\":[")
-    let mut t=claim.statement
+    let mut cursor=telescope.original.get(u32.toUsize(claim.statement.index))
+    let mut fuel:usize=100000
     let mut depth:usize=0
-    while let Term.All{quantity:q,domain,codomain}=book.terms.get(u32.toUsize(t.index)) {
+    while true {
+      let exposed=run Telescope.head(&mut telescope,cursor,&mut fuel)
+      let head=telescope.core.nodes.get(exposed)
+      if head.op!=K.ALL {break}
+      let q=Telescope.quantity(head.q)
+      let domain=run Telescope.term(&mut telescope,&mut book.*,head.a)
       if depth!=0 {run items.append(b",")}
-      let name=run binderName(book,depth)
-      let ty=run openStatement(book,domain,depth)
+      let name=run binderName(&book.*,depth)
+      let ty=run openStatement(&book.*,domain,depth)
       run items.append(b"{\"name\":")
       run quoted(&mut items,name.asSlice())
       run items.append(b",\"type\":")
@@ -211,16 +232,17 @@ pub effect fn render(book:&Book,info:&LawInspection,src:&List<Source>,root:usize
       run items.append(b",\"quantity\":")
       run quoted(&mut items,match q {Quantity.Erased => b"erased" Quantity.Copyable => b"copyable" Quantity.Affine => b"affine"})
       run items.append(b"}")
-      t=codomain
+      cursor=head.b
       depth=depth+1
     }
-    let goal=run openStatement(book,t,depth)
+    let remaining=run Telescope.term(&mut telescope,&mut book.*,cursor)
+    let goal=run openStatement(&book.*,remaining,depth)
     run items.append(b"],\"goal\":")
     run quoted(&mut items,goal.asSlice())
     let missing=proof==usize.MAX && silk==Status.Incomplete
     allFilled=allFilled && !missing
     run items.append(b",\"status\":")
-    run quoted(&mut items,spelling(if silk==Status.Checked {if bend==Status.Unchecked {silk} else {bend}} else if missing {Status.Incomplete} else {Status.Unchecked}))
+    run quoted(&mut items,spelling(if silk==Status.Checked {if bend==Status.Unchecked {silk} else {bend}} else if missing {Status.Incomplete} else if title.file==rejected.file && Syntax.equal(title.spelling.asSlice(),rejected.spelling.asSlice()) {silk} else {Status.Unchecked}))
     run items.append(b"}")
     i=i+1
   }

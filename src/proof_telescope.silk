@@ -1,0 +1,82 @@
+//! Reuse the kernel's capture-avoiding reduction to inspect the head of a
+//! checked type, preserving named definitions in binder domains and the goal.
+import kernel { Book, NameId, Quantity, Term, TermId }
+import kernel_core as K { Core, CheckError }
+import kernel_eval as E
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+pub struct Telescope {pub core:Core,pub original:List<usize>,syntax:List<TermId>,next:usize}
+pub effect fn make(b:&Book) -> Telescope ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut original=List<usize>.make()
+  let mut core=run K.readMapped(b,&mut original)
+  core.memoizeClosedHeads=true
+  let mut syntax=List<TermId>.make()
+  run syntax.appendRepeated(TermId{index:u32.MAX},core.nodes.length())
+  let mut i:usize=0
+  while i<original.length() {syntax.set(original.get(i),TermId{index:usize.toU32(i)})
+    i=i+1}
+  return Telescope{core:move core,original:move original,syntax:move syntax,next:0}
+}
+pub effect fn head(t:&mut Telescope,at:usize,budget:&mut usize) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run E.head(&mut t.core,E.Mode{closed:false,rigid:false,transparent:false},&mut budget.*,at)
+}
+pub fn quantity(q:u8) -> Quantity {return if q==0 {Quantity.Erased} else if q==1 {Quantity.Affine} else {Quantity.Copyable}}
+
+// Hash-consing interns children before their parent. Only new products,
+// substitutions and applications require fresh named-arena terms.
+pub effect fn term(t:&mut Telescope,b:&mut Book,id:usize) -> TermId ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let size=t.core.nodes.length()
+  let missing=size-t.syntax.length()
+  run t.syntax.appendRepeated(TermId{index:u32.MAX},missing)
+  while t.next<=id {
+    let i=t.next
+    t.next=t.next+1
+    if t.syntax.get(i).index!=u32.MAX {continue}
+    let n=t.core.nodes.get(i)
+    let q=quantity(n.q)
+    let mut fields:[TermId;3]=[TermId{index:u32.MAX};3]
+    let mut k:usize=0
+    while k<K.kids(n.op) {fields[k]=t.syntax.get(K.part(n,k))
+      k=k+1}
+    let a=fields[0]
+    let d=fields[1]
+    let c=fields[2]
+    let out=if n.op==K.VAR {Term.Var{index:usize.toU32(n.a)}}
+      else if n.op==K.REF {Term.Ref{name:NameId{index:usize.toU32(n.a)}}}
+      else if n.op==K.LAB {Term.Lab{name:NameId{index:usize.toU32(n.a)}}}
+      else if n.op==K.EFQ {Term.Efq}
+      else if n.op==K.RFL {Term.Rfl}
+      else if n.op==K.KIND {Term.Kind{quantity:a}}
+      else if n.op==K.ALL {Term.All{quantity:q,domain:a,codomain:d}}
+      else if n.op==K.APP {Term.App{quantity:q,function:a,argument:d}}
+      else if n.op==K.LAM {Term.Lam{quantity:q,body:a}}
+      else if n.op==K.TUP {Term.Tup{quantity:q,first:a,second:d}}
+      else if n.op==K.SIG {Term.Sig{quantity:q,first:a,second:d}}
+      else if n.op==K.ANN {Term.Ann{term:a,annotation:d}}
+      else if n.op==K.LET {Term.Let{quantity:q,value:a,body:d}}
+      else if n.op==K.PRJ {Term.Prj{handler:a}}
+      else if n.op==K.MAT {Term.Mat{label:NameId{index:usize.toU32(n.c)},handler:a,otherwise:d}}
+      else if n.op==K.MEET {Term.Meet{left:a,right:d}}
+      else if n.op==K.EQL {Term.Eql{left:a,right:d,annotation:c}}
+      else if n.op==K.RWT {Term.Rwt{proof:a,motive:d,body:c}}
+      else if n.op==K.ENU {
+        let start=b.labels.length()
+        let mut item=n.a
+        while item!=0 {
+          let ls=t.core.nodes.get(item)
+          run b.labels.append(NameId{index:usize.toU32(ls.a)})
+          item=ls.b
+        }
+        Term.Enu{labels:usize.toU32(start),count:usize.toU32(b.labels.length()-start)}
+      } else {continue}
+    let syntax=TermId{index:usize.toU32(b.terms.length())}
+    run b.terms.append(out)
+    t.syntax.set(i,syntax)
+  }
+  let result=t.syntax.get(id)
+  if result.index==u32.MAX {fail CheckError.Mismatch}
+  return result
+}
