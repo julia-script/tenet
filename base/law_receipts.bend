@@ -23,7 +23,10 @@ def establish(-S: Data,-Call: Data,-decode: F.Bytes -> Maybe<&2,Call>,-method: C
 def returned(-S: Data,run: F.Run<S>) -> F.Bytes:
   match run:
     case F.Over{st,d}: d
-    case other: Nil{}
+    case F.Stop{reason}: Nil{}
+    case F.Logged{event,rest}: Nil{}
+    case F.Yield{st,req,next}: Nil{}
+    case F.Ask{st,req,next}: Nil{}
 def sample(-S: Data,-Call: Data,method: Call -> U.Method<S>,c: Call,s: S) -> F.Bytes:
   +z = Word.zero(256n)
   +a = Word.zero(160n)
