@@ -1,0 +1,72 @@
+import Base
+import ./weth.tenet as W
+import ./withdraw.tenet as V
+import ./guarded.tenet as G
+import ./orders.tenet as O
+import Tenet.Frame as F
+import Tenet.Chain as C
+import Tenet.Numbers as N
+import Tenet.Uniform as U
+import Tenet.PaymentReceipts as P
+import Tenet.Stretch as L
+import Tenet.Maps as M
+
+# The continuation belongs to the selected raw entry. Only fee-free,
+# affordable, writable withdrawals reach that continuation.
+def source(allowed: Bool,+v: N.U256,+s: W.WrappedEther,+e: C.Env) -> F.Run<W.WrappedEther>:
+  match allowed:
+    case False{}: F.Stop{Nil{}}
+    case True{}: V.issued(e,U.caller(e),v,V.credited(s,U.caller(e)),s)
+def Agrees(ok: Bool,+v: N.U256,+s: W.WrappedEther,b: N.U256,+e: C.Env,d: F.Bytes) -> Type:
+  {W.observed_entry(s,b,e,d) == source(ok,v,s,e) : F.Run<W.WrappedEther>}
+def writable(enough: Bool,+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,+d: F.Bytes,
+    choice: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},inv: V.solvent(s,b),credit: {enough == G.credit(v,s,a) : Bool}) ->
+    Agrees(enough,v,s,b,V.wallet(a,t,n,self,id),d):
+  match enough:
+    case True{}: V.solvent_open(v,s,b,a,t,n,self,id,d,choice,credit,inv)
+    case False{}: V.credit_refusal(v,s,b,a,t,n,self,id,d,choice,credit)
+def free(ro: Bool,+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,+d: F.Bytes,
+    choice: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},inv: V.solvent(s,b)) ->
+    Agrees(G.permit(True{},ro,G.credit(v,s,a)),v,s,b,C.Env{a,V.zero(),t,n,self,id,ro},d):
+  match ro:
+    case True{}: V.readonly_refusal(a,v,s,b,t,n,self,id,d,choice)
+    case False{}: writable(G.credit(v,s,a),v,s,b,a,t,n,self,id,d,choice,inv,{==})
+def guarded(ok: Bool,+p: N.U256,+ro: Bool,+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,+d: F.Bytes,
+    choice: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},inv: V.solvent(s,b),fee: {ok == G.fee(p) : Bool}) ->
+    Agrees(G.permit(ok,ro,G.credit(v,s,a)),v,s,b,C.Env{a,p,t,n,self,id,ro},d):
+  match ok:
+    case False{}: V.nonpayable_refusal(v,s,b,C.Env{a,p,t,n,self,id,ro},d,choice,fee)
+    case True{}:
+      %Equal.sym(N.U256,p,V.zero(),G.no_value(p,fee)) : Agrees(G.permit(True{},ro,G.credit(v,s,a)),v,s,b,C.Env{a,_,t,n,self,id,ro},d)
+      free(ro,v,s,b,a,t,n,self,id,d,choice,inv)
+def agreement(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+e: C.Env,+d: F.Bytes,
+    choice: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},inv: V.solvent(s,b)) ->
+    Agrees(G.permit(G.fee(C.pay(e)),U.static(e),G.credit(v,s,U.caller(e))),v,s,b,e,d):
+  match e:
+    case C.Env{a,+p,t,n,self,id,ro}: guarded(G.fee(p),p,ro,v,s,b,a,t,n,self,id,d,choice,inv,{==})
+
+# The law's low-credit test compares the same words in the reverse order.
+# Its physical debit consumes the original mapping before updating the record.
+def described(fee: Bool,short: Bool,ro: Bool,+v: N.U256,+s: W.WrappedEther,+e: C.Env) -> P.Observation<W.WrappedEther>:
+  +a = U.caller(e)
+  +m = W.WrappedEther.read.balances(s)
+  P.guard(W.WrappedEther,Bool.or(Bool.or(Bool.not(fee),short),ro),Nil{},
+    P.Seen{L.Issued{W.WrappedEther{M.put(m,a,Word.sub(256n,M.get(m,a),v)),W.WrappedEther.read.allowances(s)},L.Call{F.Stipend{a,v,Nil{}}}},Nil{}})
+def first_agrees(fee: Bool,short: Bool,ro: Bool,+v: N.U256,+s: W.WrappedEther,+e: C.Env) ->
+    {P.first(W.WrappedEther,source(G.permit(fee,ro,Bool.not(short)),v,s,e),Nil{}) == described(fee,short,ro,v,s,e) : P.Observation<W.WrappedEther>}:
+  match fee short ro s:
+    case False{} False{} False{} st: {==}
+    case False{} False{} True{} st: {==}
+    case False{} True{} False{} st: {==}
+    case False{} True{} True{} st: {==}
+    case True{} True{} False{} st: {==}
+    case True{} True{} True{} st: {==}
+    case True{} False{} True{} a: {==}
+    case True{} False{} False{} W.WrappedEther{balances,allowance}: {==}
+def first(+v: N.U256,+s: W.WrappedEther,+e: C.Env) ->
+    {P.first(W.WrappedEther,source(G.permit(G.fee(C.pay(e)),U.static(e),G.credit(v,s,U.caller(e))),v,s,e),Nil{}) ==
+     described(G.fee(C.pay(e)),Cmp.is_lt(Word.cmp(256n,V.credited(s,U.caller(e)),v)),U.static(e),v,s,e) : P.Observation<W.WrappedEther>}:
+  +short = Cmp.is_lt(Word.cmp(256n,V.credited(s,U.caller(e)),v))
+  %Equal.sym(Bool,G.credit(v,s,U.caller(e)),Bool.not(short),O.enough(256n,v,V.credited(s,U.caller(e)))) : {P.first(W.WrappedEther,source(G.permit(G.fee(C.pay(e)),U.static(e),_),v,s,e),Nil{}) ==
+     described(G.fee(C.pay(e)),short,U.static(e),v,s,e) : P.Observation<W.WrappedEther>}
+  first_agrees(G.fee(C.pay(e)),short,U.static(e),v,s,e)

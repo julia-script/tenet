@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 
-def check(tool, contract_file, original, methods, mutations, modules=()):
+def check(tool, contract_file, original, methods, mutations, modules=(), additional_claims=()):
     independent = subprocess.check_output([tool, "verifier", "--install"], text=True).strip()
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
@@ -22,12 +22,13 @@ def check(tool, contract_file, original, methods, mutations, modules=()):
         # Bind every author's proof to both exact statement aliases emitted by
         # the compiler, including the universal raw input and selection premise.
         checked = book.read_text()
-        for name in methods:
-            for goal, proof in (("row", "row"), ("ensures", "raw")):
-                statement = f"{goal}.{name}_7e_statement"
-                if statement + " :" not in checked:
-                    raise ValueError(f"missing frozen receipt claim {statement}")
-                checked += f"\nverified__{goal}.{name} : {statement} =\n  {proof}__{name}\n"
+        claims = [(f"{goal}.{name}", f"{proof}__{name}")
+                  for name in methods for goal, proof in (("row", "row"), ("ensures", "raw"))]
+        for claim, proof in [*claims, *additional_claims]:
+            statement = f"{claim}_7e_statement"
+            if statement + " :" not in checked:
+                raise ValueError(f"missing frozen receipt claim {statement}")
+            checked += f"\nverified__{claim} : {statement} =\n  {proof}\n"
         book.write_text(checked)
         for verifier in ([tool, "kernel", "--native", book], [independent, book]):
             subprocess.run(verifier, cwd=project, env=env, check=True, timeout=900)

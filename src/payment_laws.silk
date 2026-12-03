@@ -1,0 +1,261 @@
+//! Compile the authored opening boundary of a payment stretch against the raw entry.
+import contract_syntax as CS { ContractError, Cursor, Span }
+import contract_abi as ABI
+import contract_events { Decl }
+import entry_laws as Entry
+import law_case_groups { Cases }
+import law_terms as LawTerms { Scope }
+import receipt_fields { after, eventList, answerBytes }
+import uniform_contract as Uniform { Origin, symbol }
+import kernel { Book, Quantity, Term, TermId }
+import kernel_terms { add, arrow, call, constructor, lam, reference, variable }
+import contract_actions as Actions
+import syntax { Form, Syntax, equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+fn nibble(byte:u8) -> u8 {
+  if byte>=48 && byte<=57 {return byte-48}
+  if byte>=65 && byte<=70 {return byte-55}
+  if byte>=97 && byte<=102 {return byte-87}
+  return 16
+}
+effect fn data(b:&mut Book,c:&mut Cursor<'_>) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  run CS.need(&mut c.*,b"0x")
+  let mut bytes=Bytes.make()
+  while c.at<c.end && nibble(c.source[c.at])<16 {
+    if c.at+1>=c.end || nibble(c.source[c.at+1])==16 {fail ContractError.Syntax}
+    run bytes.append(&[nibble(c.source[c.at])*16+nibble(c.source[c.at+1])])
+    c.at=c.at+2
+  }
+  return run ABI.literalBytes(&mut b.*,bytes.asSlice())
+}
+effect fn scalar(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,width:usize) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let value=run LawTerms.value(&mut b.*,&mut c.*,scope,width,0)
+  if value.map || value.width!=width {fail ContractError.Syntax}
+  return value.term
+}
+effect fn recordAnswer(b:&mut Book,scope:&Scope<'_>,key:&[u8],st:TermId,result:TermId,term:TermId,at:Span,origins:&mut List<Origin>) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let funds=run reference(&mut b.*,b"numbers_3a_U256")
+  let env=run reference(&mut b.*,b"chain_3a_Env")
+  let afterFunds=run arrow(&mut b.*,Quantity.Affine,funds,result)
+  let afterState=run arrow(&mut b.*,Quantity.Affine,st,afterFunds)
+  let mut ty=run arrow(&mut b.*,Quantity.Affine,env,afterState)
+  let bodyFunds=run lam(&mut b.*,Quantity.Copyable,term)
+  let bodyState=run lam(&mut b.*,Quantity.Copyable,bodyFunds)
+  let mut body=run lam(&mut b.*,Quantity.Copyable,bodyState)
+  let mut i=scope.types.length
+  while i>0 {
+    i=i-1
+    let tyArg=run ABI.representation(&mut b.*,CS.bytes(scope.source,scope.types[i].typeName))
+    ty=run arrow(&mut b.*,Quantity.Copyable,tyArg,ty)
+    body=run lam(&mut b.*,Quantity.Copyable,body)
+  }
+  drop run Uniform.define(&mut b.*,key,ty,body,at,&mut origins.*)
+}
+effect fn title(law:&[u8],part:&[u8],method:&[u8],suffix:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut name=run symbol(law,part)
+  run name.append(method)
+  run name.append(suffix)
+  return move name
+}
+pub effect fn opening(b:&mut Book,scope:&Scope<'_>,tree:&Syntax,alias:&[u8],prefix:&[u8],law:&[u8],method:&[u8],record:&[u8],events:&[Decl],cases:&Cases,row:&mut Cursor<'_>,src:Span,at:&mut Span,origins:&mut List<Origin>,needed:&mut List<usize>) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
+  run CS.need(&mut row.*,b"Request{")
+  let recipient=run scalar(&mut b.*,&mut row.*,scope,160)
+  run CS.need(&mut row.*,b",")
+  let amount=run scalar(&mut b.*,&mut row.*,scope,256)
+  run CS.need(&mut row.*,b",")
+  let input=run data(&mut b.*,&mut row.*)
+  let stipend=CS.take(&mut row.*,b",")
+  if stipend {
+    run CS.need(&mut row.*,b"stipend")
+    run CS.need(&mut row.*,b"=")
+    run CS.need(&mut row.*,b"2300")
+  }
+  run CS.need(&mut row.*,b"}")
+  run CS.need(&mut row.*,b",")
+  let logs=run eventList(&mut b.*,&mut row.*,scope,alias,prefix,events)
+  run CS.need(&mut row.*,b",")
+  let saved=run after(&mut b.*,&mut row.*,scope,record)
+  run CS.need(&mut row.*,b"}")
+  run CS.done(&mut row.*)
+  let req=run constructor(&mut b.*,if stipend {b"trace_3a_Stipend"} else {b"trace_3a_Request"},&[recipient,amount,input])
+  let edge=run constructor(&mut b.*,b"stretch_3a_Call",&[req])
+  let end=run constructor(&mut b.*,b"stretch_3a_Issued",&[saved,edge])
+  let mut history=run constructor(&mut b.*,b"Nil",&[])
+  let mut i=logs.length()
+  while i>0 {i=i-1
+    history=run constructor(&mut b.*,b"Con",&[logs.get(i),history])}
+  let mut predicted=run constructor(&mut b.*,b"payment__receipts_3a_Seen",&[end,history])
+  let st=run reference(&mut b.*,record)
+  i=cases.rows.length()-1
+  while i>0 {
+    i=i-1
+    let arm=cases.rows.get(i)
+    at.*=arm.origin
+    let mut guard=Cursor{source:cases.source.asSlice(),at:arm.text.start,end:arm.text.end}
+    let check=run LawTerms.predicate(&mut b.*,&mut guard,scope,0)
+    run CS.need(&mut guard,b"=>")
+    run CS.need(&mut guard,b"Reverted{")
+    let reason=run data(&mut b.*,&mut guard)
+    run CS.need(&mut guard,b"}")
+    run CS.done(&mut guard)
+    predicted=run call(&mut b.*,b"payment__receipts_3a_guard",&[st,check,reason,predicted],1)
+  }
+  let name=run title(law,b"answer.",method,b".open")
+  let observation=run call(&mut b.*,b"payment__receipts_3a_Observation",&[st],1)
+  run recordAnswer(&mut b.*,scope,name.asSlice(),st,observation,predicted,src,&mut origins.*)
+  run register(&mut b.*,scope,tree,prefix,law,method,st,name.asSlice(),b"",src,&mut origins.*,&mut needed.*)
+}
+effect fn register(b:&mut Book,scope:&Scope<'_>,tree:&Syntax,prefix:&[u8],law:&[u8],method:&[u8],st:TermId,name:&[u8],history:&[u8],src:Span,origins:&mut List<Origin>,needed:&mut List<usize>) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut args=List<TermId>.make()
+  let mut i:usize=0
+  while i<scope.types.length {
+    run args.append(run variable(&mut b.*,scope.types.length-i-1))
+    i=i+1
+  }
+  let selectedName=run title(prefix,b"Call.",method,b"")
+  let selected=run constructor(&mut b.*,selectedName.asSlice(),args.asSlice())
+  let callType=run Entry.named(&mut b.*,prefix,b"Call")
+  let decode=run Entry.named(&mut b.*,prefix,b"decode")
+  let entry=run Entry.named(&mut b.*,prefix,b"observed__entry")
+  let stateName=CS.bytes(scope.source,scope.contract.name)
+  let invariant=run title(law,b"",stateName,b".Inv")
+  let previous=run variable(&mut b.*,1)
+  let funds=run variable(&mut b.*,0)
+  let mut decl:usize=0
+  while decl<tree.nodes.length() && tree.nodes.get(decl).form!=Form.Invariant {decl=decl+1}
+  let predicate=if decl<tree.nodes.length() {
+    run call(&mut b.*,invariant.asSlice(),&[previous,funds],0)
+  } else {run reference(&mut b.*,b"Unit")}
+  let forFunds=run lam(&mut b.*,Quantity.Affine,predicate)
+  let inv=run lam(&mut b.*,Quantity.Affine,forFunds)
+  let answer=run call(&mut b.*,name,args.asSlice(),0)
+  let mut ty=if history.length==0 {run call(&mut b.*,b"payment__receipts_3a_Opening",&[st,callType,inv,decode,entry,selected,answer],2)} else {
+    let matchHistory=run call(&mut b.*,history,args.asSlice(),0)
+    run call(&mut b.*,b"payment__receipts_3a_Resumption",&[st,callType,inv,decode,entry,selected,matchHistory,answer],2)
+  }
+  i=scope.types.length
+  while i>0 {i=i-1
+    let dom=run ABI.representation(&mut b.*,CS.bytes(scope.source,scope.types[i].typeName))
+    ty=run arrow(&mut b.*,Quantity.Copyable,dom,ty)}
+  let goal=run title(law,b"ensures.",method,if history.length==0 {b".open"} else {b".resume"})
+  run needed.append(b.defs.length())
+  let hole=run add(&mut b.*,Term.Rfl)
+  drop run Uniform.define(&mut b.*,goal.asSlice(),ty,hole,src,&mut origins.*)
+}
+fn arm<'a>(cases:&'a Cases,i:usize) -> Cursor<'a> {
+  let row=cases.rows.get(i).text
+  return Cursor{source:cases.source.asSlice(),at:row.start,end:row.end}
+}
+effect fn fresh(c:&mut Cursor<'_>,bound:&[Span],src:&[u8]) -> Span ! ContractError {
+  let v=run CS.ident(&mut c.*)
+  let mut i:usize=0
+  while i<bound.length {
+    if equal(CS.bytes(c.source,v),CS.bytes(src,bound[i])) {fail ContractError.Duplicate}
+    i=i+1
+  }
+  return v
+}
+pub effect fn resumption(b:&mut Book,scope:&Scope<'_>,tree:&Syntax,alias:&[u8],prefix:&[u8],law:&[u8],method:&[u8],record:&[u8],events:&[Decl],cases:&Cases,head:&mut Cursor<'_>,bound:&[Span],src:Span,at:&mut Span,origins:&mut List<Origin>,needed:&mut List<usize>) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if cases.rows.length()!=3 {fail ContractError.Unsupported}
+  run CS.need(&mut head.*,b",")
+  run CS.need(&mut head.*,b"history")
+  run CS.need(&mut head.*,b"=")
+  run CS.need(&mut head.*,b"[")
+  run CS.need(&mut head.*,b"Payment{")
+  run CS.need(&mut head.*,b"to")
+  run CS.need(&mut head.*,b"=")
+  // History is already observed when the resumption state is bound.
+  let prior=Scope{source:scope.source,lawSource:scope.lawSource,contract:scope.contract,fields:scope.fields,parameters:scope.parameters,types:scope.types,locals:List<LawTerms.Binding>.make(),env:scope.env,state:b"",balance:b""}
+  let recipient=run scalar(&mut b.*,&mut head.*,&prior,160)
+  run CS.need(&mut head.*,b",")
+  run CS.need(&mut head.*,b"value")
+  run CS.need(&mut head.*,b"=")
+  let amount=run scalar(&mut b.*,&mut head.*,&prior,256)
+  run CS.need(&mut head.*,b",")
+  run CS.need(&mut head.*,b"data")
+  run CS.need(&mut head.*,b"=")
+  let input=run data(&mut b.*,&mut head.*)
+  run CS.need(&mut head.*,b",")
+  let reply=CS.bytes(head.source,run fresh(&mut head.*,bound,scope.lawSource))
+  run CS.need(&mut head.*,b"}]}")
+  run CS.done(&mut head.*)
+  let paid=run constructor(&mut b.*,b"payment__receipts_3a_Paid",&[recipient,amount,input])
+  let st=run reference(&mut b.*,record)
+  let paymentTy=run reference(&mut b.*,b"payment__receipts_3a_Payment")
+  let history=run title(law,b"history.",method,b".resume")
+  run recordAnswer(&mut b.*,scope,history.asSlice(),st,paymentTy,paid,src,&mut origins.*)
+  let mut first=arm(cases,0)
+  at.*=cases.rows.get(0).origin
+  run CS.need(&mut first,b"Bytes.length(")
+  run Entry.expectName(&mut first,reply)
+  run CS.need(&mut first,b".data)")
+  run CS.need(&mut first,b">")
+  CS.skip(&mut first)
+  if first.at==first.end || first.source[first.at]<48 || first.source[first.at]>57 {fail ContractError.Syntax}
+  let bits=run Actions.decimalWord(&mut b.*,&mut first,32)
+  let limit=run constructor(&mut b.*,b"U32",&[bits])
+  run CS.need(&mut first,b"=>")
+  run CS.need(&mut first,b"Reverted{")
+  let large=run data(&mut b.*,&mut first)
+  run CS.need(&mut first,b"}")
+  run CS.done(&mut first)
+  let mut good=TermId{index:0}
+  let mut bad=TermId{index:0}
+  let mut ok=false
+  let mut failed=false
+  let mut i:usize=1
+  while i<3 {
+    let mut row=arm(cases,i)
+    at.*=cases.rows.get(i).origin
+    run Entry.expectName(&mut row,reply)
+    run CS.need(&mut row,b"is ")
+    let success=CS.take(&mut row,b"Good{")
+    if !success {run CS.need(&mut row,b"Bad{")}
+    let part=CS.bytes(row.source,run fresh(&mut row,bound,scope.lawSource))
+    if equal(part,reply) {fail ContractError.Duplicate}
+    run CS.need(&mut row,b"}")
+    run CS.need(&mut row,b"=>")
+    if success {
+      if ok {fail ContractError.Duplicate}
+      ok=true
+      run CS.need(&mut row,b"Returned{")
+      let nil=run constructor(&mut b.*,b"Nil",&[])
+      let answer=run answerBytes(&mut b.*,&mut row,scope,nil)
+      run CS.need(&mut row,b",")
+      let logs=run eventList(&mut b.*,&mut row,scope,alias,prefix,events)
+      run CS.need(&mut row,b",")
+      let back=run after(&mut b.*,&mut row,scope,record)
+      good=run constructor(&mut b.*,b"terminal__receipts_3a_Returned",&[back,answer])
+      let mut j=logs.length()
+      while j>0 {j=j-1
+        good=run constructor(&mut b.*,b"terminal__receipts_3a_Emitted",&[logs.get(j),good])}
+    } else {
+      if failed {fail ContractError.Duplicate}
+      failed=true
+      run CS.need(&mut row,b"Reverted{")
+      CS.skip(&mut row)
+      if row.at<row.end && row.source[row.at]==48 {
+        let reason=run data(&mut b.*,&mut row)
+        bad=run constructor(&mut b.*,b"payment__receipts_3a_Fixed",&[reason])
+      } else {
+        run Entry.expectName(&mut row,part)
+        bad=run constructor(&mut b.*,b"payment__receipts_3a_Echo",&[])
+      }
+    }
+    run CS.need(&mut row,b"}")
+    run CS.done(&mut row)
+    i=i+1
+  }
+  if !ok || !failed {fail ContractError.Syntax}
+  let observed=run call(&mut b.*,b"payment__receipts_3a_resolve",&[st,limit,large,good,bad],1)
+  let replyTy=run reference(&mut b.*,b"trace_3a_Reply")
+  let receipt=run call(&mut b.*,b"terminal__receipts_3a_Receipt",&[st],1)
+  let returns=run arrow(&mut b.*,Quantity.Affine,replyTy,receipt)
+  let name=run title(law,b"answer.",method,b".resume")
+  run recordAnswer(&mut b.*,scope,name.asSlice(),st,returns,observed,src,&mut origins.*)
+  run register(&mut b.*,scope,tree,prefix,law,method,st,name.asSlice(),history.asSlice(),src,&mut origins.*,&mut needed.*)
+}
