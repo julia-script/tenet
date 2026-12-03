@@ -31,7 +31,8 @@ import silk.crypto.sha2 { Sha256 }
 import match_domains as MatchDomains { Domain }
 import views as Views { Contract, SourceError }
 import console { write }
-import syntax { equal }
+import syntax as Syntax { equal, Diagnostic }
+import decimal { number }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
@@ -97,9 +98,28 @@ fn contains(text:&[u8],part:&[u8]) -> bool {
   return false
 }
 
-struct Snapshots { uniformEntries:bool, properties:List<Declaration>, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
+struct Snapshots { uniformEntries:bool, holeNotes:Bytes, properties:List<Declaration>, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
 
 struct ProofContract {index:usize, source:Bytes, domains:List<Domain>}
+
+effect fn sourceNotes(file:&Path,source:&[u8],notes:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  if !contains(source,b"?") {return}
+  let mut diagnostics=List<Diagnostic>.make()
+  let syntax=run Syntax.parse(source,&mut diagnostics)
+  let mut i:usize=0
+  while i<syntax.holes.length() {
+    let hole=syntax.holes.get(i)
+    run notes.append(file.rawBytes())
+    run notes.append(b":")
+    run number(&mut notes.*,hole.line)
+    run notes.append(b":")
+    run number(&mut notes.*,hole.column)
+    run notes.append(b": unfilled proof hole ")
+    run notes.append(Slice.view(source,hole.start,hole.end-hole.start))
+    run notes.append(b"\n")
+    i=i+1
+  }
+}
 
 effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Path, build: bool) -> bool
   ! FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
@@ -122,6 +142,7 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
         return false }
     }
     let original=content.asSlice()
+    run sourceNotes(&file,original,&mut inputs.holeNotes)
     run inputs.hashes.append(Sha256.hash(original))
     run Artifact.lawHashes(original, index, &mut inputs.laws)
     let mut prepared=Bytes.make()
@@ -507,7 +528,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
   run files.append(run Path.fromBytes(source.rawBytes()))
-  let mut inputs = Snapshots { uniformEntries:false, properties:List<Declaration>.make(), contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
+  let mut inputs = Snapshots { uniformEntries:false, holeNotes:Bytes.make(), properties:List<Declaration>.make(), contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
   let mut lawsIndex: usize = 0
   if !(run snapshot(&mut files, &mut inputs, scratch,build)) { return 1 }
   if ends(source.rawBytes(), b"/PROOF.tenet") {
@@ -548,6 +569,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   let nativeBookText=match move run checkedModule(scratch,dir,b"module0",verdict,build,allowUnsafe,inputs.uniformEntries,&mut trustState) {
     Option<Bytes>.Some{value} => move value
     Option<Bytes>.None => {
+      run write(inputs.holeNotes.asSlice(),true)
       let mut i:usize=0
       while i<files.length() {
         let module=run name(i)
@@ -689,6 +711,55 @@ effect fn policy(scratch:&Path,nodes:&mut List<Trust.Node>,allow:bool,comparison
   return true
 }
 
+fn namedHoles(book:&Book) -> bool {
+  let mut i:usize=0
+  while i<book.names.length() {
+    let name=book.names.asSlice()[i].asSlice()
+    if name.length>1 && name[0]==63 {return true}
+    i=i+1
+  }
+  return false
+}
+
+effect fn diagnoseHoles(book:&Book) -> () ! WriterError | OutOfMemoryError ? &mut Allocator {
+  let mut liveIndex:usize=0
+  let live=run Effect.result(KernelLive.check(book,&mut liveIndex))
+  let mut liveFailed=false
+  if let Result<(),LiveError | OutOfMemoryError>.Failure{error}=move live {
+    match move error {
+      LiveError why => {if why!=LiveError.ForwardReference {
+        run write(b"native live check rejected the incomplete book\n",true)
+        return
+      }
+      liveFailed=true}
+      OutOfMemoryError oom => {fail move oom}
+    }
+  }
+  let mut index:usize=0
+  let point=match move run Effect.result(KernelCheck.missing(book,&mut index)) {
+    Result<KernelCheck.MissingReference,CheckError | OutOfMemoryError>.Success{value} => move value
+    Result<KernelCheck.MissingReference,CheckError | OutOfMemoryError>.Failure{error} => {
+      match move error {
+        CheckError why => {if why==CheckError.OutOfFuel {run write(b"native reduction budget exceeded\n",true)}
+          else {run write(b"native type check failed before reaching a proof hole\n",true)}}
+        OutOfMemoryError oom => {fail move oom}
+      }
+      return
+    }
+  }
+  if point.name>=book.names.length() || index>=book.defs.length() || (liveFailed && liveIndex<index) {return}
+  let name=book.names.asSlice()[point.name].asSlice()
+  if name.length<2 || name[0]!=63 {return}
+  let mut report=run Bytes.copy(b"native type check reached ")
+  run report.append(name)
+  run report.append(b" in ")
+  run report.append(book.names.asSlice()[u32.toUsize(book.defs.asSlice()[index].name.index)].asSlice())
+  run report.append(b" under ")
+  run number(&mut report,point.binders)
+  run report.append(b" binders\n")
+  run write(report.asSlice(),true)
+}
+
 effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build:bool,allowUnsafe:bool,uniformEntries:bool,state:&mut Trust.Build) -> Option<Bytes>
   ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let comparison=equal(module,b"comparison")
@@ -698,6 +769,14 @@ effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build
   let attempt=run Effect.result(Surface.projectAt(scratch,module,&mut sourceTrust,&mut issue))
   match move attempt {
     Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Success{value} => {
+      if namedHoles(&value) {
+        let stack=KernelStack.acquire()
+        let diagnosis=run Effect.result(diagnoseHoles(&value))
+        KernelStack.restore(&stack)
+        if let Result<(),WriterError | OutOfMemoryError>.Failure{error}=move diagnosis {fail move error}
+        run write(b"SOME PROOFS FAIL\n",true)
+        return Option<Bytes>.none()
+      }
       if build {
         let mut graph=match move run Effect.result(TrustNative.graph(&value,&sourceTrust,comparison)) {
           Result<List<Trust.Node>,Trust.GraphError | OutOfMemoryError>.Success{value:nodes} => move nodes

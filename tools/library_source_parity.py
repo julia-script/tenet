@@ -1,0 +1,139 @@
+"""Compare source-backed Tenet library bodies with the independent Bend frontend."""
+import re
+
+from foundation_source import declarations
+
+MODULES = [
+    ("numbers.bend", "Numbers", "N"),
+    ("boolean_abi.tenet", "BoolABI", "B"),
+    ("map_words.tenet", "Maps", "M"),
+    ("storage.bend", "Storage", "S"),
+    ("abi.bend", "ABI", "A"),
+    ("algebra.bend", "Algebra", "Alg"),
+    ("cancel.bend", "Cancel", "Can"),
+    ("sums.bend", "Sums", "Su"),
+    ("debits.bend", "Debits", "D"),
+    ("chain.bend", "Chain", "C"),
+    ("observations.bend", "Observations", "O"),
+]
+
+
+def probes(module, alias):
+    text = module.read_text()
+    source_declarations = list(declarations(text))
+    aliases = {filename.split(".")[0]: probe for filename, _, probe in MODULES}
+    imports = {local: aliases.get(name, local) for name, local in
+               re.findall(r"^import \./(\w+)\.(?:bend|tenet) as (\w+)", text, flags=re.M)}
+    names = {name for _, name, _ in source_declarations}
+    for kind, _, body in source_declarations:
+        if kind == "type":
+            names.update(re.findall(r"^  (\w+)\{", body, flags=re.M))
+
+    def qualify(match):
+        value = match[0]
+        if value in names:
+            return alias + "." + value
+        head, dot, tail = value.partition(".")
+        return imports[head] + dot + tail if dot and head in imports else value
+
+    for kind, name, body in source_declarations:
+        if kind == "type":
+            parameters = re.match(r"^type [\w.]+(?:<([^>]*)>)? is", body)[1]
+            ty = f"{alias}.{name}"
+            prefix = ""
+            if parameters:
+                arguments = [x.split(":")[0].strip().lstrip("-+") for x in parameters.split(",")]
+                ty += "<" + ",".join(arguments) + ">"
+                prefix = parameters + ","
+            yield name, f"({prefix}x: {ty}) -> {ty}: x"
+            continue
+        if re.match(r"def [\w.]+\(\s*~", body):
+            continue
+        # The public signatures of these modules use named parameters and
+        # first-order result types. Cut the body at its outermost colon.
+        text = body[len("def " + name):]
+        start = 1
+        parameters = True
+        depth = 0
+        arguments = []
+        for j, ch in enumerate(text):
+            if ch in "({<":
+                depth += 1
+            elif ch in ")}>":
+                if ch == ">" and j and text[j-1] in "-=":
+                    continue
+                depth -= 1
+                if parameters and depth == 0:
+                    parameters = False
+                    if text[start:j].strip():
+                        arguments.append(text[start:j].split(":")[0].strip().lstrip("+-"))
+            elif parameters and ch == "," and depth == 1:
+                arguments.append(text[start:j].split(":")[0].strip().lstrip("+-"))
+                start = j+1
+            elif ch == ":" and depth == 0:
+                signature = re.sub(r"[A-Za-z_][\w]*(?:\.[\w]+)*", qualify, text[:j])
+                yield name, signature + f": {alias}.{name}({','.join(arguments)})"
+                break
+        else:
+            raise AssertionError(f"missing body of {module}:{name}")
+
+
+def check(root, directory, tenet, frontend, native_env, run, definitions):
+    native_imports, reference_imports, wrappers, symbols = ["import Base"], ["import Base"], [], []
+    native_imports.append("import Tenet.Frame as F")
+    reference_imports.append("import ./trace.bend as F")
+    for filename, public, alias in MODULES:
+        module = root / "base" / filename
+        local = module.with_suffix(".bend").name
+        native_imports.append(f"import Tenet.{public} as {alias}")
+        reference_imports.append(f"import ./{local} as {alias}")
+        for name, wrapper in probes(module, alias):
+            stem = module.stem.replace("_", "__") + "_3a_" + name.replace("_", "__")
+            symbols.append(stem)
+            wrappers.append(f"def probe{len(wrappers)}" + wrapper)
+        for kind, name, _ in declarations(module.read_text()):
+            if kind == "type":
+                symbols.append(module.stem.replace("_", "__") + "_3a_" + name + ".arms")
+    for module in (root / "base").glob("*"):
+        if module.suffix in (".bend", ".tenet"):
+            (directory / module.with_suffix(".bend").name).write_text(
+                module.read_text().replace(".tenet as", ".bend as"))
+    wrappers.extend([
+        """def sparse(a: Maybe<&2,Unit>, b: Maybe<&2,Unit>) -> Bool:
+  match a b:
+    case Some{x} Some{y}: True{}
+    case x y: False{}
+def left_missing() -> {sparse(None{},Some{Unit{}}) == False{} : Bool}: {==}
+def right_missing() -> {sparse(Some{Unit{}},None{}) == False{} : Bool}: {==}
+def both_present() -> {sparse(Some{Unit{}},Some{Unit{}}) == True{} : Bool}: {==}""",
+        "def amount() -> {N.Num.low(N.U256.num(N.U256.one())) == True{} : Bool}: {==}",
+        "def flag() -> {B.decode(B.word(False{})) == Some{False{}} : Maybe<&2,Bool>}: {==}",
+        "def missing() -> {S.child(Unit,False{},Some{S.OnlyRight{Unit{}}}) == None{} : Maybe<&2,Unit>}: {==}",
+        "def short() -> {A.Abi.word(Nil{}) == None{} : Maybe<&2,N.U256>}: {==}",
+        "def erased() -> {M.get_word(1n,M.put_word(1n,None{},Word.zero(1n),Word.zero(256n)),"
+        "Word.zero(1n)) == Word.zero(256n) : Word(256n)}: {==}",
+    ])
+    native = directory / "modules.tenet"
+    reference = directory / "reference.bend"
+    native.write_text("\n".join(native_imports + wrappers) + "\n")
+    reference.write_text("\n".join(reference_imports + wrappers) + "\n")
+    run([tenet, "prove", "--check-only", native], directory, native_env)
+    run([tenet, "prove", "--verdict", native, "-o", "modules.bendtt"], directory)
+    run(["bun", frontend / "main.ts", reference, "-o", "modules-reference.bendtt"], directory)
+    book = (directory / "modules.bendtt").read_text()
+    actual = definitions(book)
+    expected = definitions((directory / "modules-reference.bendtt").read_text())
+    comparisons = []
+    for i, name in enumerate(symbols):
+        signature, body = expected[name]
+        comparisons.append(f"libEq{i} : {{{actual[name][1].strip()} == {body.strip()} : {signature}}} =\n  {{==}}")
+    combined = directory / "modules-equality.bendtt"
+    combined.write_text(book + "\n\n".join(comparisons) + "\n")
+    run([tenet, "kernel", combined], directory)
+    run(["bun", root / "runtime/verifier.mjs", combined], directory)
+    for source in [native, reference]:
+        source.write_text(source.read_text().replace(
+            "Some{S.OnlyRight{Unit{}}}) == None{}", "Some{S.OnlyRight{Unit{}}}) == Some{Unit{}}"))
+    run([tenet, "prove", "--check-only", native], directory, native_env, False)
+    run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
+    print(f"{len(symbols)} open Tenet library definitions agree in both kernels")
