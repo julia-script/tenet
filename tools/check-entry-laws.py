@@ -36,6 +36,39 @@ def main():
             assert "module2_3a_decode" in line and "module2_3a_method" in line
             assert f"module2_3a_Call.{method}" in line
         original_laws = laws.read_text()
+        # Same parameterized nonpayable group as the frozen ERC-20 LAWS.
+        # The compiler must bind each call independently and preserve its
+        # place in the ordered cases. A group can also supply multiple rows.
+        group = ("cases nonpayable(ctx):\n"
+                 "  ctx.value != 0 => Reverted{0x}\n")
+        bundled = original_laws.replace("ensures ", group + "\nensures ", 1)
+        bundled = bundled.replace("frame.value != 0 => Reverted{0x}", "nonpayable(frame)")
+        bundled = bundled.replace("environment.value != 0 => Reverted{0x}", "nonpayable(environment)")
+        laws.write_text(bundled)
+        subprocess.run([binary, "prove", "--verdict", proof, "-o", output], env=env, check=True)
+        assert output.read_text() == book
+
+        combined = ("cases receipt(c,value,old):\n"
+                    "  c.value != 0 => Reverted{0x}\n"
+                    "  otherwise => Returned{Abi.word(U256.add_wrap(value,value)),[],old}\n")
+        original_double = ("nonpayable(frame)\n"
+                           "    otherwise => Returned{Abi.word(U256.add_wrap(addend,addend)),[],before}")
+        full = bundled.replace(group, group + combined).replace(original_double, "receipt(frame,addend,before)")
+        laws.write_text(full)
+        subprocess.run([binary, "prove", "--verdict", proof, "-o", output], env=env, check=True)
+        assert output.read_text() == book
+        for wrong in (bundled.replace("nonpayable(frame)", "nonpayable(frame,held)"),
+                      bundled.replace("nonpayable(frame)", "missing(frame)"),
+                      bundled.replace("nonpayable(frame)", "nonpayable(unknown)"),
+                      bundled.replace("ctx.value", "frame.value"),  # capture from the caller
+                      bundled.replace(group, group + group),
+                      bundled.replace("ctx.value != 0", "ctx.value == 0"),
+                      full.replace("receipt(frame,addend,before)", "receipt(frame,addend,before)\n  surplus")):
+            laws.write_text(wrong)
+            result = subprocess.run([binary, "prove", "--check-only", proof], env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            assert result.returncode != 0, result.stdout
+        laws.write_text(original_laws)
         for old, new, file, expected in [
             ("U256.add_wrap(x, x)", "U256.sub_wrap(x, x)", contract, "ensures.double"),
             ("minuend,subtrahend)),[]", "subtrahend,minuend)),[]", laws, "ensures.difference"),
