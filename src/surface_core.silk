@@ -3669,7 +3669,7 @@ effect fn load(dir:&Path,name:&[u8],ctx:&mut Trust.Context,root:&[u8],seen:&mut 
         module.structured=true
         run load(dir,b"surface",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
       } else if node.form==Form.Ensures {
-        run load(dir,b"law_receipts",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
+        run load(dir,b"view_traces",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
       } else if node.form!=Form.Definition && node.form!=Form.Law && node.form!=Form.Type {fail ElabError.Unsupported}
     }
     i=i+1
@@ -4109,6 +4109,66 @@ effect fn entryLaw(st:&mut State,m:&Module,modules:&[Module],node:usize,at:&mut 
   run EntryLaws.elaborate(&mut st.book,m.source.asSlice(),&m.tree,node,imported.source.asSlice(),&contract,prefix.asSlice(),law.asSlice(),&mut at.*,&mut origins.*)
 }
 
+effect fn lawInstance(st:&mut State,key:&[u8],values:&[TermId]) -> NameId ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let id=lookupName(&st.book,key)
+  if id==usize.MAX {fail ElabError.Invalid}
+  let mut i:usize=0
+  while i<st.templates.length() && st.templates.get(i).name.index!=usize.toU32(id) {i=i+1}
+  if i==st.templates.length() {fail ElabError.Invalid}
+  let template=st.templates.get(i)
+  let decl=definition(&st.book,template.name)
+  return run closedInstance(&mut st.*,decl,template,values)
+}
+effect fn publishTheorem(st:&mut State,prefix:&[u8],suffix:&[u8],theorem:NameId,module:NameId,span:Span) -> ()
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let result=run Uniform.symbol(prefix,suffix)
+  let name=run intern(&mut st.book,result.asSlice())
+  let proof=run add(&mut st.book,Term.Ref{name:theorem})
+  let signature=st.book.defs.asSlice()[definition(&st.book,theorem)].annotation
+  run register(&mut st.*,result.asSlice(),signature,proof,false)
+  run st.book.origins.append(SourceOrigin{name:name,module:module,start:span.start,end:span.end})
+}
+struct Execution {
+  state:TermId, protected:TermId, invariant:TermId, projection:TermId,
+  entry:TermId, gifts:TermId, steps:TermId, clear:TermId, empty:TermId, init:TermId, initialized:TermId
+}
+impl Copy for Execution {}
+effect fn observeTheorem(st:&mut State,f:Execution,prefix:&[u8],module:NameId,span:Span) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let id=run lawInstance(&mut st.*,b"deep__observations_3a_deployed",&[f.state,f.protected,f.invariant,f.projection,f.entry,f.gifts,f.steps,f.clear,f.empty,f.init,f.initialized])
+  run publishTheorem(&mut st.*,prefix,b"execution.observations",id,module,span)
+}
+effect fn stretchTheorem(st:&mut State,f:Execution,theory:&[u8],law:TermId,local:TermId,prefix:&[u8],title:&[u8],module:NameId,span:Span) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let id=run lawInstance(&mut st.*,theory,&[f.state,f.protected,f.invariant,f.projection,law,f.entry,f.gifts,f.steps,local,f.clear,f.empty,f.init,f.initialized])
+  run publishTheorem(&mut st.*,prefix,title,id,module,span)
+}
+effect fn frameTheorems(st:&mut State,v:EntryLaws.ViewTable,prefix:&[u8],module:NameId,span:Span) -> ()
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let unit=run Terms.reference(&mut st.book,b"Unit")
+  let clear=run constructor(&mut st.book,b"Unit",&[])
+  let inv=run Terms.call(&mut st.book,b"view__traces_3a_invariant",&[v.state],1)
+  let projection=run Terms.call(&mut st.book,b"view__traces_3a_projection",&[v.state],1)
+  let gifts=run Terms.call(&mut st.book,b"view__traces_3a_gifts",&[v.state],1)
+  let rule=run lawInstance(&mut st.*,b"view__traces_3a_observed",&[v.state,v.callType,v.decode,v.method,v.answers])
+  let ruleRef=run add(&mut st.book,Term.Ref{name:rule})
+  let steps=run Terms.apply(&mut st.book,ruleRef,&[v.checked],0)
+  let closed=run lawInstance(&mut st.*,b"view__traces_3a_closed",&[v.state,v.callType,v.decode,v.method,v.answers,v.claims])
+  let closedRef=run add(&mut st.book,Term.Ref{name:closed})
+  let local=run Terms.apply(&mut st.book,closedRef,&[v.checked],0)
+  let argument=run Terms.variable(&mut st.book,0)
+  let decodeBody=run Terms.apply(&mut st.book,v.decode,&[argument],0)
+  let decode=run Terms.lam(&mut st.book,Quantity.Affine,decodeBody)
+  let answerBody=run Terms.apply(&mut st.book,v.answers,&[argument],0)
+  let answer=run Terms.lam(&mut st.book,Quantity.Affine,answerBody)
+  let claimBody=run Terms.apply(&mut st.book,v.claims,&[argument],0)
+  let claim=run Terms.lam(&mut st.book,Quantity.Affine,claimBody)
+  let law=run Terms.call(&mut st.book,b"view__traces_3a_predicate",&[v.state,v.callType,decode,answer,claim],2)
+  let start=run Terms.lam(&mut st.book,Quantity.Affine,clear)
+  let initialized=run Terms.call(&mut st.book,b"runtime_3a_initial__body",&[v.state,inv,v.empty,start],2)
+  let facts=Execution{state:v.state,protected:unit,invariant:inv,projection:projection,entry:v.entry,
+    gifts:gifts,steps:steps,clear:clear,empty:v.empty,init:v.init,initialized:initialized}
+  run observeTheorem(&mut st.*,facts,prefix,module,span)
+  run stretchTheorem(&mut st.*,facts,b"stretch_3a_deployed",law,local,prefix,b"execution.stretches",module,span)
+}
 effect fn finishEntries(st:&mut State,m:&Module,modules:&[Module],node:usize,at:&mut Span) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut c=CS.row(m.source.asSlice(),&m.tree,node)
@@ -4152,7 +4212,7 @@ effect fn finishEntries(st:&mut State,m:&Module,modules:&[Module],node:usize,at:
     i=i+1
   }
   run st.pending.appendRepeated(false,origins.length())
-  drop move table
+  run frameTheorems(&mut st.*,move table,laws.asSlice(),module,at.*)
 }
 
 pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
