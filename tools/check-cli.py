@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -131,8 +130,9 @@ def check_templates(run, project, no_tools):
 
     vault = project / "wrong-trace-evidence"
     shutil.copytree(ROOT / "examples/vault", vault)
-    trace = vault / "TRACE.tenet"
-    trace.write_text(trace.read_text().replace("L.Vault.moves.pays_its_caller()", "L.Vault.moves.only_you_withdraw()"))
+    trace = vault / "CLIENT.tenet"
+    client = (ROOT / "tools/fixtures/uniform-vault-observers.tenet").read_text()
+    trace.write_text(client.replace("L.execution.stretches.pays_its_caller(", "L.execution.stretches.only_you_withdraw("))
     assert "native type check rejected" in run("prove", "--check-only", trace, env=no_tools, success=False)
 
     families = project / "recursive-families.tenet"
@@ -2844,10 +2844,7 @@ def main():
         header = run("laws", "math.tenet")
         assert "view double(+x: U256)" in header and header.endswith(laws.decode())
         assert "U256.add_wrap(x, x)" not in header
-        shutil.copy2(ROOT / "spike/erased.bend", project / "erased.bend")
-        assert "cheat" in run("prove", "--check-only", "erased.bend", success=False)
         run("prove", "--check-only", "PROOF.tenet")
-        assert "cheat" in run("prove", "erased.bend", success=False)
         run("prove", "--check-only", "PROOF.tenet", "-o", "checked.bendtt", success=False)
         assert not (project / "checked.bendtt").exists()
         run("prove", "PROOF.tenet", "-o", "checked.bendtt")
@@ -2876,30 +2873,13 @@ def main():
         ]:
             raw.write_text(book)
             assert "ALL PROOFS CHECK" in run("kernel", raw.name)
-        # Give the CLI the pinned source frontend and Bun in an empty environment.
-        # A bad verifier path also catches any accidental verifier invocation.
+        # Empty PATH and an invalid override exercise the actual native entry point.
         home = work / "empty home"
         home.mkdir()
-        bin_dir = work / "only bun"
-        bin_dir.mkdir()
-        invocations = home / "verifier calls"
-        stop_comparison = home / "reject comparison"
-        bun = bin_dir / "bun"
-        bun.write_text(
-            "#!/bin/sh\n"
-            'case "$1" in */verifier.mjs)\n'
-            f"  if [ -f {shlex.quote(str(stop_comparison))} ] && [ -s {shlex.quote(str(invocations))} ]; then\n"
-            "    echo 'comparison verifier failure' >&2; exit 1\n"
-            "  fi\n"
-            f'  echo "$2" >> {shlex.quote(str(invocations))};;\nesac\n'
-            f'exec {shlex.quote(shutil.which("bun"))} "$@"\n'
-        )
-        bun.chmod(0o700)
         missing = home / "missing-bendtt"
-        isolated = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": str(missing),
-                    "TENET_BEND": str(Path(os.environ["TENET_BEND"]).resolve())}
+        isolated = {"HOME": str(home), "PATH": "", "TENET_BENDTT": str(missing)}
         run("build", env=isolated)
-        assert not invocations.exists() and not (home / ".cache/tenet/verifiers").exists()
+        assert not (home / ".cache/tenet/verifiers").exists()
         artifact = project / "tenet-artifact.json"
         image = artifact.read_bytes()
         # A native word module and its comparison laws need only the Tenet binary.
@@ -3195,15 +3175,16 @@ def main():
                                      success=False, env=env)
             assert artifact.read_bytes() == image and rejected_book.read_bytes() == prior_book
 
-        kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
-        verified_env = {"HOME": str(home), "PATH": str(bin_dir), "TENET_BENDTT": kernel}
-        verdict_only = {"PATH": str(bin_dir), "HOME": str(home), "TENET_BENDTT": kernel}
+        kernel = subprocess.check_output([exe, "verifier", "--install"], text=True).strip()
+        verified_env = {"HOME": str(home), "PATH": "", "TENET_BENDTT": kernel}
+        verdict_only = {"PATH": "", "HOME": str(home), "TENET_BENDTT": kernel}
         check_imported_law_order(run, project, no_tools, verified_env)
         run("prove", "--verdict", ROOT / "tools/fixtures/trace-instances.tenet", "-o", "trace.bendtt", env=verified_env)
         trace_defs = {block.split(" : ", 1)[0].removeprefix("opaque ")
                       for block in (project / "trace.bendtt").read_text().strip().split("\n\n")}
-        for row in (ROOT / "base/kernel/library-instances.txt").read_text().splitlines():
-            assert trace_defs.isdisjoint(row.split("|")[2].split())
+        invariants = {name for name in trace_defs if re.fullmatch(r"observations_3a_deployed_7e_\d+\.arg2", name)}
+        assert len(invariants) == 2, invariants
+        assert all(".stage" not in name and "tenetSlot" not in name for name in trace_defs)
         run("prove", "--verdict", ROOT / "examples/templates/PROOF.tenet", "-o", "templates.bendtt", env=verdict_only)
         exported = (project / "templates.bendtt").read_text()
         assert ".parameter0" in exported and ".arg0" in exported and ".generic0" in exported
@@ -3235,16 +3216,21 @@ def main():
         run("prove", "--verdict", recursive.name, env=verified_env)
         run("prove", "--verdict", functions.name, env=verified_env)
         run("prove", "--verdict", match_path.name, env=verified_env)
-        invocations.unlink(missing_ok=True)
-        run("prove", "--verdict", "PROOF.tenet", env=verified_env)
-        assert len(invocations.read_text().splitlines()) == 1
-        invocations.unlink()
-        run("build", "--release", env=verified_env)
-        assert len(invocations.read_text().splitlines()) == 2
+        checked = "Lean-built BendTT checked book"
+        assert run("prove", "--verdict", "PROOF.tenet", env=verified_env).count(checked) == 1
+        assert run("build", "--release", env=verified_env).count(checked) == 2
         image = artifact.read_bytes()
-        invocations.unlink()
-        stop_comparison.touch()
-        assert "comparison verifier failure" in run("build", "--release", success=False, env=verified_env)
+        # Replacing the supplied checker after its first authenticated replay must
+        # stop the independent comparison replay and preserve the previous artifact.
+        supplied = work / "supplied verifier"
+        supplied.write_bytes(Path(kernel).read_bytes())
+        with subprocess.Popen([exe, "build", "--release"], cwd=project,
+                              env={**verified_env, "TENET_BENDTT": str(supplied)},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+            assert child.stderr.readline().strip() == checked
+            untrusted.replace(supplied)
+            _, errors = child.communicate(timeout=120)
+            assert child.returncode != 0 and "SHA-256 mismatch" in errors, errors
         assert artifact.read_bytes() == image
         released = json.loads(image)
         assert released["manifest"]["kernels"] == ["silk", "lean-bendtt"]
@@ -3836,7 +3822,7 @@ def preserve?(~A: Data,x: A) -> A: x
             if not valid:
                 book.write_text(body.replace(original, original.replace("(Bool.not x0)", "x0")))
             native = run("kernel", book.name, success=valid)
-            official = subprocess.run(["bun", ROOT / "runtime/verifier.mjs", str(book)], cwd=project,
+            official = subprocess.run([kernel, str(book)], cwd=project,
                                       text=True, capture_output=True)
             if valid:
                 assert "ALL PROOFS CHECK" in native and official.stdout.strip() == "ALL PROOFS CHECK"

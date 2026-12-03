@@ -35,8 +35,9 @@ def restricted(x: Word(256n)) -> Word(256n): x
 """
 WRAPPERS = """import Base
 import ./helpers.tenet as H
-def pass_value(~seed: Nat,x: Nat) -> Nat: H.select(Nat,x)
-def wrapped(n: Nat) -> Nat: pass_value(0n,n)
+def inner(~seed: Nat,~T: Data,x: T) -> T: H.select(T,x)
+def pass_value(~T: Data,x: T) -> T: inner(H.body_only(1n),T,x)
+def wrapped(n: Nat) -> Nat: pass_value(Nat,n)
 def shadow(absent: Nat) -> Nat: absent
 """
 LAWS = """import Base
@@ -98,7 +99,7 @@ def compare(project, oracle, exe, bend, native, reference, foreign):
     stage()
     check("allow")
     report = json.loads((oracle / "trust-report.json").read_text())
-    expected = {"deployed": [], "select": ["stated"], "body_only": ["via_proof"]}
+    expected = {"deployed": [], "select": ["stated"], "body_only": ["stated", "via_proof"]}
     if foreign:
         expected.update({"oracle": ["effect"], "File": ["handle"]})
     assert {dep["name"]: [law["name"] for law in dep["laws"]] for dep in report} == expected, report
@@ -131,8 +132,16 @@ def structured(directory, exe, env, native):
     shutil.copytree(ROOT / "examples/indicator", project)
     proof = project / "PROOF.tenet"
     source = proof.read_text()
-    for name in ["keeps", "moves"]:
-        source = source.replace(f"def {name}(", f"@unsafe\ndef {name}(")
+    # Both proofs share a typed dispatcher. Mark their distinct arguments
+    # so each assumption has exactly one path from an authored law.
+    split = "def L.Indicator.step()"
+    assert source.count(split) == 1
+    source = source.replace(split, "@unsafe\ndef keeps() -> Bool: True{}\n"
+                                   "@unsafe\ndef moves() -> Bool: False{}\n" + split)
+    for old, new in (("parsed(True{},", "parsed(keeps(),"), ("parsed(False{},", "parsed(moves(),")):
+        assert source.count(old) == 1
+        source = source.replace(old, new)
+
     proof.write_text(source)
     strict = run([exe, "build"], project, env, False)
     deps = json.loads(re.search(r"requiring --allow-unsafe: (\[.*\])", strict)[1])

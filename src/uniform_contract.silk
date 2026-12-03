@@ -2,6 +2,7 @@
 //! An ABI call has one constructor per method; the decoder constructs that
 //! value and the uniform library interprets the selected method's payability.
 import contract_tuple_abi as Tuple
+import decimal { number }
 import contract_abi as ABI
 import contract_interfaces as Interfaces
 import contract_loops as Loops
@@ -9,7 +10,7 @@ import contract_math as Math
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Member, Parameter, Span }
-import contract_actions as Actions { Component, Lens, RecordCell, Value }
+import contract_actions as Actions { Continuation, Component, Lens, RecordCell, Value }
 import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_terms { add, apply, arrow, call, constructor, intern, label, lam, literalSelector, nat, reference, variable }
 import syntax { Form, Syntax, equal, ROOT }
@@ -21,13 +22,16 @@ import silk.num.usize
 
 pub struct Origin {pub name:NameId,pub span:Span}
 struct RecordLayout {cell:RecordCell,lenses:List<Lens>}
+pub struct Constructor {pub parent:NameId,pub tag:NameId,pub fields:List<TermId>}
+pub struct Getter {pub parent:NameId,pub field:NameId,pub value:TermId,pub typeId:TermId}
+pub struct Interface {pub ctors:List<Constructor>,pub getters:List<Getter>}
 struct Variant { tag:NameId, fields:List<TermId> }
-effect fn symbol(prefix:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+pub effect fn symbol(prefix:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   let mut out=run Bytes.copy(prefix)
   run out.append(name)
   return move out
 }
-effect fn define(b:&mut Book,name:&[u8],ty:TermId,body:TermId,src:Span,origins:&mut List<Origin>) -> TermId
+pub effect fn define(b:&mut Book,name:&[u8],ty:TermId,body:TermId,src:Span,origins:&mut List<Origin>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let id=run intern(&mut b.*,name)
   let mut i:usize=0
@@ -44,7 +48,7 @@ effect fn enumeration(b:&mut Book,tags:&[NameId]) -> TermId ! OutOfMemoryError ?
   run b.labels.appendSlice(tags)
   return run add(&mut b.*,Term.Enu{labels:off,count:usize.toU32(tags.length)})
 }
-effect fn datatype(b:&mut Book,name:&[u8],variants:&List<Variant>,src:Span,origins:&mut List<Origin>) -> TermId
+effect fn datatype(b:&mut Book,name:&[u8],variants:&List<Variant>,src:Span,origins:&mut List<Origin>,api:&mut Interface) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let unit=run intern(&mut b.*,b"()")
   let end=run enumeration(&mut b.*,&[unit])
@@ -75,9 +79,18 @@ effect fn datatype(b:&mut Book,name:&[u8],variants:&List<Variant>,src:Span,origi
   let tag=run variable(&mut b.*,0)
   let selected=run apply(&mut b.*,arms,&[tag],0)
   let ty=run add(&mut b.*,Term.Sig{quantity:Quantity.Affine,first:choices,second:selected})
+  let parent=run intern(&mut b.*,name)
+  i=0
+  while i<variants.length() {
+    let variant=&variants.asSlice()[i]
+    let mut fieldTypes=List<TermId>.make()
+    run fieldTypes.appendSlice(variant.fields.asSlice())
+    run api.ctors.append(Constructor{parent:parent,tag:variant.tag,fields:move fieldTypes})
+    i=i+1
+  }
   return run define(&mut b.*,name,kind,ty,src,&mut origins.*)
 }
-effect fn destruct(b:&mut Book,fields:&[Parameter],raw:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+pub effect fn destruct(b:&mut Book,fields:&[Parameter],raw:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
   let unit=run intern(&mut b.*,b"()")
   let empty=run add(&mut b.*,Term.Efq)
   let mut body=run add(&mut b.*,Term.Mat{label:unit,handler:raw,otherwise:empty})
@@ -173,7 +186,18 @@ effect fn expose(b:&mut Book,prefix:&[u8],suffix:&[u8],ty:TermId,body:TermId,spa
 }
 effect fn actionArm(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&Member,state:TermId,contract:Span,
                     lenses:&[Lens],errors:&[CustomError],events:&[Decl],interfaces:&[Interfaces.Method],helpers:&[CS.Helper],at:&mut Span,origins:&mut List<Origin>,members:&[Member]) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
-  let raw=run Actions.body(&mut b.*,source,tree,m,state,contract,lenses,errors,events,interfaces,helpers,&mut at.*,prefix,members)
+  let mut suffixes=List<Continuation>.make()
+  let raw=run Actions.body(&mut b.*,source,tree,m,state,contract,lenses,errors,events,interfaces,helpers,&mut at.*,prefix,members,&mut suffixes)
+  let suffixBase=run symbol(prefix,b"continuation.")
+  let method=run symbol(suffixBase.asSlice(),CS.bytes(source,m.name))
+  let mut suffix=suffixes.length()
+  while suffix>0 {
+    suffix=suffix-1
+    let item=suffixes.get(suffix)
+    let mut name=run symbol(method.asSlice(),b".s")
+    run number(&mut name,item.statement)
+    drop run define(&mut b.*,name.asSlice(),item.typeId,item.body,item.source,&mut origins.*)
+  }
   let returned=if m.form==Form.Action {
     let bytes=run reference(&mut b.*,b"trace_3a_Bytes")
     run call(&mut b.*,b"chain_3a_Tx",&[state,bytes],0)
@@ -208,7 +232,7 @@ effect fn recordCases(b:&mut Book,tag:NameId,fields:&[Parameter],result:TermId) 
   let arm=run add(&mut b.*,Term.Mat{label:tag,handler:body,otherwise:efq})
   return run add(&mut b.*,Term.Prj{handler:arm})
 }
-effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:TermId,records:&[RecordLayout],origins:&mut List<Origin>) -> List<Lens>
+effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:TermId,records:&[RecordLayout],origins:&mut List<Origin>,api:&mut Interface) -> List<Lens>
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let tag=run intern(&mut b.*,name)
   let get=run symbol(name,b".read.")
@@ -228,6 +252,8 @@ effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:T
     let fieldValue=if f.transient {run call(&mut b.*,b"access_3a_transient__value",&[ty,old],1)} else {old}
     let body=run recordCases(&mut b.*,tag,fields,fieldValue)
     let read=run define(&mut b.*,getter.asSlice(),getterType,body,span,&mut origins.*)
+    let fieldId=run intern(&mut b.*,CS.bytes(source,span))
+    run api.getters.append(Getter{parent:tag,field:fieldId,value:read,typeId:ty})
     let mut updated=List<TermId>.make()
     let mut j:usize=0
     while j<fields.length {
@@ -290,19 +316,27 @@ effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:T
   return move result
 }
 effect fn initialization(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&Member,state:TermId,contract:Span,solidity:bool,
-                         lenses:&[Lens],errors:&[CustomError],events:&[Decl],interfaces:&[Interfaces.Method],helpers:&[CS.Helper],at:&mut Span,origins:&mut List<Origin>,members:&[Member]) -> TermId
+                         lenses:&[Lens],errors:&[CustomError],events:&[Decl],interfaces:&[Interfaces.Method],helpers:&[CS.Helper],at:&mut Span,origins:&mut List<Origin>,members:&[Member],api:&mut Interface) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let name=run symbol(prefix,b"InitArgs")
   let tag=run symbol(name.asSlice(),b".Build")
   let mut variants=List<Variant>.make()
   run variants.append(run abiVariant(&mut b.*,tag.asSlice(),source,m.args.asSlice()))
-  let ty=run datatype(&mut b.*,name.asSlice(),&variants,m.name,&mut origins.*)
+  let ty=run datatype(&mut b.*,name.asSlice(),&variants,m.name,&mut origins.*,&mut api.*)
   let parsed=run arguments(&mut b.*,ty,tag.asSlice(),source,m.args.asSlice(),false,solidity)
-  let decode=run lam(&mut b.*,Quantity.Copyable,parsed)
+  let bytes=run reference(&mut b.*,b"trace_3a_Bytes")
+  let dataKind=run label(&mut b.*,b"Q2")
+  let maybe=run call(&mut b.*,b"Maybe",&[dataKind,ty],2)
+  let decoderType=run arrow(&mut b.*,Quantity.Affine,bytes,maybe)
+  let decoderBody=run lam(&mut b.*,Quantity.Copyable,parsed)
+  let decode=run expose(&mut b.*,prefix,b"init__decode",decoderType,decoderBody,m.name,&mut origins.*)
   let arm=run actionArm(&mut b.*,source,tree,prefix,m,state,contract,lenses,errors,events,interfaces,helpers,&mut at.*,&mut origins.*,members)
   let efq=run add(&mut b.*,Term.Efq)
   let dispatch=run add(&mut b.*,Term.Mat{label:variants.asSlice()[0].tag,handler:arm,otherwise:efq})
-  let selected=run add(&mut b.*,Term.Prj{handler:dispatch})
+  let method=run call(&mut b.*,b"uniform_3a_Method",&[state],1)
+  let methodType=run arrow(&mut b.*,Quantity.Affine,ty,method)
+  let handler=run add(&mut b.*,Term.Prj{handler:dispatch})
+  let selected=run expose(&mut b.*,prefix,b"init__method",methodType,handler,m.name,&mut origins.*)
   let data=run variable(&mut b.*,0)
   let action=run call(&mut b.*,b"uniform_3a_entry",&[state,ty,decode,selected,data],2)
   return run lam(&mut b.*,Quantity.Affine,action)
@@ -317,7 +351,7 @@ effect fn initialField(b:&mut Book,source:&[u8],f:Parameter,records:&[RecordLayo
   return run ABI.fromWord(&mut b.*,name,raw)
 }
 
-effect fn recordLayouts(b:&mut Book,source:&[u8],decls:&[CS.RecordDecl],prefix:&[u8],origins:&mut List<Origin>)
+effect fn recordLayouts(b:&mut Book,source:&[u8],decls:&[CS.RecordDecl],prefix:&[u8],origins:&mut List<Origin>,api:&mut Interface)
   -> List<RecordLayout> ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut records=List<RecordLayout>.make()
   let mut i:usize=0
@@ -334,7 +368,7 @@ effect fn recordLayouts(b:&mut Book,source:&[u8],decls:&[CS.RecordDecl],prefix:&
     }
     let mut one=List<Variant>.make()
     run one.append(Variant{tag:run intern(&mut b.*,name.asSlice()),fields:move tys})
-    let ty=run datatype(&mut b.*,name.asSlice(),&one,decls[i].name,&mut origins.*)
+    let ty=run datatype(&mut b.*,name.asSlice(),&one,decls[i].name,&mut origins.*,&mut api.*)
     let zero=run constructor(&mut b.*,name.asSlice(),zeros.asSlice())
     let mut all=run constructor(&mut b.*,b"True",&[])
     let mut k=fields.length
@@ -350,19 +384,42 @@ effect fn recordLayouts(b:&mut Book,source:&[u8],decls:&[CS.RecordDecl],prefix:&
     let testType=run arrow(&mut b.*,Quantity.Affine,ty,flag)
     let testName=run symbol(name.asSlice(),b".is__zero")
     let test=run define(&mut b.*,testName.asSlice(),testType,emptyBody,decls[i].name,&mut origins.*)
-    let members=run lenses(&mut b.*,source,name.asSlice(),fields,ty,&[],&mut origins.*)
+    let members=run lenses(&mut b.*,source,name.asSlice(),fields,ty,&[],&mut origins.*,&mut api.*)
     run records.append(RecordLayout{cell:RecordCell{ty:ty,zero:zero,empty:test},lenses:move members})
     i=i+1
   }
   return move records
 }
-pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:&[u8],at:&mut Span,origins:&mut List<Origin>) -> ()
+pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:&[u8],at:&mut Span,origins:&mut List<Origin>,api:&mut Interface) -> ()
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let interfaces=run Interfaces.declarations(source,tree,&mut at.*)
   let events=run Events.declarations(source,tree,&mut at.*)
   let errors=run Errors.declarations(source,tree,&mut at.*)
   let c=run CS.parse(source,tree,node,&mut at.*)
-  let layouts=run recordLayouts(&mut b.*,source,c.records.asSlice(),prefix,&mut origins.*)
+  let layouts=run recordLayouts(&mut b.*,source,c.records.asSlice(),prefix,&mut origins.*,&mut api.*)
+  let errorPrefix=run symbol(prefix,b"error.")
+  let errorBytes=run reference(&mut b.*,b"trace_3a_Bytes")
+  let mut errorIndex:usize=0
+  while errorIndex<errors.length() {
+    let declaration=&errors.asSlice()[errorIndex]
+    let mut args=List<TermId>.make()
+    let mut index:usize=0
+    while index<declaration.fields.length() {
+      run args.append(run variable(&mut b.*,declaration.fields.length()-1-index))
+      index=index+1
+    }
+    let mut encoder=run Errors.encode(&mut b.*,source,declaration,args.asSlice())
+    let mut signature=errorBytes
+    while index>0 {
+      index=index-1
+      encoder=run lam(&mut b.*,Quantity.Affine,encoder)
+      let domain=run ABI.representation(&mut b.*,CS.bytes(source,declaration.types.get(index)))
+      signature=run arrow(&mut b.*,Quantity.Affine,domain,signature)
+    }
+    let name=run symbol(errorPrefix.asSlice(),CS.bytes(source,declaration.name))
+    drop run define(&mut b.*,name.asSlice(),signature,encoder,declaration.name,&mut origins.*)
+    errorIndex=errorIndex+1
+  }
   let bytes=run reference(&mut b.*,b"trace_3a_Bytes")
   let stateName=run symbol(prefix,CS.bytes(source,c.name))
   let mut records=List<Variant>.make()
@@ -375,7 +432,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
     k=k+1
   }
   run records.append(Variant{tag:run intern(&mut b.*,stateName.asSlice()),fields:move fieldTypes})
-  let state=run datatype(&mut b.*,stateName.asSlice(),&records,c.name,&mut origins.*)
+  let state=run datatype(&mut b.*,stateName.asSlice(),&records,c.name,&mut origins.*,&mut api.*)
   let mut helpers=List<CS.Helper>.make()
   let mut h:usize=0
   while h<tree.nodes.length() {
@@ -404,7 +461,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
     }
     h=h+1
   }
-  let access=run lenses(&mut b.*,source,stateName.asSlice(),c.fields.asSlice(),state,layouts.asSlice(),&mut origins.*)
+  let access=run lenses(&mut b.*,source,stateName.asSlice(),c.fields.asSlice(),state,layouts.asSlice(),&mut origins.*,&mut api.*)
   let mut initial=List<TermId>.make()
   k=0
   while k<c.fields.length() {
@@ -461,7 +518,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
     i=i+1
   }
   let callName=run symbol(prefix,b"Call")
-  let callType=run datatype(&mut b.*,callName.asSlice(),&variants,c.name,&mut origins.*)
+  let callType=run datatype(&mut b.*,callName.asSlice(),&variants,c.name,&mut origins.*,&mut api.*)
   let mut cases=run add(&mut b.*,Term.Efq)
   let mut choices=run constructor(&mut b.*,b"None",&[])
   let mut fallback=TermId{index:u32.MAX}
@@ -523,7 +580,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let entryBody=run lam(&mut b.*,Quantity.Affine,entered)
   let entry=run expose(&mut b.*,prefix,b"entry",entryType,entryBody,c.name,&mut origins.*)
   let init=if initIndex==usize.MAX {run call(&mut b.*,b"runtime_3a_init",&[state],1)}
-    else {run initialization(&mut b.*,source,tree,prefix,&c.members.asSlice()[initIndex],state,c.name,c.solidity,access.asSlice(),errors.asSlice(),events.asSlice(),interfaces.asSlice(),helpers.asSlice(),&mut at.*,&mut origins.*,c.members.asSlice())}
+    else {run initialization(&mut b.*,source,tree,prefix,&c.members.asSlice()[initIndex],state,c.name,c.solidity,access.asSlice(),errors.asSlice(),events.asSlice(),interfaces.asSlice(),helpers.asSlice(),&mut at.*,&mut origins.*,c.members.asSlice(),&mut api.*)}
   let initAction=run expose(&mut b.*,prefix,b"init",entryType,init,c.name,&mut origins.*)
   let initialState=run variable(&mut b.*,3)
   let balance=run variable(&mut b.*,2)

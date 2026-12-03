@@ -32,16 +32,19 @@ def main():
     args = parser.parse_args()
     tenet = args.tenet.resolve()
     frontend = ["bun", args.bend.resolve() / "bend2/main.ts"]
-    pinned = ["bun", ROOT / "runtime/verifier.mjs"]
+    pinned = [subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()]
     offline = {**os.environ, "PATH": "/nonexistent", "TENET_BENDTT": "/nonexistent/bendtt"}
     offline.pop("TENET_BEND", None)
     with tempfile.TemporaryDirectory() as work:
         d = Path(work)
-        for filename, replacing, replacement, blame in [
-            ("transition.bend", "LE.succ(a1, b1, h)", "match h:", "LE.succ"),
-            ("chain.bend", "Both{LE.gift(g, owed, bal, inv), same}", "Both{same, inv}", "gift__good"),
+        for source, replacing, replacement, blame in [
+            (ROOT / "tools/fixtures/tuple-assignments.bend", "use(v,w)", "use(v,v)", "choose"),
+            (ROOT / "spike/transition.bend", "LE.succ(a1, b1, h)", "match h:", "LE.succ"),
+            (ROOT / "spike/chain.bend", "Both{LE.gift(g, owed, bal, inv), same}", "Both{same, inv}", "gift__good"),
+            (ROOT / "tools/fixtures/pattern-shadow.bend", "Box{x} Box{x}: x", "Box{x} Box{y}: x", "is__inner"),
+            (ROOT / "tools/fixtures/pattern-default.bend", "Nat.add(value(fallback),v)", "v", "fallback__case"),
         ]:
-            source = ROOT / "spike" / filename
+            filename = source.name
             run([tenet, "prove", "--check-only", source], d, offline)
             native = d / "native.bendtt"
             reference = d / "reference.bendtt"
@@ -68,6 +71,31 @@ def main():
             run([tenet, "prove", "--check-only", negative], d, offline, "rejected " + blame)
             run([*frontend, negative, "--check-only"], d, rejected=blame.replace("__", "_"))
             print(f"{source.name}: {len(roots)} named roots and {len(equalities)} checked definition equalities")
+
+        # Each frontend chooses its own private names for static instances.
+        # Verify the observable results of the same four independent calls.
+        source = ROOT / "tools/fixtures/template-forward.bend"
+        run([tenet, "prove", "--check-only", source], d, offline)
+        run([tenet, "prove", "--verdict", source, "-o", native], d)
+        run([*frontend, source, "-o", reference], d)
+        run([*pinned, reference], d)
+        roots = {"swap__one", "swap__two", "kept__constant", "used__nested", "evidence", "selected__unit"}
+        assert all(roots <= definitions(path).keys() for path in (native, reference))
+        for before, after in [("keep_selected(True{},Unit{})", "keep_selected(False{},Unit{})"),
+                              ("first(b,a,k)", "first(a,b,k)"),
+                              ("first(n,4n,k)", "first(4n,n,k)"),
+                              ("preserve(7n,7n,{==})", "preserve(7n,6n,{==})")]:
+            negative.write_text(source.read_text().replace(before, after))
+            run([tenet, "prove", "--check-only", negative], d, offline, "SOME PROOFS FAIL")
+            run([*frontend, negative, "--check-only"], d, rejected="SOME PROOFS FAIL")
+        # A runtime input has no closed specialization. The native path must
+        # refuse before producing a book.
+        negative.write_text(source.read_text() + "\ndef dynamic(x: Nat) -> Nat: first(x,0n,Unit{})\n")
+        unavailable = d / "dynamic.bendtt"
+        refused = subprocess.run([tenet, "prove", "--verdict", negative, "-o", unavailable],
+                                 cwd=d, env=offline, capture_output=True)
+        assert refused.returncode and not unavailable.exists()
+        print("template-forward.bend: repeated, reordered, mixed and nested closed arguments verified")
 
 
 if __name__ == "__main__":

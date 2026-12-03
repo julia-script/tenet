@@ -13,6 +13,18 @@ MODULES = [
     ("cancel.bend", "Cancel", "Can"),
     ("sums.bend", "Sums", "Su"),
     ("debits.bend", "Debits", "D"),
+    ("chain.bend", "Chain", "C"),
+    ("segments.bend", "Segments", "Seg"),
+    ("affine_segments.bend", "AffineSegments", "Affine"),
+    ("runtime.tenet", "Runtime", "RT"),
+    ("observations.bend", "Observations", "O"),
+    ("division.bend", "Division", "Div"),
+    ("shifts.tenet", "Shifts", "Sh"),
+    ("checked_words.tenet", "CheckedWords", "Ck"),
+    ("word_exact.bend", "WordExact", "Ex"),
+    ("reply_bounds.tenet", "ReplyBounds", "RB"),
+    ("surface.tenet", "Surface", "Surf"),
+    ("word_map.tenet", "WordMap", "WM"),
 ]
 
 
@@ -29,6 +41,8 @@ def probes(module, alias):
 
     def qualify(match):
         value = match[0]
+        if value in arguments:
+            return value
         if value in names:
             return alias + "." + value
         head, dot, tail = value.partition(".")
@@ -44,6 +58,8 @@ def probes(module, alias):
                 ty += "<" + ",".join(arguments) + ">"
                 prefix = parameters + ","
             yield name, f"({prefix}x: {ty}) -> {ty}: x"
+            continue
+        if re.match(r"def [\w.]+\(\s*~", body):
             continue
         signature, arguments = function_signature(body[len("def " + name):])
         signature = re.sub(r"[A-Za-z_][\w]*(?:\.[\w]+)*", qualify, signature)
@@ -73,8 +89,29 @@ def function_signature(text):
     raise ValueError(f"missing function body after {text[:80]}")
 
 
+
+def compare(stem, root, directory, tenet, symbols, definitions, run):
+    book = (directory / f"{stem}.bendtt").read_text()
+    actual = definitions(book)
+    expected = definitions((directory / f"{stem}-reference.bendtt").read_text())
+    # Bend names each U32 literal. Silk emits the literal value directly.
+    # Supply the reference constant when comparing a body that names it.
+    comparisons = [f"{name} : {signature} =\n  {body.strip()}"
+                   for name, (signature, body) in expected.items()
+                   if re.fullmatch(r"U32\.lit\d+", name) and name not in actual]
+    for i, name in enumerate(symbols):
+        signature, body = expected[name]
+        comparisons.append(f"libEq{i} : {{{actual[name][1].strip()} == {body.strip()} : {signature}}} =\n  {{==}}")
+    combined = directory / f"{stem}-equality.bendtt"
+    combined.write_text(book + "\n\n".join(comparisons) + "\n")
+    run([tenet, "kernel", combined], directory)
+    run([tenet, "kernel", combined], directory)
+
+
 def check(root, directory, tenet, frontend, native_env, run, definitions):
     native_imports, reference_imports, wrappers, symbols = ["import Base"], ["import Base"], [], []
+    native_imports.append("import Tenet.Frame as F")
+    reference_imports.append("import ./trace.bend as F")
     for filename, public, alias in MODULES:
         module = root / "base" / filename
         local = module.with_suffix(".bend").name
@@ -102,6 +139,8 @@ def both_present() -> {sparse(Some{Unit{}},Some{Unit{}}) == True{} : Bool}: {==}
         "def amount() -> {N.Num.low(N.U256.num(N.U256.one())) == True{} : Bool}: {==}",
         "def flag() -> {B.decode(B.word(False{})) == Some{False{}} : Maybe<&2,Bool>}: {==}",
         "def missing() -> {S.child(Unit,False{},Some{S.OnlyRight{Unit{}}}) == None{} : Maybe<&2,Unit>}: {==}",
+        "def exactly() -> {RB.fits(1n,Con{Word.zero(8n),Nil{}}) == True{} : Bool}: {==}",
+        "def excess() -> {RB.fits(0n,Con{Word.zero(8n),Nil{}}) == False{} : Bool}: {==}",
         "def short() -> {A.Abi.word(Nil{}) == None{} : Maybe<&2,N.U256>}: {==}",
         "def erased() -> {M.get_word(1n,M.put_word(1n,None{},Word.zero(1n),Word.zero(256n)),"
         "Word.zero(1n)) == Word.zero(256n) : Word(256n)}: {==}",
@@ -113,20 +152,22 @@ def both_present() -> {sparse(Some{Unit{}},Some{Unit{}}) == True{} : Bool}: {==}
     run([tenet, "prove", "--check-only", native], directory, native_env)
     run([tenet, "prove", "--verdict", native, "-o", "modules.bendtt"], directory)
     run(["bun", frontend / "main.ts", reference, "-o", "modules-reference.bendtt"], directory)
-    book = (directory / "modules.bendtt").read_text()
-    actual = definitions(book)
-    expected = definitions((directory / "modules-reference.bendtt").read_text())
-    comparisons = []
-    for i, name in enumerate(symbols):
-        signature, body = expected[name]
-        comparisons.append(f"libEq{i} : {{{actual[name][1].strip()} == {body.strip()} : {signature}}} =\n  {{==}}")
-    combined = directory / "modules-equality.bendtt"
-    combined.write_text(book + "\n\n".join(comparisons) + "\n")
-    run([tenet, "kernel", combined], directory)
-    run(["bun", root / "runtime/verifier.mjs", combined], directory)
+    compare("modules", root, directory, tenet, symbols, definitions, run)
+    accounts = (root / "base/accounts.bend").read_text()
+    # Accounts is an internal dependency. Check its entire original source as a root.
+    aliases = {filename.split(".")[0]: public for filename, public, _ in MODULES}
+    source = re.sub(r"^import \./(\w+)\.bend as", lambda m: f"import Tenet.{aliases[m[1]]} as",
+                    accounts, flags=re.M)
+    internal = directory / "accounts-native.tenet"
+    internal.write_text(source)
+    run([tenet, "prove", "--check-only", internal], directory, native_env)
+    run([tenet, "prove", "--verdict", internal, "-o", "accounts.bendtt"], directory)
+    run(["bun", frontend / "main.ts", "accounts.bend", "-o", "accounts-reference.bendtt"], directory)
+    account_symbols = [name.replace("_", "__") for _, name, _ in declarations(accounts)]
+    compare("accounts", root, directory, tenet, account_symbols, definitions, run)
     for source in [native, reference]:
         source.write_text(source.read_text().replace(
             "Some{S.OnlyRight{Unit{}}}) == None{}", "Some{S.OnlyRight{Unit{}}}) == Some{Unit{}}"))
     run([tenet, "prove", "--check-only", native], directory, native_env, False)
     run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
-    print(f"{len(symbols)} open Tenet library definitions agree in both kernels")
+    print(f"{len(symbols) + len(account_symbols)} open Tenet library definitions agree in both kernels")

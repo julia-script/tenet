@@ -67,14 +67,16 @@ def main():
             recorded = artifact["manifest"]["laws"]
             assert len(recorded) == 4
             assert all(sha256(laws[row["start"]:row["end"]]).hexdigest() == row["sha256"] for row in recorded)
-            assert artifact["manifest"]["backend"] == "validated"
+            assert artifact["manifest"]["backend"] == "checked-book"
+            assert artifact["manifest"]["kernels"] == ["silk", "lean-bendtt"]
         for label, inputs in [("assembler", []), ("source", [ROOT / "examples/vault/vault.tenet"])]:
             creation = subprocess.check_output([generator, *inputs])
             model = subprocess.check_output([generator, *inputs, "--model"]) if compare and inputs else None
-            if inputs and artifact:
-                assert creation == bytes.fromhex(artifact["bytecode"][2:])
-                creation = bytes.fromhex(artifact["bytecode"][2:])
             exercise(label, creation, compare, model)
+            if inputs and artifact:
+                # The checked backend may select different instructions. Replay
+                # the same Cancun calls and compare their complete observations.
+                exercise("checked release", bytes.fromhex(artifact["bytecode"][2:]), compare, model)
 
 
 def exercise(label, creation, compare, model):

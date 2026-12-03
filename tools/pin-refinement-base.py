@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Print canonical definition hashes for the vocabulary interpreted by scalar refinement.
+
+Run on a reviewed native export. Roots include recognized decoder, initializer,
+transaction and word constructors. Follow references in annotations and bodies.
+"""
+
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+roots = """uniform_3a_entry uniform_3a_run uniform_3a_step runtime_3a_init
+dispatch_3a_selected dispatch_3a_arm dispatch_3a_word dispatch_3a_account dispatch_3a_finish
+runtime_3a_bytes Word.add Word.sub uniform_3a_write uniform_3a_emit runtime_3a_wide map__words_3a_get map__words_3a_put map__words_3a_Table
+access_3a_require__le access_3a_fit checked__words_3a_add checked__words_3a_sub runtime_3a_prefix runtime_3a_panic""".split()
+if "--available-send" in sys.argv:
+    sys.argv.remove("--available-send")
+    roots.append("uniform_3a_send")
+records = {}
+variants = {}
+declarations = [
+    decl for source in sys.argv[1:] for decl in Path(source).read_text().strip().split("\n\n")
+]
+for declaration in declarations:
+    header, body = declaration.split(" =\n  ", 1)
+    name, ty = header.split(" : ", 1)
+    opaque = name.startswith("opaque ")
+    name = name.removeprefix("opaque ")
+    syntax = re.sub(r"(?<![A-Za-z0-9_])_v(\d+)\b", r"#\1", ty + "\n" + body)
+    declaration = (("1" if opaque else "0") + syntax).encode()
+    records.setdefault(name, declaration)
+    variants.setdefault(name, set()).add(declaration)
+pending = list(roots)
+seen = set()
+while pending:
+    name = pending.pop()
+    if name in seen:
+        continue
+    seen.add(name)
+    refs = re.findall(rb"(?<![.\w])([A-Za-z_]\w*(?:\.\w+)*)", records[name][1:])
+    pending.extend(t.decode() for t in refs if t.decode() in records)
+for name in sorted(seen):
+    if len(variants[name]) != 1:
+        raise ValueError(f"authenticated definition {name} differs between reviewed books")
+    print(hashlib.sha256(records[name]).hexdigest(), name, sep="  ")

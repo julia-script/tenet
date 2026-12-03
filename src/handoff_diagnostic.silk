@@ -1,0 +1,201 @@
+//! An optional project witness supplies a closed failing call. The compiler
+//! constructs the statement independently from the original open law graph.
+import contract_syntax as CS { ContractError, Cursor, Span }
+import kernel { Book, Def, Emission, Quantity, Term, TermId }
+import kernel_terms as K
+import surface_core { LawInspection }
+import trust_native as Trust
+import uniform_contract { symbol }
+import syntax as S { Form, Syntax, equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+pub struct Subject {pub contract:Span,pub rule:Span,pub method:Span,pub invariant:Span}
+impl Copy for Subject {}
+pub effect fn subject(source:&[u8]) -> Subject ! ContractError {
+  let mut end:usize=0
+  while end<source.length && source[end]!=10 {end=end+1}
+  let mut c=Cursor{source:source,at:0,end:end}
+  run CS.need(&mut c,b"# refutes ")
+  let contract=run CS.ident(&mut c)
+  run CS.need(&mut c,b".")
+  let rule=run CS.ident(&mut c)
+  run CS.need(&mut c,b"at ")
+  let method=run CS.ident(&mut c)
+  run CS.need(&mut c,b"on ")
+  let invariant=run CS.ident(&mut c)
+  run CS.done(&mut c)
+  return Subject{contract:contract,rule:rule,method:method,invariant:invariant}
+}
+effect fn qualified(module:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  return run Trust.qualified(b"",module,name)
+}
+effect fn named(b:&mut Book,module:&[u8],name:&[u8]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let key=run qualified(module,name)
+  return run K.reference(&mut b.*,key.asSlice())
+}
+effect fn verifyAs(b:&mut Book,proof:&[u8],ty:TermId) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let body=run K.reference(&mut b.*,proof)
+  let name=run symbol(b"checked_7e_",proof)
+  if K.lookupName(&b.*,name.asSlice())!=usize.MAX {fail ContractError.Duplicate}
+  let label=run K.intern(&mut b.*,name.asSlice())
+  run b.defs.append(Def{name:label,annotation:ty,body:body,opaque:false,emission:Emission.None})
+}
+pub effect fn bind(b:&mut Book,info:&LawInspection,header:Subject,src:&[u8],lawModule:&[u8],contractModule:&[u8]) -> ()
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let title=run Bytes.copy(Slice.view(src,header.contract.start,header.rule.end-header.contract.start))
+  let target=run qualified(lawModule,title.asSlice())
+  let mut i:usize=0
+  while i<info.obligations.length() && !equal(info.obligations.asSlice()[i].title.asSlice(),target.asSlice()) {i=i+1}
+  if i==info.obligations.length() {fail ContractError.Unknown}
+  let empty=run K.reference(&mut b.*,b"Empty")
+  let refutes=run K.arrow(&mut b.*,Quantity.Affine,info.obligations.asSlice()[i].statement,empty)
+  run verifyAs(&mut b.*,b"refutation",refutes)
+
+  // The constructor must belong to this actual contract. Equality of its
+  // encoded calldata is checked in Evidence; a descriptive label cannot pick it.
+  let mut tag=run Bytes.copy(b"Call.")
+  run tag.append(CS.bytes(src,header.method))
+  let expected=run qualified(contractModule,tag.asSlice())
+  let selected=K.lookupName(&b.*,b"selected")
+  i=0
+  while i<b.defs.length() && u32.toUsize(b.defs.get(i).name.index)!=selected {i=i+1}
+  if i==b.defs.length() {fail ContractError.Unknown}
+  let body=b.defs.get(i).body
+  if let Term.Tup{quantity:_,first,second:_}=b.terms.get(u32.toUsize(body.index)) {
+    if let Term.Lab{name}=b.terms.get(u32.toUsize(first.index)) {
+      if !equal(b.names.asSlice()[u32.toUsize(name.index)].asSlice(),expected.asSlice()) {fail ContractError.Unknown}
+    } else {fail ContractError.Unknown}
+  } else {fail ContractError.Unknown}
+
+  let inv=run qualified(lawModule,CS.bytes(src,header.invariant))
+  let s=run K.variable(&mut b.*,1)
+  let bal=run K.variable(&mut b.*,0)
+  let applied=run K.call(&mut b.*,inv.asSlice(),&[s,bal],0)
+  let onBalance=run K.lam(&mut b.*,Quantity.Affine,applied)
+  let pred=run K.lam(&mut b.*,Quantity.Affine,onBalance)
+  let stateType=run named(&mut b.*,contractModule,CS.bytes(src,header.contract))
+  let callType=run named(&mut b.*,contractModule,b"Call")
+  let entry=run named(&mut b.*,contractModule,b"observed_entry")
+  let decode=run named(&mut b.*,contractModule,b"decode")
+  let state=run K.reference(&mut b.*,b"state")
+  let balance=run K.reference(&mut b.*,b"balance")
+  let env=run K.reference(&mut b.*,b"context")
+  let data=run K.reference(&mut b.*,b"call")
+  let choice=run K.reference(&mut b.*,b"selected")
+  let evidence=run K.call(&mut b.*,b"first__handoff_3a_Evidence",&[stateType,callType,pred,entry,decode,state,balance,env,data,choice],5)
+  run verifyAs(&mut b.*,b"handoff",evidence)
+}
+pub struct Sites {pub send:usize,pub claim:usize,pub lawName:Span,pub formula:Span,pub payment:Span}
+effect fn simplePayment(row:&mut Cursor<'_>) -> Span ! ContractError {
+  drop run CS.ident(&mut row.*)
+  run CS.need(&mut row.*,b",")
+  let amount=run CS.ident(&mut row.*)
+  run CS.need(&mut row.*,b")")
+  run CS.done(&mut row.*)
+  return amount
+}
+// Recognize the straight-line prefix ending at the first mutable call.
+// An unrecognized instruction can call out itself; fall back to the method span.
+fn localAction(row:&mut Cursor<'_>) -> bool {
+  if CS.take(&mut row.*,b"do Tx<") || CS.take(&mut row.*,b"self.") {return true}
+  while row.at<row.end && !CS.take(&mut row.*,b"<-") {row.at=row.at+1}
+  return CS.take(&mut row.*,b"self.") || CS.take(&mut row.*,b"Tx.caller(")
+    || CS.take(&mut row.*,b"Tx.value(") || CS.take(&mut row.*,b"Tx.need(") || CS.take(&mut row.*,b"Tx.fit(")
+}
+fn identifier(ch:u8) -> bool {
+  return (ch>=65 && ch<=90) || (ch>=97 && ch<=122) || (ch>=48 && ch<=57) || ch==95 || ch==46
+}
+pub effect fn formula(out:&mut Bytes,input:&[u8],payment:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let start=out.length()
+  let mut i:usize=0
+  while i<input.length {
+    if out.length()-start>=200 {run out.append(b"...")
+      return}
+    if payment.length!=0 && i+7<=input.length && (i==0 || !identifier(input[i-1]))
+      && (i+7==input.length || !identifier(input[i+7])) && equal(Slice.view(input,i,7),b"balance") {
+      run out.append(b"U256.sub(balance, ")
+      run out.append(payment)
+      run out.append(b")")
+      i=i+7
+    } else {
+      let first=i
+      i=i+1
+      while i<input.length && input[i]>=128 && input[i]<192 {i=i+1}
+      run out.append(Slice.view(input,first,i-first))
+    }
+  }
+}
+pub effect fn sites(src:&[u8],spec:Subject,contract:&[u8],laws:&[u8],proof:&[u8]) -> Sites
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut issues=List<S.Diagnostic>.make()
+  let ct=run S.parse(contract,&mut issues)
+  let lt=run S.parse(laws,&mut issues)
+  let pt=run S.parse(proof,&mut issues)
+  if issues.length()!=0 {fail ContractError.Syntax}
+  let mut method:usize=0
+  while method<ct.nodes.length() {
+    let n=ct.nodes.get(method)
+    if n.form==Form.Entry {
+      let mut c=CS.row(contract,&ct,method)
+      drop CS.take(&mut c,b"payable ")
+      if CS.take(&mut c,b"entry ") && equal(CS.bytes(contract,run CS.ident(&mut c)),CS.bytes(src,spec.method)) {break}
+    }
+    method=method+1
+  }
+  if method==ct.nodes.length() {fail ContractError.Unknown}
+  let mut send=ct.nodes.get(method).line
+  let mut i=method+1
+  let end=CS.after(&ct,method)
+  let mut payment=Span{start:0,end:0}
+  while i<end {
+    let mut row=CS.row(contract,&ct,i)
+    if CS.take(&mut row,b"Tx.send(") {
+      match move run Effect.result(simplePayment(&mut row)) {
+        Result<Span,ContractError>.Success{value} => {if value.end-value.start<=64 {
+          send=ct.nodes.get(i).line
+          payment=value
+        }}
+        Result<Span,ContractError>.Failure{error} => {drop error}
+      }
+      break
+    }
+    if !localAction(&mut row) {break}
+    i=i+1
+  }
+  let mut law:usize=0
+  while law<lt.nodes.length() {
+    if lt.nodes.get(law).form==Form.Invariant {
+      let mut row=CS.row(laws,&lt,law)
+      run CS.need(&mut row,b"invariant ")
+      if equal(CS.bytes(laws,run CS.ident(&mut row)),CS.bytes(src,spec.invariant)) {break}
+    }
+    law=law+1
+  }
+  if law==lt.nodes.length() {fail ContractError.Unknown}
+  let formula=CS.row(laws,&lt,CS.after(&lt,law)-1)
+  i=0
+  let wanted=Slice.view(src,spec.contract.start,spec.rule.end-spec.contract.start)
+  let mut title=Span{start:0,end:0}
+  while i<pt.nodes.length() {
+    if pt.nodes.get(i).form==Form.Definition {
+      let mut row=CS.row(proof,&pt,i)
+      run CS.need(&mut row,b"def ")
+      let alias=run CS.ident(&mut row)
+      if CS.take(&mut row,b".") && CS.take(&mut row,wanted) {
+        title=Span{start:alias.start,end:row.at}
+        if CS.take(&mut row,b"(") {break}
+      }
+    }
+    i=i+1
+  }
+  if i==pt.nodes.length() {fail ContractError.Unknown}
+  return Sites{send:send,claim:pt.nodes.get(i).line,lawName:title,formula:Span{start:formula.at,end:formula.end},payment:payment}
+}

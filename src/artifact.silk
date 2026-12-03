@@ -1,5 +1,6 @@
 //! Differential checks for bootstrap view contracts. Each result obtained by
 //! running bytecode becomes a concrete equality against a checked Bend def.
+import contract_syntax { Span }
 import map_keys as Mapping { Shape, Key, Name }
 import storage_layout { Member }
 import records as Records
@@ -82,7 +83,8 @@ pub effect fn hex(out: &mut Bytes, bytes: &[u8]) -> () ! OutOfMemoryError ? &mut
 
 /// Hash a law from its keyword through the newline after its last body
 /// line. CRLF, indentation, and inline comments are preserved verbatim.
-pub effect fn lawHashes(source: &[u8], module: usize, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+pub effect fn lawSpans(source:&[u8]) -> List<Span> ! OutOfMemoryError ? &mut Allocator {
+  let mut spans=List<Span>.make()
   let mut line: usize = 0
   while line < source.length {
     let mut end = line
@@ -92,7 +94,8 @@ pub effect fn lawHashes(source: &[u8], module: usize, out: &mut Bytes) -> () ! O
     if next < source.length && source[next] == 10 { next = next + 1 }
     let width = end - line
     let law = width > 3 && Syntax.equal(Slice.view(source, line, 3), b"law") && (source[line+3] == 32 || source[line+3] == 9)
-    if !law && !Laws.structured(Slice.view(source,line,width)) { line = next
+    let ensures=width>8 && Syntax.equal(Slice.view(source,line,8),b"ensures ")
+    if !ensures && !law && !Laws.structured(Slice.view(source,line,width)) { line = next
       continue }
     let mut bound = next
     let mut scan = next
@@ -105,6 +108,17 @@ pub effect fn lawHashes(source: &[u8], module: usize, out: &mut Bytes) -> () ! O
       if start != stop && source[start] != 32 && source[start] != 9 && source[start] != 35 { break }
       if start != stop && (source[start] == 32 || source[start] == 9) { bound = scan }
     }
+    run spans.append(Span{start:line,end:bound})
+    line=bound
+  }
+  return move spans
+}
+
+pub effect fn lawHashes(source:&[u8],module:usize,spans:&[Span],out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<spans.length {
+    let line=spans[i].start
+    let bound=spans[i].end
     let digest = Sha256.hash(Slice.view(source, line, bound - line))
     if out.length() != 0 { run out.append(b",") }
     run out.append(b"{\"module\":")
@@ -116,7 +130,7 @@ pub effect fn lawHashes(source: &[u8], module: usize, out: &mut Bytes) -> () ! O
     run out.append(b",\"sha256\":\"")
     run hex(&mut out.*, &digest)
     run out.append(b"\"}")
-    line = bound
+    i=i+1
   }
 }
 
@@ -1115,7 +1129,7 @@ effect fn abi(out: &mut Bytes, contract: &Contract) -> () ! OutOfMemoryError ? &
 
 // Solidity source-map entries are indexed by instruction, skipping PUSH data.
 // An empty entry inherits the previous span. Generated code uses file -1.
-effect fn sourceMap(out: &mut Bytes, code: &[u8], module: usize, origins: &[Init.Origin]) -> ()
+pub effect fn sourceMap(out: &mut Bytes, code: &[u8], module: usize, origins: &[Init.Origin]) -> ()
   ! OutOfMemoryError ? &mut Allocator {
   let mut pc:usize=0
   let mut index:usize=0
@@ -1282,7 +1296,31 @@ effect fn layout(out:&mut Bytes,contract:&Contract,transient:bool) -> () ! OutOf
   run out.append(b"}}")
 }
 
-pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sourceUris: &[u8], lawsHash: &[u8; 32], hashes: &List<[u8; 32]>, laws: &[u8], trust:&[u8], verdict:bool) -> TestedBuild
+// Independently recover refinement obligations from the supplied deployment and runtime.
+pub effect fn validationGoals(contract:&Contract, moduleName:&[u8], init:&[u8], runtimeCode:&[u8], starts:&mut List<usize>) -> Bytes
+  ! BackendError | OutOfMemoryError ? &mut Allocator {
+  let mut goals = run Bytes.copy(b"import Base\nimport ./")
+  run goals.append(moduleName)
+  run goals.append(b" as V\n")
+  if contract.hasSigned() {run goals.append(b"import ./signed.bend as Signed\n")}
+  run HelperProofs.helperImports(contract,&mut goals)
+  if contract.hasBool() {run goals.append(b"import ./boolean_abi.bend as BABI\n")}
+  if contract.hasReplyBoundary() {run goals.append(b"import ./reply_bounds.bend as Replies\n")}
+  if contract.usesKeccak() {run goals.append(b"import ./keccak.bend as TenetKeccak\n")}
+  if contract.hasRipemd() {run goals.append(b"import ./ripemd160.bend as RIPEMD\n")}
+  if contract.hasSha256() {run goals.append(b"import ./sha256.bend as SHA\n")}
+  if contract.hasBytes32() {run goals.append(b"import ./bytes32.bend as B32\n")}
+  if contract.hasDivision() {run goals.append(b"import ./division.bend as TenetDivision\n")}
+  if contract.hasShifts() {run goals.append(b"import ./shifts.bend as TenetShifts\n")}
+  if contract.hasInterfaces() || contract.hasBatch() || contract.hasComposed() || contract.hasBytes() || contract.init.guards.length()!=0 || contract.init.emissions.length()!=0 {run goals.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\n")}
+  else if contract.hasReplyBoundary() {run goals.append(b"import ./trace.bend as F\n")}
+  if contract.hasBytes() {run goals.append(b"import ./dynamic_abi.bend as DABI\n")}
+  if contract.hasComposed() {run goals.append(b"import ./checked_words.bend as CheckedWords\n")}
+  if !(run validator.verify(contract, init, runtimeCode, &mut goals, &mut starts.*)) { fail BackendError.InvalidTranslation }
+  return move goals
+}
+
+pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sourceUris: &[u8], lawsHash: &[u8; 32], hashes: &List<[u8; 32]>, laws: &[u8], trust:&[u8], executions:&[u8], verdict:bool) -> TestedBuild
   ! BackendError | VmError | AssemblyError | OutOfMemoryError ? &mut Allocator {
   let code = run runtime(contract)
   if code.length() > 24576 { fail BackendError.CodeTooLarge }
@@ -1349,25 +1387,8 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   }
   ctx = Context.empty()
   if contract.receiveIndex()==contract.methods.length() {run mustRevert(code.asSlice(), b"", &ctx, slots.asSlice(),slots.asSlice())}
-  let mut goals = run Bytes.copy(b"import Base\nimport ./")
-  run goals.append(moduleName)
-  run goals.append(b" as V\n")
-  if contract.hasSigned() {run goals.append(b"import ./signed.bend as Signed\n")}
-  run HelperProofs.helperImports(contract,&mut goals)
-  if contract.hasBool() {run goals.append(b"import ./boolean_abi.bend as BABI\n")}
-  if contract.hasReplyBoundary() {run goals.append(b"import ./reply_bounds.bend as Replies\n")}
-  if contract.usesKeccak() {run goals.append(b"import ./keccak.bend as TenetKeccak\n")}
-  if contract.hasRipemd() {run goals.append(b"import ./ripemd160.bend as RIPEMD\n")}
-  if contract.hasSha256() {run goals.append(b"import ./sha256.bend as SHA\n")}
-  if contract.hasBytes32() {run goals.append(b"import ./bytes32.bend as B32\n")}
-  if contract.hasDivision() {run goals.append(b"import ./division.bend as TenetDivision\n")}
-  if contract.hasShifts() {run goals.append(b"import ./shifts.bend as TenetShifts\n")}
-  if contract.hasInterfaces() || contract.hasBatch() || contract.hasComposed() || contract.hasBytes() || contract.init.guards.length()!=0 || contract.init.emissions.length()!=0 {run goals.append(b"import ./runtime.bend as RT\nimport ./trace.bend as F\n")}
-  else if contract.hasReplyBoundary() {run goals.append(b"import ./trace.bend as F\n")}
-  if contract.hasBytes() {run goals.append(b"import ./dynamic_abi.bend as DABI\n")}
-  if contract.hasComposed() {run goals.append(b"import ./checked_words.bend as CheckedWords\n")}
   let mut starts = List<usize>.make()
-  if !(run validator.verify(contract, init.asSlice(), code.asSlice(), &mut goals, &mut starts)) { fail BackendError.InvalidTranslation }
+  let mut goals = run validationGoals(contract,moduleName,init.asSlice(),code.asSlice(),&mut starts)
   let mut projections=List<ProjectionCase>.make()
   if contract.fields.length()==0 && (created.storage.length()!=0 || created.transient.length()!=0) {fail BackendError.OutcomeMismatch}
   if contract.fields.length()!=0 || contract.init.custom() {
@@ -1500,6 +1521,8 @@ pub effect fn prepare(contract: &Contract, moduleName: &[u8], module: usize, sou
   run hex(&mut out, &bookHash)
   run out.append(b"\",\"laws\":[")
   run out.append(laws)
+  run out.append(b"],\"executionTheorems\":[")
+  run out.append(executions)
   run out.append(b"]}}\n")
   return TestedBuild { bundle: move out, obligations: move goals, projections:move projections, runtime:move code, initialBalance:created.balance }
 }

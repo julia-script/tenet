@@ -1,0 +1,165 @@
+//! Publish only a candidate validated against the project's checked source book.
+import checked_source_maps as Maps
+import artifact as Artifact
+import checked_interface { Interface }
+import uniform_emit as Emit
+import uniform_projection as Projection { ProjectionError }
+import uniform_semantics as Semantics { Contract }
+import uniform_validator as Validator
+import kernel_text as Text { FormatError }
+import kernel_core { CheckError }
+import kernel_stack as Stack
+import console { write }
+import decimal { number }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import silk.crypto.sha2 { Sha256 }
+import silk.io.writer { WriterError }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileSystem, Path, AtomicWriteError }
+import evm { AssemblyError }
+import silk.num.usize
+
+type ProjectError = FormatError | CheckError | ProjectionError | OutOfMemoryError
+
+pub effect fn sourceLocation(path:&[u8],original:&[u8],offset:usize) -> () ! WriterError | OutOfMemoryError ? &mut Allocator {
+  let mut pos:usize=0
+  let mut line:usize=1
+  while pos<offset && pos<original.length {
+    if original[pos]==10 || (original[pos]==13 && (pos+1==original.length || original[pos+1]!=10)) {line=line+1}
+    pos=pos+1
+  }
+  let mut location=run Bytes.copy(path)
+  run location.append(b":")
+  run number(&mut location,line)
+  run write(location.asSlice(),true)
+}
+
+effect fn fromChecked(text:&[u8],prefix:&[u8],site:&mut Projection.Site) -> Contract ! ProjectError ? &mut Allocator {
+  let mut cursor:usize=0
+  let book=run Text.parse(text,&mut cursor)
+  return run Projection.projectAt(&book,prefix,&mut site.*)
+}
+
+pub effect fn deploy(text:&[u8],prefix:&[u8],declarations:&Interface,contractPath:&Path,original:&[u8]) -> Contract
+  ! ProjectError | WriterError ? &mut Allocator {
+  let mut site=Projection.Site{method:false,selector:0}
+  let budget=Stack.acquire()
+  let result=run Effect.result(fromChecked(text,prefix,&mut site))
+  Stack.restore(&budget)
+  let contract=match move result {
+    Result<Contract,ProjectError>.Success{value} => move value
+    Result<Contract,ProjectError>.Failure{error} => {
+      let mut i:usize=0
+      while site.method && i<declarations.methods.length() {
+        let source=&declarations.methods.asSlice()[i]
+        if source.selector==site.selector {
+          run sourceLocation(contractPath.rawBytes(),original,source.start)
+          let mut where=run Bytes.copy(b": cannot lower checked entry ")
+          run where.append(source.name.asSlice())
+          run where.append(b"\n")
+          run write(where.asSlice(),true)
+          fail move error
+        }
+        i=i+1
+      }
+      run sourceLocation(contractPath.rawBytes(),original,declarations.constructor.start)
+      run write(b": cannot lower checked initializer or dispatcher\n",true)
+      fail move error
+    }
+  }
+  let init=&contract.initializer
+  let declared=&declarations.constructor
+  if init.value.parameters!=declared.params || init.payable!=declared.payable ||
+     init.addresses!=declared.addresses || init.result!=Semantics.EMPTY_RESULT {fail ProjectionError.Unsupported}
+  if contract.maps.length()!=declarations.maps.length() {fail ProjectionError.Unsupported}
+  let mut slot:usize=0
+  while slot<contract.maps.length() {
+    if contract.maps.get(slot)!=declarations.maps.get(slot) {fail ProjectionError.Unsupported}
+    slot=slot+1
+  }
+  if contract.methods.length()!=declarations.methods.length() {fail ProjectionError.Unsupported}
+  let mut i:usize=0
+  while i<contract.methods.length() {
+    let method=&contract.methods.asSlice()[i]
+    let mut j:usize=0
+    while j<declarations.methods.length() && declarations.methods.asSlice()[j].selector!=method.selector {j=j+1}
+    if j==declarations.methods.length() {fail ProjectionError.Unsupported}
+    let source=&declarations.methods.asSlice()[j]
+    if source.params!=method.value.parameters || source.payable!=method.payable ||
+       source.addresses!=method.addresses || source.unit!=(method.result==Semantics.EMPTY_RESULT) {fail ProjectionError.Unsupported}
+    i=i+1
+  }
+  return move contract
+}
+
+effect fn digest(out:&mut Bytes,input:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let sha=Sha256.hash(input)
+  run Artifact.hex(&mut out.*,&sha)
+}
+
+pub effect fn publish(path:&Path,contract:&Contract,declarations:&Interface,module:usize,book:&[u8],uris:&[u8],hashes:&List<[u8;32]>,
+  lawsHash:&[u8;32],laws:&[u8],trust:&[u8],executions:&[u8],verdict:bool) -> i32
+  ! AssemblyError | AtomicWriteError | WriterError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let image=run Emit.lower(contract)
+  if !(run Validator.verify(contract,image.creation.asSlice(),image.runtime.asSlice())) {
+    run write(b"bytecode refinement rejected\n",true)
+    return 1
+  }
+  let mut out=run Bytes.copy(b"{\"contractName\":\"")
+  run out.append(declarations.name.asSlice())
+  run out.append(b"\",\"abi\":[")
+  run out.append(declarations.abi.asSlice())
+  run out.append(b"],\"storageLayout\":")
+  run out.append(declarations.layout.asSlice())
+  run out.append(b",\"bytecode\":\"0x")
+  run Artifact.hex(&mut out,image.creation.asSlice())
+  run out.append(b"\",\"deployedBytecode\":\"0x")
+  run Artifact.hex(&mut out,image.runtime.asSlice())
+  run out.append(b"\",\"sourceUris\":[")
+  run out.append(uris)
+  run out.append(b"]")
+  run Maps.append(&mut out,contract,declarations,&image,module)
+  run out.append(b",\"manifest\":{\"compiler\":\"tenet-0.1.0\",\"fork\":\"Cancun\",\"backend\":\"checked-book\",\"refinement\":\"trusted-validator\",\"kernels\":[")
+  run out.append(if verdict {b"\"silk\",\"lean-bendtt\""} else {b"\"silk\""})
+  run out.append(b"],\"assumptions\":[\"sufficient gas and EVM stack space\"")
+  if Semantics.usesMapping(contract) {run out.append(b",\"")
+    run out.append(Semantics.storagePremise())
+    run out.append(b"\"")}
+  if Semantics.usesCall(contract) {
+    run out.append(b",\"")
+    run out.append(Semantics.callPremise())
+    run out.append(b"\"")
+  }
+  run out.append(b"],\"checkedBookSha256\":\"")
+  run digest(&mut out,book)
+  run out.append(b"\",\"creationSha256\":\"")
+  run digest(&mut out,image.creation.asSlice())
+  run out.append(b"\",\"runtimeSha256\":\"")
+  run digest(&mut out,image.runtime.asSlice())
+  run out.append(b"\",\"lawsFileSha256\":\"")
+  run Artifact.hex(&mut out,lawsHash)
+  run out.append(b"\",\"sourcesSha256\":[")
+  let mut i:usize=0
+  while i<hashes.length() {
+    if i!=0 {run out.append(b",")}
+    run out.append(b"\"")
+    run Artifact.hex(&mut out,&hashes.asSlice()[i])
+    run out.append(b"\"")
+    i=i+1
+  }
+  run out.append(b"],\"laws\":[")
+  run out.append(laws)
+  run out.append(b"],\"executionTheorems\":[")
+  run out.append(executions)
+  run out.append(b"],\"unsafe\":")
+  run out.append(trust)
+  run out.append(b"}}\n")
+  run FileSystem.writeFileAtomic(path,out.asSlice(),FileSystem.replaceExisting(),FileSystem.buffered())
+  run write(b"ALL PROOFS CHECK\nWrote ",false)
+  run write(path.rawBytes(),false)
+  run write(b"\n",false)
+  return 0
+}

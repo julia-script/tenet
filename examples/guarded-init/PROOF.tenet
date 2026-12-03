@@ -1,45 +1,123 @@
 import Base
 import ./LAWS.tenet as L
 import ./cap.tenet as V
+import Tenet.Uniform as U
 import Tenet.Runtime as RT
-import Tenet.Numbers as N
 import Tenet.Chain as C
 import Tenet.Frame as F
-import Tenet.ABI as A
+import Tenet.Numbers as N
+import Tenet.CheckedWords as W
 
-def L.accepts_limit(e,s,balance): {==}
-def L.refuses_one_over_zero(e,s,balance): {==}
+def one() -> N.U256: Word.inc(256n,Word.zero(256n))
+def no_limit() -> N.U256: Word.zero(256n)
+def incoming(lo: N.U256) -> Maybe<&2,V.InitArgs>: Some{V.InitArgs.Build{lo,no_limit()}}
+def first_arg() -> {V.init_decode(L.input(False{})) == incoming(no_limit()) : Maybe<&2,V.InitArgs>}: {==}
+def second_arg() -> {V.init_decode(L.input(True{})) == incoming(one()) : Maybe<&2,V.InitArgs>}: {==}
+def execute(e: C.Env,b: N.U256,args: Maybe<&2,V.InitArgs>) -> F.Run<V.Cap>:
+  U.run(V.Cap,U.decoded(V.Cap,V.InitArgs,args,V.init_method),L.creation(e),V.empty_state(),b)
+def L.accepts_limit(e,b):
+  Equal.cong(Maybe<&2,V.InitArgs>,F.Run<V.Cap>,args => execute(e,b,args),V.init_decode(L.input(False{})),incoming(no_limit()),first_arg())
+def refused(+e: C.Env,b: N.U256) -> {execute(e,b,incoming(one())) == F.Stop{RT.prefix(3136718078,L.input(True{}))} : F.Run<V.Cap>}: {==}
+def L.refuses_one_over_zero(e,b):
+  Equal.trans(F.Run<V.Cap>,execute(e,b,V.init_decode(L.input(True{}))),execute(e,b,incoming(one())),F.Stop{RT.prefix(3136718078,L.input(True{}))},
+    Equal.cong(Maybe<&2,V.InitArgs>,F.Run<V.Cap>,args => execute(e,b,args),V.init_decode(L.input(True{})),incoming(one()),second_arg()),refused(e,b))
+
+def reverse(c: Cmp) -> Cmp:
+  match c:
+    case LT{}: GT{}
+    case EQ{}: EQ{}
+    case GT{}: LT{}
+
+def reverse_low(+a: Bool,+b: Bool,+c: Cmp) ->
+    {reverse(Word.cmp.fin(a,b,c)) == Word.cmp.fin(b,a,reverse(c)) : Cmp}:
+  match a b c:
+    case False{} False{} LT{}: {==}
+    case False{} False{} EQ{}: {==}
+    case False{} False{} GT{}: {==}
+    case False{} True{} LT{}: {==}
+    case False{} True{} EQ{}: {==}
+    case False{} True{} GT{}: {==}
+    case True{} False{} LT{}: {==}
+    case True{} False{} EQ{}: {==}
+    case True{} False{} GT{}: {==}
+    case True{} True{} LT{}: {==}
+    case True{} True{} EQ{}: {==}
+    case True{} True{} GT{}: {==}
+def Sym(n: Nat) -> Type: @+a: Word(n) -> @+b: Word(n) -> {reverse(Word.cmp(n,a,b)) == Word.cmp(n,b,a) : Cmp}
+def extend(+p: Nat,smaller: Sym(p),+a: Word(1n+p),+b: Word(1n+p)) ->
+    {reverse(Word.cmp(1n+p,a,b)) == Word.cmp(1n+p,b,a) : Cmp}:
+  match a b:
+    case WCon{+x,+xs} WCon{+y,+ys}:
+      +forward = Word.cmp(p,xs,ys)
+      +back = Word.cmp(p,ys,xs)
+      Equal.trans(Cmp,reverse(Word.cmp.fin(x,y,forward)),Word.cmp.fin(y,x,reverse(forward)),Word.cmp.fin(y,x,back),
+        reverse_low(x,y,forward),Equal.cong(Cmp,Cmp,k => Word.cmp.fin(y,x,k),reverse(forward),back,smaller(xs,ys)))
+def reverse_word(n: Nat) -> Sym(n):
+  match n:
+    case 0n: a => b => {==}
+    case 1n++p: extend(p,reverse_word(p))
+
+def le_flip(+c: Cmp) -> {Cmp.is_le(c) == Bool.not(Cmp.is_lt(reverse(c))) : Bool}:
+  match c:
+    case LT{}: {==}
+    case EQ{}: {==}
+    case GT{}: {==}
+def ordinary_le(+lo: N.U256,+hi: N.U256,h: W.Bound(lo,hi)) -> {Cmp.is_le(Word.cmp(256n,lo,hi)) == True{} : Bool}:
+  +c = Word.cmp(256n,lo,hi)
+  +r = Word.cmp(256n,hi,lo)
+  Equal.trans(Bool,Cmp.is_le(c),Bool.not(Cmp.is_lt(reverse(c))),True{},le_flip(c),
+    Equal.trans(Bool,Bool.not(Cmp.is_lt(reverse(c))),Bool.not(Cmp.is_lt(r)),True{},
+      Equal.cong(Cmp,Bool,k => Bool.not(Cmp.is_lt(k)),reverse(c),r,reverse_word(256n,lo,hi)),h))
 
 def I(s: V.Cap,b: N.U256) -> Type: L.Cap.Inv(s,b)
-def local_keeps(b: N.U256,-tree: F.Run<V.Cap>) -> Type:
-  (C.LocalInit(V.Cap,tree) & F.Keeps(V.Cap,Unit,I,x => Unit{},Unit{},b,tree))
-
-def guarded(+lo: N.U256,+hi: N.U256,pay: N.U256,b: N.U256,flag: Bool,
-            h: {Cmp.is_le(Word.cmp(256n,lo,hi)) == flag : Bool}) ->
-    local_keeps(b,Bool.pick(F.Run<V.Cap>,flag,F.Over{V.Cap{lo,hi,pay},Nil{}},F.Stop{V.error_bytes(V.AboveLimit{lo,hi})})):
-  match flag:
-    case True{}: (Unit{},h,{==})
+def Local(b: N.U256,-t: F.Run<V.Cap>) -> Type:
+  (C.LocalInit(V.Cap,t) & F.Keeps(V.Cap,Unit,I,L.tenetTr,Unit{},b,t))
+def requiring(+s: V.Cap,+e: C.Env,+b: N.U256,+lo: N.U256,+hi: N.U256,ok: Bool,eq: {W.le(lo,hi) == ok : Bool},
+              +reason: F.Bytes,-next: W.Bound(lo,hi) -> C.Tx(V.Cap,F.Bytes),
+              accepted: @h: W.Bound(lo,hi) -> Local(b,U.run(V.Cap,next(h),e,s,b))) ->
+    Local(b,U.run(V.Cap,C.Tx.bind(V.Cap,W.Bound(lo,hi),F.Bytes,
+      W.checked_branch(C.Tx(V.Cap,W.Bound(lo,hi)),lo,hi,ok,eq,U.halt(V.Cap,W.Bound(lo,hi),reason),
+        h => C.Tx.pure(V.Cap,W.Bound(lo,hi),h)),next),e,s,b)):
+  match ok:
     case False{}: (Unit{},Unit{})
+    case True{}: accepted(eq)
 
-def decoded(args: Maybe<&2,List<&2,N.U256>>,+e: C.Env,+b: N.U256) ->
-    local_keeps(b,C.Tx.run(V.Cap,V.initial_args(args,C.pay(e),True{}),e,V.empty_state(),b)):
+def initial(+lo: N.U256,+hi: N.U256,+b: N.U256,+who: F.Address,+pay: N.U256,+t: N.U256,+n: N.U256,+addr: F.Address,+id: N.U256,ro: Bool) ->
+    Local(b,U.run(V.Cap,U.dispatch(V.Cap,V.action.init(lo,hi)),C.Env{who,pay,t,n,addr,id,ro},V.empty_state(),b)):
+  match ro:
+    case True{}: (Unit{},Unit{})
+    case False{}:
+      +s: V.Cap = V.Cap{lo,Word.zero(256n),Word.zero(256n)}
+      +e: C.Env = C.Env{who,pay,t,n,addr,id,False{}}
+      requiring(s,e,b,lo,hi,W.le(lo,hi),{==},V.error.AboveLimit(lo,hi),h => V.continuation.init.s2(lo,hi,Unit{},h),h => (Unit{},ordinary_le(lo,hi,h),{==}))
+def typed_init(+e: C.Env,+b: N.U256,args: V.InitArgs) ->
+    Local(b,U.run(V.Cap,U.step(V.Cap,V.InitArgs,V.init_method,args),e,V.empty_state(),b)):
+  match e args:
+    case C.Env{who,pay,t,n,addr,id,ro} V.InitArgs.Build{lo,hi}: initial(lo,hi,b,who,pay,t,n,addr,id,ro)
+def parsed_init(+e: C.Env,+b: N.U256,args: Maybe<&2,V.InitArgs>) ->
+    Local(b,U.run(V.Cap,U.decoded(V.Cap,V.InitArgs,args,V.init_method),e,V.empty_state(),b)):
   match args:
-    case Some{Con{+lo,Con{+hi,Nil{}}}}: guarded(lo,hi,C.pay(e),b,Cmp.is_le(Word.cmp(256n,lo,hi)),{==})
     case None{}: (Unit{},Unit{})
-    case Some{Nil{}}: (Unit{},Unit{})
-    case Some{Con{x,Nil{}}}: (Unit{},Unit{})
-    case Some{Con{x,Con{y,Con{z,zs}}}}: (Unit{},Unit{})
-
-def L.Cap.init():
-  pre => +e => data => fit => decoded(RT.words(2n,data),e,N.U256.add_wrap(pre,C.pay(e)))
-
+    case Some{x}: typed_init(e,b,x)
+def L.Cap.init(): pre => +e => d => fit => parsed_init(e,N.U256.add_wrap(pre,C.pay(e)),V.init_decode(d))
 def L.Cap.gift(): s => b => g => fit => h => h
 
-def keeps(+s: V.Cap,+e: C.Env,+b: N.U256,call: V.TenetCall,h: I(s,b)) ->
-    F.Keeps(V.Cap,Unit,I,x => Unit{},Unit{},b,V.step(s,e,call)):
-  match call:
-    case V.UnknownCall{}: Unit{}
-    case V.Invoke_current{}: RT.keeps_gate(V.Cap,I,b,RT.zero(C.pay(e)),RT.result(V.Cap,s,V.current(s)),(h,{==}))
-
-def L.Cap.step():
-  +s => b => +e => d => fit => h => keeps(s,e,N.U256.add_wrap(b,C.pay(e)),V.dispatch(A.Abi.take(4n,d)),h)
+def keep_gate(+s: V.Cap,+b: N.U256,e: C.Env,ok: Bool,-m: C.Tx(V.Cap,F.Bytes),h: F.Keeps(V.Cap,Unit,I,L.tenetTr,Unit{},b,U.run(V.Cap,m,e,s,b))) ->
+    F.Keeps(V.Cap,Unit,I,L.tenetTr,Unit{},b,U.run(V.Cap,U.guard(V.Cap,F.Bytes,ok,Nil{},m),e,s,b)):
+  match ok:
+    case True{}: h
+    case False{}: Unit{}
+def raw(m: U.Method<V.Cap>) -> C.Tx(V.Cap,F.Bytes):
+  match m:
+    case U.Payable{x}: x
+    case U.Nonpayable{x}: x
+def typed_step(+s: V.Cap,+b: N.U256,+e: C.Env,args: V.Call,h: I(s,b)) ->
+    F.Keeps(V.Cap,Unit,I,L.tenetTr,Unit{},b,U.run(V.Cap,V.step(args),e,s,b)):
+  match args:
+    case V.Call.current{}: keep_gate(s,b,e,RT.zero(C.pay(e)),raw(V.action.current()),(h,{==}))
+def parsed_step(+s: V.Cap,+b: N.U256,+e: C.Env,args: Maybe<&2,V.Call>,h: I(s,b)) ->
+    F.Keeps(V.Cap,Unit,I,L.tenetTr,Unit{},b,U.run(V.Cap,U.decoded(V.Cap,V.Call,args,V.method),e,s,b)):
+  match args:
+    case None{}: Unit{}
+    case Some{x}: typed_step(s,b,e,x,h)
+def L.Cap.step(): s => pre => +e => d => fit => h => parsed_step(s,N.U256.add_wrap(pre,C.pay(e)),e,V.decode(d),h)

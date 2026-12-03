@@ -43,7 +43,7 @@ jobs:
           jq -e '.manifest.kernels == ["silk"]' "$RUNNER_TEMP/native-vault.json"
       - name: Install the pinned BendTT verifier for independent reference checks
         run: |
-          verifier=$(bun runtime/verifier.mjs --install)
+          verifier=$(PATH= "$PWD/build/x86_64-unknown-linux-gnu/dev/tenet" verifier --install)
           echo "BENDTT=$verifier" >> "$GITHUB_ENV"
           echo "TENET_BENDTT=$verifier" >> "$GITHUB_ENV"
       - name: Check fallback selection and raw calldata in both kernels
@@ -64,7 +64,25 @@ jobs:
         run: python3 tools/check-token-metadata.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --bendtt "$TENET_BENDTT" --contracts frozen-s2/spike/s2/contracts
       - name: Check private calls and selector visibility in both kernels
         run: python3 tools/check-private-actions.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --bendtt "$TENET_BENDTT"
-      - run: python3 tools/generate-word-prelude.py --bend upstream-bend --check
+      - name: Refute the generated vault step at a pay-first handoff
+        run: python3 tools/check-uniform-vault-solvency.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --bendtt "$TENET_BENDTT"
+      - name: Check entry-scoped laws against the public uniform dispatcher
+        run: python3 tools/check-entry-laws.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet
+      - name: Check verifier replay with networking disabled
+        run: sudo unshare --net -- python3 tools/check-native-verifier.py build/x86_64-unknown-linux-gnu/dev/tenet "$TENET_BENDTT"
+      - name: Compare typed kernel books and the pinned erased-source export
+        run: tools/fuzz-kernels --tenet build/x86_64-unknown-linux-gnu/dev/tenet --bend upstream-bend
+      - name: Verify the checked law spikes and refutations
+        run: python3 tools/check-law-spike.py --bend upstream-bend --tenet build/x86_64-unknown-linux-gnu/dev/tenet
+      - name: Verify the conditional-call continuation with both kernels
+        env:
+          TENET_BEND: ${{ github.workspace }}/upstream-bend
+        run: |
+          tenet=build/x86_64-unknown-linux-gnu/dev/tenet
+          "$tenet" build --release examples/conditional-calls/PROOF.tenet -o "$RUNNER_TEMP/conditional-calls.json"
+          jq -e '.manifest.kernels == ["silk", "lean-bendtt"]' "$RUNNER_TEMP/conditional-calls.json"
+      - name: Check structured proofs against the original uniform entry
+        run: python3 tools/check-uniform-structured.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet
       - name: Compare source-elaborated Base definitions in both kernels
         run: python3 tools/check-base-source.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --bend upstream-bend
       - name: Compare native dependent proofs with their pinned source exports
@@ -72,6 +90,87 @@ jobs:
       - name: Verify the original monad and its reply outcomes in both kernels
         run: python3 tools/check-monad-spike.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --bend upstream-bend
       - run: python3 tools/check-proofs.py --bend upstream-bend --tenet build/x86_64-unknown-linux-gnu/dev/tenet
+      # M2 input generation and immutable independent observations are stacked PRs.
+      - uses: actions/checkout@v4
+        with:
+          ref: c0a7b1a90d6cff1ca5a390cd88458f71720751aa
+          path: register-input-frontend
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 0f11f75e66925f7a9e004c5a83e64e4261c0cfdf
+          path: original-anchors
+          persist-credentials: false
+          sparse-checkout: |
+            tools/anchor_observations.py
+            tools/fixtures/anchors/constructor.json.gz
+            tools/fixtures/anchors/guarded-init.json.gz
+            tools/fixtures/anchors/indicator.json.gz
+            tools/fixtures/anchors/vault.json.gz
+            tools/fixtures/anchors/event-history.json.gz
+            tools/fixtures/anchors/register.json.gz
+            tools/fixtures/anchors/index.json
+            tools/fixtures/anchors/generated/constructor.json.gz
+            tools/fixtures/anchors/generated/guarded-init.json.gz
+            tools/fixtures/anchors/generated/indicator.json.gz
+            tools/fixtures/anchors/generated/vault.json.gz
+            tools/fixtures/anchors/generated/event-history.json.gz
+            tools/fixtures/anchors/generated/register.json.gz
+            tools/fixtures/anchors/generated/index.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@v4
+        with:
+          ref: c285564d3fbc8d69e6ca88b9f60815f0f839ce60
+          path: call-policy-frontend
+          persist-credentials: false
+      - name: Verify the original Vault under the uniform call policy
+        working-directory: call-policy-frontend
+        env:
+          TENET_BEND: ${{ github.workspace }}/upstream-bend
+        run: |
+          silk build
+          tenet=build/x86_64-unknown-linux-gnu/dev/tenet
+          "$tenet" prove --verdict examples/vault/vault.tenet -o "$RUNNER_TEMP/vault-policy.bendtt"
+          "$tenet" prove --verdict examples/word-views/math.tenet -o "$RUNNER_TEMP/math-policy.bendtt"
+          cd "$GITHUB_WORKSPACE"
+          python3 tools/pin-refinement-base.py --available-send "$RUNNER_TEMP/vault-policy.bendtt" "$RUNNER_TEMP/math-policy.bendtt" > "$RUNNER_TEMP/available-send.sha256"
+          diff -u base/refinement/available-send.sha256 "$RUNNER_TEMP/available-send.sha256"
+      - name: Install Solidity 0.8.30 for independent deployment and layout checks
+        run: npm install --prefix "$RUNNER_TEMP/solc" --ignore-scripts --no-audit --no-fund solc@0.8.30
+      - name: Export checked sources and reproduce the refinement primitive hashes
+        working-directory: register-input-frontend
+        env:
+          TENET_BEND: ${{ github.workspace }}/upstream-bend
+        run: |
+          silk build
+          tenet=build/x86_64-unknown-linux-gnu/dev/tenet
+          "$tenet" prove --verdict examples/guarded-init/cap.tenet -o "$RUNNER_TEMP/cap.bendtt"
+          "$tenet" prove --verdict "$GITHUB_WORKSPACE/tools/fixtures/checked-vault-deposit.tenet" -o "$RUNNER_TEMP/vault-deposit.bendtt"
+          "$tenet" prove --verdict "$GITHUB_WORKSPACE/tools/fixtures/checked-ordered-guards.tenet" -o "$RUNNER_TEMP/ordered-guards.bendtt"
+          "$tenet" prove --verdict examples/constructor/main.tenet -o "$RUNNER_TEMP/seed.bendtt"
+          "$tenet" prove --verdict "$GITHUB_WORKSPACE/tools/fixtures/checked-payable-init.tenet" -o "$RUNNER_TEMP/boot.bendtt"
+          "$tenet" prove --verdict examples/register/register.tenet -o "$RUNNER_TEMP/register.bendtt"
+          "$tenet" prove --verdict "$GITHUB_WORKSPACE/tools/fixtures/checked-event-prefix.tenet" -o "$RUNNER_TEMP/event-prefix.bendtt"
+          "$tenet" prove --verdict examples/event-history/journal.tenet -o "$RUNNER_TEMP/journal.bendtt"
+          "$tenet" prove --verdict "$GITHUB_WORKSPACE/tools/fixtures/checked-event-caller.tenet" -o "$RUNNER_TEMP/caller-event.bendtt"
+          "$tenet" prove --verdict "$GITHUB_WORKSPACE/tools/fixtures/checked-map-query.tenet" -o "$RUNNER_TEMP/map-query.bendtt"
+          "$tenet" prove --verdict "$GITHUB_WORKSPACE/tools/fixtures/checked-map-write.tenet" -o "$RUNNER_TEMP/map-write.bendtt"
+          "$tenet" prove --verdict "$GITHUB_WORKSPACE/tools/fixtures/checked-address-queries.tenet" -o "$RUNNER_TEMP/address-queries.bendtt"
+          "$tenet" prove --verdict examples/vault/vault.tenet -o "$RUNNER_TEMP/input-vault.bendtt"
+          sed '/^contract Vault:/i @abi(static_words=calldataload, address=low160)' "$GITHUB_WORKSPACE/tools/fixtures/checked-address-queries.tenet" > "$RUNNER_TEMP/legacy-queries.tenet"
+          "$tenet" prove --verdict "$RUNNER_TEMP/legacy-queries.tenet" -o "$RUNNER_TEMP/legacy-queries.bendtt"
+          "$tenet" prove --verdict examples/word-views/math.tenet -o "$RUNNER_TEMP/checked-math.bendtt"
+          cd "$GITHUB_WORKSPACE"
+          python3 tools/pin-refinement-base.py "$RUNNER_TEMP/checked-math.bendtt" "$RUNNER_TEMP/register.bendtt" "$RUNNER_TEMP/journal.bendtt" "$RUNNER_TEMP/caller-event.bendtt" "$RUNNER_TEMP/map-query.bendtt" "$RUNNER_TEMP/map-write.bendtt" "$RUNNER_TEMP/address-queries.bendtt" "$RUNNER_TEMP/input-vault.bendtt" "$RUNNER_TEMP/cap.bendtt" > "$RUNNER_TEMP/refinement.sha256"
+          diff -u base/refinement/scalar.sha256 "$RUNNER_TEMP/refinement.sha256"
+      - name: Check chain-theorem boundary witnesses with both kernels
+        run: |
+          tenet=build/x86_64-unknown-linux-gnu/dev/tenet
+          for proof in spike/laws/static-callback.bend spike/laws/premises.bend; do
+            "$tenet" prove --verdict "$proof"
+          done
+        env:
+          TENET_BEND: ${{ github.workspace }}/upstream-bend
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -95,7 +194,26 @@ jobs:
           "$RUNNER_TEMP/cancun-spec/bin/pip" install ethereum-execution==2.20.0
           export TENET_PYTHON="$RUNNER_TEMP/cancun-spec/bin/python"
           python tools/check-certificate-spike.py --bend upstream-bend --tenet build/x86_64-unknown-linux-gnu/dev/tenet
+          tenet=build/x86_64-unknown-linux-gnu/dev/tenet
+          "$tenet" prove examples/word-views/math.tenet -o "$RUNNER_TEMP/uniform-math.bendtt"
+          python tools/check-book-projection.py --tenet "$tenet" --book "$RUNNER_TEMP/uniform-math.bendtt"
+          "$tenet" prove --verdict examples/vault/PROOF.tenet -o "$RUNNER_TEMP/full-vault-laws.bendtt"
+          python tools/check-source-refinement-base.py --tenet "$tenet" --bendtt "$TENET_BENDTT" --source "$RUNNER_TEMP/full-vault-laws.bendtt" --reference "$RUNNER_TEMP/vault-policy.bendtt" "$RUNNER_TEMP/math-policy.bendtt"
+          python tools/check-structured-release.py --tenet "$tenet" --anchors original-anchors/tools/fixtures/anchors
+          python tools/check-event-prefix.py --tenet "$tenet" --book "$RUNNER_TEMP/event-prefix.bendtt"
+          python tools/check-send-refinement.py --tenet "$tenet" --book "$RUNNER_TEMP/vault-policy.bendtt" --anchors original-anchors/tools/fixtures/anchors
+          python tools/check-guard-refinement.py --tenet "$tenet" --cap "$RUNNER_TEMP/cap.bendtt" --deposit "$RUNNER_TEMP/vault-deposit.bendtt" --vault "$RUNNER_TEMP/input-vault.bendtt" --ordered "$RUNNER_TEMP/ordered-guards.bendtt" --anchors original-anchors/tools/fixtures/anchors
+          python tools/check-constructor-refinement.py --tenet "$tenet" --book "$RUNNER_TEMP/seed.bendtt" --event-book "$RUNNER_TEMP/boot.bendtt" --anchors original-anchors/tools/fixtures/anchors --solc "$RUNNER_TEMP/solc/node_modules/.bin/solcjs"
+          python tools/check-address-refinement.py --tenet "$tenet" --book "$RUNNER_TEMP/address-queries.bendtt" --legacy-book "$RUNNER_TEMP/legacy-queries.bendtt" --vault-book "$RUNNER_TEMP/input-vault.bendtt" --anchors original-anchors/tools/fixtures/anchors
+          python tools/check-map-refinement.py --tenet "$tenet" --book "$RUNNER_TEMP/map-query.bendtt" --writing-book "$RUNNER_TEMP/map-write.bendtt"
+          python tools/check-event-refinement.py --tenet "$tenet" --book "$RUNNER_TEMP/journal.bendtt" --caller-book "$RUNNER_TEMP/caller-event.bendtt" --anchors original-anchors/tools/fixtures/anchors
+          python tools/check-register-refinement.py --tenet "$tenet" --book "$RUNNER_TEMP/register.bendtt" --anchors original-anchors/tools/fixtures/anchors
+          python tools/check-scalar-refinement.py --tenet "$tenet" --book "$RUNNER_TEMP/uniform-math.bendtt"
+          python tools/check-checked-project.py --tenet "$tenet"
           python spike/certificate/cancun.py
+          python tools/check-chain-premises.py
+          tools/replay-anchors --suite tools/fixtures/anchors
+          tools/model_anchors/check.py
           python tools/check-precompiles.py
           python tools/check-frame-gas.py
           python tools/check-frame-world.py
@@ -104,17 +222,31 @@ jobs:
           python tools/check-state-tests.py
           python tools/check-state-tests.py --transient
           TENET_BEND="$GITHUB_WORKSPACE/upstream-bend" python tools/check-vault.py --compare-model --release --output "$RUNNER_TEMP/tenet-vault.json"
+      - name: Compare bytecode mutations against py-evm and the refinement checker
+        id: mutation
+        env:
+          TENET_BEND: ${{ github.workspace }}/upstream-bend
+        run: tools/mutate-bytecode --report "$RUNNER_TEMP/bytecode-mutations.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bytecode-mutations
+          path: ${{ runner.temp }}/bytecode-mutations.json
+          if-no-files-found: error
+        if: ${{ !cancelled() && steps.mutation.outcome != 'skipped' }}
       - name: Verify the source vault under arbitrary nested calls
         env:
           TENET_BEND: ${{ github.workspace }}/upstream-bend
         run: |
           tenet=build/x86_64-unknown-linux-gnu/dev/tenet
-          env -u TENET_BEND PATH=/nonexistent TENET_BENDTT=/nonexistent/tenet-verifier "$tenet" prove --check-only examples/vault/TRACE.tenet
-          "$tenet" prove --verdict examples/vault/TRACE.tenet
+          python3 tools/check-uniform-structured.py --vault-observers --tenet "$tenet"
       - uses: actions/upload-artifact@v4
         with:
           name: tenet-vault-cancun
           path: ${{ runner.temp }}/tenet-vault.json
+      - name: Check law statements, declaration visibility and shadowing
+        env:
+          TENET_BEND: ${{ github.workspace }}/upstream-bend
+        run: python tools/check-law-visibility.py
       - name: Check the source compiler
         env:
           TENET_BEND: ${{ github.workspace }}/upstream-bend
@@ -122,4 +254,5 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/solc" --ignore-scripts --no-audit --no-fund solc@0.8.30
           python tools/check-pair-queries.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --solc "$RUNNER_TEMP/solc/node_modules/.bin/solcjs" --source frozen-s2/spike/s2/contracts/pair/pair.tenet
           python tools/check-pair-arithmetic.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --solc "$RUNNER_TEMP/solc/node_modules/.bin/solcjs" --source frozen-s2/spike/s2/contracts/pair/pair.tenet
+          python tools/check-project-interface.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet --solc "$RUNNER_TEMP/solc/node_modules/.bin/solcjs" --anchors original-anchors/tools/fixtures/anchors
           TENET_SOLC="$RUNNER_TEMP/solc/node_modules/.bin/solcjs" python tools/check-cli.py
