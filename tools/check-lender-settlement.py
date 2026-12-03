@@ -17,7 +17,7 @@ def main():
     independent = subprocess.check_output([tool, "verifier", "--install"], text=True).strip()
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
-        for name in ("lender", "receipt_laws", "settlement", "lock_law", "lock_policy", "GUARD_LAWS", "GUARD_PROOF"):
+        for name in ("lender", "receipt_laws", "settlement", "lock_law", "lock_policy", "LAWS", "PROOF"):
             shutil.copy(ROOT / "examples/flash-loan" / f"{name}.tenet", project)
         shutil.copy(ROOT / "tools/fixtures/unpaid-loan/REFUTE.tenet", project / "unpaid.tenet")
         shutil.copy(ROOT / "tools/fixtures/unlocked-loan/REFUTE.tenet", project / "unlocked.tenet")
@@ -32,9 +32,10 @@ def main():
             if ok:
                 assert b"Lean-built BendTT checked book" in result.stdout + result.stderr
 
-        verify("GUARD_PROOF.tenet")
+        verify("PROOF.tenet")
         saved = book.read_bytes()
-        required = (b"checked__settlement :", b"locked__at :", b"execution.observations :",
+        required = (b"repaid__or__rejected :", b"held__lock__refuses :", b"committed__balance__covers__loan :",
+                    b"checked__settlement :", b"locked__at :", b"execution.observations :",
                     b"execution.stretches.held__while__lending :", b"Lender.guards.held__while__lending :")
         assert all(name in saved for name in required)
         verify("unpaid.tenet", ok=False)
@@ -53,7 +54,7 @@ def main():
         lock = "self.held := U256.one()"
         assert original.count(lock) == 1
         source.write_text(original.replace(lock, "self.held := U256.zero()"))
-        verify("GUARD_PROOF.tenet", ok=False)
+        verify("PROOF.tenet", ok=False)
         assert book.read_bytes() == negative
         verify("unlocked.tenet")
         assert b"at__handoff :" in book.read_bytes()
@@ -64,7 +65,12 @@ def main():
         source.write_text(original.replace(limit, "+zero: U256 <- U256.one()")
                           .replace(lock, "self.held := U256.zero()"))
         fragment = (ROOT / "tools/fixtures/early-unlock-loan/refutation.tenet.inc").read_text()
-        (project / "LAWS.tenet").write_text((project / "GUARD_LAWS.tenet").read_text() + "\n" + fragment)
+        laws = project / "LAWS.tenet"
+        guard = laws.read_text().split("law repaid_or_rejected:", 1)[0]
+        # This candidate changes the type of the captured zero-bound witness.
+        # Check its original guard independently of the other named statements.
+        guard = guard.replace("import ./receipt_laws.tenet as R\n", "")
+        laws.write_text(guard + "\n" + fragment)
         subprocess.run([tool, "laws", "--core", source, "-o", book], env=env, cwd=project,
                        stdout=subprocess.DEVNULL, check=True, timeout=240)
         statement = "Lender.guards.held__while__lending_7e_statement"
