@@ -24,7 +24,7 @@ if "--typed-query" in sys.argv:
                 numbers_3a_Word.low numbers_3a_Word.num trace_3a_Address""".split()
 if "--optional-result" in sys.argv:
     sys.argv.remove("--optional-result")
-    roots += """uniform_3a_try__call Cmp.is__eq Cmp.is__ge Bool.not
+    roots += """Bool.and checked__words_3a_div shifts_3a_left Word.mul uniform_3a_try__call Cmp.is__eq Cmp.is__ge Bool.not
                 runtime_3a_byte__length access_3a_prefix__word dispatch_3a_encode__blob access_3a_reply__case access_3a_fit__or""".split()
 records = {}
 variants = {}
