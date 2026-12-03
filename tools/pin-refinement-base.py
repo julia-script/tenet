@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Print canonical definition hashes for the vocabulary interpreted by scalar refinement.
+
+Run on a reviewed native export. Roots include recognized decoder, initializer,
+transaction and word constructors. Follow references in annotations and bodies.
+"""
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+roots = """uniform_3a_entry uniform_3a_run uniform_3a_step runtime_3a_init
+dispatch_3a_selected dispatch_3a_arm dispatch_3a_word dispatch_3a_finish
+runtime_3a_bytes Word.add Word.sub""".split()
+records = {}
+for declaration in Path(sys.argv[1]).read_text().strip().split("\n\n"):
+    header, body = declaration.split(" =\n  ", 1)
+    name, ty = header.split(" : ", 1)
+    opaque = name.startswith("opaque ")
+    name = name.removeprefix("opaque ")
+    syntax = re.sub(r'(?<![A-Za-z0-9_])_v(\d+)\b', r'#\1', ty + "\n" + body)
+    records[name] = (("1" if opaque else "0") + syntax).encode()
+pending = list(roots)
+seen = set()
+while pending:
+    name = pending.pop()
+    if name in seen:
+        continue
+    seen.add(name)
+    refs = re.findall(rb'(?<![.\w])([A-Za-z_]\w*(?:\.\w+)*)', records[name][1:])
+    pending.extend(t.decode() for t in refs if t.decode() in records)
+for name in sorted(seen):
+    print(hashlib.sha256(records[name]).hexdigest(), name, sep="  ")

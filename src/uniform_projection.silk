@@ -1,0 +1,215 @@
+//! Project the scalar domain directly from a checked uniform entry. Interpret
+//! the decoder structurally, then specialize the actual method at the tag and
+//! symbolic parameters it produced. Refuse every unrecognized observation.
+import kernel { Book }
+import kernel_core as K { Core, Node, CheckError }
+import kernel_eval as Eval { Relation }
+import kernel_words as W
+import kernel_text { FormatError }
+import refinement_base { authentic }
+import flat { Flat, Program, Operator }
+import uniform_semantics { Contract, Method }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u64
+import silk.num.usize
+
+pub enum ProjectionError { Unsupported, Unauthenticated }
+type Error = ProjectionError | CheckError | OutOfMemoryError
+
+effect fn asNode(c:&Core,id:usize,op:u8) -> Node ! ProjectionError {
+  let n=c.nodes.get(id)
+  if n.op!=op {fail ProjectionError.Unsupported}
+  return n
+}
+
+effect fn body(c:&Core,b:&Book,name:&[u8]) -> usize ! ProjectionError {
+  let id=W.nameId(b,name)
+  if id==K.NONE || c.indices.get(id)==K.NONE {fail ProjectionError.Unsupported}
+  let d=c.defs.get(c.indices.get(id))
+  if d.opaque {fail ProjectionError.Unsupported}
+  return d.body
+}
+
+fn named(c:&Core,b:&Book,t:usize,op:u8,name:&[u8]) -> bool {
+  let n=c.nodes.get(t)
+  return n.op==op && n.a==W.nameId(b,name)
+}
+
+fn variable(c:&Core,t:usize,index:usize) -> bool {
+  let n=c.nodes.get(t)
+  return n.op==K.VAR && n.a==index
+}
+
+struct Call { args:[usize;5], root:usize }
+effect fn spine(c:&Core,t:usize,n:usize) -> Call ! ProjectionError {
+  let mut result=Call{args:[0;5],root:t}
+  let mut i=n
+  while i>0 {
+    i=i-1
+    let node=run asNode(c,result.root,K.APP)
+    result.args[i]=node.b
+    result.root=node.a
+  }
+  return move result
+}
+
+effect fn application(c:&Core,b:&Book,t:usize,name:&[u8],n:usize) -> Call ! ProjectionError {
+  let app=run spine(c,t,n)
+  if !named(c,b,app.root,K.REF,name) {fail ProjectionError.Unsupported}
+  return move app
+}
+
+
+fn empty(c:&Core,b:&Book,t:usize,name:&[u8]) -> bool {
+  let n=c.nodes.get(t)
+  return n.op==K.TUP && named(c,b,n.a,K.LAB,name) && named(c,b,n.b,K.LAB,b"()")
+}
+
+effect fn observation(c:&Core,b:&Book,root:&[u8],entry:&[u8],state:usize) -> () ! ProjectionError {
+  let mut t=run body(c,b,root)
+  let mut i:usize=0
+  while i<4 {t=(run asNode(c,t,K.LAM)).a
+    i=i+1}
+  let app=run application(c,b,t,b"uniform_3a_run",5)
+  let action=run application(c,b,app.args[1],entry,1)
+  if app.args[0]!=state || !variable(c,action.args[0],0) || !variable(c,app.args[2],1)
+    || !variable(c,app.args[3],3) || !variable(c,app.args[4],2) {fail ProjectionError.Unsupported}
+}
+
+effect fn whnf(c:&mut Core,t:usize,fuel:&mut usize) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run Eval.head(&mut c.*,Eval.Mode{rigid:false,closed:false,transparent:false},&mut fuel.*,t)
+}
+
+effect fn stop(c:&mut Core,b:&Book,name:&[u8]) -> () ! ProjectionError {
+  let id=W.nameId(b,name)
+  if id==K.NONE || c.indices.get(id)==K.NONE {fail ProjectionError.Unsupported}
+  let at=c.indices.get(id)
+  let mut d=c.defs.get(at)
+  d.opaque=true
+  c.defs.set(at,d)
+}
+
+// Normalize only the two authenticated arithmetic primitives to opcodes.
+// All user-defined helpers retain their actual bodies during specialization.
+effect fn arithmetic(c:&mut Core,b:&Book,t:usize,n:usize,width:usize,depth:usize,
+                     fuel:&mut usize,p:&mut Program) -> u32 ! Error ? &mut Allocator {
+  if depth>=256 {fail ProjectionError.Unsupported}
+  let term=run whnf(&mut c.*,t,&mut fuel.*)
+  let node=c.nodes.get(term)
+  if node.op==K.VAR && node.a<n {return run p.add(Flat.Parameter{index:usize.toU32(node.a)})}
+  if node.op==K.TUP && c.free.get(term)==0 {
+    let value=run W.readWord(&mut c.*,b,term,&mut fuel.*)
+    return run p.add(Flat.Constant{value:value})
+  }
+  let a=run spine(&c.*,term,3)
+  let op=if named(&c.*,b,a.root,K.REF,b"Word.add") {Operator.Add}
+    else if named(&c.*,b,a.root,K.REF,b"Word.sub") {Operator.Sub}
+    else {fail ProjectionError.Unsupported}
+  let mode=Eval.Mode{rigid:false,closed:false,transparent:false}
+  if !(run Eval.compare(&mut c.*,mode,&mut fuel.*,a.args[0],width,Relation.Equal)) {fail ProjectionError.Unsupported}
+  let x=run arithmetic(&mut c.*,b,a.args[1],n,width,depth+1,&mut fuel.*,&mut p.*)
+  let y=run arithmetic(&mut c.*,b,a.args[2],n,width,depth+1,&mut fuel.*,&mut p.*)
+  return run p.apply(op,&[x,y])
+}
+
+effect fn specialize(c:&mut Core,b:&Book,tag:usize,arity:usize,selector:u32,
+                     fuel:&mut usize) -> Method ! Error ? &mut Allocator {
+  let unit=run c.put(K.LAB,1,W.nameId(b,b"()"),0,0)
+  let mut args=unit
+  let mut i=arity
+  while i>0 {i=i-1
+    let v=run c.put(K.VAR,1,i,0,0)
+    args=run c.put(K.TUP,1,v,args,0)
+  }
+  let decoded=run c.put(K.TUP,1,tag,args,0)
+  let method=run body(&c.*,b,b"method")
+  let action=run c.put(K.APP,1,method,decoded,0)
+  let selected=run whnf(&mut c.*,action,&mut fuel.*)
+  let choice=run asNode(&c.*,selected,K.TUP)
+  let payable=named(&c.*,b,choice.a,K.LAB,b"uniform_3a_Payable")
+  if !payable && !named(&c.*,b,choice.a,K.LAB,b"uniform_3a_Nonpayable") {fail ProjectionError.Unsupported}
+  let payload=run asNode(&c.*,choice.b,K.TUP)
+  if payload.b!=unit {fail ProjectionError.Unsupported}
+  // A neutral continuation reveals pure completion with exactly the initial
+  // state and balance. A trace constructor cannot reduce to this head.
+  let mut tx=payload.a
+  i=0
+  while i<4 {
+    let v=run c.put(K.VAR,1,arity+i,0,0)
+    tx=run c.put(K.APP,1,tx,v,0)
+    i=i+1
+  }
+  let completed=run whnf(&mut c.*,tx,&mut fuel.*)
+  let done=run spine(&c.*,completed,3)
+  let state=run whnf(&mut c.*,done.args[1],&mut fuel.*)
+  let balance=run whnf(&mut c.*,done.args[2],&mut fuel.*)
+  if !variable(&c.*,done.root,arity+3) || !variable(&c.*,state,arity+1) || !variable(&c.*,balance,arity+2) {fail ProjectionError.Unsupported}
+  let output=run whnf(&mut c.*,done.args[0],&mut fuel.*)
+  let encoded=run application(&c.*,b,output,b"runtime_3a_bytes",2)
+  let rest=run whnf(&mut c.*,encoded.args[1],&mut fuel.*)
+  if !empty(&c.*,b,rest,b"Nil") {fail ProjectionError.Unsupported}
+  let mut program=Program.make()
+  program.parameters=arity
+  let width=run W.natural(&mut c.*,b,256,&mut fuel.*)
+  let value=run arithmetic(&mut c.*,b,encoded.args[0],arity,width,0,&mut fuel.*,&mut program)
+  return Method{selector:selector,payable:payable,value:move program,result:value}
+}
+
+pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Allocator {
+  if !(run authentic(book)) {fail ProjectionError.Unauthenticated}
+  let mut c=run K.read(book)
+  run stop(&mut c,book,b"runtime_3a_bytes")
+  if W.nameId(book,b"Word.add")!=K.NONE {run stop(&mut c,book,b"Word.add")}
+  if W.nameId(book,b"Word.sub")!=K.NONE {run stop(&mut c,book,b"Word.sub")}
+  let state=(run application(&c,book,run body(&c,book,b"init"),b"runtime_3a_init",1)).args[0]
+  let fresh=run asNode(&c,run body(&c,book,b"empty__state"),K.TUP)
+  if (run asNode(&c,fresh.a,K.LAB)).a!=(run asNode(&c,state,K.REF)).a || !named(&c,book,fresh.b,K.LAB,b"()") {fail ProjectionError.Unsupported}
+  run observation(&c,book,b"observed__entry",b"entry",state)
+  run observation(&c,book,b"observed__init",b"init",state)
+  let entry=run application(&c,book,(run asNode(&c,run body(&c,book,b"entry"),K.LAM)).a,b"uniform_3a_entry",5)
+  if entry.args[0]!=state || !named(&c,book,entry.args[2],K.REF,b"decode") ||
+    !named(&c,book,entry.args[3],K.REF,b"method") || !variable(&c,entry.args[4],0) {fail ProjectionError.Unsupported}
+  let call=entry.args[1]
+  let decode=run application(&c,book,(run asNode(&c,run body(&c,book,b"decode"),K.LAM)).a,b"dispatch_3a_selected",3)
+  if decode.args[0]!=call || !variable(&c,decode.args[1],0) {fail ProjectionError.Unsupported}
+  let mut arms=(run asNode(&c,(run asNode(&c,decode.args[2],K.LAM)).a,K.LAM)).a
+  let mut contract=Contract{methods:List<Method>.make()}
+  let mut fuel:usize=1000000
+  while !empty(&c,book,arms,b"None") {
+    let arm=run application(&c,book,arms,b"dispatch_3a_arm",5)
+    if arm.args[0]!=call || !variable(&c,arm.args[1],1) {fail ProjectionError.Unsupported}
+    let selectorWord=run W.readWidth(&mut c,book,arm.args[2],32,&mut fuel)
+    let selector=usize.toU32(u64.toUsize(selectorWord.limbs[0]))
+    let mut i:usize=0
+    while i<contract.methods.length() {
+      if contract.methods.asSlice()[i].selector==selector {fail ProjectionError.Unsupported}
+      i=i+1
+    }
+    let mut clause=arm.args[3]
+    let mut arity:usize=0
+    let mut decoder=run spine(&c,clause,3)
+    while named(&c,book,decoder.root,K.REF,b"dispatch_3a_word") {
+      if decoder.args[0]!=call || !variable(&c,decoder.args[1],0) || arity>=64 {fail ProjectionError.Unsupported}
+      clause=(run asNode(&c,(run asNode(&c,decoder.args[2],K.LAM)).a,K.LAM)).a
+      decoder=run spine(&c,clause,3)
+      arity=arity+1
+    }
+    if !named(&c,book,decoder.root,K.REF,b"dispatch_3a_finish") || decoder.args[0]!=call ||
+       !variable(&c,decoder.args[1],0) {fail ProjectionError.Unsupported}
+    let decoded=run asNode(&c,decoder.args[2],K.TUP)
+    drop run asNode(&c,decoded.a,K.LAB)
+    let mut parameters=decoded.b
+    i=0
+    while i<arity {
+      let pair=run asNode(&c,parameters,K.TUP)
+      if !variable(&c,pair.a,2*(arity-i)-1) {fail ProjectionError.Unsupported}
+      parameters=pair.b
+      i=i+1
+    }
+    if !named(&c,book,parameters,K.LAB,b"()") {fail ProjectionError.Unsupported}
+    run contract.methods.append(run specialize(&mut c,book,decoded.a,arity,selector,&mut fuel))
+    arms=arm.args[4]
+  }
+  return move contract
+}
