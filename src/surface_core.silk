@@ -1,7 +1,10 @@
 //! Native elaboration of word modules, tagged data, functions and dependent equality laws.
 //! A project leaves this path as a whole if it needs another surface construct.
+import uniform_contract as Uniform
+import contract_syntax { Span, ContractError }
+import kernel_terms { lookupName, intern, add, label, pair, constructor }
 import kernel_instance as InstanceCore
-import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
+import kernel { SourceOrigin, Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_slice as KernelSlice
 import kernel_text as Text { FormatError }
 import kernel_export as Export
@@ -22,6 +25,10 @@ import silk.num.u32
 import silk.num.usize
 
 pub enum ElabError { Unsupported, Invalid }
+pub struct Issue {pub module:Bytes,pub start:usize,pub end:usize,pub why:ContractError}
+impl Issue {
+  pub fn empty() -> Issue {return Issue{module:Bytes.make(),start:0,end:0,why:ContractError.Syntax}}
+}
 struct Cursor<'a> { text:&'a [u8], at:usize }
 struct Alias { name:Bytes, module:Bytes }
 struct Module { name:Bytes, source:Bytes, tree:Syntax, aliases:List<Alias> }
@@ -93,23 +100,6 @@ fn q(c:&mut Cursor<'_>) -> Quantity {
 fn line<'a>(m:&'a Module,i:usize) -> &'a [u8] {
   let n=m.tree.nodes.get(i)
   return Slice.view(m.source.asSlice(),n.start,n.end-n.start)
-}
-fn lookupName(b:&Book,key:&[u8]) -> usize {
-  let mut i:usize=0
-  while i<b.names.length() {if equal(b.names.asSlice()[i].asSlice(),key) {return i}
-    i=i+1}
-  return usize.MAX
-}
-effect fn intern(b:&mut Book,key:&[u8]) -> NameId ! OutOfMemoryError ? &mut Allocator {
-  let mut i=lookupName(&b.*,key)
-  if i==usize.MAX {i=b.names.length()
-    run b.names.append(run Bytes.copy(key))}
-  return NameId{index:usize.toU32(i)}
-}
-effect fn add(b:&mut Book,term:Term) -> TermId ! OutOfMemoryError ? &mut Allocator {
-  let i=b.terms.length()
-  run b.terms.append(term)
-  return TermId{index:usize.toU32(i)}
 }
 fn get(b:&Book,id:TermId) -> Term {return b.terms.get(u32.toUsize(id.index))}
 fn definition(b:&Book,name:NameId) -> usize {
@@ -216,21 +206,6 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
   }
   if baseName(name) {return run Bytes.copy(name)}
   fail ElabError.Unsupported
-}
-effect fn label(b:&mut Book,name:&[u8]) -> TermId ! OutOfMemoryError ? &mut Allocator {
-  let id=run intern(&mut b.*,name)
-  return run add(&mut b.*,Term.Lab{name:id})
-}
-effect fn pair(b:&mut Book,a:TermId,t:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
-  return run add(&mut b.*,Term.Tup{quantity:Quantity.Affine,first:a,second:t})
-}
-effect fn constructor(b:&mut Book,name:&[u8],args:&[TermId]) -> TermId ! OutOfMemoryError ? &mut Allocator {
-  let mut tail=run label(&mut b.*,b"()")
-  let mut n=args.length
-  while n>0 {n=n-1
-    tail=run pair(&mut b.*,args[n],tail)}
-  let tag=run label(&mut b.*,name)
-  return run pair(&mut b.*,tag,tail)
 }
 fn baseCtor(name:&[u8]) -> usize {
   if equal(name,b"Con") || equal(name,b"WCon") || equal(name,b"Tuple") {return 2}
@@ -2002,6 +1977,9 @@ effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Modu
           run load(dir,file.asSlice(),&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
           run module.aliases.append(Alias{name:move alias,module:move file})
         }
+      } else if node.form==Form.Contract {
+        run load(dir,b"uniform",&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+        run load(dir,b"dispatch",&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
       } else if node.form!=Form.Definition && node.form!=Form.Law && node.form!=Form.Type {fail ElabError.Unsupported}
     }
     i=i+1
@@ -2076,6 +2054,10 @@ effect fn sourceNames(st:&mut State) -> () ! OutOfMemoryError ? &mut Allocator {
 /// The prelude contains checked definitions from Bend Base and, for frame
 /// projects, the source-authenticated Tenet library dependency closure.
 pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let mut issue=Issue.empty()
+  return run projectAt(dir,root,&mut issue)
+}
+pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let mut seen=List<Bytes>.make()
   let mut modules=List<Module>.make()
   let mut stateful=false
@@ -2126,6 +2108,28 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
       let mut last=i+1
       while last<mod.tree.nodes.length() && mod.tree.nodes.get(last).parent!=S.ROOT {last=last+1}
       if mod.tree.nodes.get(i).form==Form.Type {run dataType(&mut state,mod,i,last)}
+      else if mod.tree.nodes.get(i).form==Form.Contract {
+        let prefix=run qualified(&state,mod.name.asSlice(),b"")
+        let mut origins=List<Uniform.Origin>.make()
+        let mut span=Span{start:mod.tree.nodes.get(i).start,end:mod.tree.nodes.get(i).end}
+        match move run Effect.result(Uniform.elaborate(&mut state.book,mod.source.asSlice(),&mod.tree,i,prefix.asSlice(),&mut span,&mut origins)) {
+          Result<(),ContractError | OutOfMemoryError>.Success{..} => {}
+          Result<(),ContractError | OutOfMemoryError>.Failure{error} => match move error {
+            ContractError why => {
+              issue.*=Issue{module:run Bytes.copy(mod.name.asSlice()),start:span.start,end:span.end,why:why}
+              fail ElabError.Invalid}
+            OutOfMemoryError oom => {fail move oom}
+          }
+        }
+        let owner=run intern(&mut state.book,mod.name.asSlice())
+        let mut j:usize=0
+        while j<origins.length() {
+          let o=&origins.asSlice()[j]
+          run state.book.origins.append(SourceOrigin{name:o.name,module:owner,start:o.span.start,end:o.span.end})
+          j=j+1
+        }
+        run state.pending.appendRepeated(false,origins.length())
+      }
       else if mod.tree.nodes.get(i).form!=Form.Import {run declaration(&mut state,mod,i,last)}
       i=last
     }
