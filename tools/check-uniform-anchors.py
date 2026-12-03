@@ -1,10 +1,11 @@
 """Check closed uniform outcomes against independent Cancun receipts."""
 import argparse
+from collections import Counter
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
-from functools import lru_cache
 import re
 import subprocess
 import tempfile
@@ -12,37 +13,10 @@ import tempfile
 from uniform_packed_state import scalar_fields
 from uniform_banked_layout import Layout
 import uniform_map_values
+import uniform_sha256
 
 
-def data(tag, *fields):
-    tail = "()"
-    for field in reversed(fields):
-        tail = f"({field},{tail})"
-    return f"(.{tag},{tail})"
-
-
-def applications(fn, *args):
-    for arg in args:
-        fn = f"({fn} {arg})"
-    return fn
-
-
-@lru_cache(maxsize=2048)
-def word(n, width):
-    if n < 0 or n.bit_length() > width:
-        raise ValueError("frozen input exceeds its declared width")
-    tail = data("WNil")
-    for i in reversed(range(width)):
-        tail = data("WCon", data("True" if (n >> i) & 1 else "False"), tail)
-    return tail
-
-
-@lru_cache(maxsize=8)
-def natural(value):
-    term = data("Zero")
-    for _ in range(value):
-        term = data("Succ", term)
-    return term
+from uniform_words import applications, data, natural, word
 
 
 class BytePool:
@@ -320,7 +294,8 @@ def owned_logs(corpus, case, pool):
     return result
 
 
-def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False, constants=None, *, invalid_empty_failure=False):
+def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool,
+                stipend=False, constants=None, *, invalid_empty_failure=False, source_book=None, flip_termination=False):
     # Some legacy Solidity arithmetic executes INVALID. This opt-in compares
     # only the empty public failure, rollback and observable handoffs. The
     # original outcome and zero remaining gas stay explicit in its fixture.
@@ -367,10 +342,11 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     environment = data("chain_3a_Env", word(int(case["sender"],16),160), word(integer(case,"value"),256),
                        word(integer(env,"timestamp"),256), word(integer(env,"block"),256),
                        word(int(address,16),160), word(integer(env,"chain"),256), data("True" if case["static"] else "False"))
-    left = applications("observed__init" if create else "observed__entry", initial, word(funded,256), environment, pool.bytes(payload))
+    frame = (initial, word(funded,256), environment, pool.bytes(payload))
+    execution = applications("observed__init" if create else "observed__entry", *frame)
     # U.write maps write protection to an empty failure. The independent JSON
     # preserves its exceptional-halt status, which includes a gas consequence.
-    done = data("AnchorReverted", pool.bytes(output)) if reverted else data("AnchorComplete",expected_state,pool.bytes(output))
+    done = data("AnchorReverted", pool.bytes(output)) if reverted != flip_termination else data("AnchorComplete",expected_state,pool.bytes(output))
     answers, requests = [], []
     liquid = funded
     for child in case["children"]:
@@ -413,8 +389,17 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     fuel = data("Zero")
     for _ in range(4 + len(requests) + len(logs) + len(observations)):
         fuel = data("Succ",fuel)
-    left = applications("anchor__observe","-"+state_name,fuel,left,replies)
+    def observe(run):
+        return applications("anchor__observe","-"+state_name,fuel,run,replies)
+
+    left = observe(execution)
     right = data("AnchorReceipt",done,listed(requests),listed(logs))
+    if source_book is not None and corpus["project"] == "precompiles" and len(case["children"]) == 1:
+        child = case["children"][0]
+        if child["kind"] == "staticcall" and int(child["address"],16) == 2:
+            message = blob(corpus,child["data"])
+            if len(message) >= 1024:
+                return uniform_sha256.prove_receipt(idx,message,pool,source_book,state_name,frame,observe,right)
     return f"Anchor{idx} : {{{left} == {right} : (AnchorReceipt -{state_name})}} = {{==}}\n"
 
 
@@ -486,15 +471,49 @@ def check_spare_bits(corpus, cases, config, mapping, paths):
                                  "changed unused bits in a typed mapping slot")
 
 
-def export_observer(tenet, original_file, source, book):
+def export_observer(tenet, original_file, original, source, book, env):
     observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
-    original = original_file.read_text()
     local = re.compile(r"(?m)^(import\s+)(\.{1,2}/[^\s]+)")
     original = local.sub(lambda m: m[1] + str((original_file.parent / m[2]).resolve()), original)
     observation = observer.read_text().replace("F.", "AnchorFrame.").replace("N.", "AnchorNumbers.")
     source.write_text("import Tenet.Frame as AnchorFrame\nimport Tenet.Numbers as AnchorNumbers\n" +
                       original + "\n" + observation)
-    subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
+    subprocess.run([tenet, "prove", "--verdict", source, "-o", book], env=env, check=True)
+
+
+def kernel_environment(tenet, scratch):
+    if not os.environ.get("TENET_FRAME_REPORTS"):
+        return None
+    verifier = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
+    home = scratch / "home"
+    home.mkdir()
+    return {"HOME": str(home), "PATH": "", "TENET_BENDTT": verifier}
+
+
+def reject_wrong_compression(tenet, book):
+    """Both kernels must reject one changed bit of the untrusted intermediate state."""
+    declarations = []
+    changed = False
+    for line in book.read_text().splitlines(keepends=True):
+        if line.startswith("ShaState1 : "):
+            line, count = re.subn(r"\.((?:True|False)),", lambda m: ".False," if m[1] == "True" else ".True,",
+                                   line, count=1)
+            changed = count == 1
+        declarations.append(line)
+        if line.startswith("ShaStep0 : "):
+            break
+    else:
+        raise ValueError("missing first SHA compression obligation")
+    if not changed:
+        raise ValueError("missing SHA chaining-state witness")
+    mutant = book.with_name("wrong-sha-state.bendtt")
+    mutant.write_text("".join(declarations))
+    official = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
+    for command, diagnostic in (([tenet, "kernel", "--native", mutant], "native type check rejected ShaStep0"),
+                                ([official, mutant], "In ShaStep0:")):
+        result = subprocess.run(command, text=True, capture_output=True)
+        if not result.returncode or diagnostic not in result.stdout + result.stderr:
+            raise ValueError(f"changed SHA state did not fail at its compression step: {result.stderr}")
 
 
 def main():
@@ -505,6 +524,8 @@ def main():
     args.add_argument("--source", type=Path, required=True)
     args.add_argument("--check-negative", action="store_true",
                       help="check that a changed successful byte result fails its proposition")
+    args.add_argument("--check-terminations", action="store_true",
+                      help="refute a swapped source success/failure for each frozen Cancun termination")
     args.add_argument("--batch-size", type=int,
                       help="check at most this many independent receipt equations per kernel book")
     args.add_argument("--state", required=True)
@@ -528,12 +549,16 @@ def main():
     if config.batch_size is not None and config.batch_size < 1:
         args.error("--batch-size must be positive")
     tenet = config.tenet.resolve()
-    with gzip.open(config.corpus) as f:
-        corpus = json.load(f)
+    content = gzip.decompress(config.corpus.read_bytes())
+    corpus_digest = hashlib.sha256(content).hexdigest()
+    corpus = json.loads(content)
+    del content
     if corpus["format"] != 1 or not corpus["cases"]:
         raise ValueError("expected nonempty v1 frozen Cancun corpus")
+    original = config.source.read_bytes()
+    source_digest = hashlib.sha256(original).hexdigest()
     expected_source = corpus.get("tenet_source_sha256")
-    if expected_source and hashlib.sha256(config.source.read_bytes()).hexdigest() != expected_source:
+    if expected_source and source_digest != expected_source:
         raise ValueError("candidate Tenet source differs from the frozen Solidity control")
     if config.replay_tools:
         from uniform_call_opcodes import recover
@@ -594,28 +619,72 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
-        export_observer(tenet, config.source, source, book)
+        env = kernel_environment(tenet, Path(d))
+        export_observer(tenet, config.source, original.decode(), source, book, env)
         source_book = book.read_bytes()
-        batch_size = config.batch_size or len(cases)
-        for start in range(0, len(cases), batch_size):
+        # Large SHA witnesses introduce named compression lemmas in their own book.
+        # Keep the ordinary frames batched and each large certificate independent.
+        limit = config.batch_size or len(cases)
+        def needs_certificate(case):
+            if corpus["project"] != "precompiles" or len(case["children"]) != 1:
+                return False
+            child = case["children"][0]
+            return (child["kind"] == "staticcall" and int(child["address"], 16) == 2
+                    and len(blob(corpus, child["data"])) >= 1024)
+        def intervals():
+            start = 0
+            for i, case in enumerate(cases):
+                if needs_certificate(case):
+                    if start < i:
+                        yield start, i
+                    yield i, i + 1
+                    start = i + 1
+                elif i + 1 - start == limit:
+                    yield start, i + 1
+                    start = i + 1
+            if start < len(cases):
+                yield start, len(cases)
+        batches = []
+        report_dir = os.environ.get("TENET_FRAME_REPORTS")
+        checked_wrong_state = False
+        for start, end in intervals():
             book.write_bytes(source_book)
             pool = BytePool()
             with book.open("a") as out:
-                for i in range(start, min(start + batch_size, len(cases))):
-                    goal = proposition(corpus,i,cases[i],config.state,config.fields,mapping,paths,pool,config.stipend,constants)
+                for i in range(start, end):
+                    goal = proposition(corpus,i,cases[i],config.state,config.fields,mapping,paths,pool,config.stipend,constants,source_book=source_book)
                     pool.flush(out)
                     out.write(goal)
-            subprocess.run([tenet, "kernel", book], check=True)
-        def reject_receipt(case, label):
+            subprocess.run([tenet, "kernel", book], env=env, check=True)
+            if config.check_negative and not checked_wrong_state and needs_certificate(cases[start]):
+                reject_wrong_compression(tenet, book)
+                checked_wrong_state = True
+            if report_dir:
+                batches.append({"start": start, "count": end - start,
+                                "book_sha256": hashlib.sha256(book.read_bytes()).hexdigest()})
+
+        def reject_receipt(case, label, flip_termination=False):
             book.write_bytes(source_book)
             pool = BytePool()
             with book.open("a") as out:
-                goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
+                goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,config.stipend,constants,flip_termination=flip_termination)
                 pool.flush(out)
                 out.write(goal)
-            rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
+            rejected = subprocess.run([tenet, "kernel", book], env=env, capture_output=True, text=True)
             if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError(f"{label} did not fail the expected theorem: {rejected.stderr}")
+
+        if config.check_terminations:
+            official = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
+            for status in ("success", "Revert", "WriteProtection"):
+                case = next((frame for frame in cases if frame["status"] == status), None)
+                if case is None:
+                    raise ValueError(f"missing frozen termination control for {status}")
+                reject_receipt(case, f"changed {status} termination", flip_termination=True)
+                independent = subprocess.run([official, book], capture_output=True, text=True)
+                diagnostic = (independent.stdout + independent.stderr).splitlines()
+                if not independent.returncode or f"In Anchor{len(cases)}:" not in diagnostic:
+                    raise ValueError(f"released verifier did not reject the changed {status} receipt: {diagnostic}")
 
         if config.check_negative and corpus["project"] == "precompiles":
             # Change the child and caller results together. Simply forwarding a
@@ -645,7 +714,7 @@ def main():
                 goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,False,constants)
                 pool.flush(out)
                 out.write(goal)
-            rejected = subprocess.run([tenet, "kernel", wrong], capture_output=True, text=True)
+            rejected = subprocess.run([tenet, "kernel", wrong], env=env, capture_output=True, text=True)
             if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError("an available-gas request passed the fixed-stipend expectation")
         if config.check_negative:
@@ -657,6 +726,17 @@ def main():
                 raw.append(1)
             changed["output"] = save_blob(corpus, raw)
             reject_receipt(changed, "changed oracle result")
+    if report_dir:
+        report = {"project": corpus["project"], "corpus_sha256": corpus_digest,
+                  "source_sha256": source_digest,
+                  "roots": len(corpus["cases"]), "subject": dict(Counter(frame["status"] for frame in cases)),
+                  "foreign": foreign, "negative_output": config.check_negative,
+                  "termination_controls": config.check_terminations, "batches": batches}
+        directory = Path(report_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as f:
+            json.dump(report, f, sort_keys=True)
+        Path(f.name).replace(directory / (corpus_digest + ".json"))
     print(f"Both kernels checked {len(cases)} frozen {corpus['project']} frame outcomes; "
           f"{foreign} frames executed other images")
 
