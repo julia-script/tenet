@@ -176,7 +176,7 @@ def owned_logs(corpus, case, pool):
     return result
 
 
-def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool):
+def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False):
     if case["status"] not in ("success", "Revert", "WriteProtection"):
         raise ValueError("unsupported frame termination")
     if case["status"] == "WriteProtection" and (not case["static"] or blob(corpus, case["output"])):
@@ -220,7 +220,10 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
         if child["kind"] == "staticcall":
             requests.append(data("AnchorAsked",typed(held),data("trace_3a_Query",target,arg)))
         elif child["kind"] == "call":
-            requests.append(data("AnchorPaid",typed(held),data("trace_3a_Request",target,word(integer(child,"value"),256),arg)))
+            if stipend and integer(child,"gas") != 2300:
+                raise ValueError("recipient did not receive the fixed 2300 gas budget")
+            policy = "trace_3a_Stipend" if stipend else "trace_3a_Request"
+            requests.append(data("AnchorPaid",typed(held),data(policy,target,word(integer(child,"value"),256),arg)))
         else:
             raise ValueError(f"unsupported outward action {child['kind']}")
         reply = data("trace_3a_Good" if child["status"] == "success" else "trace_3a_Bad",pool.bytes(blob(corpus,child["output"])))
@@ -274,6 +277,8 @@ def main():
                       help="check that a changed successful byte result fails its proposition")
     args.add_argument("--state", required=True)
     args.add_argument("--fields", type=int, required=True)
+    args.add_argument("--stipend", action="store_true",
+                      help="require every CALL to deliver exactly 2300 gas and expose the fixed policy in its checked request")
     args.add_argument("--mapping", action="append", default=[], metavar="FIELD:DEPTH",
                       help="address mapping slot and nesting depth")
     config = args.parse_args()
@@ -304,10 +309,21 @@ def main():
         pool = BytePool()
         with book.open("a") as out:
             for i, case in enumerate(cases):
-                goal = proposition(corpus,i,case,config.state,config.fields,mapping,paths,pool)
+                goal = proposition(corpus,i,case,config.state,config.fields,mapping,paths,pool,config.stipend)
                 pool.flush(out)
                 out.write(goal)
         subprocess.run([tenet, "kernel", book], check=True)
+        if config.check_negative and config.stipend:
+            case = next(c for c in cases if any(k["kind"] == "call" for k in c["children"]))
+            wrong = Path(d) / "wrong-policy.bendtt"
+            wrong.write_bytes(book.read_bytes())
+            with wrong.open("a") as out:
+                goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,False)
+                pool.flush(out)
+                out.write(goal)
+            rejected = subprocess.run([tenet, "kernel", wrong], capture_output=True, text=True)
+            if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
+                raise ValueError("an available-gas request passed the fixed-stipend expectation")
         if config.check_negative:
             changed = next(c.copy() for c in cases if c["kind"] != "create" and c["status"] == "success")
             raw = bytearray(blob(corpus, changed["output"]))
@@ -318,7 +334,7 @@ def main():
             changed["output"] = hashlib.sha256(raw).hexdigest()
             corpus["blobs"][changed["output"]] = raw.hex()
             with book.open("a") as out:
-                goal = proposition(corpus,len(cases),changed,config.state,config.fields,mapping,paths,pool)
+                goal = proposition(corpus,len(cases),changed,config.state,config.fields,mapping,paths,pool,config.stipend)
                 pool.flush(out)
                 out.write(goal)
             rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)

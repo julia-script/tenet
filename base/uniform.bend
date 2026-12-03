@@ -69,6 +69,9 @@ def try_call(-S: Data,+request: F.Request) -> C.Tx(S,F.Reply):
 def try_ask(-S: Data,query: F.Query) -> C.Tx(S,F.Reply):
   e => +s => +b => k => F.Ask{s,query,back => liquid => reply => resume(S,reply,s,b,k)}
 
+def try_send_stipend(-S: Data,to: F.Address,amount: N.U256) -> C.Tx(S,F.Reply):
+  try_call(S,F.Stipend{to,amount,Nil{}})
+
 def send_result(-S: Data,r: F.Reply) -> C.Tx(S,Unit):
   match r:
     case F.Good{bytes}: C.Tx.pure(S,Unit,Unit{})
