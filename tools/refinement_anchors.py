@@ -7,10 +7,20 @@ from eth.vm.message import Message
 from eth.vm.transaction_context import BaseTransactionContext
 
 
-def replay(project, frozen, creation, runtime, references=(), nested=False):
+def replay(project, frozen, creation, runtime, references=(), nested=False, fixed_gas=False, storage_projection=None, distinguish_staticcall=False):
     from anchor_observations import Corpus, restore
 
-    oracle = Corpus(
+    class CallCorpus(Corpus):
+        def wrap(self, kind, invoke, state, msg, tx, parent):
+            if distinguish_staticcall and kind == "call" and parent is not None:
+                opcode = parent.msg.code[parent.code.program_counter-1]
+                if opcode == 0xfa:
+                    kind = "staticcall"
+                elif opcode != 0xf1:
+                    raise ValueError(f"unexpected child instruction 0x{opcode:02x}")
+            return super().wrap(kind, invoke, state, msg, tx, parent)
+
+    oracle = CallCorpus(
         project, {"bytecode": "0x" + creation.hex(), "deployedBytecode": "0x" + runtime.hex()}
     )
     vm = oracle.vm()
@@ -24,6 +34,8 @@ def replay(project, frozen, creation, runtime, references=(), nested=False):
         for account in allocation.values():
             if account.get("code") in runtimes:
                 account["code"] = oracle.data["runtime"]
+        if storage_projection is not None:
+            storage_projection(allocation)
         return allocation
 
     def children_match(wanted, actual):
@@ -32,6 +44,8 @@ def replay(project, frozen, creation, runtime, references=(), nested=False):
         for old, new in zip(wanted, actual):
             # Forwarded gas under Available depends on the caller's own code
             # cost. The symbolic CALL check separately verifies the GAS policy.
+            if fixed_gas and new["gas"] != old["gas"]:
+                return False
             for key in ("kind", "address", "code_address", "sender", "value", "static",
                         "transfer_value", "data", "status", "output", "logs"):
                 if old[key] != new[key]:

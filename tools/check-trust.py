@@ -132,8 +132,16 @@ def structured(directory, exe, env, native):
     shutil.copytree(ROOT / "examples/indicator", project)
     proof = project / "PROOF.tenet"
     source = proof.read_text()
-    for name in ["keeps", "moves"]:
-        source = source.replace(f"def {name}(", f"@unsafe\ndef {name}(")
+    # Both proofs share a typed dispatcher. Mark their distinct arguments
+    # so each assumption has exactly one path from an authored law.
+    split = "def L.Indicator.step()"
+    assert source.count(split) == 1
+    source = source.replace(split, "@unsafe\ndef keeps() -> Bool: True{}\n"
+                                   "@unsafe\ndef moves() -> Bool: False{}\n" + split)
+    for old, new in (("parsed(True{},", "parsed(keeps(),"), ("parsed(False{},", "parsed(moves(),")):
+        assert source.count(old) == 1
+        source = source.replace(old, new)
+
     proof.write_text(source)
     strict = run([exe, "build"], project, env, False)
     deps = json.loads(re.search(r"requiring --allow-unsafe: (\[.*\])", strict)[1])

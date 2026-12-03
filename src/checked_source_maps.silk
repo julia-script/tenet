@@ -1,0 +1,85 @@
+//! Map emitted effects and selector arms after assembly fixes PUSH widths.
+import artifact { sourceMap }
+import checked_interface { Action, Interface, SourceEffect }
+import contract_syntax { Span }
+import flat { Flat, Program }
+import initializer { Origin }
+import uniform_emit { Image }
+import uniform_semantics { Contract }
+import word { Word }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+
+effect fn pcs(code:&[u8]) -> List<usize> ! OutOfMemoryError ? &mut Allocator {
+  let mut points=List<usize>.make()
+  let mut pc:usize=0
+  while pc<code.length {
+    run points.append(pc)
+    let opcode=code[pc]
+    pc=pc+1
+    if opcode>=0x60 && opcode<=0x7f {pc=pc+u8.toUsize(opcode-0x5f)}
+  }
+  run points.append(pc)
+  return move points
+}
+fn sameEffect(p:&Program,node:usize,site:SourceEffect) -> bool {
+  match p.nodes.get(node) {
+    Flat.Guard{..} => {return site.kind==Action.Guard}
+    Flat.Log{..} => {return site.kind==Action.Log}
+    Flat.Store{slot,..} => {
+      if site.kind!=Action.Store {return false}
+      let mut key=p.nodes.get(u32.toUsize(slot))
+      if let Flat.MappingSlot{base,..}=key {key=p.nodes.get(u32.toUsize(base))}
+      if let Flat.Constant{value}=key {return value.compare(Word.fromU64(usize.toU64(site.field)))==0}
+      return false
+    }
+    _ => {return false}
+  }
+}
+pub effect fn append(out:&mut Bytes,contract:&Contract,source:&Interface,image:&Image,module:usize) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+  let init=Slice.view(image.creation.asSlice(),0,image.creation.length()-image.runtime.length())
+  let positions=run pcs(init)
+  let mut ranges=List<Origin>.make()
+  // Projected effects must agree on order, kind and target field. When
+  // lowering folds an effect, retain the source initializer as its location.
+  let mut exact=image.initEffects.length()==source.initEffects.length()
+  let mut i:usize=0
+  while exact && i<image.initEffects.length() {
+    exact=sameEffect(&contract.initializer.value,image.initEffects.get(i).node,source.initEffects.get(i))
+    i=i+1
+  }
+  i=0
+  while i<image.initEffects.length() {
+    let emitted=image.initEffects.get(i)
+    let span=if exact {source.initEffects.get(i).span} else {Span{start:source.constructor.start,end:source.constructor.end}}
+    run ranges.append(Origin{first:positions.get(emitted.first),limit:positions.get(emitted.limit),start:span.start,end:span.end})
+    i=i+1
+  }
+  run out.append(b",\"sourceMap\":\"")
+  run sourceMap(&mut out.*,init,module,ranges.asSlice())
+  run out.append(b"\",\"deployedSourceMap\":\"")
+  let runtime=image.runtime.asSlice()
+  let body=run pcs(runtime)
+  ranges.clear()
+  i=0
+  while i<contract.methods.length() {
+    let selector=contract.methods.asSlice()[i].selector
+    let mut j:usize=0
+    while j<source.methods.length() && source.methods.asSlice()[j].selector!=selector {j=j+1}
+    // CheckedArtifact.deploy matches each public method before publication.
+    if j<source.methods.length() {
+      let method=&source.methods.asSlice()[j]
+      let limit=if i+1<image.methodStarts.length() {body.get(image.methodStarts.get(i+1))} else {runtime.length}
+      run ranges.append(Origin{first:body.get(image.methodStarts.get(i)),limit:limit,start:method.start,end:method.end})
+    }
+    i=i+1
+  }
+  run sourceMap(&mut out.*,runtime,module,ranges.asSlice())
+  run out.append(b"\"")
+}

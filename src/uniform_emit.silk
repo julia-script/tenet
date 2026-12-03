@@ -5,11 +5,16 @@ import flat { Flat, Fact, Operator }
 import uniform_semantics { Contract, Method, EMPTY_RESULT, isAddress }
 import word { Word }
 import silk.collections.list { List }
+import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
 import silk.num.usize
 
-pub struct Image { pub creation:List<u8>, pub runtime:List<u8> }
+// Ranges are instruction indices before PUSH label relaxation. Assembly emits
+// exactly one opcode for each instruction, including a Mark's JUMPDEST.
+pub struct EffectRange {pub node:usize,pub first:usize,pub limit:usize}
+impl Copy for EffectRange {}
+pub struct Image {pub creation:List<u8>,pub runtime:List<u8>,pub initEffects:List<EffectRange>,pub methodStarts:List<usize>}
 
 effect fn push(code:&mut List<Instruction>,n:usize) -> () ! OutOfMemoryError ? &mut Allocator {
   run code.append(Instruction.Push{value:Word.fromU64(usize.toU64(n))})
@@ -22,6 +27,25 @@ effect fn branch(code:&mut List<Instruction>,label:Label) -> () ! OutOfMemoryErr
   run op(&mut code.*,Opcode.Jumpi)
 }
 
+effect fn boundReply(code:&mut List<Instruction>,bounded:Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  run push(&mut code.*,4096)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run op(&mut code.*,Opcode.Gt)
+  run op(&mut code.*,Opcode.Iszero)
+  run branch(&mut code.*,bounded)
+}
+effect fn bubbleFailure(code:&mut List<Instruction>,bounded:Label,success:Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Mark{label:bounded})
+  run branch(&mut code.*,success)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run push(&mut code.*,0)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Returndatacopy)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Revert)
+  run code.append(Instruction.Mark{label:success})
+}
 effect fn mark(live:&mut List<bool>,id:u32,limit:usize) -> () ! AssemblyError {
   let i=u32.toUsize(id)
   if i>=limit {fail AssemblyError.InvalidProgram}
@@ -61,7 +85,7 @@ effect fn addressChecks(m:&Method,code:&mut List<Instruction>,rejected:Label,cre
 }
 // Keep live SSA values in frame-private memory. A resumed read of an old
 // slot must survive any intervening store to the same physical location.
-effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32,alternate:Label,split:usize,start:usize,ranges:&mut List<EffectRange>) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let p=&m.value
   let n=p.nodes.length()
   if n>2048 {fail AssemblyError.InvalidProgram}
@@ -71,20 +95,38 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
   let mut i=n
   while i>0 {
     i=i-1
+    if i<split {live.set(i,true)}
     let used=live.get(i)
     match p.nodes.get(i) {
       Flat.Parameter{index} => {if u32.toUsize(index)>=p.parameters {fail AssemblyError.InvalidProgram}}
       Flat.Constant{..} => {}
-      Flat.Environment{fact} => {if fact!=Fact.Value && fact!=Fact.Caller {fail AssemblyError.InvalidProgram}}
+      Flat.Environment{fact} => {if fact!=Fact.Value && fact!=Fact.Caller && fact!=Fact.Timestamp && fact!=Fact.Balance {fail AssemblyError.InvalidProgram}}
       Flat.MappingSlot{key,base} => {if used {
         run mark(&mut live,key,i)
         run mark(&mut live,base,i)
       }}
-      Flat.Send{target,amount} => {
+      Flat.OptionalWordCall{target,recipient,amount,reason,size,..} => {
+        if creating || u32.toUsize(reason)>p.bytes.length() || u32.toUsize(size)>p.bytes.length()-u32.toUsize(reason) {fail AssemblyError.InvalidProgram}
+        live.set(i,true)
+        run mark(&mut live,target,i)
+        run mark(&mut live,recipient,i)
+        run mark(&mut live,amount,i)
+      }
+      Flat.StaticQuery{target,..} => {
+        if creating {fail AssemblyError.InvalidProgram}
+        live.set(i,true)
+        run mark(&mut live,target,i)
+      }
+      Flat.Send{target,amount,..} => {
         if creating {fail AssemblyError.InvalidProgram}
         live.set(i,true)
         run mark(&mut live,target,i)
         run mark(&mut live,amount,i)
+      }
+      Flat.Assume{condition,take} => {
+        if creating {fail AssemblyError.InvalidProgram}
+        live.set(i,take)
+        if take {run mark(&mut live,condition,i)}
       }
       Flat.Guard{failure,words,count,..} => {
         let at=u32.toUsize(words)
@@ -136,15 +178,17 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
       _ => {fail AssemblyError.InvalidProgram}
     }
   }
+  i=start
   while i<n {
     if live.get(i) {
+      let first=code.length()
       let mut returns=true
       match p.nodes.get(i) {
         Flat.Parameter{index} => {
           run readArgument(&mut code.*,u32.toUsize(index),creating,runtimeSize,i*32)
         }
         Flat.Constant{value} => {run code.append(Instruction.Push{value:value})}
-        Flat.Environment{fact} => {run op(&mut code.*,if fact==Fact.Value {Opcode.Callvalue} else {Opcode.Caller})}
+        Flat.Environment{fact} => {run op(&mut code.*,if fact==Fact.Value {Opcode.Callvalue} else if fact==Fact.Caller {Opcode.Caller} else if fact==Fact.Timestamp {Opcode.Timestamp} else {Opcode.Selfbalance})}
         Flat.MappingSlot{key,base} => {
           run readLocal(&mut code.*,key)
           run push(&mut code.*,n*32)
@@ -156,7 +200,130 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           run push(&mut code.*,n*32)
           run op(&mut code.*,Opcode.Keccak256)
         }
-        Flat.Send{target,amount} => {
+        Flat.OptionalWordCall{target,selector,recipient,amount,reason,size} => {
+          let emptyFailure=Label{index:labels.*}
+          let tokenFailure=Label{index:labels.*+1}
+          let complete=Label{index:labels.*+2}
+          labels.*=labels.*+3
+          let scratch=32*n
+          run push(&mut code.*,u32.toUsize(selector))
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Mstore)
+          run readLocal(&mut code.*,recipient)
+          run push(&mut code.*,scratch+32)
+          run op(&mut code.*,Opcode.Mstore)
+          run readLocal(&mut code.*,amount)
+          run push(&mut code.*,scratch+64)
+          run op(&mut code.*,Opcode.Mstore)
+          run push(&mut code.*,0)
+          run push(&mut code.*,0)
+          run push(&mut code.*,68)
+          run push(&mut code.*,scratch+28)
+          run push(&mut code.*,0)
+          run readLocal(&mut code.*,target)
+          run op(&mut code.*,Opcode.Gas)
+          run op(&mut code.*,Opcode.Call)
+          run push(&mut code.*,4096)
+          run op(&mut code.*,Opcode.Returndatasize)
+          run op(&mut code.*,Opcode.Gt)
+          run branch(&mut code.*,emptyFailure)
+          run op(&mut code.*,Opcode.Iszero)
+          run branch(&mut code.*,tokenFailure)
+          run op(&mut code.*,Opcode.Returndatasize)
+          run op(&mut code.*,Opcode.Iszero)
+          run branch(&mut code.*,complete)
+          run push(&mut code.*,32)
+          run op(&mut code.*,Opcode.Returndatasize)
+          run op(&mut code.*,Opcode.Lt)
+          run branch(&mut code.*,emptyFailure)
+          run push(&mut code.*,32)
+          run push(&mut code.*,0)
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Returndatacopy)
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Mload)
+          run branch(&mut code.*,complete)
+          run code.append(Instruction.Mark{label:tokenFailure})
+          let mut at:usize=0
+          while at<u32.toUsize(size) {
+            let mut block:[u8;32]=[0;32]
+            let mut j:usize=0
+            while j<32 && at+j<u32.toUsize(size) {
+              block[j]=p.bytes.get(u32.toUsize(reason)+at+j)
+              j=j+1
+            }
+            run code.append(Instruction.Push{value:Word.fromBytes(&block)})
+            run push(&mut code.*,scratch+at)
+            run op(&mut code.*,Opcode.Mstore)
+            at=at+j
+          }
+          run push(&mut code.*,u32.toUsize(size))
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Revert)
+          run code.append(Instruction.Mark{label:emptyFailure})
+          run push(&mut code.*,0)
+          run push(&mut code.*,0)
+          run op(&mut code.*,Opcode.Revert)
+          run code.append(Instruction.Mark{label:complete})
+          returns=false
+        }
+        Flat.StaticQuery{target,selector,selfArgument,addressResult,prefix} => {
+          let bounded=Label{index:labels.*}
+          let success=Label{index:labels.*+1}
+          let bad=Label{index:labels.*+2}
+          let decoded=Label{index:labels.*+3}
+          labels.*=labels.*+4
+          let scratch=32*n
+          run push(&mut code.*,u32.toUsize(selector))
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Mstore)
+          if selfArgument {
+            run op(&mut code.*,Opcode.Address)
+            run push(&mut code.*,scratch+32)
+            run op(&mut code.*,Opcode.Mstore)
+          }
+          // The output is copied only once the decoder has accepted its size.
+          run push(&mut code.*,0)
+          run push(&mut code.*,0)
+          run push(&mut code.*,if selfArgument {36} else {4})
+          run push(&mut code.*,scratch+28)
+          run readLocal(&mut code.*,target)
+          run op(&mut code.*,Opcode.Gas)
+          run op(&mut code.*,Opcode.Staticcall)
+          run boundReply(&mut code.*,bounded)
+          run code.append(Instruction.Mark{label:bad})
+          run push(&mut code.*,0)
+          run push(&mut code.*,0)
+          run op(&mut code.*,Opcode.Revert)
+          run bubbleFailure(&mut code.*,bounded,success)
+          run push(&mut code.*,32)
+          run op(&mut code.*,Opcode.Returndatasize)
+          if prefix {
+            run op(&mut code.*,Opcode.Lt)
+            run op(&mut code.*,Opcode.Iszero)
+          } else {run op(&mut code.*,Opcode.Eq)}
+          run branch(&mut code.*,decoded)
+          run code.append(Instruction.PushLabel{label:bad})
+          run op(&mut code.*,Opcode.Jump)
+          run code.append(Instruction.Mark{label:decoded})
+          run push(&mut code.*,32)
+          run push(&mut code.*,0)
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Returndatacopy)
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Mload)
+          if addressResult && prefix {
+            let mask=Word.fromU64(1).shiftLeft(Word.fromU64(160)).wrappingSub(Word.fromU64(1))
+            run code.append(Instruction.Push{value:mask})
+            run op(&mut code.*,Opcode.And)
+          } else if addressResult {
+            run code.append(Instruction.Dup{depth:1})
+            run push(&mut code.*,160)
+            run op(&mut code.*,Opcode.Shr)
+            run branch(&mut code.*,bad)
+          }
+        }
+        Flat.Send{target,amount,stipend} => {
           let bounded=Label{index:labels.*}
           let success=Label{index:labels.*+1}
           labels.*=labels.*+2
@@ -165,29 +332,28 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
             arg=arg+1}
           run readLocal(&mut code.*,amount)
           run readLocal(&mut code.*,target)
-          run op(&mut code.*,Opcode.Gas)
+          if stipend {
+            run readLocal(&mut code.*,amount)
+            run op(&mut code.*,Opcode.Iszero)
+            run push(&mut code.*,2300)
+            run op(&mut code.*,Opcode.Mul)
+          } else {run op(&mut code.*,Opcode.Gas)}
           run op(&mut code.*,Opcode.Call)
-          run push(&mut code.*,4096)
-          run op(&mut code.*,Opcode.Returndatasize)
-          run op(&mut code.*,Opcode.Gt)
-          run op(&mut code.*,Opcode.Iszero)
-          run branch(&mut code.*,bounded)
+          run boundReply(&mut code.*,bounded)
           run push(&mut code.*,0)
           run push(&mut code.*,0)
           run op(&mut code.*,Opcode.Revert)
-          run code.append(Instruction.Mark{label:bounded})
-          run branch(&mut code.*,success)
-          run op(&mut code.*,Opcode.Returndatasize)
-          run push(&mut code.*,0)
-          run push(&mut code.*,0)
-          run op(&mut code.*,Opcode.Returndatacopy)
-          run op(&mut code.*,Opcode.Returndatasize)
-          run push(&mut code.*,0)
-          run op(&mut code.*,Opcode.Revert)
-          run code.append(Instruction.Mark{label:success})
+          run bubbleFailure(&mut code.*,bounded,success)
           returns=false
         }
-        Flat.Guard{failure,selector,words,count} => {
+        Flat.Assume{condition,take} => {
+          if !take || alternate.index==u32.MAX {fail AssemblyError.InvalidProgram}
+          run readLocal(&mut code.*,condition)
+          run op(&mut code.*,Opcode.Iszero)
+          run branch(&mut code.*,alternate)
+          returns=false
+        }
+        Flat.Guard{failure,prefixed,selector,words,count} => {
           let ok=Label{index:labels.*}
           labels.*=labels.*+1
           run readLocal(&mut code.*,failure)
@@ -204,7 +370,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
             run op(&mut code.*,Opcode.Mstore)
             j=j+1
           }
-          run push(&mut code.*,4+j*32)
+          run push(&mut code.*,if prefixed {4+j*32} else {0})
           run push(&mut code.*,scratch+28)
           run op(&mut code.*,Opcode.Revert)
           run code.append(Instruction.Mark{label:ok})
@@ -253,6 +419,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
         }
         _ => {fail AssemblyError.InvalidProgram}
       }
+      if creating && !returns {run ranges.append(EffectRange{node:i,first:first,limit:code.length()})}
       if returns {
         run push(&mut code.*,i*32)
         run op(&mut code.*,Opcode.Mstore)
@@ -270,7 +437,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
   }
 }
 
-effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+effect fn creation(m:&Method,runtime:&[u8],ranges:&mut List<EffectRange>) -> List<u8> ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let mut effects=false
   let mut i:usize=0
   while i<m.value.nodes.length() {
@@ -301,7 +468,7 @@ effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfM
   run branch(&mut code,rejected)
   run addressChecks(m,&mut code,rejected,true,runtime.length)
   let mut labels:u32=2
-  run action(m,&mut code,true,runtime.length,&mut labels)
+  run action(m,&mut code,true,runtime.length,&mut labels,Label{index:u32.MAX},0,0,&mut ranges.*)
   run push(&mut code,runtime.length)
   run push(&mut code,1)
   run code.append(Instruction.PushLabel{label:data})
@@ -330,6 +497,8 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
   run push(&mut code,224)
   run op(&mut code,Opcode.Shr)
   let mut labels=usize.toU32(contract.methods.length()+1)
+  let mut methods=List<usize>.make()
+  let mut effects=List<EffectRange>.make()
   let mut i:usize=0
   while i<contract.methods.length() {
     let m=&contract.methods.asSlice()[i]
@@ -346,23 +515,53 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
   i=0
   while i<contract.methods.length() {
     let m=&contract.methods.asSlice()[i]
+    run methods.append(code.length())
     run code.append(Instruction.Mark{label:Label{index:usize.toU32(i+1)}})
     run op(&mut code,Opcode.Pop)
     if !m.payable {
       run op(&mut code,Opcode.Callvalue)
       run branch(&mut code,rejected)
     }
-    run op(&mut code,Opcode.Calldatasize)
-    run push(&mut code,4+32*m.value.parameters)
-    run op(&mut code,Opcode.Eq)
-    run op(&mut code,Opcode.Iszero)
+    if m.padded {
+      run push(&mut code,4)
+      run op(&mut code,Opcode.Calldatasize)
+      run op(&mut code,Opcode.Lt)
+    } else {
+      run op(&mut code,Opcode.Calldatasize)
+      run push(&mut code,4+32*m.value.parameters)
+      run op(&mut code,Opcode.Eq)
+      run op(&mut code,Opcode.Iszero)
+    }
     run branch(&mut code,rejected)
     run addressChecks(m,&mut code,rejected,false,0)
-    run action(m,&mut code,false,0,&mut labels)
+    if m.alternate==usize.MAX {
+      run action(m,&mut code,false,0,&mut labels,Label{index:u32.MAX},0,0,&mut effects)
+    } else {
+      if m.alternate>=contract.branches.length() {fail AssemblyError.InvalidProgram}
+      let other=&contract.branches.asSlice()[m.alternate]
+      let tag=Label{index:labels}
+      labels=labels+1
+      let mut split:usize=0
+      while split<m.value.nodes.length() {
+        if let Flat.Assume{take,..}=m.value.nodes.get(split) {
+          if !take {fail AssemblyError.InvalidProgram}
+          break
+        }
+        split=split+1
+      }
+      if split>=m.value.nodes.length() || split>=other.value.nodes.length() {fail AssemblyError.InvalidProgram}
+      if let Flat.Assume{take,..}=other.value.nodes.get(split) {if take {fail AssemblyError.InvalidProgram}} else {fail AssemblyError.InvalidProgram}
+      // Both arms were specialized up to this same source match. Materialize
+      // every prefix local once so either suffix can use it. Calls, writes and
+      // logs in the common prefix execute exactly once.
+      run action(m,&mut code,false,0,&mut labels,tag,split,0,&mut effects)
+      run code.append(Instruction.Mark{label:tag})
+      run action(other,&mut code,false,0,&mut labels,Label{index:u32.MAX},0,split+1,&mut effects)
+    }
     i=i+1
   }
   let runtime=run E.assemble(&code)
   if runtime.length()>24576 {fail AssemblyError.InvalidProgram}
-  let init=run creation(&contract.initializer,runtime.asSlice())
-  return Image{creation:move init,runtime:move runtime}
+  let init=run creation(&contract.initializer,runtime.asSlice(),&mut effects)
+  return Image{creation:move init,runtime:move runtime,initEffects:move effects,methodStarts:move methods}
 }

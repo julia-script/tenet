@@ -130,8 +130,9 @@ def check_templates(run, project, no_tools):
 
     vault = project / "wrong-trace-evidence"
     shutil.copytree(ROOT / "examples/vault", vault)
-    trace = vault / "TRACE.tenet"
-    trace.write_text(trace.read_text().replace("L.Vault.moves.pays_its_caller()", "L.Vault.moves.only_you_withdraw()"))
+    trace = vault / "CLIENT.tenet"
+    client = (ROOT / "tools/fixtures/uniform-vault-observers.tenet").read_text()
+    trace.write_text(client.replace("L.execution.stretches.pays_its_caller(", "L.execution.stretches.only_you_withdraw("))
     assert "native type check rejected" in run("prove", "--check-only", trace, env=no_tools, success=False)
 
     families = project / "recursive-families.tenet"
@@ -2342,7 +2343,12 @@ def check_register(artifact):
     # write their ABI results to memory. The captured old field stays on stack.
     runtime_bytes = bytes.fromhex(artifact["deployedBytecode"][2:])
     ops = [runtime_bytes[pc] for pc in instructions(runtime_bytes)]
-    assert ops.count(0x55) == 3 and ops.count(0x52) == 2 and 0x51 not in ops
+    assert ops.count(0x55) == 3
+    if artifact["manifest"]["backend"] == "checked-book":
+        assert artifact["manifest"]["refinement"] == "trusted-validator"
+    else:
+        assert ops.count(0x52) == 2 and 0x51 not in ops
+        assert artifact["manifest"]["validationScope"] == "payable-word-storage-v2"
     check_solc_layout(artifact, "uint256 value; uint256 previous;")
     state, account, sender, tx, vm, runtime = deploy_cancun(artifact)
     layout = artifact["storageLayout"]["storage"]
@@ -2352,7 +2358,6 @@ def check_register(artifact):
     assert constructor == {"type": "constructor", "inputs": [], "stateMutability": "nonpayable"}
     assert entry["name"] == "advance" and entry["stateMutability"] == "nonpayable" and not entry["outputs"]
     assert credit["stateMutability"] == "payable" and credit["inputs"] == []
-    assert artifact["manifest"]["validationScope"] == "payable-word-storage-v2"
     assert current["stateMutability"] == previous["stateMutability"] == "view"
 
     def call(signature, args=(), static=False, value=0):
@@ -2821,6 +2826,28 @@ def check_lsp(exe):
     assert shutdown == {"jsonrpc": "2.0", "id": -2, "result": None}
 
 
+EQUATION_LAW = """import Base
+import ./math.tenet as Math
+law double_is_add:
+  for +x: Word(256n)
+  {Math.double(x) == Word.add(256n, x, x) : Word(256n)}
+"""
+EQUATION_PROOF = """import Base
+import ./LAWS.tenet as Laws
+def Laws.double_is_add(x):
+  {==}
+"""
+
+
+# These controls exercise explicit, separately supplied equation proofs and
+# their dependency reports. The published Math project uses entry receipts.
+def equation_project(path):
+    path.mkdir()
+    shutil.copyfile(ROOT / "examples/word-views/math.tenet", path / "math.tenet")
+    (path / "LAWS.tenet").write_text(EQUATION_LAW)
+    (path / "PROOF.tenet").write_text(EQUATION_PROOF)
+
+
 def main():
     if not os.environ.get("TENET_BEND"):
         raise SystemExit("set TENET_BEND to the pinned Bend checkout")
@@ -2831,7 +2858,7 @@ def main():
         shutil.copy2(ROOT / "build/x86_64-unknown-linux-gnu/dev/tenet", exe)
         check_lsp(exe)
         project = work / "project with spaces"
-        shutil.copytree(ROOT / "examples/word-views", project)
+        equation_project(project)
 
         def run(*args, success=True, env=None):
             result = subprocess.run([exe, *args], cwd=project, capture_output=True, text=True, env=env)
@@ -3254,6 +3281,22 @@ def main():
         run("build", success=False)
         project = work / "register"
         shutil.copytree(ROOT / "examples/register", project)
+        # Extend an equation-based contract to exercise the bootstrap emitter's
+        # swap and Address ABI paths independently of the receipt-law compiler.
+        (project / "LAWS.tenet").write_text("""import Base
+import ./register.tenet as R
+law saved:
+  for +s: R.Register
+  for delta: Word(256n)
+  {R.last(R.advance(s,delta)) == R.current(s) : Word(256n)}
+""")
+        (project / "PROOF.tenet").write_text("""import Base
+import ./register.tenet as R
+import ./LAWS.tenet as L
+def L.saved(s,delta):
+  match s:
+    case R.Register{value,previous}: {==}
+""")
         run("build", "--release")
         artifact = project / "tenet-artifact.json"
         image = artifact.read_bytes()
@@ -3655,7 +3698,7 @@ law empty_sum:
             assert artifact.read_bytes() == previous
 
         project = work / "trust"
-        shutil.copytree(ROOT / "examples/word-views", project)
+        equation_project(project)
         proof = project / "PROOF.tenet"
         laws = project / "LAWS.tenet"
         sources = project / "oracles.tenet"
@@ -3790,9 +3833,9 @@ def preserve?(~A: Data,x: A) -> A: x
         assert artifact.read_bytes() == accepted
         run("prove", "--allow-unsafe", "PROOF.tenet", success=False)
         # A direct prelude dependency has no project-local marker to trigger discovery.
-        laws.write_text((ROOT / "examples/word-views/LAWS.tenet").read_text() +
+        laws.write_text(EQUATION_LAW +
                         '\nlaw builtin_effect:\n  {IO.print("") == IO.print("") : IO(Unit)}\n')
-        proof.write_text((ROOT / "examples/word-views/PROOF.tenet").read_text() +
+        proof.write_text(EQUATION_PROOF +
                          "\ndef Laws.builtin_effect(): {==}\n")
         assert "--allow-unsafe" in run("build", success=False)
         assert artifact.read_bytes() == accepted
@@ -4072,13 +4115,28 @@ def L.initialized(payment): {==}
         ])
         source = project / "main.tenet"
         original = source.read_text()
-        source.write_text(original.replace("payable init", "init"))
-        run("build", "--release")
         checked = artifact.read_bytes()
-        check_constructor(json.loads(checked), False)
+        source.write_text(original.replace("payable init", "init"))
+        run("build", success=False)
+        assert artifact.read_bytes() == checked
         source.write_text(original.replace("self.second := end", "self.second := start"))
         run("build", success=False)
         assert artifact.read_bytes() == checked
+
+        # Changing payability changes the source receipt. Exercise the original
+        # nonpayable ABI control with its own constructor state equation.
+        source.write_text(original.replace("payable init", "init"))
+        (project / "LAWS.tenet").write_text("""import Base
+import ./main.tenet as V
+law deployed_state:
+  for +payment: Word(256n)
+  for +a: Word(256n)
+  for +b: Word(256n)
+  {V.initial_state(payment,a,b) == V.Seed{a,b,payment,Word.not(256n,Word.zero(256n))} : V.Seed}
+""")
+        (project / "PROOF.tenet").write_text("import Base\nimport ./LAWS.tenet as L\ndef L.deployed_state(payment,a,b): {==}\n")
+        run("build", "--release")
+        check_constructor(json.loads(artifact.read_bytes()), False)
         project = work / "bit-layout"
         shutil.copytree(ROOT / "examples/bit-layout", project)
         run("build")
