@@ -138,13 +138,20 @@ def check_protocol():
         assert candidate_verdict(outcome) is expected, diag
 
 
-def validate(tool, proof, temp, creation, runtime):
+def validate(tool, claim, temp, creation, runtime):
     create_file, runtime_file = temp / "creation.bin", temp / "runtime.bin"
     create_file.write_bytes(creation)
     runtime_file.write_bytes(runtime)
-    proc = subprocess.run([tool, "validate-image", proof, create_file, runtime_file],
+    proc = subprocess.run([tool, "validate-image", *claim, create_file, runtime_file],
                           capture_output=True, text=True, timeout=180)
-    verdict = candidate_verdict(proc)
+    if claim[0] == "--book":
+        if proc.returncode == 0 and proc.stdout.splitlines() == ["bytecode refinement checked"]:
+            return True
+        if proc.returncode == 1 and proc.stderr.strip() == "bytecode refinement rejected":
+            return False
+        verdict = None
+    else:
+        verdict = candidate_verdict(proc)
     if verdict is not None:
         return verdict
     raise RuntimeError(f"candidate checker failed ({proc.returncode})\n{proc.stderr}\n{proc.stdout}")
@@ -154,6 +161,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tenet", type=Path, default=Path(os.environ.get("TENET", "build/x86_64-unknown-linux-gnu/dev/tenet")))
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--checked-books", nargs=2, type=Path, metavar=("SEED", "REGISTER"),
+                        help="lower and validate the original constructor and register kernel books")
     args = parser.parse_args()
     check_protocol()
     tool = args.tenet.resolve()
@@ -163,16 +172,22 @@ def main():
     wrong_constructor_value = False
     with tempfile.TemporaryDirectory(prefix="tenet-bytecode-") as directory:
         temp = Path(directory)
-        for project in ("constructor", "register"):
+        for index, project in enumerate(("constructor", "register")):
             proof = ROOT / "examples" / project / "PROOF.tenet"
             artifact = temp / (project + ".json")
-            subprocess.run([tool, "build", proof, "-o", artifact], check=True)
+            if args.checked_books:
+                book = args.checked_books[index].resolve()
+                claim = ["--book", book]
+                subprocess.run([tool, "lower-book", book, "-o", artifact], check=True)
+            else:
+                claim = [proof]
+                subprocess.run([tool, "build", proof, "-o", artifact], check=True)
             obj = json.loads(artifact.read_text())
             runtime = bytes.fromhex(obj["deployedBytecode"][2:])
             creation = bytes.fromhex(obj["bytecode"][2:])
             assert runtime and creation.endswith(runtime)
             prefix = creation[:-len(runtime)]
-            if not validate(tool, proof, temp, creation, runtime):
+            if not validate(tool, claim, temp, creation, runtime):
                 raise RuntimeError(f"unmodified {project} failed refinement")
             expected = observe(project, prefix, runtime)
             assert expected["creation"][1] and not expected["creation"][0][0]
@@ -197,7 +212,7 @@ def main():
                     status = "indistinguishable"
                 else:
                     stats["kept"] += 1
-                    status = "survived" if validate(tool, proof, temp, init + code, code) else "rejected"
+                    status = "survived" if validate(tool, claim, temp, init + code, code) else "rejected"
                 stats[status] += 1
                 results.append(dict(project=project, section=item.section, pc=item.pc,
                                     replacement=item.replacement.hex(), family=item.family,
