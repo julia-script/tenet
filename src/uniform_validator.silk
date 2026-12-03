@@ -8,6 +8,7 @@ import flat { Flat }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
 import silk.core.effect { Effect }
+import silk.core.option { Option }
 import silk.core.result { Result }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -69,6 +70,15 @@ effect fn destinations(code:&[u8]) -> List<bool> ! OutOfMemoryError ? &mut Alloc
   return move dest
 }
 
+// A nonempty child byte sequence needs a real recorded copy. Every host
+// integer, including usize.MAX, is a possible numeric operand of REVERT.
+pub fn copiedAt(copied:Option<usize>,offset:usize) -> bool {
+  return match copied {
+    Option<usize>.Some{value} => value==offset
+    Option<usize>.None => false
+  }
+}
+
 effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
                method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,reply:Reply,failure:usize,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
   let mut arena=Arena.make()
@@ -87,7 +97,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
   let staticFailure=readOnly && (desired.writes.length()!=0 || desired.logs.length()!=0)
   let mut called=false
   let mut replyLength=zero
-  let mut copied=W.OTHER
+  let mut copied=Option<usize>.none()
   let mut memory=List<Byte>.make()
   let mut stack=List<usize>.make()
   let mut seen=List<bool>.make()
@@ -101,7 +111,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
     pc=pc+1
     // A variable-length copy is an opaque region. Its only supported consumer
     // is an exact whole-buffer REVERT. Never read old memory underneath it.
-    if copied!=W.OTHER && !(op>=0x5f && op<=0x9f) && op!=0x3d && op!=0x50 && op!=0xfd {fail Refusal.Unsupported}
+    if copied.isSome() && !(op>=0x5f && op<=0x9f) && op!=0x3d && op!=0x50 && op!=0xfd {fail Refusal.Unsupported}
     if op>=0x5f && op<=0x7f {
       let count=u8.toUsize(op)-0x5f
       if count>code.length-pc {fail Refusal.Unsupported}
@@ -202,7 +212,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       if source!=zero || count!=replyLength || !called || reply.size==ReplySize.Oversize {fail Refusal.Unsupported}
       if count!=zero {
         if destination>LIMIT-4096 {fail Refusal.Unsupported}
-        copied=destination
+        copied=Option<usize>.some(destination)
       }
     } else if op==0x50 {drop run pop(&mut stack)}
     else if op==0x51 || op==0x52 || op==0x53 {
@@ -257,7 +267,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let size=run pop(&mut stack)
       if called!=(desired.target!=W.OTHER) {return false}
       if op==0xfd && desired.target!=W.OTHER && desired.callRejected {
-        if desired.bubble {return size==replyLength && offset==copied}
+        if desired.bubble {return size==replyLength && copiedAt(copied,offset)}
         return size==zero
       }
       let count=run arena.literal(size)
