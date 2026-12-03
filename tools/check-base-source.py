@@ -154,15 +154,23 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
         source.write_text(trace.replace(original, bad))
         run(["bun", frontend / "main.ts", source, "--check-only"], directory, success=False)
         print(f"{len(roots)} original frame declarations and the Frame.sound negative checked")
-        modules = {"trace": "Frame", "numbers": "Numbers", "chain": "Chain"}
+        modules = {"trace": "Frame", "numbers": "Numbers", "chain": "Chain",
+                   "abi": "ABI", "boolean_abi": "BoolABI"}
         for module, templates, old, new in [
             ("chain", ("sound", "deployed"), "move_good(S, T, I, tr, t0, s, b, t, v, h, ok)",
              "Unit{}"),
             ("observations", ("every", "deployed"), "move_inv(S,I,st,b,t,v,seen,ok)",
              "Unit{}"),
+            ("runtime", ("keeps__gate", "moves__gate"),
+             "case True{}: h\n    case False{}: Unit{}\n\ndef moves_gate",
+             "case True{}: Unit{}\n    case False{}: Unit{}\n\ndef moves_gate"),
+            ("segments", ("at", "deployed"),
+             "h => same => at(S,T,I,tr,R,entry,gifts,keeps,moves,share,p,mid,mb,C.Batch{},clear,e,args,mid,h)",
+             "h => same => Unit{}"),
         ]:
-            original = (ROOT / f"base/{module}.bend").read_text()
-            native_source = re.sub(r"\./(trace|numbers|chain)\.bend",
+            extension = "tenet" if module == "runtime" else "bend"
+            original = (ROOT / f"base/{module}.{extension}").read_text()
+            native_source = re.sub(r"\./(trace|numbers|chain|abi|boolean_abi)\.bend",
                                    lambda m: "Tenet." + modules[m[1]], original)
             source.write_text(native_source)
             run([tenet, "prove", "--check-only", source], directory, native_env)

@@ -14,6 +14,7 @@ MODULES = [
     ("sums.bend", "Sums", "Su"),
     ("debits.bend", "Debits", "D"),
     ("chain.bend", "Chain", "C"),
+    ("segments.bend", "Segments", "Seg"),
     ("runtime.tenet", "Runtime", "RT"),
     ("observations.bend", "Observations", "O"),
     ("division.bend", "Division", "Div"),
