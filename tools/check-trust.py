@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 from urllib.parse import unquote
@@ -125,6 +126,29 @@ def compare(project, oracle, exe, bend, native, reference, foreign):
         assert output.read_bytes() == before
 
 
+def structured(directory, exe, env, native):
+    project = directory / "indicator"
+    shutil.copytree(ROOT / "examples/indicator", project)
+    proof = project / "PROOF.tenet"
+    source = proof.read_text()
+    for name in ["keeps", "moves"]:
+        source = source.replace(f"def {name}(", f"@unsafe\ndef {name}(")
+    proof.write_text(source)
+    strict = run([exe, "build"], project, env, False)
+    deps = json.loads(re.search(r"requiring --allow-unsafe: (\[.*\])", strict)[1])
+    assert {d["name"]: [law["name"] for law in d["laws"]] for d in deps} == {"keeps": ["dark"], "moves": ["stable"]}, deps
+    run([exe, "build", "--allow-unsafe"], project, env)
+    assert json.loads((project / "tenet-artifact.json").read_text())["manifest"]["unsafe"] == deps
+    vault = directory / "vault"
+    shutil.copytree(ROOT / "examples/vault", vault)
+    proof = vault / "PROOF.tenet"
+    proof.write_text(proof.read_text().replace("def start(", "@unsafe\ndef start("))
+    strict = run([exe, "build"], vault, native, False)
+    deps = json.loads(re.search(r"requiring --allow-unsafe: (\[.*\])", strict)[1])
+    assert {d["name"]: [law["name"] for law in d["laws"]] for d in deps} == {"start": ["owed_is_sum", "solvent"]}, deps
+    print("generated invariant and movement proof dependencies attributed to their authored laws")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tenet", type=Path, required=True)
@@ -150,6 +174,7 @@ def main():
             for name, body in sources.items():
                 (project / name).write_text(body)
             compare(project, oracle, exe, bend, native, reference, foreign)
+        structured(Path(tmp), exe, reference, native)
 
 
 if __name__ == "__main__":

@@ -16,15 +16,56 @@ import silk.text.string { String }
 pub struct Node {
   pub key:Bytes, pub name:Bytes, pub module:usize, pub owner:Bytes,
   pub kind:Bytes, pub root:bool, pub deployed:bool, pub law:bool, pub spec:bool,
-  pub base:bool, pub impure:bool, pub concrete:bool, pub refs:List<usize>,
+  pub base:bool, pub impure:bool, pub concrete:bool, pub refs:List<usize>, pub proofs:List<usize>,
 }
 
 pub fn node() -> Node {
   return Node{key:Bytes.make(),name:Bytes.make(),module:usize.MAX,owner:Bytes.make(),kind:Bytes.make(),
-    root:false,deployed:false,law:false,spec:false,base:false,impure:false,concrete:false,refs:List<usize>.make()}
+    root:false,deployed:false,law:false,spec:false,base:false,impure:false,concrete:false,refs:List<usize>.make(),proofs:List<usize>.make()}
 }
 
 pub struct Decision {pub report:Bytes,pub actions:Bytes,pub error:Bytes}
+pub struct Proof {pub module:usize,pub human:Bytes,pub obligation:Bytes}
+pub struct Build {pub ceiling:List<Bytes>,pub proofs:List<Proof>}
+pub fn build() -> Build {return Build{ceiling:List<Bytes>.make(),proofs:List<Proof>.make()}}
+
+/// Structured invariants are discharged by the three rules of the combined
+/// invariant. Each transition has its own movement rule. These associations
+/// attribute proof dependencies. Deployed reachability uses declaration edges.
+pub effect fn structured(state:&mut Build,module:usize,contract:&[u8],human:&[u8],transition:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  let count:usize=if transition {1} else {3}
+  while i<count {
+    let mut key=run Bytes.copy(contract)
+    run key.append(if transition {b".moves."} else if i==0 {b".init"} else if i==1 {b".gift"} else {b".step"})
+    if transition {run key.append(human)}
+    run state.proofs.append(Proof{module:module,human:run Bytes.copy(human),obligation:move key})
+    i=i+1
+  }
+}
+
+pub effect fn attribute(nodes:&mut List<Node>,state:&Build,comparison:bool) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<state.proofs.length() {
+    let p=&state.proofs.asSlice()[i]
+    let mut human=usize.MAX
+    let mut proof=usize.MAX
+    let mut j:usize=0
+    while j<nodes.length() {
+      let n=&nodes.asSlice()[j]
+      if n.module==p.module {
+        if n.law && equal(n.name.asSlice(),p.human.asSlice()) {human=j}
+        if n.root && equal(n.name.asSlice(),p.obligation.asSlice()) {proof=j}
+      }
+      j=j+1
+    }
+    if human!=usize.MAX && proof!=usize.MAX {run nodes.asMutSlice()[human].proofs.append(proof)}
+    else if !(comparison && human==usize.MAX && proof==usize.MAX) {return false}
+    i=i+1
+  }
+  return true
+}
+
 pub enum GraphError { Invalid }
 
 effect fn boolean(record:&Value,name:string) -> bool ! GraphError {
@@ -230,7 +271,10 @@ pub effect fn decide(nodes:&[Node],allow:bool,comparison:bool,ceiling:&mut List<
     let mut j:usize=0
     while j<laws.length() {
       let law=laws.get(j)
-      if dependents.get(law) {
+      let obligations=nodes[law].proofs.asSlice()
+      let mut k:usize=0
+      while k<obligations.length && !dependents.get(obligations[k]) {k=k+1}
+      if dependents.get(law) || k<obligations.length {
         if !first {run decision.report.append(b",")}
         run decision.report.append(b"{\"module\":")
         run number(&mut decision.report,nodes[law].module)

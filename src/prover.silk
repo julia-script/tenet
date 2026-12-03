@@ -357,15 +357,21 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
     return 1
   }
   let reportPath=run Path.join(scratch,"trust-report.json")
-  let mut ceiling=List<Bytes>.make()
+  let mut trustState=Trust.build()
   if build {
+    let mut i:usize=0
+    while i<inputs.properties.length() {
+      let property=&inputs.properties.asSlice()[i]
+      run Trust.structured(&mut trustState,property.module,inputs.contracts.asSlice()[0].name.asSlice(),property.name.asSlice(),property.transition)
+      i=i+1
+    }
     let mut lawSpans=run Bytes.copy(b"[")
     run lawSpans.append(inputs.laws.asSlice())
     run lawSpans.append(b"]")
     let spansPath=run Path.join(scratch,"trust-laws.json")
     run FileSystem.writeFile(&spansPath,lawSpans.asSlice())
   }
-  let nativeBookText=match move run checkedModule(scratch,dir,b"module0",verdict,build,allowUnsafe,&mut ceiling) {
+  let nativeBookText=match move run checkedModule(scratch,dir,b"module0",verdict,build,allowUnsafe,&mut trustState) {
     Option<Bytes>.Some{value} => move value
     Option<Bytes>.None => {
       let mut i:usize=0
@@ -433,7 +439,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
       }
       let testBook = run Path.join(scratch, "comparison.bend")
       run FileSystem.writeFile(&testBook, built.obligations.asSlice())
-      let certificate=run checkedModule(scratch,dir,b"comparison",verdict,build,allowUnsafe,&mut ceiling)
+      let certificate=run checkedModule(scratch,dir,b"comparison",verdict,build,allowUnsafe,&mut trustState)
       let verified=match move certificate {
         Option<Bytes>.Some{value} => move value
         Option<Bytes>.None => {run write(b"bytecode results did not verify against the source book\n",true)
@@ -468,9 +474,13 @@ effect fn frontendFacts(text:&[u8]) -> List<Trust.Node> ! Trust.GraphError | Jso
   return run Trust.fromFrontend(&parsed)
 }
 
-effect fn policy(scratch:&Path,nodes:&[Trust.Node],allow:bool,comparison:bool,ceiling:&mut List<Bytes>) -> bool
+effect fn policy(scratch:&Path,nodes:&mut List<Trust.Node>,allow:bool,comparison:bool,state:&mut Trust.Build) -> bool
   ! FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
-  let decision=run Trust.decide(nodes,allow,comparison,&mut ceiling.*)
+  if !(run Trust.attribute(&mut nodes.*, &state.*,comparison)) {
+    run write(b"unresolved structured law or generated proof obligation\n",true)
+    return false
+  }
+  let decision=run Trust.decide(nodes.asSlice(),allow,comparison,&mut state.ceiling)
   if decision.error.length()!=0 {
     run write(decision.error.asSlice(),true)
     run write(b"\n",true)
@@ -485,22 +495,22 @@ effect fn policy(scratch:&Path,nodes:&[Trust.Node],allow:bool,comparison:bool,ce
   return true
 }
 
-effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build:bool,allowUnsafe:bool,ceiling:&mut List<Bytes>) -> Option<Bytes>
+effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build:bool,allowUnsafe:bool,state:&mut Trust.Build) -> Option<Bytes>
   ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let comparison=equal(module,b"comparison")
-  let ceilingStart=ceiling.length()
+  let ceilingStart=state.ceiling.length()
   let mut sourceTrust=TrustNative.context(build)
   let attempt=run Effect.result(Surface.projectWithTrust(scratch,module,&mut sourceTrust))
   match move attempt {
     Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Success{value} => {
       if build {
-        let graph=match move run Effect.result(TrustNative.graph(&value,&sourceTrust,comparison)) {
+        let mut graph=match move run Effect.result(TrustNative.graph(&value,&sourceTrust,comparison)) {
           Result<List<Trust.Node>,Trust.GraphError | OutOfMemoryError>.Success{value:nodes} => move nodes
           Result<List<Trust.Node>,Trust.GraphError | OutOfMemoryError>.Failure{error} => {drop error
             run write(b"unresolved native trust declaration or invalid @spec definition\n",true)
             return Option<Bytes>.none()}
         }
-        if !(run policy(scratch,graph.asSlice(),allowUnsafe,comparison,&mut ceiling.*)) {return Option<Bytes>.none()}
+        if !(run policy(scratch,&mut graph,allowUnsafe,comparison,&mut state.*)) {return Option<Bytes>.none()}
       }
       let stack=KernelStack.acquire()
       let checked=run Effect.result(checkBook(&value))
@@ -519,7 +529,7 @@ effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build
           }
           if !marked {run write(b"SOME PROOFS FAIL\n",true)
             return Option<Bytes>.none()}
-          while ceiling.length()>ceilingStart {drop ceiling.pop()}
+          while state.ceiling.length()>ceilingStart {drop state.ceiling.pop()}
         }
       }
     }
@@ -552,13 +562,13 @@ effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build
     if !(run frontendExport(scratch,&checker,source.asSlice(),b"facts")) {return Option<Bytes>.none()}
     let path=run Path.join(scratch,"trust-graph.json")
     let input=run FileSystem.readFile(&path)
-    let graph=match move run Effect.result(frontendFacts(input.asSlice())) {
+    let mut graph=match move run Effect.result(frontendFacts(input.asSlice())) {
       Result<List<Trust.Node>,Trust.GraphError | JsonError | OutOfMemoryError>.Success{value} => move value
       Result<List<Trust.Node>,Trust.GraphError | JsonError | OutOfMemoryError>.Failure{error} => {drop error
         run write(b"invalid resolved frontend trust graph\n",true)
         return Option<Bytes>.none()}
     }
-    if !(run policy(scratch,graph.asSlice(),allowUnsafe,comparison,&mut ceiling.*)) {return Option<Bytes>.none()}
+    if !(run policy(scratch,&mut graph,allowUnsafe,comparison,&mut state.*)) {return Option<Bytes>.none()}
     if !(run frontendExport(scratch,&checker,source.asSlice(),b"materialize")) {return Option<Bytes>.none()}
   } else if !(run frontendExport(scratch,&checker,source.asSlice(),b"proof")) {return Option<Bytes>.none()}
   // The pinned CLI's proof-wide unsafe/foreign policy is distinct from a
