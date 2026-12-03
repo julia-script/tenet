@@ -152,6 +152,17 @@ fn reservedBase(name:&[u8],constructorName:bool) -> bool {
 fn baseName(name:&[u8]) -> bool {
   return equal(name,b"Sigma") || equal(name,b"Equal") || equal(name,b"U32") || equal(name,b"Empty") || equal(name,b"Maybe") || equal(name,b"List") || equal(name,b"Pair") || equal(name,b"Exists") || equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
 }
+// Names such as Call.withdraw are local to the contract module. Imports
+// add one namespace level (W.Call.withdraw) without changing the kernel tag.
+effect fn constructorKey(st:&State,m:&Module,first:&[u8],rest:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  if rest.length==0 {return run qualified(st,m.name.asSlice(),first)}
+  let module=owner(m,first)
+  if module.length!=0 {return run qualified(st,module,rest)}
+  let mut local=run Bytes.copy(first)
+  run local.append(b".")
+  run local.append(rest)
+  return run qualified(st,m.name.asSlice(),local.asSlice())
+}
 effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! ElabError | OutOfMemoryError ? &mut Allocator {
   if take(&mut c.*,b".") {
     let member=run symbolName(&mut c.*)
@@ -358,7 +369,8 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
   }
   let memberStart=c.at
   let mut member=Bytes.make()
-  if take(&mut c.*,b".") {member=run symbolName(&mut c.*)}
+  if take(&mut c.*,b".") {let first=run symbolName(&mut c.*)
+    member=run dotted(&mut c.*,first.asSlice())}
   if take(&mut c.*,b"{") {
     let mut args=List<TermId>.make()
     if !take(&mut c.*,b"}") {
@@ -373,12 +385,7 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
       if builtin!=args.length() {fail ElabError.Invalid}
       return run constructor(&mut st.book,name.asSlice(),args.asSlice())
     }
-    let key=if member.length()==0 {run qualified(&st.*,m.name.asSlice(),name.asSlice())}
-      else {
-        let module=owner(m,name.asSlice())
-        if module.length==0 {fail ElabError.Unsupported}
-        run qualified(&st.*,module,member.asSlice())
-      }
+    let key=run constructorKey(&st.*,m,name.asSlice(),member.asSlice())
     let index=ctorIndex(&st.*,key.asSlice())
     if index==usize.MAX {fail ElabError.Unsupported}
     let spec=&st.ctors.asSlice()[index]
@@ -1222,10 +1229,9 @@ effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,inpu
   let natural=zero || take(&mut arm.*,b"1n+")
   let alias=if natural {run Bytes.copy(if zero {b"Zero"} else {b"Succ"})} else {run ident(&mut arm.*)}
   let key=if !natural && take(&mut arm.*,b".") {
-    let module=owner(m,alias.asSlice())
-    if module.length==0 {fail ElabError.Unsupported}
-    let name=run symbolName(&mut arm.*)
-    run qualified(&st.*,module,name.asSlice())
+    let first=run symbolName(&mut arm.*)
+    let members=run dotted(&mut arm.*,first.asSlice())
+    run constructorKey(&st.*,m,alias.asSlice(),members.asSlice())
   } else if baseCtor(alias.asSlice())!=usize.MAX {run Bytes.copy(alias.asSlice())}
     else {run qualified(&st.*,m.name.asSlice(),alias.asSlice())}
   let index=ctorIndex(&st.*,key.asSlice())
@@ -1905,10 +1911,9 @@ effect fn assignedCase(st:&mut State,m:&Module,scope:&List<Binding>,start:usize,
   } else {
     let first=run symbolName(&mut row)
     let key=if take(&mut row,b".") {
-      let module=owner(m,first.asSlice())
-      if module.length==0 {fail ElabError.Unsupported}
       let name=run symbolName(&mut row)
-      run qualified(&st.*,module,name.asSlice())
+      let members=run dotted(&mut row,name.asSlice())
+      run constructorKey(&st.*,m,first.asSlice(),members.asSlice())
     } else {run qualified(&st.*,m.name.asSlice(),first.asSlice())}
     let ctor=ctorIndex(&st.*,key.asSlice())
     if ctor==usize.MAX {fail ElabError.Unsupported}
@@ -3516,8 +3521,9 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context,issue
       else if mod.tree.nodes.get(i).form==Form.Contract {
         let prefix=run qualified(&state,mod.name.asSlice(),b"")
         let mut origins=List<Uniform.Origin>.make()
+        let mut shapes=List<Uniform.ConstructorShape>.make()
         let mut span=Span{start:mod.tree.nodes.get(i).start,end:mod.tree.nodes.get(i).end}
-        match move run Effect.result(Uniform.elaborate(&mut state.book,mod.source.asSlice(),&mod.tree,i,prefix.asSlice(),&mut span,&mut origins)) {
+        match move run Effect.result(Uniform.elaborate(&mut state.book,mod.source.asSlice(),&mod.tree,i,prefix.asSlice(),&mut span,&mut origins,&mut shapes)) {
           Result<(),ContractError | OutOfMemoryError>.Success{..} => {}
           Result<(),ContractError | OutOfMemoryError>.Failure{error} => match move error {
             ContractError why => {
@@ -3525,6 +3531,18 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context,issue
               fail ElabError.Invalid}
             OutOfMemoryError oom => {fail move oom}
           }
+        }
+        let mut shapeIndex:usize=0
+        while shapeIndex<shapes.length() {
+          let shape=&shapes.asSlice()[shapeIndex]
+          let mut fields=List<Field>.make()
+          let mut k:usize=0
+          while k<shape.fields.length() {
+            run fields.append(Field{quantity:Quantity.Affine,typeId:shape.fields.get(k)})
+            k=k+1
+          }
+          run state.ctors.append(Ctor{parent:shape.family,tag:shape.tag,fields:move fields})
+          shapeIndex=shapeIndex+1
         }
         let owner=run intern(&mut state.book,mod.name.asSlice())
         let mut j:usize=0
