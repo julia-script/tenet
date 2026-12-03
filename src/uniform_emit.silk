@@ -5,11 +5,16 @@ import flat { Flat, Fact, Operator }
 import uniform_semantics { Contract, Method, EMPTY_RESULT, isAddress }
 import word { Word }
 import silk.collections.list { List }
+import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
 import silk.num.usize
 
-pub struct Image { pub creation:List<u8>, pub runtime:List<u8> }
+// Ranges are instruction indices before PUSH label relaxation. Assembly emits
+// exactly one opcode for each instruction, including a Mark's JUMPDEST.
+pub struct EffectRange {pub node:usize,pub first:usize,pub limit:usize}
+impl Copy for EffectRange {}
+pub struct Image {pub creation:List<u8>,pub runtime:List<u8>,pub initEffects:List<EffectRange>,pub methodStarts:List<usize>}
 
 effect fn push(code:&mut List<Instruction>,n:usize) -> () ! OutOfMemoryError ? &mut Allocator {
   run code.append(Instruction.Push{value:Word.fromU64(usize.toU64(n))})
@@ -61,7 +66,7 @@ effect fn addressChecks(m:&Method,code:&mut List<Instruction>,rejected:Label,cre
 }
 // Keep live SSA values in frame-private memory. A resumed read of an old
 // slot must survive any intervening store to the same physical location.
-effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32,ranges:&mut List<EffectRange>) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let p=&m.value
   let n=p.nodes.length()
   if n>2048 {fail AssemblyError.InvalidProgram}
@@ -138,6 +143,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
   }
   while i<n {
     if live.get(i) {
+      let first=code.length()
       let mut returns=true
       match p.nodes.get(i) {
         Flat.Parameter{index} => {
@@ -253,6 +259,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
         }
         _ => {fail AssemblyError.InvalidProgram}
       }
+      if creating && !returns {run ranges.append(EffectRange{node:i,first:first,limit:code.length()})}
       if returns {
         run push(&mut code.*,i*32)
         run op(&mut code.*,Opcode.Mstore)
@@ -270,7 +277,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
   }
 }
 
-effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+effect fn creation(m:&Method,runtime:&[u8],ranges:&mut List<EffectRange>) -> List<u8> ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let mut effects=false
   let mut i:usize=0
   while i<m.value.nodes.length() {
@@ -301,7 +308,7 @@ effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfM
   run branch(&mut code,rejected)
   run addressChecks(m,&mut code,rejected,true,runtime.length)
   let mut labels:u32=2
-  run action(m,&mut code,true,runtime.length,&mut labels)
+  run action(m,&mut code,true,runtime.length,&mut labels,&mut ranges.*)
   run push(&mut code,runtime.length)
   run push(&mut code,1)
   run code.append(Instruction.PushLabel{label:data})
@@ -330,6 +337,8 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
   run push(&mut code,224)
   run op(&mut code,Opcode.Shr)
   let mut labels=usize.toU32(contract.methods.length()+1)
+  let mut methods=List<usize>.make()
+  let mut effects=List<EffectRange>.make()
   let mut i:usize=0
   while i<contract.methods.length() {
     let m=&contract.methods.asSlice()[i]
@@ -346,6 +355,7 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
   i=0
   while i<contract.methods.length() {
     let m=&contract.methods.asSlice()[i]
+    run methods.append(code.length())
     run code.append(Instruction.Mark{label:Label{index:usize.toU32(i+1)}})
     run op(&mut code,Opcode.Pop)
     if !m.payable {
@@ -358,11 +368,11 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
     run op(&mut code,Opcode.Iszero)
     run branch(&mut code,rejected)
     run addressChecks(m,&mut code,rejected,false,0)
-    run action(m,&mut code,false,0,&mut labels)
+    run action(m,&mut code,false,0,&mut labels,&mut effects)
     i=i+1
   }
   let runtime=run E.assemble(&code)
   if runtime.length()>24576 {fail AssemblyError.InvalidProgram}
-  let init=run creation(&contract.initializer,runtime.asSlice())
-  return Image{creation:move init,runtime:move runtime}
+  let init=run creation(&contract.initializer,runtime.asSlice(),&mut effects)
+  return Image{creation:move init,runtime:move runtime,initEffects:move effects,methodStarts:move methods}
 }

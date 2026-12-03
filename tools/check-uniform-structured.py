@@ -34,10 +34,33 @@ def check(binary, root, mode, valid, rejected=None, roots=()):
         raise RuntimeError(f"expected rejection at {rejected}: {diagnostic}")
 
 
+def vault_observers(binary):
+    root = Path(__file__).resolve().parents[1]
+    vault = root / "examples/vault"
+    with tempfile.TemporaryDirectory(prefix="tenet-vault-observers-") as temp:
+        case = Path(temp)
+        for filename in ("LAWS.tenet", "vault.tenet"):
+            shutil.copyfile(vault / filename, case / filename)
+        shutil.copyfile(vault / "PROOF.tenet", case / "PROOF.tenet")
+        client = case / "CLIENT.tenet"
+        shutil.copyfile(root / "tools/fixtures/uniform-vault-observers.tenet", client)
+        check(binary, client, "--check-only", True)
+        check(binary, client, "--verdict", True)
+        text = client.read_text()
+        assert text.count("L.execution.stretches.pays_its_caller(") == 1
+        client.write_text(text.replace("L.execution.stretches.pays_its_caller(", "L.execution.stretches.only_you_withdraw("))
+        check(binary, client, "--check-only", False, rejected="every__pays__its__caller")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tenet", type=Path, required=True)
-    binary = parser.parse_args().tenet.resolve()
+    parser.add_argument("--vault-observers", action="store_true")
+    args = parser.parse_args()
+    binary = args.tenet.resolve()
+    if args.vault_observers:
+        vault_observers(binary)
+        return
     fixture = Path(__file__).resolve().parent / "fixtures/uniform-structured"
     with tempfile.TemporaryDirectory(prefix="tenet-structured-") as temp:
         case = Path(temp)
@@ -87,7 +110,7 @@ def main():
             ("PROOF", "{V.Seed.read.mask(mid) == Word.not(256n,Word.zero(256n))", "{V.Seed.read.mask(mid) == Word.zero(256n)"),
         ])
     print("Both kernels accepted Box and Seed proofs. Thirteen invalid variants were rejected.")
-    vault = Path(__file__).resolve().parents[1] / "examples/vault/UNIFORM_PROOF.tenet"
+    vault = Path(__file__).resolve().parents[1] / "examples/vault/PROOF.tenet"
     check(binary, vault, "--check-only", True)
     check(binary, vault, "--verdict", True, roots=(
         "module1_3a_execution.observations",
@@ -112,7 +135,7 @@ def main():
         ("guarded-init", "cap", "LAWS", "RT.prefix(3136718078,", "RT.prefix(3136718079,"),
     ]:
         source = examples / subject
-        root = source / "UNIFORM_PROOF.tenet"
+        root = source / "PROOF.tenet"
         check(binary, root, "--check-only", True)
         check(binary, root, "--verdict", True)
         with tempfile.TemporaryDirectory(prefix=f"tenet-{subject}-") as temp:

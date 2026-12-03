@@ -51,6 +51,12 @@ def check(exe):
         run(exe, "kernel", "--native", book, offline=True)
         book.write_text(checked + "\nforge_claim : Vault.step_7e_statement = Vault.step\n")
         run(exe, "kernel", "--native", book, success=False, offline=True)
+        # A law with a closed static argument has no proof body to specialize.
+        laws.write_text(original + "\nlaw same_value:\n  for ~value: Nat\n  {value == value : Nat}\n")
+        run(exe, "laws", "--core", vault, "-o", book, offline=True)
+        declarations = book.read_text()
+        assert "same__value_7e_statement : " in declarations and "\nsame__value : " not in declarations
+        run(exe, "kernel", "--native", book, offline=True)
         # Keep the original proof intact. A bare U256 universal can never become the ETH balance.
         laws.write_text(original.replace("for balance: U256", "for x: U256")
                         .replace("s.owed, balance", "s.owed, x"))

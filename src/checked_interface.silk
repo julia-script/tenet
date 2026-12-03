@@ -8,13 +8,17 @@ import decimal { number }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.core.ownership { Copy }
 import silk.num.u8
 import silk.num.u64
 import silk.num.usize
 
-pub struct Method {pub name:Bytes,pub selector:u32,pub payable:bool,pub params:usize,pub addresses:u64,pub unit:bool,pub start:usize}
-pub struct Constructor {pub params:usize,pub payable:bool,pub addresses:u64,pub start:usize}
-pub struct Interface {pub constructor:Constructor,pub name:Bytes,pub methods:List<Method>,pub maps:List<bool>,pub abi:Bytes,pub layout:Bytes}
+pub struct Method {pub name:Bytes,pub selector:u32,pub payable:bool,pub params:usize,pub addresses:u64,pub unit:bool,pub start:usize,pub end:usize}
+pub struct Constructor {pub params:usize,pub payable:bool,pub addresses:u64,pub start:usize,pub end:usize}
+pub enum Action { Store, Guard, Log }
+pub struct SourceEffect {pub kind:Action,pub field:usize,pub span:Span}
+impl Copy for SourceEffect {}
+pub struct Interface {pub initEffects:List<SourceEffect>,pub constructor:Constructor,pub name:Bytes,pub methods:List<Method>,pub maps:List<bool>,pub abi:Bytes,pub layout:Bytes}
 
 effect fn separator(out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
   if out.length()!=0 {run out.append(b",")}
@@ -69,6 +73,32 @@ effect fn namedEvents(out:&mut Bytes,src:&[u8],tree:&S.Syntax,at:&mut Span) -> (
   }
 }
 
+fn contains(c:&CS.Cursor<'_>,part:&[u8]) -> bool {
+  let mut look=CS.Cursor{source:c.source,at:c.at,end:c.end}
+  while look.at<look.end {
+    if CS.take(&mut look,part) {return true}
+    if look.at<look.end {look.at=look.at+1}
+  }
+  return false
+}
+effect fn initEffects(out:&mut List<SourceEffect>,src:&[u8],tree:&S.Syntax,schema:&CS.Contract,member:&CS.Member) -> ()
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut i=member.node+1
+  while i<member.limit {
+    let mut row=CS.row(src,tree,i)
+    let span=Span{start:row.at,end:row.end}
+    if CS.take(&mut row,b"self.") {
+      let name=run CS.ident(&mut row)
+      let mut f:usize=0
+      while f<schema.fields.length() && !equal(CS.bytes(src,schema.fields.get(f).name),CS.bytes(src,name)) {f=f+1}
+      if f<schema.fields.length() && contains(&row,b":=") {run out.append(SourceEffect{kind:Action.Store,field:f,span:span})}
+    } else if CS.take(&mut row,b"Tx.emit(") {run out.append(SourceEffect{kind:Action.Log,field:0,span:span})}
+    else if contains(&row,b"Tx.need(") || contains(&row,b"Tx.fit(") || contains(&row,b"Tx.require(") {
+      run out.append(SourceEffect{kind:Action.Guard,field:0,span:span})
+    }
+    i=i+1
+  }
+}
 effect fn members(iface:&mut Interface,src:&[u8],schema:&CS.Contract,tree:&S.Syntax,at:&mut Span) -> ()
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut i:usize=0
@@ -103,7 +133,8 @@ effect fn members(iface:&mut Interface,src:&[u8],schema:&CS.Contract,tree:&S.Syn
     }
     run iface.abi.append(b"]")
     if init {
-      iface.constructor=Constructor{params:member.args.length(),payable:member.payable,addresses:mask,start:row.start}
+      iface.constructor=Constructor{params:member.args.length(),payable:member.payable,addresses:mask,start:row.start,end:row.end}
+      run initEffects(&mut iface.initEffects,src,tree,schema,member)
     } else {
       let result=CS.bytes(src,member.result)
       let unit=result.length==0 || equal(result,b"Unit")
@@ -113,7 +144,7 @@ effect fn members(iface:&mut Interface,src:&[u8],schema:&CS.Contract,tree:&S.Syn
       j=0
       while j<4 {selector=selector*256+u8.toU32(member.selector[j])
         j=j+1}
-      run iface.methods.append(Method{name:run Bytes.copy(CS.bytes(src,member.name)),selector:selector,payable:member.payable,params:member.args.length(),addresses:mask,unit:unit,start:row.start})
+      run iface.methods.append(Method{name:run Bytes.copy(CS.bytes(src,member.name)),selector:selector,payable:member.payable,params:member.args.length(),addresses:mask,unit:unit,start:row.start,end:row.end})
     }
     run iface.abi.append(b"}")
     i=i+1
@@ -166,7 +197,7 @@ pub effect fn parse(src:&[u8],at:&mut Span) -> Interface ! ContractError | OutOf
     if tree.nodes.get(j).form==Form.Contract {fail ContractError.Duplicate}
     j=j+1
   }
-  let mut iface=Interface{constructor:Constructor{params:0,payable:false,addresses:0,start:tree.nodes.get(node).start},name:run Bytes.copy(CS.bytes(src,schema.name)),methods:List<Method>.make(),maps:List<bool>.make(),abi:Bytes.make(),layout:Bytes.make()}
+  let mut iface=Interface{initEffects:List<SourceEffect>.make(),constructor:Constructor{params:0,payable:false,addresses:0,start:tree.nodes.get(node).start,end:tree.nodes.get(node).end},name:run Bytes.copy(CS.bytes(src,schema.name)),methods:List<Method>.make(),maps:List<bool>.make(),abi:Bytes.make(),layout:Bytes.make()}
   run namedEvents(&mut iface.abi,src,&tree,&mut at.*)
   run members(&mut iface,src,&schema,&tree,&mut at.*)
   run storage(&mut iface,src,&schema,&mut at.*)
