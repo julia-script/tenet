@@ -27,6 +27,7 @@ def returned(-S: Data,run: F.Run<S>) -> F.Bytes:
     case F.Logged{event,rest}: Nil{}
     case F.Yield{st,req,next}: Nil{}
     case F.Ask{st,req,next}: Nil{}
+    case F.InspectCode{target,next}: Nil{}
 def sample(-S: Data,-Call: Data,method: Call -> U.Method<S>,c: Call,s: S) -> F.Bytes:
   +z = Word.zero(256n)
   +a = Word.zero(160n)

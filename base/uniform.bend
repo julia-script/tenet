@@ -115,3 +115,6 @@ def decoded(-S: Data,-Call: Data,incoming: Maybe<&2,Call>,method: Call -> Method
 
 def entry(-S: Data,-Call: Data,decode: F.Bytes -> Maybe<&2,Call>,method: Call -> Method<S>,data: F.Bytes) -> C.Tx(S,F.Bytes):
   decoded(S,Call,decode(data),method)
+
+def has_code(-S: Data,target: F.Address) -> C.Tx(S,Bool):
+  e => s => b => k => F.InspectCode{target,bit => k(bit,s,b)}

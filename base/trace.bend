@@ -38,6 +38,9 @@ type Run<-S: Data> is Type:
   Logged{log: Log, rest: Run<S>}
   Yield{state: S, req: Request, next: S -> N.U256 -> Reply -> Run<S>}
   Ask{state: S, query: Query, next: S -> N.U256 -> Reply -> Run<S>}
+  # A local account inspection observes the current world's runtime code at a target.
+  # Its continuation accepts only that bit. It exposes no state and transfers no control.
+  InspectCode{target: Address, next: Bool -> Run<S>}
 
 type Out is Data:
   Ended{}
@@ -53,6 +56,7 @@ type Schedule<-S: Data> is Data:
   Succeed{back: S, balance: N.U256, data: Bytes, rest: Schedule<S>}
   Reject{data: Bytes, rest: Schedule<S>}
   Answer{reply: Reply, rest: Schedule<S>}
+  CodeAnswer{present: Bool, rest: Schedule<S>}
 
 type Stretch<-S: Data> is Data:
   Stretch{start: S, end: S, out: Out}
@@ -74,6 +78,7 @@ def observe(-S: Data, sc: Schedule<S>, a: S, +bal: N.U256, t: Run<S>) -> Trace(S
       observe(S, rest, a, bal, next(s, bal, Bad{data}))
     case Answer{reply, rest} Ask{+s, query, next}:
       Con{Stretch{a, s, Asked{query}}, observe(S, rest, s, bal, next(s, bal, reply))}
+    case CodeAnswer{present, rest} InspectCode{target, next}: observe(S, rest, a, bal, next(present))
     case any tree:
       Nil{}
 
@@ -95,6 +100,7 @@ def Moves(-S: Data, -T: Data, I: S -> N.U256 -> Type, tr: S -> T, R: S -> S -> O
        & (@data: Bytes -> Moves(S, T, I, tr, R, a, bal, next(s, bal, Bad{data})))))
     case Ask{s, query, next}:
       (R(a, s, Asked{query}) & (@r: Reply -> Moves(S, T, I, tr, R, s, bal, next(s, bal, r))))
+    case InspectCode{target, next}: @bit: Bool -> Moves(S, T, I, tr, R, a, bal, next(bit))
 
 type Permission<-C: Data, -I: Type, -E: Data, -Tail: Type> is Type:
   ResumeFacts{can: C, inv: I, same: E, tail: Tail}
@@ -115,12 +121,15 @@ def Admissible(-S: Data, -T: Data, I: S -> N.U256 -> Type, tr: S -> T, sc: Sched
       Admissible(S, T, I, tr, rest, bal, next(s, bal, Bad{data}))
     case Answer{r, rest} Ask{s, query, next}:
       Admissible(S, T, I, tr, rest, bal, next(s, bal, r))
+    case CodeAnswer{present, rest} InspectCode{target, next}: Admissible(S, T, I, tr, rest, bal, next(present))
     case any tree:
       Unit
 
 def keep_first(-A: Type, -B: Type, -C: Type, pair: A & B, f: B -> C) -> A & C:
   (first, second) = pair
   (first, f(second))
+
+def on_code(-P: Bool -> Type,proof: @bit: Bool -> P(bit),+bit: Bool) -> P(bit): proof(bit)
 
 def moves_trace(-S: Data, -T: Data, -I: S -> N.U256 -> Type, -tr: S -> T, -R: S -> S -> Out -> Type,
                 sc: Schedule<S>, a: S, +bal: N.U256, t: Run<S>, h: Moves(S, T, I, tr, R, a, bal, t), ok: Admissible(S, T, I, tr, sc, bal, t)) ->
@@ -144,6 +153,16 @@ def moves_trace(-S: Data, -T: Data, -I: S -> N.U256 -> Type, -tr: S -> T, -R: S 
         @reply: Reply -> Moves(S, T, I, tr, R, s, bal, next(s, bal, reply)),
         AllMoves(S, R, observe(S, rest, s, bal, next(s, bal, r))), h,
         resume => moves_trace(S, T, I, tr, R, rest, s, bal, next(s, bal, r), resume(r), ok))
+    case CodeAnswer{+present, rest} InspectCode{target, next}: moves_trace(S, T, I, tr, R, rest, a, bal, next(present), on_code(bit => Moves(S,T,I,tr,R,a,bal,next(bit)),h,present), ok)
+    case EndSchedule{} InspectCode{target, next}: Unit{}
+    case Tick{rest} InspectCode{target, next}: Unit{}
+    case Succeed{back, b, data, rest} InspectCode{target, next}: Unit{}
+    case Reject{data, rest} InspectCode{target, next}: Unit{}
+    case Answer{r, rest} InspectCode{target, next}: Unit{}
+    case CodeAnswer{present, rest} Stop{error}: Unit{}
+    case CodeAnswer{present, rest} Logged{log, next}: Unit{}
+    case CodeAnswer{present, rest} Yield{s, req, next}: Unit{}
+    case CodeAnswer{present, rest} Ask{s, query, next}: Unit{}
     case EndSchedule{} Stop{error}: Unit{}
     case EndSchedule{} Logged{log, next}: Unit{}
     case EndSchedule{} Yield{s, req, next}: Unit{}
@@ -173,6 +192,7 @@ def Keeps(-S: Data, -T: Data, I: S -> N.U256 -> Type, tr: S -> T, t0: T, bal: N.
        & (@data: Bytes -> Keeps(S, T, I, tr, t0, bal, next(s, bal, Bad{data})))))
     case Ask{s, query, next}:
       (I(s, bal) & (@r: Reply -> Keeps(S, T, I, tr, t0, bal, next(s, bal, r))))
+    case InspectCode{target, next}: @bit: Bool -> Keeps(S, T, I, tr, t0, bal, next(bit))
 
 type Account<-S: Data> is Data:
   Acct{state: S, balance: N.U256}
@@ -186,6 +206,7 @@ def finish(-S: Data, sc: Schedule<S>, +bal: N.U256, t: Run<S>) -> Maybe<&2, Acco
     case Succeed{+s, +b, data, rest} Yield{old, req, next}: finish(S, rest, b, next(s, b, Good{data}))
     case Reject{data, rest} Yield{s, req, next}: finish(S, rest, bal, next(s, bal, Bad{data}))
     case Answer{r, rest} Ask{s, query, next}: finish(S, rest, bal, next(s, bal, r))
+    case CodeAnswer{present, rest} InspectCode{target, next}: finish(S, rest, bal, next(present))
     case any tree: None{}
 
 def Post(-S: Data, -T: Data, I: S -> N.U256 -> Type, tr: S -> T, t0: T, result: Maybe<&2, Account<S>>) -> Type:
@@ -217,6 +238,16 @@ def Frame.sound(-S: Data, -T: Data, -I: S -> N.U256 -> Type, -tr: S -> T, -t0: T
     case Answer{+r, rest} Ask{s, query, next}:
       (seen, resume) = h
       Frame.sound(S, T, I, tr, t0, rest, bal, next(s, bal, r), resume(r), ok)
+    case CodeAnswer{+present, rest} InspectCode{target, next}: Frame.sound(S, T, I, tr, t0, rest, bal, next(present), on_code(bit => Keeps(S,T,I,tr,t0,bal,next(bit)),h,present), ok)
+    case EndSchedule{} InspectCode{target, next}: Unit{}
+    case Tick{rest} InspectCode{target, next}: Unit{}
+    case Succeed{back, b, data, rest} InspectCode{target, next}: Unit{}
+    case Reject{data, rest} InspectCode{target, next}: Unit{}
+    case Answer{r, rest} InspectCode{target, next}: Unit{}
+    case CodeAnswer{present, rest} Stop{error}: Unit{}
+    case CodeAnswer{present, rest} Logged{log, next}: Unit{}
+    case CodeAnswer{present, rest} Yield{s, req, next}: Unit{}
+    case CodeAnswer{present, rest} Ask{s, query, next}: Unit{}
     case EndSchedule{} Stop{error}: Unit{}
     case EndSchedule{} Logged{log, next}: Unit{}
     case EndSchedule{} Yield{s, req, next}: Unit{}
