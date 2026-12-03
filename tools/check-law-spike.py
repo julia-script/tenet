@@ -17,7 +17,8 @@ BOOKS = {
     "guard-stretch": {"every", "every__observation", "rejects__temporary__change", "free__does__not__freeze", "no__commit__on__bad"},
     "guarded-pair": {"sound", "observe", "stretch", "executes", "changed", "evil__unprovable"},
     "nested-query": {"rejects__vacuity", "nested"},
-    "weth": {"proved__withdraw", "proved__view", "whole__call__refuted", "nested__exec", "gift__commits", "gift__view"},
+    "erc20": {"for__entry", "refuted", "trailing__bytes"},
+    "weth": {"proved__withdraw", "proved__view", "trailing__withdraw", "short__withdraw", "whole__call__refuted", "nested__exec", "gift__commits", "gift__view"},
     "pair-queries": {"updates", "public__updates", "public__commits", "trailing__sync", "short__sync", "correct__commits", "wrong__commits", "rejects__duplicate"},
 }
 
