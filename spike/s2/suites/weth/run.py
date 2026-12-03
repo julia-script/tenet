@@ -92,6 +92,12 @@ def run_stretches(artifact):
     assert refused.is_error and refused.output == bytes.fromhex("deadbeef") and not refused.get_log_entries()
     assert len(refused.children) == 1 and refused.children[0].msg.gas == 2300
     assert read("totalSupply()") == 30 and read("balanceOf(address)", who) == 23
+    # A recipient whose receive body writes storage exceeds the legacy stipend.
+    state.set_code(sender, bytes.fromhex("60015f5500"))
+    too_costly = call(token, selector("withdraw(uint256)") + word(5))
+    assert too_costly.is_error and too_costly.output == b"" and too_costly.children[0].is_error
+    assert too_costly.children[0].msg.gas == 2300 and state.get_storage(sender,0) == 0
+    assert read("totalSupply()") == 30 and read("balanceOf(address)", who) == 23
     state.set_code(sender, b"")
     paid = call(token, selector("withdraw(uint256)") + word(5))
     assert not paid.is_error and read("totalSupply()") == 25 and read("balanceOf(address)", who) == 18
