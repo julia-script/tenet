@@ -40,6 +40,9 @@ if transient:
 if "--v1-account" in sys.argv:
     sys.argv.remove("--v1-account")
     roots = ["dispatch_3a_v1__account"]
+if "--word-order" in sys.argv:
+    sys.argv.remove("--word-order")
+    roots = ["Bool.and", "Bool.or", "Bool.not", "Cmp.is__eq", "Cmp.is__lt", "Cmp.is__le", "Cmp.is__gt", "Cmp.is__ge", "Word.cmp"]
 if "--checked-multiply" in sys.argv:
     sys.argv.remove("--checked-multiply")
     roots = ["checked__words_3a_multiply"]

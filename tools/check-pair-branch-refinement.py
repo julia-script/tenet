@@ -32,6 +32,14 @@ contract Product {
     emit Record(saved);
     return saved;
   }
+  function limits(uint out0,uint out1,uint old0,uint old1) external returns(uint) {
+    require(out0 != 0 || out1 != 0, "UniswapV2: INSUFFICIENT_OUTPUT_AMOUNT");
+    require(out0 < old0 && out1 < old1, "UniswapV2: INSUFFICIENT_LIQUIDITY");
+    saved = out0;
+    if (old0 > old1) saved = out1;
+    require(old1 >= out0, "UniswapV2: K");
+    return saved;
+  }
 }"""
 
 
@@ -67,13 +75,11 @@ def reference(solc, safe_math, work):
     )
 
 
-def invoke(code, args, static=False):
+def invoke(code, args, static=False, signature=b"quote(uint256,uint256,uint256)"):
     s = lp["state"]()
     address, owner = lp["PAIR"], lp["USER"]
     s.set_storage(address, 0, 83)
-    data = keccak(b"quote(uint256,uint256,uint256)")[:4] + b"".join(
-        lp["word"](n) for n in args
-    )
+    data = keccak(signature)[:4] + b"".join(lp["word"](n) for n in args)
     out = s.computation_class.apply_message(
         s,
         Message(4_000_000, address, owner, 0, data, code, is_static=static),
@@ -142,6 +148,52 @@ def main():
                     assert invoke(runtime, words, static) == invoke(
                         oracle, words, static
                     ), (words, static)
+        limits = b"limits(uint256,uint256,uint256,uint256)"
+        order_cases = [
+            (0, 0, 7, 7),
+            (0, 1, 1, 4),
+            (3, 0, 9, 3),
+            (3, 1, 5, 2),
+            (7, 1, 7, 4),
+            (2, 4, 7, 4),
+            (4, 2, 8, 4),
+            (2, 1, 4, 4),
+            (maximum - 1, 0, maximum, maximum),
+            (2**255, 1, maximum, 2**255),
+            (0, maximum - 1, 1, maximum),
+        ]
+        for words in order_cases:
+            for static in (False, True):
+                assert invoke(runtime, words, static, limits) == invoke(
+                    oracle, words, static, limits
+                ), words
+        # Strict and inclusive comparisons differ at equality. Mutate a decoded
+        # comparison and require a concrete observable difference.
+        pos, changed_order = 0, False
+        while pos < len(runtime) and not changed_order:
+            op = runtime[pos]
+            if op in (0x10, 0x11):
+                mutated = (
+                    runtime[:pos]
+                    + bytes([0x11 if op == 0x10 else 0x10])
+                    + runtime[pos + 1 :]
+                )
+                if any(
+                    invoke(mutated, words, False, limits)
+                    != invoke(oracle, words, False, limits)
+                    for words in order_cases
+                ):
+                    lp["verify"](
+                        tool,
+                        book,
+                        work,
+                        creation[: -len(runtime)] + mutated,
+                        mutated,
+                        False,
+                    )
+                    changed_order = True
+            pos += 1 + (op - 0x5F if 0x60 <= op <= 0x7F else 0)
+        assert changed_order
         # Corrupt only the high byte of the max numerator (PUSH32 all ones).
         bad = bytearray(runtime)
         where = runtime.index(b"\x7f" + b"\xff" * 32)
@@ -168,7 +220,7 @@ def main():
                 False,
             )
     print(
-        "Forty Cancun paths matched Solidity 0.5.16 and the original Uniswap SafeMath; nested-branch and multiplication changes were refused."
+        "62 Cancun paths matched Solidity 0.5.16 on branch, multiplication and word-order boundaries."
     )
 
 
