@@ -62,3 +62,21 @@ def encode_measured(item: Measured) -> F.Bytes:
   match item:
     case Measured{n,bs}: R.bytes(N.Word.low(256n,N.Word.num(32n,R.bits(32))),R.bytes(n,bs))
 def encode_blob(data: F.Bytes) -> F.Bytes: encode_measured(measure(data,Word.zero(5n)))
+
+def narrowed(-T: Data,a: Maybe<&2,F.Address>,rest: F.Bytes,k: F.Address -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  match a:
+    case Some{who}: k(who,rest)
+    case None{}: None{}
+def account(-T: Data,bs: F.Bytes,k: F.Address -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  word(T,bs,w => rest => narrowed(T,R.address(w),rest,k))
+
+# Legacy fixed heads follow CALLDATALOAD. Preserve short heads by right-padding
+# their low bytes. Once a full head exists, subsequent arguments remain intact.
+def pad_word(data: F.Bytes) -> F.Bytes:
+  match data:
+    case Nil{}: A.Abi.zeros(32n)
+    case Con{h,t}: Con{h,pad_word(t)}
+def load_word(-T: Data,bs: F.Bytes,k: N.U256 -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  word(T,pad_word(bs),k)
+def load_account(-T: Data,bs: F.Bytes,k: F.Address -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  load_word(T,bs,w => rest => k(N.Word.low(160n,N.U256.num(w)),rest))

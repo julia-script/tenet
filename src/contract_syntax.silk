@@ -46,7 +46,7 @@ pub struct Parameter { pub name:Span, pub typeName:Span, pub quantity:Quantity }
 impl Copy for Parameter {}
 pub struct Member { pub node:usize, pub limit:usize, pub form:Form, pub name:Span, pub payable:bool,
   pub args:List<Parameter>, pub result:Span, pub inlineBody:Span, pub selector:[u8;4] }
-pub struct Contract { pub name:Span, pub fields:List<Parameter>, pub members:List<Member> }
+pub struct Contract { pub name:Span, pub legacyWords:bool, pub fields:List<Parameter>, pub members:List<Member> }
 pub fn row<'a>(source:&'a [u8],tree:&Syntax,i:usize) -> Cursor<'a> {
   let n=tree.nodes.get(i)
   return Cursor{source:source,at:n.start,end:n.end}
@@ -77,7 +77,18 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
   let name=run ident(&mut head)
   run need(&mut head,b":")
   run done(&mut head)
-  let mut out=Contract{name:name,fields:List<Parameter>.make(),members:List<Member>.make()}
+  let legacyWords=node>0 && tree.nodes.get(node-1).form==Form.Abi
+  if legacyWords {
+    let mut attr=row(source,tree,node-1)
+    at.*=Span{start:attr.at,end:attr.end}
+    run need(&mut attr,b"@abi(")
+    run need(&mut attr,b"static_words=calldataload")
+    run need(&mut attr,b",")
+    run need(&mut attr,b"address=low160")
+    run need(&mut attr,b")")
+    run done(&mut attr)
+  }
+  let mut out=Contract{name:name,legacyWords:legacyWords,fields:List<Parameter>.make(),members:List<Member>.make()}
   let limit=after(tree,node)
   let mut i=node+1
   while i<limit {
@@ -96,7 +107,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
         if field.parent!=i {fail ContractError.Syntax}
         let mut child=row(source,tree,j)
         let value=run parameter(&mut child,&out.fields)
-        if ABI.dynamic(bytes(source,value.typeName)) {fail ContractError.Unsupported}
+        if !equal(bytes(source,value.typeName),b"U256") {fail ContractError.Unsupported}
         run done(&mut child)
         run out.fields.append(value)
         j=j+1
@@ -114,6 +125,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
       if !take(&mut c,b")") {
         while true {
           let arg=run parameter(&mut c,&args)
+          if legacyWords && ABI.dynamic(bytes(source,arg.typeName)) {fail ContractError.Unsupported}
           run args.append(arg)
           run signature.append(ABI.spelling(bytes(source,arg.typeName)))
           if take(&mut c,b")") {break}

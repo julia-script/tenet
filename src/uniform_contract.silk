@@ -7,7 +7,7 @@ import contract_syntax as CS { ContractError, Member, Parameter, Span }
 import contract_actions as Actions { Lens }
 import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_terms { add, apply, arrow, call, constructor, intern, label, lam, literalSelector, nat, reference, variable }
-import syntax { Form, Syntax }
+import syntax { Form, Syntax, equal }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -99,7 +99,7 @@ effect fn abiVariant(b:&mut Book,tag:&[u8],source:&[u8],args:&[Parameter]) -> Va
 }
 // Each decoded head binds a value and a remainder. Dynamic offsets refer
 // to the complete argument region that the selector continuation captured.
-effect fn arguments(b:&mut Book,callType:TermId,tag:&[u8],source:&[u8],parameters:&[Parameter]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+effect fn arguments(b:&mut Book,callType:TermId,tag:&[u8],source:&[u8],parameters:&[Parameter],legacy:bool) -> TermId ! OutOfMemoryError ? &mut Allocator {
   let data=run variable(&mut b.*,0)
   let mut args=List<TermId>.make()
   let mut hasTail=false
@@ -110,7 +110,7 @@ effect fn arguments(b:&mut Book,callType:TermId,tag:&[u8],source:&[u8],parameter
     i=i+1
   }
   let value=run constructor(&mut b.*,tag,args.asSlice())
-  let mut body=if hasTail {run constructor(&mut b.*,b"Some",&[value])}
+  let mut body=if hasTail || legacy {run constructor(&mut b.*,b"Some",&[value])}
     else {run call(&mut b.*,b"dispatch_3a_finish",&[callType,data,value],1)}
   while i>0 {
     i=i-1
@@ -119,7 +119,13 @@ effect fn arguments(b:&mut Book,callType:TermId,tag:&[u8],source:&[u8],parameter
     if ABI.dynamic(CS.bytes(source,parameters[i].typeName)) {
       let original=run variable(&mut b.*,2*i)
       body=run call(&mut b.*,b"dispatch_3a_blob",&[callType,original,data,item],1)
-    } else {body=run call(&mut b.*,b"dispatch_3a_word",&[callType,data,item],1)}
+    } else {
+      let addr=equal(CS.bytes(source,parameters[i].typeName),b"Address")
+      let decoder=if addr {
+        if legacy {b"dispatch_3a_load__account"} else {b"dispatch_3a_account"}
+      } else if legacy {b"dispatch_3a_load__word"} else {b"dispatch_3a_word"}
+      body=run call(&mut b.*,decoder,&[callType,data,item],1)
+    }
   }
   return body
 }
@@ -202,7 +208,7 @@ effect fn initialization(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&M
   let mut variants=List<Variant>.make()
   run variants.append(run abiVariant(&mut b.*,tag.asSlice(),source,m.args.asSlice()))
   let ty=run datatype(&mut b.*,name.asSlice(),&variants,m.name,&mut origins.*)
-  let parsed=run arguments(&mut b.*,ty,tag.asSlice(),source,m.args.asSlice())
+  let parsed=run arguments(&mut b.*,ty,tag.asSlice(),source,m.args.asSlice(),false)
   let decode=run lam(&mut b.*,Quantity.Affine,parsed)
   let arm=run actionArm(&mut b.*,source,tree,prefix,m,state,contract,lenses,errors,&mut at.*,&mut origins.*)
   let efq=run add(&mut b.*,Term.Efq)
@@ -262,7 +268,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
     let id=variants.asSlice()[i].tag
     cases=run add(&mut b.*,Term.Mat{label:id,handler:body,otherwise:cases})
     let tag=run symbol(tags.asSlice(),CS.bytes(source,m.name))
-    let decode=run arguments(&mut b.*,callType,tag.asSlice(),source,m.args.asSlice())
+    let decode=run arguments(&mut b.*,callType,tag.asSlice(),source,m.args.asSlice(),c.legacyWords)
     let literal=run literalSelector(&mut b.*,&m.selector)
     choices=run call(&mut b.*,b"dispatch_3a_arm",&[callType,sel,literal,decode,choices],1)
   }
