@@ -423,6 +423,7 @@ def main():
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
         export_observer(tenet, config.source, source, book)
+        source_book = book.read_bytes() if config.check_negative else b""
         pool = BytePool()
         with book.open("a") as out:
             for i, case in enumerate(cases):
@@ -433,7 +434,8 @@ def main():
         if config.check_negative and config.stipend:
             case = next(c for c in cases if any(k["kind"] == "call" for k in c["children"]))
             wrong = Path(d) / "wrong-policy.bendtt"
-            wrong.write_bytes(book.read_bytes())
+            wrong.write_bytes(source_book)
+            pool = BytePool()
             with wrong.open("a") as out:
                 goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,False,constants)
                 pool.flush(out)
@@ -450,11 +452,14 @@ def main():
                 raw.append(1)
             changed["output"] = hashlib.sha256(raw).hexdigest()
             corpus["blobs"][changed["output"]] = raw.hex()
-            with book.open("a") as out:
+            wrong = Path(d) / "changed-result.bendtt"
+            wrong.write_bytes(source_book)
+            pool = BytePool()
+            with wrong.open("a") as out:
                 goal = proposition(corpus,len(cases),changed,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
                 pool.flush(out)
                 out.write(goal)
-            rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
+            rejected = subprocess.run([tenet, "kernel", wrong], capture_output=True, text=True)
             if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError(f"changed oracle result did not fail the expected theorem: {rejected.stderr}")
     print(f"Both kernels checked {len(cases)} frozen {corpus['project']} frame outcomes; "
