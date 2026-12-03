@@ -80,3 +80,49 @@ python tools/pair/sqrt.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
   --solc /tmp/uniswap-math/node_modules/.bin/solcjs \
   --math /tmp/uniswap-math/node_modules/@uniswap/v2-core/contracts/libraries/Math.sol
 ```
+
+## Protocol fee
+
+The original private `mintFee` action returns its typed boolean to its caller through the active frame. The replay compiles the authenticated Solidity v1.0.1 Pair and its nine imports with a public wrapper that calls the original private function. Twelve Cancun executions compare returned bytes, balances, all 13 persistent fields, emitted LP transfers and the outbound fee-recipient query. Seven additional calls to the published Pair's normal mint entry independently compare its protocol transfer logs. Cases include disabling fees and clearing the invariant, zero and decreasing root growth, rounding down, fee minting, a numerator overflow, static write protection, malformed replies and Solidity ABI v1 trailing data. A wrong private-result binding and all five individual copyable-marker reversions fail verification.
+
+```sh
+git worktree add --detach ../pair-fee-input a08e1d9a7af265468a7151155ba4cfc81ee18c87
+python tools/pair/fee.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-fee-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-fee-input/tools \
+  --solc /tmp/uniswap-math/node_modules/.bin/solcjs \
+  --contracts /tmp/uniswap-math/node_modules/@uniswap/v2-core/contracts
+```
+
+## Liquidity minting
+
+Eighteen complete messages exercise the published Pair's public `mint(address)` entry, from a first deposit and the minimum-liquidity lock to subsequent proportional and limited-side deposits, protocol share minting, zero shares, fee updates, arithmetic failures, malformed foreign replies, static protection and the reserve lock. The check compares the 13 persistent fields, all request and reply bytes, handoff states, ordered LP transfers and reserve/mint logs, and the final success or failure bytes. Each of the seven individual quantity reversions fails the native live check. A scope negative rejects a simultaneous assignment that tries to read its own newly introduced first name.
+
+One further message starts with positive share supply and a zero reserve. The Solidity 0.5.16 runtime executes INVALID on the zero denominator and consumes all remaining gas. The Tenet source's checked quotient returns an empty failure. The gate verifies the public empty output, rollback and query sequence for that message. Its original VM halt kind and gas differ from a source revert. All nineteen messages make 47 child queries.
+
+```sh
+git worktree add --detach ../pair-mint-input 981b97575429429b2019b665b5320d5b9c77403c
+python tools/pair/mint.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-mint-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-mint-input/tools
+```
+
+## Liquidity burning
+
+Fifteen complete public burns run against the published Pair. A normal LP transfer funds the Pair for each redemption. The two underlying token accounts execute the published ERC-20 balance and transfer methods, so returning assets updates their real balances and emits their own logs. Each source comparison checks the ordered requests, replies, all Pair state fields, Pair logs and exact output bytes. The ledger checks also verify the foreign balances and their rollback when the second transfer refuses.
+
+The 64 child frames cover both transfer positions, the fee query and post-transfer balance reads. Cases include full and rounded redemptions, protocol fees, zero liquidity, raw empty and false token results, child failure, reserve lock and static protection. Removing any of nine copyable marks in the original entry fails its native live check.
+
+```sh
+git worktree add --detach ../pair-burn-input 902804e072cbe29342efde90274c94494e0294f4
+python tools/pair/burn.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-burn-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-burn-input/tools
+```
+
+## Swaps and flash callbacks
+
+`swap.py` replays 19 swaps on the published Pair using real token balances, ordered child frames and logs. The caller funds a 96-byte flash request. The recipient can repay, underpay, or probe the Pair's reentrancy lock before repaying. Both kernels check the full parent receipts and the generic ABI offsets and padding for multiple dynamic arguments. Py-evm also records four nested calls while the recipients run. The separate empty-code receiver case records a concrete discrepancy. Solidity uses EXTCODESIZE and reverts before issuing the callback; the unchecked source callback still requests the external call.
+
+```sh
+python tools/pair/swap.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-input/tools \
+  --solc /path/to/solcjs
+```

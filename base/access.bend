@@ -6,6 +6,7 @@ import ./trace.bend as F
 import ./checked_words.bend as W
 import ./shifts.bend as Shifts
 import ./division.bend as Div
+import ./dispatch.bend as D
 import ./numbers.bend as N
 import ./runtime.bend as R
 
@@ -162,3 +163,9 @@ def natural_product(a: N.Num,b: N.Num) -> N.Num:
     case N.NPos{x} N.NPos{y}: N.NPos{positive_product(x,y)}
 def mul_wrap(a: N.U256,b: N.U256) -> N.U256:
   N.Word.low(256n,natural_product(N.U256.num(a),N.U256.num(b)))
+
+def min_word(-S: Data,left: C.Tx(S,N.U256),right: C.Tx(S,N.U256)) -> C.Tx(S,N.U256):
+  C.Tx.bind(S,N.U256,N.U256,left,+a => C.Tx.bind(S,N.U256,N.U256,right,+b => C.Tx.pure(S,N.U256,Bool.pick(N.U256,Cmp.is_le(Word.cmp(256n,a,b)),a,b))))
+
+def saturating_sub(+a: N.U256,+b: N.U256) -> N.U256:
+  Bool.pick(N.U256,Cmp.is_lt(Word.cmp(256n,a,b)),Word.zero(256n),Word.sub(256n,a,b))

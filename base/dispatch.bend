@@ -64,17 +64,17 @@ def field_offset(-T: Data,prefix: Maybe<&2,F.Bytes>,rest: F.Bytes,k: F.Bytes -> 
 def blob(-T: Data,all: F.Bytes,heads: F.Bytes,k: F.Bytes -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
   word(T,heads,idx => rest => field_offset(T,at_offset(all,idx),rest,k))
 type Measured is Data:
-  Measured{length: N.U256,body: F.Bytes}
+  Measured{length: N.Num,body: F.Bytes}
 def increment(h: Word(8n),tail: Measured) -> Measured:
   match tail:
-    case Measured{n,bs}: Measured{Word.inc(256n,n),Con{h,bs}}
+    case Measured{n,bs}: Measured{N.Num.add(n,N.NPos{N.OneBit{}}),Con{h,bs}}
 def measure(data: F.Bytes,position: Word(5n)) -> Measured:
   match data:
-    case Nil{}: Measured{Word.zero(256n),A.Abi.zeros(Word.to_nat(5n,Word.sub(5n,Word.zero(5n),position)))}
+    case Nil{}: Measured{N.NZero{},A.Abi.zeros(Word.to_nat(5n,Word.sub(5n,Word.zero(5n),position)))}
     case Con{h,t}: increment(h,measure(t,Word.inc(5n,position)))
 def encode_measured(item: Measured) -> F.Bytes:
   match item:
-    case Measured{n,bs}: R.bytes(N.Word.low(256n,N.Word.num(32n,R.bits(32))),R.bytes(n,bs))
+    case Measured{n,bs}: R.bytes(N.Word.low(256n,N.Word.num(32n,R.bits(32))),R.bytes(N.Word.low(256n,n),bs))
 def encode_blob(data: F.Bytes) -> F.Bytes: encode_measured(measure(data,Word.zero(5n)))
 
 def narrowed(-T: Data,a: Maybe<&2,F.Address>,rest: F.Bytes,k: F.Address -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
@@ -120,7 +120,7 @@ def concat(xs: F.Bytes,ys: F.Bytes) -> F.Bytes:
     case Con{h,t}: Con{h,concat(t,ys)}
 def append_measured(item: Measured,tail: F.Bytes) -> F.Bytes:
   match item:
-    case Measured{n,bs}: R.bytes(n,concat(bs,tail))
+    case Measured{n,bs}: R.bytes(N.Word.low(256n,n),concat(bs,tail))
 def append_blob(data: F.Bytes,tail: F.Bytes) -> F.Bytes: append_measured(measure(data,Word.zero(5n)),tail)
 def empty(bs: F.Bytes) -> Bool:
   match bs:
@@ -155,3 +155,32 @@ def canonical_blob(data: F.Bytes,+value: F.Bytes) -> Maybe<&2,F.Bytes>:
 def decode_canonical_blob(+data: F.Bytes) -> Maybe<&2,F.Bytes>:
   blob(F.Bytes,data,data,value => rest => canonical_blob(data,value))
 def decode_blob(data: F.Bytes) -> Maybe<&2,F.Bytes>: decode_canonical_blob(data)
+
+# The 0.5.x dynamic ABI decoder checks word availability and masks addresses to low160.
+def v1_account(-T: Data,bs: F.Bytes,k: F.Address -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  word(T,bs,w => rest => k(N.Word.low(160n,N.U256.num(w)),rest))
+
+# Encode several dynamic values while consuming each input exactly once.
+type TupleField is Data:
+  FixedField{word: F.Bytes}
+  DynamicField{payload: F.Bytes}
+type TupleParts is Data:
+  TupleParts{heads: F.Bytes,tails: F.Bytes}
+def prepend_fixed(w: F.Bytes,p: TupleParts) -> TupleParts:
+  match p:
+    case TupleParts{h,t}: TupleParts{concat(w,h),t}
+def prepend_blob(offset: N.U256,tail: F.Bytes,p: TupleParts) -> TupleParts:
+  match p:
+    case TupleParts{h,t}: TupleParts{R.bytes(offset,h),concat(tail,t)}
+def tuple_parts(fields: List<&2,TupleField>,+offset: N.U256) -> TupleParts:
+  match fields:
+    case Nil{}: TupleParts{Nil{},Nil{}}
+    case Con{FixedField{w},rest}: prepend_fixed(w,tuple_parts(rest,offset))
+    case Con{DynamicField{raw},rest}:
+      +tail = append_blob(raw,Nil{})
+      prepend_blob(offset,tail,tuple_parts(rest,Word.add(256n,offset,R.byte_length(tail))))
+def join_parts(p: TupleParts) -> F.Bytes:
+  match p:
+    case TupleParts{heads,tails}: concat(heads,tails)
+def encode_fields(fields: List<&2,TupleField>,offset: N.U256) -> F.Bytes:
+  join_parts(tuple_parts(fields,offset))

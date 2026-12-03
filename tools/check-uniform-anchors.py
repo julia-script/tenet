@@ -318,8 +318,14 @@ def owned_logs(corpus, case, pool):
     return result
 
 
-def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False, constants=None):
-    if case["status"] not in ("success", "Revert", "WriteProtection"):
+def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False, constants=None, *, invalid_empty_failure=False):
+    # Some legacy Solidity arithmetic executes INVALID. This opt-in compares
+    # only the empty public failure, rollback and observable handoffs. The
+    # original outcome and zero remaining gas stay explicit in its fixture.
+    invalid = case["status"] == "InvalidInstruction" and invalid_empty_failure
+    if invalid and (case.get("remainingGas") != 0 or blob(corpus,case["output"])):
+        raise ValueError("malformed exceptional arithmetic halt")
+    if not invalid and case["status"] not in ("success", "Revert", "WriteProtection"):
         raise ValueError("unsupported frame termination")
     if case["status"] == "WriteProtection" and (not case["static"] or blob(corpus, case["output"])):
         raise ValueError("malformed static write-protection receipt")
