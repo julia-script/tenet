@@ -2,6 +2,7 @@
 //! A project leaves this path as a whole if it needs another surface construct.
 import predicate_names as PredicateNames
 import kernel_terms as Terms
+import guard_laws as Guards
 import entry_laws as EntryLaws
 import uniform_contract as Uniform { Constructor, Getter, Interface }
 import contract_syntax as CS { Span, ContractError }
@@ -3697,12 +3698,21 @@ effect fn load(dir:&Path,name:&[u8],ctx:&mut Trust.Context,root:&[u8],seen:&mut 
       } else if node.form==Form.Contract {
         if contract {fail ElabError.Invalid}
         contract=true
+        let mut field=i+1
+        while field<module.tree.nodes.length() && module.tree.nodes.get(field).parent!=S.ROOT {
+          if module.tree.nodes.get(field).form==Form.Transient {
+            run load(dir,b"guard_projection",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
+            break
+          }
+          field=field+1
+        }
         run load(dir,b"uniform",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
         run load(dir,b"map_words",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
         run load(dir,b"access",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
         run load(dir,b"dispatch",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
-      } else if node.form==Form.Invariant || node.form==Form.Transition {
+      } else if node.form==Form.Invariant || node.form==Form.Transition || node.form==Form.Guard {
         module.structured=true
+        if node.form==Form.Guard {run load(dir,b"guard_projection",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)}
         if node.form==Form.Transition {run load(dir,b"relational_stretches",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)}
         run load(dir,b"deep_observations",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
         run load(dir,b"surface",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
@@ -3963,7 +3973,7 @@ fn lawOrdinal(m:&Module,index:usize) -> usize {
   let mut i:usize=0
   while i<index {
     let n=m.tree.nodes.get(i)
-    if n.parent==S.ROOT && (n.form==Form.Law || n.form==Form.Ensures || n.form==Form.Invariant || n.form==Form.Transition) {total=total+1}
+    if n.parent==S.ROOT && (n.form==Form.Law || n.form==Form.Ensures || n.form==Form.Invariant || n.form==Form.Transition || n.form==Form.Guard) {total=total+1}
     i=i+1
   }
   return total
@@ -4108,21 +4118,73 @@ effect fn finishStructured(st:&mut State,ctx:&mut Trust.Context,m:&Module,module
   let applied=run Terms.call(&mut st.book,invName.asSlice(),&[old,value],0)
   let account=run Terms.lam(&mut st.book,Quantity.Affine,applied)
   let invariant=run Terms.lam(&mut st.book,Quantity.Affine,account)
-  let unit=run Terms.constructor(&mut st.book,b"Unit",&[])
-  let trName=run qualified(&st.*,m.name.asSlice(),b"tenetTr")
-  let trType=run Terms.arrow(&mut st.book,Quantity.Affine,state,event)
-  let trBody=run Terms.lam(&mut st.book,Quantity.Affine,unit)
-  run register(&mut st.*,trName.asSlice(),trType,trBody,false)
-  let tr=run Terms.reference(&mut st.book,trName.asSlice())
   let entryName=run Uniform.symbol(prefix.asSlice(),b"observed__entry")
   let initName=run Uniform.symbol(prefix.asSlice(),b"init")
   let emptyName=run Uniform.symbol(prefix.asSlice(),b"empty__state")
   let entry=run Terms.reference(&mut st.book,entryName.asSlice())
   let init=run Terms.reference(&mut st.book,initName.asSlice())
   let empty=run Terms.reference(&mut st.book,emptyName.asSlice())
-  let initial=run Terms.call(&mut st.book,b"chain_3a_InitRule",&[state,event,invariant,tr,unit,empty,init],0)
+  let parent=match get(&st.book,state) {Term.Ref{name} => name
+    _ => {fail ElabError.Invalid}}
+  let raw=run Guards.physical(&mut st.book,parent,st.getters.asSlice())
+  let mut physical=raw.value
+  let mut clear=run Terms.constructor(&mut st.book,b"Unit",&[])
+  if !sameReference(&st.book,raw.typeId,event) {
+    let physicalName=run qualified(&st.*,m.name.asSlice(),b"tenetPhysical")
+    let physicalType=run Terms.arrow(&mut st.book,Quantity.Affine,state,raw.typeId)
+    run register(&mut st.*,physicalName.asSlice(),physicalType,raw.value,false)
+    physical=run Terms.reference(&mut st.book,physicalName.asSlice())
+    clear=run Terms.apply(&mut st.book,physical,&[empty],0)
+  }
+  let mut protected=raw.typeId
+  let mut projection=physical
+  let mut guardIndex=usize.MAX
+  let mut guardLaw=event
+  let mut guardTitle=Bytes.make()
+  let mut guardKey=Bytes.make()
+  let module=run intern(&mut st.book,m.name.asSlice())
+  i=0
+  while i<=last {
+    if m.tree.nodes.get(i).form==Form.Guard {
+      if guardIndex!=usize.MAX {fail ElabError.Invalid}
+      guardIndex=i
+      let mark=match move run Effect.result(Guards.compile(&mut st.book,m.source.asSlice(),&m.tree,i,parent,st.getters.asSlice())) {
+        Result<Guards.Mark,ContractError | OutOfMemoryError>.Success{value:compiled} => move compiled
+        Result<Guards.Mark,ContractError | OutOfMemoryError>.Failure{error} => match move error {
+          ContractError why => {drop why
+            fail ElabError.Invalid}
+          OutOfMemoryError oom => {fail move oom}
+        }
+      }
+      guardTitle=run Bytes.copy(CS.bytes(m.source.asSlice(),mark.title))
+      guardKey=run qualified(&st.*,m.name.asSlice(),guardTitle.asSlice())
+      let markName=run Uniform.symbol(guardKey.asSlice(),b".mark")
+      let markType=run Terms.arrow(&mut st.book,Quantity.Affine,state,mark.optional)
+      run register(&mut st.*,markName.asSlice(),markType,mark.read,false)
+      let active=run Terms.reference(&mut st.book,markName.asSlice())
+      protected=run Terms.call(&mut st.book,b"guard__projection_3a_Projection",&[raw.typeId,mark.payload],2)
+      let accountState=run Terms.variable(&mut st.book,0)
+      let read=run Terms.call(&mut st.book,b"guard__projection_3a_project",&[state,raw.typeId,mark.payload,physical,active,accountState],3)
+      projection=run Terms.lam(&mut st.book,Quantity.Affine,read)
+      let released=run Terms.constructor(&mut st.book,b"None",&[])
+      clear=run Terms.constructor(&mut st.book,b"guard__projection_3a_Projection",&[clear,released])
+      let rule=run lawInstance(&mut st.*,b"guard__projection_3a_visible",&[state,mark.payload,active])
+      let law=run add(&mut st.book,Term.Ref{name:rule})
+      let lawType=run Terms.call(&mut st.book,b"stretch_3a_Law",&[state],0)
+      run register(&mut st.*,guardKey.asSlice(),lawType,law,false)
+      guardLaw=run Terms.reference(&mut st.book,guardKey.asSlice())
+      let identifier=run intern(&mut st.book,guardKey.asSlice())
+      run st.book.lawDeclarations.append(LawDeclaration{name:identifier,module:module,ordinal:lawOrdinal(m,i)})
+    }
+    i=i+1
+  }
+  let trName=run qualified(&st.*,m.name.asSlice(),b"tenetTr")
+  let trType=run Terms.arrow(&mut st.book,Quantity.Affine,state,protected)
+  run register(&mut st.*,trName.asSlice(),trType,projection,false)
+  let tr=run Terms.reference(&mut st.book,trName.asSlice())
+  let initial=run Terms.call(&mut st.book,b"chain_3a_InitRule",&[state,protected,invariant,tr,clear,empty,init],0)
   let gift=run Terms.call(&mut st.book,b"chain_3a_GiftRule",&[state,invariant],0)
-  let step=run Terms.call(&mut st.book,b"chain_3a_StepRule",&[state,event,invariant,tr,entry],0)
+  let step=run Terms.call(&mut st.book,b"chain_3a_StepRule",&[state,protected,invariant,tr,entry],0)
   let rules=[initial,gift,step]
   let suffixes:[&[u8];3]=[b"init",b"gift",b"step"]
   let mut premises=List<TermId>.make()
@@ -4135,12 +4197,27 @@ effect fn finishStructured(st:&mut State,ctx:&mut Trust.Context,m:&Module,module
     i=i+1
   }
   let laws=run qualified(&st.*,m.name.asSlice(),b"")
-  let module=run intern(&mut st.book,m.name.asSlice())
   let lastNode=m.tree.nodes.get(last)
-  let facts=Execution{state:state,protected:event,invariant:invariant,projection:tr,entry:entry,
-    gifts:premises.get(1),steps:premises.get(2),clear:unit,empty:empty,init:init,initialized:premises.get(0)}
+  let facts=Execution{state:state,protected:protected,invariant:invariant,projection:tr,entry:entry,
+    gifts:premises.get(1),steps:premises.get(2),clear:clear,empty:empty,init:init,initialized:premises.get(0)}
   // Open-law inspection exposes the rule types before their proofs are filled.
   if derive {run observeTheorem(&mut st.*,facts,move invariants,laws.asSlice(),module,Span{start:lastNode.start,end:lastNode.end})}
+  if guardIndex!=usize.MAX {
+    let obligation=run Terms.call(&mut st.book,b"stretch_3a_Rule",&[state,protected,invariant,tr,guardLaw,entry],6)
+    let base=run Uniform.symbol(sourceHead.asSlice(),b"guards.")
+    let spelling=run Uniform.symbol(base.asSlice(),guardTitle.asSlice())
+    run structuredRule(&mut st.*,&mut ctx.*,m,spelling.asSlice(),obligation,guardIndex)
+    if derive {
+      let full=run qualified(&st.*,m.name.asSlice(),spelling.asSlice())
+      let local=run Terms.reference(&mut st.book,full.asSlice())
+      let title=run qualified(&st.*,b"",guardTitle.asSlice())
+      let publicName=run Uniform.symbol(b"execution.stretches.",title.asSlice())
+      let mut selected=List<NameId>.make()
+      run selected.append(run intern(&mut st.book,guardKey.asSlice()))
+      let node=m.tree.nodes.get(guardIndex)
+      run stretchTheorem(&mut st.*,facts,ExecutionFamily.Guard,move selected,b"stretch_3a_deployed",guardLaw,local,laws.asSlice(),publicName.asSlice(),module,Span{start:node.start,end:node.end})
+    }
+  }
   i=0
   while i<=last {
     if m.tree.nodes.get(i).form==Form.Transition {
@@ -4155,7 +4232,7 @@ effect fn finishStructured(st:&mut State,ctx:&mut Trust.Context,m:&Module,module
       let mut j:usize=0
       while j<5 {moveLaw=run Terms.lam(&mut st.book,Quantity.Affine,moveLaw)
         j=j+1}
-      let rule=run Terms.call(&mut st.book,b"segments_3a_MoveRule__body",&[state,event,invariant,tr,moveLaw,entry],6)
+      let rule=run Terms.call(&mut st.book,b"segments_3a_MoveRule__body",&[state,protected,invariant,tr,moveLaw,entry],6)
       let moves=run Uniform.symbol(sourceHead.asSlice(),b"moves.")
       let decl=run Uniform.symbol(moves.asSlice(),name.asSlice())
       run structuredRule(&mut st.*,&mut ctx.*,m,decl.asSlice(),rule,i)
@@ -4367,10 +4444,10 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
       let mut last=i+1
       while last<mod.tree.nodes.length() && mod.tree.nodes.get(last).parent!=S.ROOT {last=last+1}
       if mod.tree.nodes.get(i).form==Form.Type {run dataType(&mut state,mod,i,last)}
-      else if mod.tree.nodes.get(i).form==Form.Invariant || mod.tree.nodes.get(i).form==Form.Transition {
-        run structuredPredicate(&mut state,mod,modules.asSlice(),i,last)
+      else if mod.tree.nodes.get(i).form==Form.Invariant || mod.tree.nodes.get(i).form==Form.Transition || mod.tree.nodes.get(i).form==Form.Guard {
+        if mod.tree.nodes.get(i).form!=Form.Guard {run structuredPredicate(&mut state,mod,modules.asSlice(),i,last)}
         let mut next=last
-        while next<mod.tree.nodes.length() && mod.tree.nodes.get(next).form!=Form.Invariant && mod.tree.nodes.get(next).form!=Form.Transition {next=next+1}
+        while next<mod.tree.nodes.length() && mod.tree.nodes.get(next).form!=Form.Invariant && mod.tree.nodes.get(next).form!=Form.Transition && mod.tree.nodes.get(next).form!=Form.Guard {next=next+1}
         if next==mod.tree.nodes.length() {
           let mut d=state.book.defs.length()
           run finishStructured(&mut state,&mut ctx.*,mod,modules.asSlice(),i,!inspect)
@@ -4416,7 +4493,7 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
         index=0
         while index<api.getters.length() {
           let g=&api.getters.asSlice()[index]
-          run state.getters.append(Getter{parent:g.parent,field:g.field,value:g.value,typeId:g.typeId})
+          run state.getters.append(Getter{transient:g.transient,parent:g.parent,field:g.field,value:g.value,typeId:g.typeId})
           index=index+1
         }
         let owner=run intern(&mut state.book,mod.name.asSlice())

@@ -1,0 +1,129 @@
+//! Elaborate a conditional guard against the contract's typed field getters.
+import contract_syntax as CS { ContractError, Cursor, Span }
+import uniform_contract { Getter }
+import kernel { Book, NameId, Quantity, Term, TermId }
+import kernel_terms { add, apply, call, constructor, label, lam, nat, reference, variable }
+import syntax { Syntax, equal }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+pub struct Value {pub typeId:TermId,pub value:TermId}
+impl Copy for Value {}
+
+fn declared(b:&Book,parent:NameId,g:&Getter,key:&[u8]) -> bool {
+  return g.parent.index==parent.index && equal(b.names.asSlice()[u32.toUsize(g.field.index)].asSlice(),key)
+}
+effect fn field(b:&Book,parent:NameId,getters:&[Getter],row:&mut Cursor<'_>,subject:&[u8]) -> usize ! ContractError {
+  let identifier=run CS.ident(&mut row.*)
+  if !equal(CS.bytes(row.source,identifier),subject) {fail ContractError.Unknown}
+  run CS.need(&mut row.*,b".")
+  let key=CS.bytes(row.source,run CS.ident(&mut row.*))
+  let mut i:usize=0
+  while i<getters.length && !declared(b,parent,&getters[i],key) {i=i+1}
+  if i==getters.length {fail ContractError.Unknown}
+  return i
+}
+effect fn flag(row:&mut Cursor<'_>) -> bool ! ContractError {
+  run CS.need(&mut row.*,b"==")
+  let one=CS.take(&mut row.*,b"1")
+  if !one {run CS.need(&mut row.*,b"0")}
+  run CS.done(&mut row.*)
+  return one
+}
+
+effect fn fields(b:&mut Book,getters:&[Getter],selected:&[usize],s:TermId) -> Value ! OutOfMemoryError ? &mut Allocator {
+  let mut ty=run reference(&mut b.*,b"Unit")
+  let mut val=run constructor(&mut b.*,b"Unit",&[])
+  let mut i=selected.length
+  while i>0 {
+    i=i-1
+    let g=&getters[selected[i]]
+    let read=run apply(&mut b.*,g.value,&[s],0)
+    if i+1==selected.length {ty=g.typeId
+      val=read}
+    else {
+      ty=run call(&mut b.*,b"guard__projection_3a_Fields",&[g.typeId,ty],2)
+      val=run constructor(&mut b.*,b"guard__projection_3a_Fields",&[read,val])
+    }
+  }
+  return Value{typeId:ty,value:val}
+}
+
+// An affine caller passes its state once. Only the copyable state binder
+// introduced inside the projection is shared among field readers.
+effect fn observer(b:&mut Book,body:TermId,parent:NameId,result:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let shared=run lam(&mut b.*,Quantity.Copyable,body)
+  let state=run add(&mut b.*,Term.Ref{name:parent})
+  let ty=run add(&mut b.*,Term.All{quantity:Quantity.Copyable,domain:state,codomain:result})
+  let typed=run add(&mut b.*,Term.Ann{term:shared,annotation:ty})
+  let inbox=run variable(&mut b.*,0)
+  let app=run add(&mut b.*,Term.App{quantity:Quantity.Copyable,function:typed,argument:inbox})
+  return run lam(&mut b.*,Quantity.Affine,app)
+}
+
+pub effect fn physical(b:&mut Book,parent:NameId,getters:&[Getter]) -> Value ! OutOfMemoryError ? &mut Allocator {
+  let mut selected=List<usize>.make()
+  let mut i:usize=0
+  while i<getters.length {
+    if getters[i].parent.index==parent.index && getters[i].transient {run selected.append(i)}
+    i=i+1
+  }
+  let s=run variable(&mut b.*,0)
+  let captured=run fields(&mut b.*,getters,selected.asSlice(),s)
+  // Preserve the existing normal form for contracts with no transient slots.
+  let value=if selected.length()<=1 {run lam(&mut b.*,Quantity.Affine,captured.value)} else {run observer(&mut b.*,captured.value,parent,captured.typeId)}
+  return Value{typeId:captured.typeId,value:value}
+}
+
+pub struct Mark {pub title:Span,pub payload:TermId,pub optional:TermId,pub read:TermId}
+pub effect fn compile(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,parent:NameId,getters:&[Getter]) -> Mark
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if CS.after(tree,node)!=node+4 {fail ContractError.Syntax}
+  let mut header=CS.row(source,tree,node)
+  run CS.need(&mut header,b"guard ")
+  let title=run CS.ident(&mut header)
+  run CS.need(&mut header,b":")
+  run CS.done(&mut header)
+  let mut condition=CS.row(source,tree,node+1)
+  run CS.need(&mut condition,b"when ")
+  let pos=condition.at
+  let subject=CS.bytes(source,run CS.ident(&mut condition))
+  condition.at=pos
+  let index=run field(&b.*,parent,getters,&mut condition,subject)
+  let bit=run flag(&mut condition)
+  let mut payload=CS.row(source,tree,node+2)
+  run CS.need(&mut payload,b"preserve ")
+  run CS.need(&mut payload,b"(")
+  let mut selected=List<usize>.make()
+  if !CS.take(&mut payload,b")") {
+    while true {
+      let next=run field(&b.*,parent,getters,&mut payload,subject)
+      let mut i:usize=0
+      while i<selected.length() {if selected.get(i)==next {fail ContractError.Duplicate}
+        i=i+1}
+      run selected.append(next)
+      if CS.take(&mut payload,b")") {break}
+      run CS.need(&mut payload,b",")
+    }
+  }
+  run CS.need(&mut payload,b"across callback")
+  run CS.done(&mut payload)
+  let mut resumed=CS.row(source,tree,node+3)
+  run CS.need(&mut resumed,b"while active require ")
+  if (run field(&b.*,parent,getters,&mut resumed,b"resumed"))!=index || (run flag(&mut resumed))!=bit {fail ContractError.Unsupported}
+  let s=run variable(&mut b.*,0)
+  let g=&getters[index]
+  let lock=run apply(&mut b.*,g.value,&[s],0)
+  let width=run nat(&mut b.*,256)
+  let expected=if bit {run reference(&mut b.*,b"numbers_3a_U256.one")} else {run call(&mut b.*,b"Word.zero",&[width],0)}
+  let cmp=run call(&mut b.*,b"Word.cmp",&[width,lock,expected],0)
+  let active=run call(&mut b.*,b"Cmp.is__eq",&[cmp],0)
+  let kept=run fields(&mut b.*,getters,selected.asSlice(),s)
+  let body=run call(&mut b.*,b"guard__projection_3a_capture",&[kept.typeId,active,kept.value],1)
+  let quantity=run label(&mut b.*,b"Q2")
+  let optional=run call(&mut b.*,b"Maybe",&[quantity,kept.typeId],2)
+  return Mark{title:title,payload:kept.typeId,optional:optional,read:run observer(&mut b.*,body,parent,optional)}
+}
