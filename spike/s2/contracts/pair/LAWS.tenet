@@ -1,0 +1,136 @@
+import Base
+import ./pair.tenet as P
+
+ensures P.LiquidityPair.init(factory,token0,token1):
+  begins Call{ctx}
+  from empty,balance
+  cases:
+    ctx.value != 0 => Reverted{0x}
+    otherwise => Returned{0x,[],empty.with(source=factory,asset0=token0,asset1=token1,unlocked=1)}
+
+invariant shares_equal_supply:
+  for s: P.LiquidityPair
+  balance: U256
+  Map.sum(s.shares) == U256.num(s.supply)
+
+for view,answer in [
+  (P.LiquidityPair.name(),Abi.string("Uniswap V2")), (P.LiquidityPair.symbol(),Abi.string("UNI-V2")),
+  (P.LiquidityPair.decimals(),Abi.uint8(18)), (P.LiquidityPair.MINIMUM_LIQUIDITY(),Abi.word(1000)),
+  (P.LiquidityPair.totalSupply(),Abi.word(s.supply)), (P.LiquidityPair.balanceOf(who),Abi.word(s.shares[who])),
+  (P.LiquidityPair.allowance(src,spender),Abi.word(s.approvals[src][spender])),
+  (P.LiquidityPair.factory(),Abi.address(s.source)), (P.LiquidityPair.token0(),Abi.address(s.asset0)),
+  (P.LiquidityPair.token1(),Abi.address(s.asset1)), (P.LiquidityPair.kLast(),Abi.word(s.k)),
+  (P.LiquidityPair.price0CumulativeLast(),Abi.word(s.p0)), (P.LiquidityPair.price1CumulativeLast(),Abi.word(s.p1)),
+  (P.LiquidityPair.getReserves(),Abi.tuple(s.r0,s.r1,s.timestamp))]:
+  ensures view:
+    begins Call{ctx}
+    from s,balance
+    cases:
+      ctx.value != 0 => Reverted{0x}
+      otherwise => Returned{answer,[],s}
+
+# history records, in order, the actual request, reply and handoff state of this
+# frame. Query observations below match both the target and the entire calldata.
+def sample(record,token,here) -> Maybe<U256>:
+  match record:
+    case Query{to,data,Good{bytes},handoff} if to == token && data == Abi.call(P.Asset.balanceOf(here)):
+      return Abi.read_word(bytes)
+    case _: return None{}
+
+def stored(s,x,y,time,old0,old1,last):
+  t = U32.low(time)
+  elapsed = U32.sub_wrap(t,last)
+  step0 = if old0 == 0 || old1 == 0 then 0 else floor((Num(old1) << 112) / Num(old0)) * Num(elapsed)
+  step1 = if old0 == 0 || old1 == 0 then 0 else floor((Num(old0) << 112) / Num(old1)) * Num(elapsed)
+  return s.with(r0=x,r1=y,timestamp=t,p0=U256.low(Num(s.p0)+step0),p1=U256.low(Num(s.p1)+step1))
+
+ensures P.LiquidityPair.sync():
+  begins Call{ctx}
+  from s,balance
+  cases:
+    ctx.value != 0 => Reverted{0x}
+    s.unlocked != 1 => Reverted{Abi.error_string("UniswapV2: LOCKED")}
+    ctx.readonly => Reverted{0x}
+    otherwise => Ask{Query{s.asset0,Abi.call(P.Asset.balanceOf(ctx.address))},[],s.with(unlocked=0)}
+
+ensures P.LiquidityPair.sync():
+  begins Resume{ctx,history=[q0]}
+  from s,balance
+  cases:
+    Bytes.length(q0.reply.data) > 4096 => Reverted{0x}
+    q0.reply is Bad{reason} => Reverted{reason}
+    sample(q0,s.asset0,ctx.address) is None{} => Reverted{0x}
+    otherwise => Ask{Query{s.asset1,Abi.call(P.Asset.balanceOf(ctx.address))},[],s}
+
+ensures P.LiquidityPair.sync():
+  begins Resume{ctx,history=[q0,q1]}
+  from s,balance
+  let x = sample(q0,s.asset0,ctx.address).value
+  cases:
+    Bytes.length(q1.reply.data) > 4096 => Reverted{0x}
+    q1.reply is Bad{reason} => Reverted{reason}
+    sample(q1,s.asset1,ctx.address) is None{} => Reverted{0x}
+    let y = sample(q1,s.asset1,ctx.address).value
+    x > U112.max() || y > U112.max() => Reverted{Abi.error_string("UniswapV2: OVERFLOW")}
+    otherwise => Returned{0x,[P.Sync{x,y}],stored(s,x,y,ctx.timestamp,s.r0,s.r1,s.timestamp).with(unlocked=1)}
+
+# A successful update witnesses a particular pair of reads. For burn these
+# are the two reads after both outgoing transfers. Mint also queries feeTo().
+for method in [P.LiquidityPair.mint(to),P.LiquidityPair.burn(to),
+               P.LiquidityPair.swap(out0,out1,to,data),P.LiquidityPair.sync()]:
+  ensures method:
+    begins Resume{ctx,history}
+    from s,balance
+    ends Returned{result,logs,t}
+    let reads = history.filter(q => q is Query{token,input,reply,handoff}
+                               && input == Abi.call(P.Asset.balanceOf(ctx.address))
+                               && (token == s.asset0 || token == s.asset1))
+    let x = sample(reads[-2],s.asset0,ctx.address)
+    let y = sample(reads[-1],s.asset1,ctx.address)
+    x == Some{t.r0} && y == Some{t.r1} && t.timestamp == U32.low(ctx.timestamp)
+    && logs.contains_exactly_once(P.Sync{t.r0,t.r1}) && t.unlocked == 1
+
+# The saved values are the storage at entry, prior to optimistic sends. Math
+# for this statement is unbounded even when the implementation rejects an
+# intermediate word overflow. No price or balance is assumed about a token.
+ensures P.LiquidityPair.swap(out0,out1,to,data):
+  begins Resume{ctx,history}
+  from s,balance
+  ends Returned{result,logs,t}
+  let old = history[0].handoff
+  let in0 = Num.saturating_sub(Num(t.r0),Num(old.r0)-Num(out0))
+  let in1 = Num.saturating_sub(Num(t.r1),Num(old.r1)-Num(out1))
+  result == 0x && logs == [P.Sync{t.r0,t.r1},P.Swap{ctx.caller,in0,in1,out0,out1,to}]
+  && (1000*Num(t.r0)-3*in0)*(1000*Num(t.r1)-3*in1) >= 1000000*Num(old.r0)*Num(old.r1)
+  && Num(t.r0)*Num(t.r1) >= Num(old.r0)*Num(old.r1)
+
+# Track the last update through *committed* stretches only. A whole frame that
+# rolls back restores the previous observation. No query is made by this law.
+transition unchanged_without_update:
+  from s,balance
+  to t,nextBalance
+  out ending
+  !ending.local_logs.any(log => log is P.Sync{x,y}) =>
+    (t.r0,t.r1,t.timestamp,t.p0,t.p1) == (s.r0,s.r1,s.timestamp,s.p0,s.p1)
+
+# Candidate guard scope: LP transfer and approval remain callable while locked.
+# They may change shares, so the guard carries only the reserve snapshot.
+guard reserves_while_locked:
+  when s.unlocked == 0
+  preserve (s.r0,s.r1,s.timestamp,s.p0,s.p1,s.k) across callback
+  while active require resumed.unlocked == 0
+
+for method in [P.LiquidityPair.mint(to),P.LiquidityPair.burn(to),P.LiquidityPair.swap(out0,out1,to,data),
+               P.LiquidityPair.skim(to),P.LiquidityPair.sync()]:
+  ensures method:
+    begins Call{ctx}
+    from s,balance
+    when s.unlocked == 0
+    cases:
+      ctx.value != 0 => Reverted{0x}
+      otherwise => Reverted{Abi.error_string("UniswapV2: LOCKED")}
+  ensures method:
+    begins any{ctx,history}
+    from s,balance
+    ends Ask{query,logs,t} or Yield{req,logs,t}
+    t.unlocked == 0
