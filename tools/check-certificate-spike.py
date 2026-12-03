@@ -54,7 +54,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tenet-certificate-") as temp:
         work = Path(temp)
         stage(work)
-        verify(work, bend, kernel, args.tenet.resolve() if args.tenet else None, "uniform_checks")
+        native = args.tenet.resolve() if args.tenet else None
+        for name in ("uniform_checks", "cases", "opcodes"):
+            verify(work, bend, kernel, native, name)
 
 
 if __name__ == "__main__":
