@@ -42,7 +42,7 @@ def main():
         ("s.balances[ctx.caller]-wad", "s.balances[ctx.caller]+wad", "opening__entry"),
         ("Payment{to=ctx.caller,value=wad", "Payment{to=ctx.caller,value=0", "payment__history"),
         ("Bytes.length(reply.data) > 4096", "Bytes.length(reply.data) > 4095", "after__good"),
-        ("Bad{reason} => Reverted{reason}", "Bad{reason} => Reverted{0x}", "after__bad"),
+        ("Bad{reason} => Reverted{reason}", "Bad{reason} => Reverted{0x}", "relays__raw"),
         ("[W.Withdrawal{ctx.caller,wad}],resumed", "[],resumed", "after__good"),
     ], dependencies, [("ensures.withdraw.open", "raw__open"), ("ensures.withdraw.resume", "raw__resume")])
     print("Both kernels checked all 28 WETH9 typed and raw receipts, including the single-payment history and both reply outcomes.")

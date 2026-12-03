@@ -13,6 +13,9 @@ def raw_open(+v: N.U256) -> PR.Opening(W.WrappedEther,W.Call,V.solvent,W.decode,
 # this separately prevents misspelled recipients or amounts being vacuous.
 def payment_history(+v: N.U256,+e: C.Env,+s: W.WrappedEther,+b: N.U256) ->
     {PR.visible(F.Stipend{U.caller(e),v,Nil{}}) == history.withdraw.resume(v,e,s,b) : PR.Payment}: {==}
+# Check the failure payload directly on a nonempty in-bounds reply.
+def relays_raw(+v: N.U256,+e: C.Env,+s: W.WrappedEther,+b: N.U256,+byte: Word(8n)) ->
+    {R.tree(W.WrappedEther,answer.withdraw.resume(v,e,s,b,F.Bad{Con{byte,Nil{}}})) == F.Stop{Con{byte,Nil{}}} : F.Run<W.WrappedEther>}: {==}
 def accepted_bytes(ok: Bool,+x: F.Bytes,+a: F.Address,+v: N.U256,+back: W.WrappedEther) ->
     {V.expected(ok,F.Good{x},a,v,back) == R.tree(W.WrappedEther,PR.adjudicate(W.WrappedEther,ok,F.Good{x},Nil{},
        R.Emitted{W.event.Withdrawal(a,v),R.Returned{back,Nil{}}},PR.Echo{})) : F.Run<W.WrappedEther>}:
