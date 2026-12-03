@@ -2154,17 +2154,41 @@ fn patternAssignment(row:&[u8]) -> usize {
   return c.at
 }
 
-effect fn tupleField(st:&mut State,m:&Module,row:&mut Cursor<'_>,scope:&mut List<Binding>,ty:TermId,steps:&mut List<PatternStep>,unit:NameId) -> BoundValue
+struct AssignmentLines {next:usize,end:usize}
+
+effect fn tupleField(st:&mut State,m:&Module,row:&mut Cursor<'_>,scope:&mut List<Binding>,ty:TermId,steps:&mut List<PatternStep>,unit:NameId,depth:usize,lines:&mut AssignmentLines) -> BoundValue
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let quantity=q(&mut row.*)
   let binding=run patternBinding(&st.*,m,run symbolName(&mut row.*))
   if binding.length()!=0 {run fresh(&scope.*,binding.asSlice())}
+  // Consecutive assignments may immediately split a field of this pair.
+  // Consume the field on its original projection path, so dependent types
+  // can compute from its reconstructed tuple without duplicating a proof.
+  if quantity==Quantity.Affine && binding.length()!=0 && lines.next+1<lines.end {
+    let text=line(m,lines.next)
+    let at=patternAssignment(text)
+    if at!=usize.MAX {
+      let mut sub=Cursor{text:Slice.view(text,0,at),at:0}
+      let mut rhs=Cursor{text:text,at:at+1}
+      if take(&mut sub,b"(") {
+        let name=run symbolName(&mut rhs)
+        ws(&mut rhs)
+        if rhs.at==text.length && equal(name.asSlice(),binding.asSlice()) {
+          lines.next=lines.next+1
+          let value=run tupleFields(&mut st.*,m,&mut sub,&mut scope.*,ty,&mut steps.*,depth+1,&mut lines.*)
+          run need(&mut sub,b")")
+          run end(&mut sub)
+          return value
+        }
+      }
+    }
+  }
   run steps.append(PatternStep{after:0,action:PatternAction.Bind,quantity:quantity,tag:unit})
   run scope.append(Binding{name:move binding,q:quantity,typeId:ty})
   return BoundValue{term:run add(&mut st.book,Term.Var{index:0}),depth:scope.length()}
 }
 
-effect fn tupleFields(st:&mut State,m:&Module,row:&mut Cursor<'_>,scope:&mut List<Binding>,input:TermId,steps:&mut List<PatternStep>,depth:usize) -> BoundValue
+effect fn tupleFields(st:&mut State,m:&Module,row:&mut Cursor<'_>,scope:&mut List<Binding>,input:TermId,steps:&mut List<PatternStep>,depth:usize,lines:&mut AssignmentLines) -> BoundValue
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>64 {fail ElabError.Unsupported}
   let sigma=run intern(&mut st.book,b"Sigma")
@@ -2186,16 +2210,17 @@ effect fn tupleFields(st:&mut State,m:&Module,row:&mut Cursor<'_>,scope:&mut Lis
   run steps.append(project)
   run steps.append(PatternStep{after:0,action:PatternAction.Match,quantity:Quantity.Affine,tag:tupleTag})
   run steps.append(project)
-  let a=run tupleField(&mut st.*,m,&mut row.*,&mut scope.*,left,&mut steps.*,unit)
+  let before=scope.length()
+  let a=run tupleField(&mut st.*,m,&mut row.*,&mut scope.*,left,&mut steps.*,unit,depth,&mut lines.*)
   run need(&mut row.*,b",")
   run steps.append(project)
-  let family=run rewriteVariables(&mut st.book,right,VariableChange.Lift{by:1},0,0)
+  let family=run rewriteVariables(&mut st.book,right,VariableChange.Lift{by:usize.toU32(scope.length()-before)},0,0)
   let later=run add(&mut st.book,Term.App{quantity:Quantity.Erased,function:family,argument:a.term})
   let mut probe=Cursor{text:row.text,at:row.at}
   drop q(&mut probe)
   drop run symbolName(&mut probe)
-  let b=if take(&mut probe,b",") {run tupleFields(&mut st.*,m,&mut row.*,&mut scope.*,later,&mut steps.*,depth+1)}
-    else {run tupleField(&mut st.*,m,&mut row.*,&mut scope.*,later,&mut steps.*,unit)}
+  let b=if take(&mut probe,b",") {run tupleFields(&mut st.*,m,&mut row.*,&mut scope.*,later,&mut steps.*,depth+1,&mut lines.*)}
+    else {run tupleField(&mut st.*,m,&mut row.*,&mut scope.*,later,&mut steps.*,unit,depth,&mut lines.*)}
   run steps.append(PatternStep{after:0,action:PatternAction.Match,quantity:Quantity.Affine,tag:unit})
   let first=run underBinders(&mut st.book,a,scope.length())
   let value=run constructor(&mut st.book,b"Tuple",&[first,b.term])
@@ -2218,8 +2243,9 @@ effect fn assignedCase(st:&mut State,m:&Module,scope:&List<Binding>,start:usize,
   let ty=scope.asSlice()[pos].typeId
   if ty.index==u32.MAX {fail ElabError.Unsupported}
   row=Cursor{text:Slice.view(line(m,start),0,at),at:0}
+  let mut lines=AssignmentLines{next:start+1,end:last}
   let replacement=if take(&mut row,b"(") {
-    let value=run tupleFields(&mut st.*,m,&mut row,&mut locals,ty,&mut steps,0)
+    let value=run tupleFields(&mut st.*,m,&mut row,&mut locals,ty,&mut steps,0,&mut lines)
     run need(&mut row,b")")
     value
   } else {
@@ -2258,9 +2284,9 @@ effect fn assignedCase(st:&mut State,m:&Module,scope:&List<Binding>,start:usize,
     run locals.append(Binding{name:run Bytes.copy(slot.name.asSlice()),q:slot.q,typeId:changed})
     j=j+1
   }
-  let next=if start+2<last {patternAssignment(line(m,start+1))} else {usize.MAX}
-  let mut term=if next==usize.MAX {run blockBody(&mut st.*,m,&mut row,&mut locals,start+1,last,0)}
-    else {run assignedCase(&mut st.*,m,&locals,start+1,last,fieldsEnd,next)}
+  let next=if lines.next+1<last {patternAssignment(line(m,lines.next))} else {usize.MAX}
+  let mut term=if next==usize.MAX {run blockBody(&mut st.*,m,&mut row,&mut locals,lines.next,last,0)}
+    else {run assignedCase(&mut st.*,m,&locals,lines.next,last,fieldsEnd,next)}
   j=scope.length()
   while next==usize.MAX && j>pos+1 {j=j-1
     term=run add(&mut st.book,Term.Lam{quantity:scope.asSlice()[j].q,body:term})}
@@ -2948,7 +2974,7 @@ effect fn blockBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
         let mut subject=Cursor{text:line(m,i),at:at+1}
         let name=run symbolName(&mut subject)
         let mut row=Cursor{text:line(m,i),at:0}
-        if equal(name.asSlice(),scope.asSlice()[scope.length()-1].name.asSlice()) && take(&mut row,b"(") {
+        if equal(name.asSlice(),scope.asSlice()[scope.length()-1].name.asSlice()) && take(&mut row,b"(") && patternAssignment(line(m,i+1))==usize.MAX {
           return run pairBody(&mut st.*,m,&mut row,&scope.*,i+1,last)
         }
         return run assignedCase(&mut st.*,m,&scope.*,i,last,0,at)
