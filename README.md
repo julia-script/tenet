@@ -17,7 +17,7 @@ export PATH="$PWD/build/x86_64-unknown-linux-gnu/dev:$PATH"
 tenet build examples/vault/PROOF.tenet -o /tmp/vault.json
 ```
 
-With Bun installed, run the additional release verification or export a checked proof with
+Run the additional release verification or export a checked proof with
 
 ```sh
 tenet build --release examples/vault/PROOF.tenet -o /tmp/vault-release.json
@@ -33,7 +33,7 @@ From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `te
 | `tenet build` | Native Silk | `["silk"]` |
 | `tenet build --release` | Native Silk and the independent Lean-built BendTT verifier | `["silk", "lean-bendtt"]` |
 
-Projects using the Bend source frontend also build offline once Bun and the pinned sources are installed. Release builds and `tenet prove --verdict` fetch a standalone BendTT executable on first use and verify its SHA-256 against the platform digest embedded in Tenet. Subsequent checks reuse the verified cache. For offline verification, set `TENET_BENDTT` to the absolute path of the matching release asset. The same digest check applies. Only maintainers rebuilding the verifier assets need a Lean installation. [Verifier binaries](https://github.com/julia-script/tenet/releases/tag/bendtt-6180be5-lean4.34.0) · [Pinned digests](runtime/verifiers.json)
+Projects using the Bend source frontend also build offline once Bun and the pinned sources are installed. Release builds and `tenet prove --verdict` fetch a standalone BendTT executable on first use and verify its SHA-256 against the platform digest embedded in Tenet. Tenet performs the HTTPS download, hash check, and launch itself. Run `tenet verifier --install` to populate the cache and print the executable path. Subsequent checks rehash the cached bytes before launch. For offline verification, set `TENET_BENDTT` to the absolute path of the matching release asset. The same digest check applies. Only maintainers rebuilding the verifier assets need a Lean installation. [Verifier binaries](https://github.com/julia-script/tenet/releases/tag/bendtt-6180be5-lean4.34.0) · [Pinned digests](runtime/verifiers.json)
 
 To use the supplemental pinned source frontend for other projects, set its checkout path in the shell.
 
@@ -195,7 +195,7 @@ Accounts accept `balance`, `nonce`, `code` and `storage`. Optional message field
 ### Reproduce the checks
 
 ```sh
-export BENDTT="$(bun runtime/verifier.mjs --install)"
+export BENDTT="$(tenet verifier --install)"
 python3 tools/check-proofs.py --bend "$TENET_BEND"
 silk check
 silk test --root src/tests.silk
