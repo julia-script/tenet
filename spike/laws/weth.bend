@@ -7,7 +7,7 @@ import ../../base/map_words.bend as M
 import ../../base/runtime.bend as R
 import ../../base/abi.bend as ABI
 import ../../base/reply_bounds.bend as B
-import ./stretch.bend as L
+import ../../base/stretch.bend as L
 import ./premises.bend as P
 
 # Gas forwarding is outside F.Request. The separate Cancun test checks the

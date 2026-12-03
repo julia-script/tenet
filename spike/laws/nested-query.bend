@@ -2,7 +2,7 @@ import Base
 import ../../base/chain.bend as C
 import ../../base/trace.bend as F
 import ../../base/numbers.bend as N
-import ./stretch.bend as L
+import ../../base/stretch.bend as L
 import ./premises.bend as P
 
 def read(s: Unit,b: N.U256,e: C.Env,d: F.Bytes) -> F.Run<Unit>: F.Over{s,d}
