@@ -30,7 +30,7 @@ def verify_executions(artifact, book, sources, expected, receipt_table="view.che
             }
             assert law_hash in artifact["manifest"]["laws"]
             assert section.startswith({"observations": b"invariant ", "transitions": b"transition ",
-                                       "receipts": b"ensures "}[family])
+                                       "receipts": (b"ensures ", b"for ")}[family])
             declaration = definitions[law["name"]]
             assert law["statement"] == declaration[0]
             if family != "receipts":

@@ -210,7 +210,7 @@ def receipt(+a: N.U256,+b: N.U256) ->
         subprocess.run([binary, "prove", "--verdict", proof, "-o", output], env=env, check=True)
         valid = output.read_bytes()
         proof.write_text(positive.replace("V.empty_state(),V.init,V.init_decode", "V.empty_state(),RT.init(V.Seed),V.init_decode"))
-        rejected = subprocess.run([binary, "prove", "--check-only", proof, "-o", output], env=env, capture_output=True, text=True)
+        rejected = subprocess.run([binary, "prove", "--verdict", proof, "-o", output], env=env, capture_output=True, text=True)
         assert rejected.returncode != 0 and "native type check rejected receipt" in rejected.stderr, rejected
         assert output.read_bytes() == valid
         proof.write_text(positive)

@@ -71,3 +71,54 @@ def Resumption(-S: Data,-Call: Data,I: S -> N.U256 -> Type,decode: F.Bytes -> Ma
     {Some{selected} == decode(raw) : Maybe<&2,Call>} ->
     After(S,I,entry(s,N.U256.add_wrap(pre,C.pay(e)),e,raw),N.U256.add_wrap(pre,C.pay(e)),
           history(e,s,N.U256.add_wrap(pre,C.pay(e))),answer(e))
+
+type Policy<-S: Data> is Type:
+  TerminalCase{answer: C.Env -> S -> N.U256 -> R.Receipt<S>}
+  PaymentCase{opening: C.Env -> S -> N.U256 -> Observation<S>, payment: C.Env -> S -> N.U256 -> Payment,
+              continued: C.Env -> S -> N.U256 -> F.Reply -> R.Receipt<S>}
+def Table(-S: Data,-Call: Data) -> Type: Call -> Policy<S>
+def select(-S: Data,-Call: Data,table: Table(S,Call),c: Maybe<&2,Call>) -> Policy<S>:
+  match c:
+    case None{}: TerminalCase{e => s => b => R.Reverted{Nil{}}}
+    case Some{x}: table(x)
+def agrees(-S: Data,actual: L.End<S>,logs: List<&2,F.Log>,wanted: Observation<S>) -> Type:
+  match wanted:
+    case Seen{end,ls}: ({actual == end : L.End<S>} & {logs == ls : List<&2,F.Log>})
+def terminal(-S: Data,actual: L.End<S>,logs: List<&2,F.Log>,+r: R.Receipt<S>) -> Type:
+  agrees(S,actual,logs,Seen{R.end(S,r),R.events(S,r,Nil{})})
+def history(-S: Data,earlier: L.History<S>,edge: L.Edge,request: Payment,
+            end: L.End<S>,logs: List<&2,F.Log>,expected: R.Receipt<S>) -> Type:
+  match earlier edge:
+    case L.First{} L.Call{q}: {visible(q) == request : Payment} -> terminal(S,end,logs,expected)
+    case other out: Unit
+def opening_or_resume(-S: Data,h: L.History<S>,+e: C.Env,+s: S,+funds: N.U256,start: S,b: N.U256,
+                      end: L.End<S>,logs: List<&2,F.Log>,opening_answer: C.Env -> S -> N.U256 -> Observation<S>,
+                      previous: C.Env -> S -> N.U256 -> Payment,following: C.Env -> S -> N.U256 -> F.Reply -> R.Receipt<S>) -> Type:
+  match h:
+    case L.First{}: agrees(S,end,logs,opening_answer(e,s,funds))
+    case L.Resume{earlier,prior,wei,notes,handoff,edge,r}: history(S,earlier,edge,previous(e,s,funds),end,logs,following(e,start,b,r))
+def endpoint(-S: Data,rule: Policy<S>,+e: C.Env,+s: S,+funds: N.U256,start: S,b: N.U256,h: L.History<S>,end: L.End<S>,logs: List<&2,F.Log>) -> Type:
+  match rule:
+    case TerminalCase{answer}: terminal(S,end,logs,answer(e,s,funds))
+    case PaymentCase{first,payment,resume}: opening_or_resume(S,h,e,s,funds,start,b,end,logs,first,payment,resume)
+def predicate(-S: Data,-Call: Data,decode: F.Bytes -> Maybe<&2,Call>,table: Table(S,Call),c: L.Span<S>,end: L.End<S>) -> Type:
+  match c:
+    case L.Span{e,d,s,funds,start,b,h,logs}: endpoint(S,select(S,Call,table,decode(d)),e,s,funds,start,b,h,end,logs)
+
+# The receipt equation fixes both the endpoint and the ordered logs of any
+# terminal continuation, even after a nonempty prefix of earlier local events.
+def record(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~g: S -> T,~rule: L.Law(S),r: R.Receipt<S>,+ls: List<&2,F.Log>,
+           +e: C.Env,+data: F.Bytes,+initial: S,+funds: N.U256,+start: S,+b: N.U256,+h: L.History<S>,
+           closed: rule(L.Span{e,data,initial,funds,start,b,h,R.events(S,r,ls)},R.end(S,r))) ->
+    L.Local(S,T,I,g,rule,R.tree(S,r),L.Span{e,data,initial,funds,start,b,h,ls},b):
+  match r:
+    case R.Returned{s,x}: closed
+    case R.Reverted{x}: closed
+    case R.Emitted{event,+rest}: record(S,T,I,g,rule,rest,L.append_log(ls,event),e,data,initial,funds,start,b,h,closed)
+def observed(~S: Data,~T: Data,~I: S -> N.U256 -> Type,~g: S -> T,~rule: L.Law(S),+r: R.Receipt<S>,-t: F.Run<S>,
+             +e: C.Env,+data: F.Bytes,+initial: S,+funds: N.U256,+start: S,+b: N.U256,+h: L.History<S>,
+             actual: {t == R.tree(S,r) : F.Run<S>},
+             closed: rule(L.Span{e,data,initial,funds,start,b,h,R.events(S,r,Nil{})},R.end(S,r))) ->
+    L.Local(S,T,I,g,rule,t,L.Span{e,data,initial,funds,start,b,h,Nil{}},b):
+  %Equal.sym(F.Run<S>,t,R.tree(S,r),actual) : L.Local(S,T,I,g,rule,_,L.Span{e,data,initial,funds,start,b,h,Nil{}},b)
+  record(S,T,I,g,rule,r,Nil{},e,data,initial,funds,start,b,h,closed)
