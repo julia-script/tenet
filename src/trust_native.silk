@@ -115,7 +115,7 @@ fn fold(name:&[u8]) -> bool {
     equal(name,b"surface_3a_subtotal") || equal(name,b"surface_3a_total") || equal(name,b"surface_3a_sum")
 }
 
-effect fn references(b:&Book,indices:&[usize],terms:&mut List<TermId>,visited:&mut List<usize>,id:usize,item:&mut Node) -> () ! GraphError | OutOfMemoryError ? &mut Allocator {
+effect fn references(b:&Book,indices:&[usize],terms:&mut List<TermId>,visited:&mut List<usize>,id:usize,item:&mut Node,problem:&mut Bytes) -> () ! GraphError | OutOfMemoryError ? &mut Allocator {
   while terms.length()!=0 {
     let at=u32.toUsize(terms.get(terms.length()-1).index)
     drop terms.pop()
@@ -125,7 +125,12 @@ effect fn references(b:&Book,indices:&[usize],terms:&mut List<TermId>,visited:&m
     match term {
       Term.Ref{name} => {
         let ix=indices[u32.toUsize(name.index)]
-        if ix==usize.MAX {fail GraphError.Invalid}
+        if ix==usize.MAX {
+          run problem.append(item.key.asSlice())
+          run problem.append(b" refers to ")
+          run problem.append(b.names.asSlice()[u32.toUsize(name.index)].asSlice())
+          fail GraphError.Invalid
+        }
         run item.refs.append(ix)
       }
       _ => {run children(term,&mut terms.*,false)}
@@ -133,7 +138,7 @@ effect fn references(b:&Book,indices:&[usize],terms:&mut List<TermId>,visited:&m
   }
 }
 
-pub effect fn graph(b:&Book,ctx:&Context,comparison:bool) -> List<Node> ! GraphError | OutOfMemoryError ? &mut Allocator {
+pub effect fn graph(b:&Book,ctx:&Context,comparison:bool,problem:&mut Bytes) -> List<Node> ! GraphError | OutOfMemoryError ? &mut Allocator {
   let mut nodes=List<Node>.make()
   let mut indices=List<usize>.make()
   run indices.appendRepeated(usize.MAX,b.names.length())
@@ -157,7 +162,7 @@ pub effect fn graph(b:&Book,ctx:&Context,comparison:bool) -> List<Node> ! GraphE
     let d=b.defs.get(i)
     run pending.append(d.annotation)
     run pending.append(d.body)
-    run references(b,indices.asSlice(),&mut pending,&mut visits,i,&mut nodes.asMutSlice()[i])
+    run references(b,indices.asSlice(),&mut pending,&mut visits,i,&mut nodes.asMutSlice()[i],&mut problem.*)
     i=i+1
   }
   i=0
@@ -176,7 +181,7 @@ pub effect fn graph(b:&Book,ctx:&Context,comparison:bool) -> List<Node> ! GraphE
     // The dependency slice records original bodies only for reached templates.
     if ix!=usize.MAX {
       run pending.append(body.term)
-      run references(b,indices.asSlice(),&mut pending,&mut visits,ix,&mut nodes.asMutSlice()[ix])
+      run references(b,indices.asSlice(),&mut pending,&mut visits,ix,&mut nodes.asMutSlice()[ix],&mut problem.*)
     }
     i=i+1
   }
@@ -184,9 +189,11 @@ pub effect fn graph(b:&Book,ctx:&Context,comparison:bool) -> List<Node> ! GraphE
   while i<ctx.marks.length() {
     let fact=&ctx.marks.asSlice()[i]
     let name=lookup(b,fact.key.asSlice())
-    if name==usize.MAX {fail GraphError.Invalid}
+    if name==usize.MAX {run problem.append(fact.key.asSlice())
+      fail GraphError.Invalid}
     let ix=indices.get(name)
-    if ix==usize.MAX {fail GraphError.Invalid}
+    if ix==usize.MAX {run problem.append(fact.key.asSlice())
+      fail GraphError.Invalid}
     let n=&mut nodes.asMutSlice()[ix]
     let mut key=Bytes.make()
     if !equal(fact.module.asSlice(),if comparison {b"comparison"} else {b"module0"}) {
