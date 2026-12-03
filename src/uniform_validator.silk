@@ -18,7 +18,7 @@ struct Byte {id:usize,part:usize}
 impl Copy for Byte {}
 const LIMIT:usize=65536
 
-effect fn bounds(a:usize,b:usize) -> Bounds {
+fn bounds(a:usize,b:usize) -> Bounds {
   return Bounds{low:Word.fromU64(usize.toU64(a)),high:if b==usize.MAX {Word.zero().bitNot()} else {Word.fromU64(usize.toU64(b))}}
 }
 effect fn space(memory:&mut List<Byte>,offset:usize,size:usize,zero:usize) -> ()
@@ -68,7 +68,7 @@ effect fn destinations(code:&[u8]) -> List<bool> ! OutOfMemoryError ? &mut Alloc
 }
 
 effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
-               method:usize,accepts:bool,inputs:&Inputs<'_>) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+               method:usize,accepts:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
   let mut arena=Arena.make()
   let zero=run arena.natural(0)
   let mut expected=zero
@@ -82,7 +82,8 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
   run seen.appendRepeated(false,code.length)
   let mut pc:usize=0
   while pc<code.length {
-    if seen.get(pc) || stack.length()>1024 {fail Refusal.Unsupported}
+    if seen.get(pc) || stack.length()>1024 || work.*==0 {fail Refusal.Unsupported}
+    work.*=work.*-1
     seen.set(pc,true)
     let op=code[pc]
     pc=pc+1
@@ -214,14 +215,15 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
     run insert(&mut cuts,size+1)
     i=i+1
   }
+  let mut work:usize=8000000
   let mut paid:usize=0
   while paid<2 {
     let mut extra:usize=0
     while extra<2 {
       let size=creation.length+extra
-      let inputs=Inputs{selector:W.OTHER,selectors:selectors.asSlice(),size:run bounds(0,0),funded:paid!=0,
-        imageSize:run bounds(size,if extra==0 {size} else {usize.MAX})}
-      if !(run path(contract,creation,initJumps.asSlice(),runtime,true,0,extra==0 && paid==0,&inputs)) {return false}
+      let inputs=Inputs{selector:W.OTHER,selectors:selectors.asSlice(),size:bounds(0,0),funded:paid!=0,
+        imageSize:bounds(size,if extra==0 {size} else {usize.MAX})}
+      if !(run path(contract,creation,initJumps.asSlice(),runtime,true,0,extra==0 && paid==0,&inputs,&mut work)) {return false}
       extra=extra+1
     }
     let mut method:usize=0
@@ -231,9 +233,9 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
       while cut<cuts.length() {
         let low=cuts.get(cut)
         let high=if cut+1<cuts.length() {cuts.get(cut+1)-1} else {usize.MAX}
-        let inputs=Inputs{selector:selector,selectors:selectors.asSlice(),size:run bounds(low,high),funded:paid!=0,imageSize:run bounds(runtime.length,runtime.length)}
+        let inputs=Inputs{selector:selector,selectors:selectors.asSlice(),size:bounds(low,high),funded:paid!=0,imageSize:bounds(runtime.length,runtime.length)}
         let accept=method<selectors.length() && low==4+32*contract.methods.asSlice()[method].value.parameters && low==high && (paid==0 || contract.methods.asSlice()[method].payable)
-        if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,&inputs)) {return false}
+        if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,&inputs,&mut work)) {return false}
         cut=cut+1
       }
       method=method+1
