@@ -1,0 +1,160 @@
+//! Ordered case groups retain their authored span while binding the local
+//! parameter names to paths supplied by each entry law.
+import contract_syntax as CS { ContractError, Cursor, Span }
+import syntax { Form, Syntax, ROOT, equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+struct Group {name:Span,params:List<Span>,node:usize,end:usize}
+pub struct Row {pub text:Span,pub origin:Span}
+impl Copy for Row {}
+pub struct Cases {pub source:Bytes,pub rows:List<Row>}
+fn letter(c:u8) -> bool {return c==95 || (c>=65 && c<=90) || (c>=97 && c<=122)}
+fn digit(c:u8) -> bool {return c>=48 && c<=57}
+fn hasArrow(t:&[u8]) -> bool {
+  let mut i:usize=0
+  while i+1<t.length {if t[i]==61 && t[i+1]==62 {return true}
+    i=i+1}
+  return false
+}
+effect fn parameters(c:&mut Cursor<'_>,paths:bool) -> List<Span> ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut out=List<Span>.make()
+  run CS.need(&mut c.*,b"(")
+  if CS.take(&mut c.*,b")") {return move out}
+  while true {
+    let head=run CS.ident(&mut c.*)
+    let mut end=head.end
+    if paths {
+      while CS.take(&mut c.*,b".") {let field=run CS.ident(&mut c.*)
+        end=field.end}
+    } else {
+      let mut i:usize=0
+      while i<out.length() {
+        if equal(CS.bytes(c.source,out.get(i)),CS.bytes(c.source,head)) {fail ContractError.Duplicate}
+        i=i+1
+      }
+    }
+    run out.append(Span{start:head.start,end:end})
+    if CS.take(&mut c.*,b")") {return move out}
+    run CS.need(&mut c.*,b",")
+  }
+  fail ContractError.Syntax
+}
+effect fn declarations(src:&[u8],tree:&Syntax,at:&mut Span) -> List<Group> ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut defs=List<Group>.make()
+  let mut i:usize=0
+  while i<tree.nodes.length() {
+    let n=tree.nodes.get(i)
+    let end=CS.after(tree,i)
+    if n.form==Form.CaseGroup && n.parent==ROOT {
+      at.*=Span{start:n.start,end:n.end}
+      let mut c=CS.row(src,tree,i)
+      run CS.need(&mut c,b"cases")
+      let key=run CS.ident(&mut c)
+      let params=run parameters(&mut c,false)
+      run CS.need(&mut c,b":")
+      run CS.done(&mut c)
+      let mut j:usize=0
+      while j<defs.length() {if equal(CS.bytes(src,defs.asSlice()[j].name),CS.bytes(src,key)) {fail ContractError.Duplicate}
+        j=j+1}
+      if end==i+1 {fail ContractError.Syntax}
+      j=i+1
+      while j<end {
+        let row=tree.nodes.get(j)
+        at.*=Span{start:row.start,end:row.end}
+        if row.parent!=i || !hasArrow(CS.bytes(src,at.*)) {fail ContractError.Unsupported}
+        j=j+1
+      }
+      run defs.append(Group{name:key,params:move params,node:i,end:end})
+    }
+    i=end
+  }
+  return move defs
+}
+effect fn substitute(src:&[u8],row:Span,group:&Group,args:&List<Span>,locals:&[Span],out:&mut Bytes) -> ()
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut i=row.start
+  let mut field=false
+  while i<row.end {
+    let c=src[i]
+    let start=i
+    i=i+1
+    if c==34 || c==39 {
+      while i<row.end && src[i]!=c {
+        if src[i]==92 && i+1<row.end {i=i+1}
+        i=i+1
+      }
+      if i>=row.end {fail ContractError.Syntax}
+      i=i+1
+    } else if letter(c) || digit(c) {
+      while i<row.end && (letter(src[i]) || digit(src[i])) {i=i+1}
+      let token=Slice.view(src,start,i-start)
+      if !field && letter(c) {
+        let mut n:usize=0
+        while n<group.params.length() && !equal(CS.bytes(src,group.params.get(n)),token) {n=n+1}
+        if n<group.params.length() {
+          run out.append(CS.bytes(src,args.get(n)))
+          field=false
+          continue
+        }
+        n=0
+        while n<locals.length {
+          if equal(CS.bytes(src,locals[n]),token) {fail ContractError.Unknown}
+          n=n+1
+        }
+      }
+    }
+    run out.append(Slice.view(src,start,i-start))
+    if c!=32 && c!=9 && c!=10 && c!=13 {field=c==46}
+  }
+}
+pub effect fn expand(src:&[u8],tree:&Syntax,parent:usize,scope:&[Span],at:&mut Span) -> Cases ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let defs=run declarations(src,tree,&mut at.*)
+  let mut out=Cases{source:run Bytes.copy(src),rows:List<Row>.make()}
+  let end=CS.after(tree,parent)
+  let mut i=parent+1
+  while i<end {
+    let n=tree.nodes.get(i)
+    let origin=Span{start:n.start,end:n.end}
+    at.*=origin
+    if n.parent!=parent {fail ContractError.Syntax}
+    if hasArrow(CS.bytes(src,origin)) {run out.rows.append(Row{text:origin,origin:origin})} else {
+      let mut c=CS.row(src,tree,i)
+      let key=run CS.ident(&mut c)
+      let mut j:usize=0
+      while j<defs.length() && !equal(CS.bytes(src,defs.asSlice()[j].name),CS.bytes(src,key)) {j=j+1}
+      if j==defs.length() {fail ContractError.Unknown}
+      let group=&defs.asSlice()[j]
+      let args=run parameters(&mut c,true)
+      run CS.done(&mut c)
+      if args.length()!=group.params.length() {fail ContractError.Syntax}
+      let mut k:usize=0
+      while k<args.length() {
+        let arg=args.get(k)
+        let mut path=Cursor{source:src,at:arg.start,end:arg.end}
+        let root=run CS.ident(&mut path)
+        let mut v:usize=0
+        while v<scope.length && !equal(CS.bytes(src,root),CS.bytes(src,scope[v])) {v=v+1}
+        if v==scope.length {at.*=root
+          fail ContractError.Unknown}
+        k=k+1
+      }
+      let mut g=group.node+1
+      while g<group.end {
+        let row=tree.nodes.get(g)
+        let source=Span{start:row.start,end:row.end}
+        at.*=source
+        let start=out.source.length()
+        run substitute(src,source,group,&args,scope,&mut out.source)
+        run out.rows.append(Row{text:Span{start:start,end:out.source.length()},origin:source})
+        g=g+1
+      }
+    }
+    i=i+1
+  }
+  return move out
+}
