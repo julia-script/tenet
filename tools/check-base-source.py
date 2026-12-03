@@ -41,7 +41,7 @@ def main():
         symbols.append(symbol)
         if kind == "type":
             sample = {"Maybe": "Maybe<&2,Nat>", "List": "List<&2,Nat>",
-                      "Sigma": "Sigma<&2,&2,Nat,_ => Nat>"}.get(name, name)
+                      "Word.Con": "Word.Con<0n>", "Sigma": "Sigma<&2,&2,Nat,_ => Nat>"}.get(name, name)
             probes.append(f"def probe{i}(x: {sample}) -> {sample}: x")
             symbols.append(symbol + ".arms")
         else:

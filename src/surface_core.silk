@@ -35,7 +35,7 @@ impl Copy for Family {}
 struct Template { name:NameId, count:usize }
 impl Copy for Template {}
 struct Instance { template:NameId, key:Bytes, name:NameId }
-struct State { publicNames:List<bool>, templates:List<Template>, instances:List<Instance>,activeTemplate:u32, emptyTypes:List<NameId>, families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
+struct State { forwards:List<NameId>, seeking:bool, publicNames:List<bool>, templates:List<Template>, instances:List<Instance>,activeTemplate:u32, emptyTypes:List<NameId>, families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
 struct Binding { name:Bytes, typeId:TermId, q:Quantity }
 union Local { Let { q:Quantity, value:TermId }, Rewrite { proof:TermId, motive:TermId } }
 impl Copy for Local {}
@@ -421,8 +421,14 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
     }
   }
   let path=run resolve(&st.*,m,&mut c.*,name.asSlice())
-  let ix=lookupName(&st.book,path.asSlice())
-  let d=if ix==usize.MAX {usize.MAX} else {definition(&st.book,NameId{index:usize.toU32(ix)})}
+  let mut ix=lookupName(&st.book,path.asSlice())
+  let mut d=if ix==usize.MAX {usize.MAX} else {definition(&st.book,NameId{index:usize.toU32(ix)})}
+  if d==usize.MAX && m.name.length()==0 && !st.seeking {
+    st.seeking=true
+    d=run forwardKind(&mut st.*,m,path.asSlice())
+    st.seeking=false
+    if d!=usize.MAX {ix=u32.toUsize(st.book.defs.get(d).name.index)}
+  }
   if d==usize.MAX {
     let spec=libraryInstance(path.asSlice())
     if spec.root.length!=0 {
@@ -1090,8 +1096,8 @@ effect fn datatypeHead(st:&mut State,paramType:TermId) -> NameId ! ElabError | O
       if let Term.Tup{quantity:_,first,second:_}=get(&st.book,argument) {
         if let Term.Lab{name}=get(&st.book,first) {
           let size=st.book.names.asSlice()[u32.toUsize(name.index)].asSlice()
-          if equal(size,b"Succ") {parent=run intern(&mut st.book,b"WCon")}
-          else if equal(size,b"Zero") {parent=run intern(&mut st.book,b"WNil")}
+          if equal(size,b"Succ") {parent=run intern(&mut st.book,b"Word.Con")}
+          else if equal(size,b"Zero") {parent=run intern(&mut st.book,b"Word.Nil")}
         }
       }
     }
@@ -1671,7 +1677,8 @@ effect fn dataField(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
 effect fn dataType(st:&mut State,m:&Module,start:usize,last:usize) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut header=Cursor{text:line(m,start),at:0}
   run keyword(&mut header,b"type")
-  let name=run symbolName(&mut header)
+  let first=run symbolName(&mut header)
+  let name=run dotted(&mut header,first.asSlice())
   if m.name.length()!=0 && reservedBase(name.asSlice(),false) {fail ElabError.Invalid}
   if (m.name.length()!=0 && baseName(name.asSlice())) || owner(m,name.asSlice()).length!=0 {fail ElabError.Unsupported}
   let mut params=List<Binding>.make()
@@ -1920,9 +1927,19 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
   let ty=run all(&mut st.book,&scope,result)
   // Make this signature available while elaborating recursive calls. The
   // live checker verifies descent on the resulting constructor case tree.
-  let own=st.book.defs.length()
-  let placeholder=run add(&mut st.book,Term.Rfl)
-  run register(&mut st.*,key.asSlice(),ty,placeholder,false)
+  let mut own=st.book.defs.length()
+  let mut f:usize=0
+  while f<st.forwards.length() && !equal(st.book.names.asSlice()[u32.toUsize(st.forwards.get(f).index)].asSlice(),key.asSlice()) {f=f+1}
+  if f<st.forwards.length() {
+    let declared=st.forwards.remove(f)
+    own=definition(&st.book,declared)
+    let decl=&mut st.book.defs.asMutSlice()[own]
+    decl.annotation=ty
+    decl.opaque=false
+  } else {
+    let placeholder=run add(&mut st.book,Term.Rfl)
+    run register(&mut st.*,key.asSlice(),ty,placeholder,false)
+  }
   if count!=0 {
     run st.templates.append(Template{name:st.book.defs.asSlice()[own].name,count:count})
     st.activeTemplate=st.book.defs.asSlice()[own].name.index
@@ -2107,6 +2124,48 @@ effect fn sourceNames(st:&mut State) -> () ! OutOfMemoryError ? &mut Allocator {
   }
 }
 
+// A field can be indexed by a type-valued definition whose body comes after
+// the datatype. Read its original signature, require a kind-valued result,
+// and fill the reserved definition at its source declaration before export.
+effect fn forwardKind(st:&mut State,m:&Module,key:&[u8]) -> usize ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<m.tree.nodes.length() {
+    let n=m.tree.nodes.get(i)
+    if n.parent==S.ROOT && n.form==Form.Definition {
+      let mut c=Cursor{text:line(m,i),at:0}
+      run keyword(&mut c,b"def")
+      let first=run symbolName(&mut c)
+      let symbol=run dotted(&mut c,first.asSlice())
+      let full=run qualified(&st.*,m.name.asSlice(),symbol.asSlice())
+      if equal(full.asSlice(),key) {
+        let mut params=List<Binding>.make()
+        run need(&mut c,b"(")
+        if !take(&mut c,b")") {
+          while true {
+            run bind(&mut st.*,m,&mut c,&mut params)
+            if take(&mut c,b")") {break}
+            run need(&mut c,b",")
+          }
+        }
+        run need(&mut c,b"->")
+        let result=run typeExpr(&mut st.*,m,&mut c,&mut params,0)
+        if let Term.Kind{quantity:_}=get(&st.book,result) {} else {fail ElabError.Unsupported}
+        run need(&mut c,b":")
+        let signature=run all(&mut st.book,&params,result)
+        let placeholder=run add(&mut st.book,Term.Rfl)
+        run register(&mut st.*,key,signature,placeholder,false)
+        let id=st.book.defs.length()-1
+        let decl=&mut st.book.defs.asMutSlice()[id]
+        decl.opaque=true
+        run st.forwards.append(decl.name)
+        return id
+      }
+    }
+    i=i+1
+  }
+  return usize.MAX
+}
+
 /// Elaborate Base from its actual declarations. Only this embedded source
 /// receives the unnamed global namespace. Project authors still cannot
 /// replace a Base name, even if the declaration lies outside this subset.
@@ -2126,6 +2185,7 @@ effect fn foundation(st:&mut State) -> () ! ElabError | OutOfMemoryError ? &mut 
     else {fail ElabError.Invalid}
     i=end
   }
+  if st.forwards.length()!=0 {fail ElabError.Invalid}
   // The rest of the bootstrap book calls these source definitions.
   let previous=st.book.defs.asSlice()
   let mut ordered=List<Def>.make()
@@ -2152,11 +2212,9 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context) -> B
   let mut offset:usize=0
   let prelude=run Text.parse(if advanced {Source.read("base/kernel/library.bendtt")} else if stateful {Source.read("base/kernel/stateful.bendtt")} else {Source.read("base/kernel/words.bendtt")},&mut offset)
   let baseCount=prelude.defs.length()
-  let mut state=State{publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
+  let mut state=State{forwards:List<NameId>.make(),seeking:false,publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
   if stateful {run sourceNames(&mut state)}
   run state.pending.appendRepeated(false,state.book.defs.length())
-  run basePattern(&mut state,b"WCon",b"WCon",2)
-  run basePattern(&mut state,b"WNil",b"WNil",0)
   if stateful {run basePattern(&mut state,b"U32",b"U32",1)}
   if advanced {run libraryPatterns(&mut state)} else if stateful {
     let result=run intern(&mut state.book,b"trace_3a_Run")
