@@ -94,7 +94,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
     expected=run arena.expected(&m.value,m.result,inputs,&mut desired,&mut handoff,readOnly,reply,failure)
     if desired.impossible {return true}
   }
-  let staticFailure=readOnly && (desired.writes.length()!=0 || desired.logs.length()!=0)
+  let staticFailure=desired.staticFault
   let mut called=false
   let mut replyLength=zero
   let mut copied=Option<usize>.none()
@@ -198,10 +198,11 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
         ReplySize.Oversize => run arena.atom(W.REPLY_SIZE,2)
       }
       run stack.append(run arena.natural(if reply.success {1} else {0}))
+      actual.logs.clear()
+      actual.logPrefixes.clear()
       if reply.success {
         // Mutable callback storage is independent of every pre-call cell.
         actual.writes.clear()
-        actual.logs.clear()
         actual.generation=1
       }
     } else if op==0x3d {run stack.append(replyLength)
@@ -234,7 +235,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       if op==0x54 || op==0x5c {run stack.append(run arena.read(&actual,temporary,slot))}
       else {
         let word=run pop(&mut stack)
-        if readOnly {return accepts && staticFailure}
+        if readOnly {return accepts && staticFailure && (run arena.sameEmissions(&desired,&actual))}
         run actual.write(temporary,slot,word)
       }
     } else if op>=0xa0 && op<=0xa4 {
@@ -242,7 +243,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let count=run arena.literal(run pop(&mut stack))
       let topics=u8.toUsize(op)-0xa0
       if stack.length()<topics {fail Refusal.Unsupported}
-      if readOnly {return accepts && staticFailure}
+      if readOnly {return accepts && staticFailure && (run arena.sameEmissions(&desired,&actual))}
       if count%32!=0 {fail Refusal.Unsupported}
       run actual.beginLog(topics,count/32)
       if count!=0 {run space(&mut memory,offset,count,zero)}
@@ -266,6 +267,9 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let offset=run arena.literal(run pop(&mut stack))
       let size=run pop(&mut stack)
       if called!=(desired.target!=W.OTHER) {return false}
+      // Reverting clears receipt logs but cannot erase a previously observed
+      // event, its payload or the full account at that execution prefix.
+      if op==0xfd && !(run arena.sameEmissions(&desired,&actual)) {return false}
       if op==0xfd && desired.target!=W.OTHER && desired.callRejected {
         if desired.bubble {return size==replyLength && copiedAt(copied,offset)}
         return size==zero

@@ -23,7 +23,7 @@ def main():
     tool, anchors = args.tenet.resolve(), args.anchors.resolve()
     kernel = subprocess.check_output([tool, "verifier", "--install"], text=True).strip()
     with tempfile.TemporaryDirectory() as tmp:
-        for name, filename in (("guarded-init", "cap.tenet"), ("indicator", "indicator.tenet")):
+        for name, filename in (("guarded-init", "cap.tenet"), ("indicator", "indicator.tenet"), ("vault", "vault.tenet")):
             src = ROOT / "examples" / name
             project = Path(tmp) / name
             project.mkdir()
@@ -46,8 +46,10 @@ def main():
                 assert constructor["inputs"] == [{"name": n, "type": "uint256"} for n in ("requested", "max")]
             else:
                 cohorts = [read(name, d / (name + ".json.gz")) for d in (anchors, anchors / "generated")]
+            if name == "vault":
+                assert any("child" in premise and "gas" in premise.lower() for premise in manifest["assumptions"])
             for cohort in cohorts:
-                differences = replay(name, cohort, *images)
+                differences = replay(name, cohort, *images, nested=name == "vault")
                 if differences:
                     raise AssertionError((name, differences[:3]))
             print(f"{name}: release artifact matched {sum(len(c['cases']) for c in cohorts)} frozen frames")
