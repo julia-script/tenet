@@ -14,6 +14,7 @@ import spec_defs as Spec
 import chain_model
 import kernel_check as KernelCheck
 import kernel_core { CheckError }
+import receipt_refuter as Refuter { Search, Hit }
 import kernel_text as KernelText { FormatError }
 import kernel { Book }
 import kernel_export as KernelExport
@@ -390,7 +391,7 @@ effect fn sourceUris(files: &List<Path>) -> Bytes ! OutOfMemoryError ? &mut Allo
   return move uris
 }
 
-effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path>, verdict: bool, build: bool, allowUnsafe:bool) -> i32
+effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path>, verdict: bool, build: bool, allowUnsafe:bool,refute:&[u8]) -> i32
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
   run files.append(run Path.fromBytes(source.rawBytes()))
@@ -413,6 +414,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
     if !imported { run write(b"SOME PROOFS FAIL\nPROOF.tenet must import its sibling LAWS.tenet\n", true)
       return 1 }
   }
+  if refute.length!=0 {return run refuteSource(scratch,refute,output)}
   if build && inputs.contracts.length() != 1 {
     run write(b"build requires exactly one supported contract in the proof import graph\n", true)
     return 1
@@ -522,6 +524,75 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   }
   run write(b"ALL PROOFS CHECK\n",false)
   return 0
+}
+
+effect fn printBytes(bytes:&[u8]) -> () ! OutOfMemoryError | WriterError ? &mut Allocator {
+  let mut encoded=run Bytes.copy(b"0x")
+  let mut i:usize=0
+  while i<bytes.length {
+    let value=bytes[i]
+    let digits=b"0123456789abcdef"
+    let hi=digits[u8.toUsize(value/16)]
+    let lo=digits[u8.toUsize(value%16)]
+    run encoded.append(&[hi,lo])
+    i=i+1
+  }
+  run write(encoded.asSlice(),false)
+}
+effect fn refuteSource(scratch:&Path,method:&[u8],output:&Option<Path>) -> i32
+  ! FileError | WriterError | AtomicWriteError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
+  let input=run Path.join(scratch,"refutation.bend")
+  run FileSystem.writeFile(&input,b"import Base\nimport ./module0.bend as Subject\nimport ./receipt_refutation.bend as Counter\n")
+  let mut issue=Issue.empty()
+  let mut book=match move run Effect.result(Surface.projectAt(scratch,b"refutation",&mut issue)) {
+    Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Success{value} => move value
+    Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Failure{error} => {drop error
+      if issue.module.length()!=0 {run location(issue.module.asSlice(),issue.start,issue.end)}
+      run write(b"cannot elaborate the source law for refutation\n",true)
+      return 1}
+  }
+  let stack=KernelStack.acquire()
+  let attempt=run Effect.result(Refuter.find(&mut book,method))
+  KernelStack.restore(&stack)
+  let hit=match move attempt {
+    Result<Hit,CheckError | Search | OutOfMemoryError>.Success{value} => move value
+    Result<Hit,CheckError | Search | OutOfMemoryError>.Failure{error} => {
+      match move error {
+        Search why => {run write(match why {
+          Search.Unknown => b"unknown entry-scoped law\n"
+          Search.Ambiguous => b"ambiguous entry-scoped law\n"
+          Search.Unsupported => b"unsupported refutation statement\n"
+          Search.Exhausted => b"no counterexample in the tested word cases\n"},true)}
+        CheckError e => {drop e
+          run write(b"kernel evaluation failed during counterexample search\n",true)}
+        OutOfMemoryError e => {fail move e}
+      }
+      return 1}
+  }
+  let verifyStack=KernelStack.acquire()
+  let check=run Effect.result(checkBook(&book))
+  KernelStack.restore(&verifyStack)
+  let encoded=match move check {
+    Result<Bytes,FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Success{value} => move value
+    Result<Bytes,FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Failure{error} => {drop error
+      run write(b"counterexample term did not verify\n",true)
+      return 1}
+  }
+  let independent=run verifyExport(scratch,move encoded,true)
+  if let Option<Bytes>.Some{value}= &independent {
+    if let Option<Path>.Some{value:path}= &output.* {run FileSystem.writeFileAtomic(&path,value.asSlice(),FileSystem.replaceExisting(),FileSystem.buffered())}
+    run write(b"refuted ",false)
+    run write(method,false)
+    run write(b" at calldata ",false)
+    run printBytes(hit.input.asSlice())
+    run write(if hit.reverted {b"\nactual revert "} else {b"\nactual return "},false)
+    run printBytes(hit.actual.asSlice())
+    run write(b"\nspecified return ",false)
+    run printBytes(hit.specified.asSlice())
+    run write(b"\n",false)
+    return 0
+  }
+  return 1
 }
 
 effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build:bool,allowUnsafe:bool,trustSyntax:bool) -> Option<Bytes>
@@ -764,11 +835,18 @@ pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
   let mut source = Option<Path>.none()
   let mut output = Option<Path>.none()
   let mut explicitVerdict = false
+  let mut refute=Bytes.make()
   let mut checkOnly = false
   let mut allowUnsafe=false
   let mut i: usize = 0
   while i < args.length {
     let arg = args[i].asSlice()
+    if !build && equal(arg,b"--refute") && i+1<args.length && refute.length()==0 {
+      refute=run Bytes.copy(args[i+1].asSlice())
+      if refute.length()==0 {return 2}
+      i=i+2
+      continue
+    }
     if build && equal(arg,b"--allow-unsafe") {allowUnsafe=true
       i=i+1
       continue}
@@ -785,12 +863,16 @@ pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
         return 2 }
       output = Option<Path>.some(run local(dir, out))
     } else if !(ends(arg, b".tenet") || ends(arg, b".bend")) || source.isSome() || (build && !(equal(arg, b"PROOF.tenet") || ends(arg, b"/PROOF.tenet"))) {
-      run write(b"usage: tenet prove [--check-only | --verdict] FILE [-o FILE.bendtt]\n", true)
+      run write(b"usage: tenet prove [--check-only | --verdict | --refute METHOD] FILE [-o FILE.bendtt]\n", true)
       return 2
     } else { source = Option<Path>.some(run local(dir, arg)) }
     i = i + 1
   }
-  if checkOnly && (explicitVerdict || build || output.isSome()) {
+  if explicitVerdict && refute.length()!=0 {
+    run write(b"select one prove mode\n",true)
+    return 2
+  }
+  if checkOnly && (explicitVerdict || build || output.isSome() || refute.length()!=0) {
     run write(b"--check-only requires prove without --verdict or an output file\n", true)
     return 2
   }
@@ -813,7 +895,7 @@ pub effect fn prove(dir: &Path, args: &[Bytes], build: bool) -> i32
     Option<Bytes>.None => run Path.fromBytes(b"/tmp")
   }
   let scratch = run FileSystem.temporaryDirectory(&tmpRoot, "tenet-proof-")
-  let result = run Effect.result(verify(&scratch.path, dir, &input, &output, explicitVerdict || (!build && !checkOnly), build,allowUnsafe))
+  let result = run Effect.result(verify(&scratch.path, dir, &input, &output, explicitVerdict || (!build && !checkOnly), build,allowUnsafe,refute.asSlice()))
   run FileSystem.releaseIgnored(move scratch)
   return match move result {
     Result<i32, AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError>.Success { value } => value
