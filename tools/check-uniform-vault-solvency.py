@@ -60,7 +60,7 @@ def main():
         for companion in ("REFUTE.tenet", "refutation_support.tenet"):
             shutil.copyfile(vault / companion, d / companion)
         ordinary = d / "PROOF.tenet"
-        shutil.copyfile(vault / "UNIFORM_PROOF.tenet", ordinary)
+        shutil.copyfile(vault / "PROOF.tenet", ordinary)
 
         def diagnostic(mode, expected):
             result = subprocess.run([tenet, "prove", mode, ordinary], env=env if mode == "--verdict" else offline,

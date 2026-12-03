@@ -130,8 +130,9 @@ def check_templates(run, project, no_tools):
 
     vault = project / "wrong-trace-evidence"
     shutil.copytree(ROOT / "examples/vault", vault)
-    trace = vault / "TRACE.tenet"
-    trace.write_text(trace.read_text().replace("L.Vault.moves.pays_its_caller()", "L.Vault.moves.only_you_withdraw()"))
+    trace = vault / "CLIENT.tenet"
+    client = (ROOT / "tools/fixtures/uniform-vault-observers.tenet").read_text()
+    trace.write_text(client.replace("L.execution.stretches.pays_its_caller(", "L.execution.stretches.only_you_withdraw("))
     assert "native type check rejected" in run("prove", "--check-only", trace, env=no_tools, success=False)
 
     families = project / "recursive-families.tenet"

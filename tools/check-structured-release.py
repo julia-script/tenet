@@ -29,7 +29,7 @@ def main():
             project.mkdir()
             for file in (filename, "LAWS.tenet"):
                 shutil.copyfile(src / file, project / file)
-            shutil.copyfile(src / "UNIFORM_PROOF.tenet", project / "PROOF.tenet")
+            shutil.copyfile(src / "PROOF.tenet", project / "PROOF.tenet")
             env = {"HOME": tmp, "PATH": "/nonexistent", "TENET_BENDTT": kernel}
             subprocess.run([tool, "build", "--release", "-o", "release.json"],
                            cwd=project, env=env, check=True, timeout=300)

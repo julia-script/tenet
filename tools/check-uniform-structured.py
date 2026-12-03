@@ -41,7 +41,7 @@ def vault_observers(binary):
         case = Path(temp)
         for filename in ("LAWS.tenet", "vault.tenet"):
             shutil.copyfile(vault / filename, case / filename)
-        shutil.copyfile(vault / "UNIFORM_PROOF.tenet", case / "PROOF.tenet")
+        shutil.copyfile(vault / "PROOF.tenet", case / "PROOF.tenet")
         client = case / "CLIENT.tenet"
         shutil.copyfile(root / "tools/fixtures/uniform-vault-observers.tenet", client)
         check(binary, client, "--check-only", True)
@@ -110,7 +110,7 @@ def main():
             ("PROOF", "{V.Seed.read.mask(mid) == Word.not(256n,Word.zero(256n))", "{V.Seed.read.mask(mid) == Word.zero(256n)"),
         ])
     print("Both kernels accepted Box and Seed proofs. Thirteen invalid variants were rejected.")
-    vault = Path(__file__).resolve().parents[1] / "examples/vault/UNIFORM_PROOF.tenet"
+    vault = Path(__file__).resolve().parents[1] / "examples/vault/PROOF.tenet"
     check(binary, vault, "--check-only", True)
     check(binary, vault, "--verdict", True, roots=(
         "module1_3a_execution.observations",
@@ -135,7 +135,7 @@ def main():
         ("guarded-init", "cap", "LAWS", "RT.prefix(3136718078,", "RT.prefix(3136718079,"),
     ]:
         source = examples / subject
-        root = source / "UNIFORM_PROOF.tenet"
+        root = source / "PROOF.tenet"
         check(binary, root, "--check-only", True)
         check(binary, root, "--verdict", True)
         with tempfile.TemporaryDirectory(prefix=f"tenet-{subject}-") as temp:
