@@ -4,9 +4,7 @@ Tenet is a proof language for EVM contracts. The Silk compiler builds Cancun con
 
 ## Try the compiler
 
-Build Tenet with Silk `0.1.0-dev.109+17bfab96ada9`. The resulting executable builds the original four-law vault offline on its own. The same native frontend builds stateless Bool, I256 and Bytes32 views and the stateful examples below. Register checks storage updates, calldata dispatch and a payable entry. The frame-context example also exercises the receive entry, account balance and block context. The records example checks storage writes through nested constructors and proves that the previous record is preserved. Allowances verifies updates to a two-level address mapping using checked trie definitions. Deposits verifies checked arithmetic, error replies, events and a withdrawal payment. The executable elaborates the frame trace and ABI libraries from their source. It checks the staged source hashes for the remaining kernel library dependencies before linking them. [Register](examples/register) · [Frame context](examples/frame-context) · [Records](examples/records) · [Allowances](examples/allowances) · [Deposits](examples/deposits) · [Typed events](examples/typed-events)
-
-The native frontend checks curried functions and local bindings, imported methods, dependent functions, existential and refined laws, tuples, and equality rewrites. Datatypes can have quantity parameters, strictly positive continuation fields, or no constructors. Functions can match several arguments exhaustively and recurse on constructor fields. Contract features beyond that subset use Bun `1.4.5` and the pinned Bend source frontend to elaborate the whole project. The native Silk kernel checks the resulting book in both cases. The Linux CI workflow includes the Silk download and archive digest. [Linux CI](.github/workflows/check.yml)
+Build Tenet with Silk `0.1.0-dev.109+17bfab96ada9`. Tenet elaborates the contract, its imports, Base and the proof source in Silk. Both proof checking and law inspection use that frontend. The Vault, Indicator, Guarded Init, Register, Seed and Scratch projects have migrated proof files and a checked-book deployment path. Other projects can still require a law migration or an additional bytecode lowering rule. [Vault](examples/vault) · [Guarded Init](examples/guarded-init) · [Register](examples/register) · [Seed](examples/constructor) · [Scratch](examples/transient)
 
 On x86-64 Linux, build and run the vault with
 
@@ -21,9 +19,9 @@ Run the additional release verification or export a checked proof with
 
 ```sh
 tenet build --release examples/vault/PROOF.tenet -o /tmp/vault-release.json
-tenet laws examples/word-views/math.tenet
-tenet prove examples/word-views/PROOF.tenet -o /tmp/math.bendtt
-tenet build examples/word-views/PROOF.tenet -o /tmp/math.json
+tenet laws examples/register/register.tenet
+tenet prove --verdict examples/register/PROOF.tenet -o /tmp/register.bendtt
+tenet build examples/register/PROOF.tenet -o /tmp/register.json
 ```
 
 From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `tenet-artifact.json`. The JSON includes the Solidity ABI, storage layout, creation and runtime bytecode, fork, law-file and bytecode hashes, and verification status.
@@ -33,11 +31,11 @@ From a project directory, `tenet build` defaults to `PROOF.tenet` and writes `te
 | `tenet build` | Native Silk | `["silk"]` |
 | `tenet build --release` | Native Silk and the independent Lean-built BendTT verifier | `["silk", "lean-bendtt"]` |
 
-Projects using the Bend source frontend also build offline once Bun and the pinned sources are installed. Release builds and `tenet prove --verdict` fetch a standalone BendTT executable on first use and verify its SHA-256 against the platform digest embedded in Tenet. Tenet performs the HTTPS download, hash check, and launch itself. Run `tenet verifier --install` to populate the cache and print the executable path. Subsequent checks rehash the cached bytes before launch. For offline verification, set `TENET_BENDTT` to the absolute path of the matching release asset. The same digest check applies. Only maintainers rebuilding the verifier assets need a Lean installation. [Verifier binaries](https://github.com/julia-script/tenet/releases/tag/bendtt-6180be5-lean4.34.0) · [Pinned digests](runtime/verifiers.json)
+Release builds and `tenet prove --verdict` fetch a standalone BendTT executable on first use and verify its SHA-256 against the platform digest embedded in Tenet. Tenet performs the HTTPS download, hash check, and launch itself. Run `tenet verifier --install` to populate the cache and print the executable path. Subsequent checks rehash the cached bytes before launch. For offline verification, set `TENET_BENDTT` to the absolute path of the matching release asset. The same digest check applies. Only maintainers rebuilding the verifier assets need a Lean installation. [Verifier binaries](https://github.com/julia-script/tenet/releases/tag/bendtt-6180be5-lean4.34.0) · [Pinned digests](runtime/verifiers.json)
 
 On a failed uniform proof, Tenet can check a sibling `REFUTE.tenet` for a counterexample. The Vault example supplies a closed withdrawal, an inhabitant of `Vault.step -> Empty`, and evidence that the actual ABI entry reaches a payable call which breaks the named invariant. If the active kernels validate both proofs, the diagnostic identifies the contract action, invariant and source proof line. The withdrawal witness applies to the pay-before-debit mutation. [Vault witness](examples/vault/REFUTE.tenet) · [Handoff evidence](base/first_handoff.bend)
 
-To use the supplemental pinned source frontend for other projects, set its checkout path in the shell.
+Maintainers running the independent source comparison tests use this pinned upstream checkout.
 
 ```sh
 git clone https://github.com/bendlang/bend ../tenet-bend
@@ -51,7 +49,7 @@ The Seed project declares a receipt on its payable initializer. The statement st
 
 ## Current language support
 
-At the PR #2 baseline, 10 of the 48 example projects built with an empty executable search path and a fresh home directory on Linux. The other 38 request the pinned Bend source frontend. All builds use the Silk kernel. Release builds additionally run the published BendTT kernel.
+All 48 original contract sources elaborate with the native compiler. The feature table describes the source language. Each release also requires a migrated proof project and checked bytecode for every entry.
 
 For a source-scoped U256 receipt law, `tenet prove --refute METHOD PROOF.tenet -o counterexample.bendtt` searches raw calls. For pure word views it tests 0, 1 and 2 for the first four arguments and zero for later arguments. For terminal receipts over U256 fields, it also tries the zero state and sets each of the first four fields to one in turn. It samples writable calls with value zero or one and read-only calls with value zero, up to 243 calls. A successful search prints the calldata, return or revert data, and any differing surviving field. Both kernels verify the exported proof that the authored statement at those arguments implies `Empty`. An exhausted search exits unsuccessfully and preserves any existing output file.
 
@@ -67,13 +65,13 @@ Run `tools/mutate-source --tenet /path/to/tenet --output results` for the seeded
 | Creation | Payable constructors, ABI arguments, guarded writes and construction logs. | [Constructor](examples/constructor), [typed constructor](examples/typed-constructor), [constructor events](examples/constructor-events) |
 | Environment and views | Payable entries, receive, frame context, pure and balance-dependent views and typed results. | [Frame context](examples/frame-context), [result view](examples/result-view), [entry results](examples/entry-results) |
 | Dynamic bytes and hashing | Byte arguments and results, checked ABI offsets, Keccak and selected precompile calls. | [Bytes](examples/bytes), [byte returns](examples/entry-bytes), [precompiles](examples/precompiles) |
-| Functions and proof data | Local and imported helpers, closed template specializations, tagged data, dependent proofs and equality rewriting. More general source forms require the supplemental frontend. | [Helpers](examples/helpers), [templates](examples/templates), [tagged data](examples/tagged) |
+| Functions and proof data | Local and imported helpers, closed template specializations, tagged data, dependent proofs and equality rewriting. | [Helpers](examples/helpers), [templates](examples/templates), [tagged data](examples/tagged) |
 | External calls | Payments, typed calls and static queries, raw replies, callbacks, and sequential calls. Return and revert data are bounded to 4,096 bytes. | [Checked send](examples/checked-send), [interfaces](examples/interfaces), [raw replies](examples/raw-replies), [batches](examples/batch-payments) |
 | Laws and proof export | Invariants, transitions and equational laws. The vault has a separately authored whole-trace proof. Strict builds check reachable dependencies. | [Vault](examples/vault), [indicator](examples/indicator), [guarded init](examples/guarded-init) |
 | Backend | One contract per proof graph. The manifest identifies the ABI and instruction patterns validated for creation and runtime. | [Register](examples/register), [vault](examples/vault) |
 | Planned contract features | The follow-up adds ABI strings, bounded loops, multi-value entry returns, narrower packed integers, dynamic callback inputs, and token calls that accept empty replies. | [Follow-up gates](FOLLOWUP.md) |
 
-The ten standalone projects are `allowances`, `deposits`, `frame-context`, `records`, `register`, `tagged`, `templates`, `typed-events`, `vault`, and `word-views`. The follow-up plan tracks the wider native frontend and changes to laws, lowering, refinement and verification. [Compiler reference](BOOTSTRAP.md) · [Original design](DESIGN.md) · [Follow-up plan](FOLLOWUP.md)
+Deployment and law-migration gates are tracked in the follow-up plan. [Compiler reference](BOOTSTRAP.md) · [Original design](DESIGN.md) · [Follow-up plan](FOLLOWUP.md)
 
 | Law inspection | What it prints |
 | --- | --- |
@@ -151,6 +149,6 @@ python3 tools/check-cli.py
 
 The standalone checker accepts the original chain, transition and monad spikes with an empty executable search path. CI checks all 44, 23 and 20 named declarations respectively in the native and upstream exports and runs the released BendTT binary directly on each complete book. The DAO and double-payment proofs reach their open goals under eight and three binders respectively.
 
-The native frontend requests external elaboration for the contravariant recursive datatype in the erased-evidence spike. The pinned Bend frontend accepts the source, then omits `cheat` and `main` during export. Silk and BendTT accept those partial bytes. A faithful whole-source kernel verdict remains unresolved. [Recorded source and export hashes](tools/fixtures/erased-verdict.json)
+The native frontend rejects the contravariant recursive field in the erased-evidence spike during datatype elaboration. The pinned Bend frontend accepts the source, then omits `cheat` and `main` during export. Silk and BendTT accept those partial bytes. A faithful whole-source kernel verdict remains unresolved. [Recorded source and export hashes](tools/fixtures/erased-verdict.json)
 
 Run `tools/fuzz-kernels --tenet /path/to/tenet --bend "$TENET_BEND" --bendtt "$TENET_BENDTT"` to reproduce these measurements and the differential kernel gate. The harness checks each generated parent book first, then mutates quantities, live recursion, cases, references and proof terms. It reports accepted, rejected and resource-limited mutants separately per family, and fails on disagreement, unexpected verdicts, malformed input or a verifier crash. `--seed` and `--cases` select a reproducible corpus. Both checkers receive the same bytes. `tenet kernel --native BOOK.bendtt` runs the Silk check independently.

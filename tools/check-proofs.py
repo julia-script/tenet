@@ -111,9 +111,10 @@ def standalone(tenet, bend, kernel, env, temp, strict):
                 native["TENET_BENDTT"] = kernel
             result = subprocess.run(cmd, env=native, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if partial:
-                if (result.returncode != 1 or "set TENET_BEND" not in result.stdout or book.exists()):
+                if (result.returncode != 1 or "recursive datatype occurs in a function field domain" not in result.stdout
+                        or "set TENET_BEND" in result.stdout or book.exists()):
                     raise ValueError(f"standalone erased coverage changed, review the full-source decision: {result.stdout}")
-                print(f"standalone {name} {mode}  incomplete (native frontend requested external elaboration)", flush=True)
+                print(f"standalone {name} {mode}  native source rejected the recursive field domain before kernel checking", flush=True)
             elif goal:
                 depth = 8 if name == "dao.bend" else 3
                 if (result.returncode != 1 or f"native type check reached {goal} in " not in result.stdout
