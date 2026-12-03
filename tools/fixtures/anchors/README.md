@@ -1,0 +1,9 @@
+# Cancun behavior before the frontend migration
+
+These fixtures were recorded from all 48 source projects at `cbff6f4819683cc09c234c4da162cd44449eee32`, compiled with the unmodified baseline emitter. Each gzip file contains one JSON object. The index hashes the uncompressed bytes and counts its deployments, calls and nested frames.
+
+`tools/replay-anchors --suite tools/fixtures/anchors` starts every root frame from its own prestate and compares all nested inputs, replies, statuses, logs and account states using py-evm 0.12.1b1. It also compares the state visible at the start of each callee, after value transfer, and the state after a failed frame rolls back. Each account snapshot records persistent and transient storage, balance, nonce and code. Missing slots denote zero. Binary data and account states are addressed by SHA-256 within the same file.
+
+To reproduce the corpus, provide the pinned baseline Tenet executable, Bend frontend, solc 0.8.30 and the Python dependencies used in CI. Run `tools/record-anchors --tenet /absolute/path/to/baseline-tenet --output /tmp/anchors` from this revision of the test tools. `--images DIR` accepts already-built baseline artifacts named after each example. Each project runs its existing independent Cancun examples and a probe of every ABI selector under ordinary, payable and read-only invocation. Solc-backed fixtures also include foreign nodes such as factory deployments and callers.
+
+The corpus records gas supplied and distinguishes out-of-gas outcomes. Comparison excludes exact child gas forwarding because fixture transactions can reuse an already-warm access list. This directory holds the independent Python fixtures. The generated suite adds the bootstrap compiler's original model cases and direct kernel inputs. [Generated cases and replay](../../model_anchors/README.md)
