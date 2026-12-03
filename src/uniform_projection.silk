@@ -11,9 +11,12 @@ import syntax { equal }
 import flat { Flat, Program, Operator, Fact }
 import word { Word }
 import uniform_semantics { Contract, Method, EMPTY_RESULT, isAddress, emptyInitializer }
+import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
 import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
 import silk.num.u64
 import silk.num.usize
 
@@ -104,7 +107,7 @@ effect fn stop(c:&mut Core,b:&Book,name:&[u8]) -> () ! ProjectionError {
 // caller in its own mapping. Helpers reduce through their actual bodies.
 struct Symbol {id:u32,mapping:bool,address:bool,caller:bool,bits:usize,cells:usize}
 impl Copy for Symbol {}
-struct Record {state:usize,tag:usize,unit:usize,count:usize,width:usize,levels:List<usize>,addresses:u64,slots:List<usize>,offsets:List<usize>,bits:List<usize>}
+struct Record {state:usize,tag:usize,unit:usize,count:usize,width:usize,levels:List<usize>,addresses:u64,temporary:u64,transientTag:usize,slots:List<usize>,offsets:List<usize>,bits:List<usize>}
 effect fn data(c:&mut Core,tag:usize,unit:usize,items:&[usize]) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
   let mut chain=unit
   let mut i=items.length
@@ -144,9 +147,22 @@ effect fn fields(c:&mut Core,r:&Record,v:usize,fuel:&mut usize) -> List<usize> !
 }
 // Derive Solidity storage positions from the checked record. Narrow words
 // share slots in declaration order; each mapping occupies its own slot.
-effect fn shape(c:&mut Core,b:&Book,state:usize,fuel:&mut usize) -> Record ! Error ? &mut Allocator {
+effect fn fieldTerm(c:&mut Core,r:&Record,i:usize,word:usize) -> usize ! Error ? &mut Allocator {
+  if !isAddress(r.temporary,i) {return word}
+  return run data(&mut c.*,r.transientTag,r.unit,&[word])
+}
+effect fn fieldWord(c:&mut Core,r:&Record,i:usize,field:usize,fuel:&mut usize) -> usize ! Error ? &mut Allocator {
+  if !isAddress(r.temporary,i) {return field}
+  let head=run whnf(&mut c.*,field,&mut fuel.*)
+  let node=run asNode(&c.*,head,K.TUP)
+  if node.a!=r.transientTag {fail ProjectionError.Unsupported}
+  let args=run asNode(&c.*,node.b,K.TUP)
+  if args.b!=r.unit {fail ProjectionError.Unsupported}
+  return args.a
+}
+effect fn shape(c:&mut Core,b:&Book,state:usize,emptyState:&[u8],clearName:&[u8],fuel:&mut usize) -> Record ! Error ? &mut Allocator {
   let unit=run c.put(K.LAB,1,W.nameId(b,b"()"),0,0)
-  let fresh=run asNode(&c.*,run body(&c.*,b,b"empty__state"),K.TUP)
+  let fresh=run asNode(&c.*,run body(&c.*,b,emptyState),K.TUP)
   let tag=run asNode(&c.*,fresh.a,K.LAB)
   if tag.a!=(run asNode(&c.*,state,K.REF)).a {fail ProjectionError.Unsupported}
   let outer=run whnf(&mut c.*,state,&mut fuel.*)
@@ -164,6 +180,8 @@ effect fn shape(c:&mut Core,b:&Book,state:usize,fuel:&mut usize) -> Record ! Err
   let mut addresses:u64=0
   let mut slot:usize=0
   let mut offset:usize=0
+  let mut transientSlot:usize=0
+  let mut temporary:u64=0
   let mut physical=List<usize>.make()
   let mut offsets=List<usize>.make()
   let mut sizes=List<usize>.make()
@@ -176,12 +194,18 @@ effect fn shape(c:&mut Core,b:&Book,state:usize,fuel:&mut usize) -> Record ! Err
       break
     }
     if n.op!=K.SIG || count>=64 || c.free.get(n.b)!=0 {fail ProjectionError.Unsupported}
+    let fieldType=c.nodes.get(n.a)
+    let transient=fieldType.op==K.APP && named(&c.*,b,fieldType.a,K.REF,b"access_3a_TransientSlot")
+    if transient {
+      if !(run same(&mut c.*,fieldType.b,expected,&mut fuel.*)) {fail ProjectionError.Unsupported}
+      temporary=u64.bitOr(temporary,u64.shiftLeft(1,usize.toU64(count)))
+    }
     let mapping=named(&c.*,b,n.a,K.REF,b"map__words_3a_Table")
     let nested=named(&c.*,b,n.a,K.REF,b"map__words_3a_NestedTable")
     let address=named(&c.*,b,n.a,K.REF,b"trace_3a_Address") && (typedProfile(b) || optionalProfile(b))
     if address {addresses=u64.bitOr(addresses,u64.shiftLeft(1,usize.toU64(count)))}
     let mut bits:usize=if address {160} else {256}
-    if !address && !nested && !mapping && !(run same(&mut c.*,n.a,expected,&mut fuel.*)) {
+    if !transient && !address && !nested && !mapping && !(run same(&mut c.*,n.a,expected,&mut fuel.*)) {
       if !optionalProfile(b) {fail ProjectionError.Unsupported}
       let ty=run application(&c.*,b,n.a,b"Word",1)
       let small=run W.natural(&mut c.*,b,32,&mut fuel.*)
@@ -190,28 +214,58 @@ effect fn shape(c:&mut Core,b:&Book,state:usize,fuel:&mut usize) -> Record ! Err
       else if run same(&mut c.*,ty.args[0],reserve,&mut fuel.*) {bits=112}
       else {fail ProjectionError.Unsupported}
     }
-    if offset+bits>256 {slot=slot+1
-      offset=0}
-    run physical.append(slot)
-    run offsets.append(offset)
+    if transient {
+      run physical.append(transientSlot)
+      run offsets.append(0)
+      transientSlot=transientSlot+1
+    } else {
+      if offset+bits>256 {slot=slot+1
+        offset=0}
+      run physical.append(slot)
+      run offsets.append(offset)
+      offset=offset+bits
+      if offset==256 {slot=slot+1
+        offset=0}
+    }
     run sizes.append(bits)
-    offset=offset+bits
-    if offset==256 {slot=slot+1
-      offset=0}
     run levels.append(if nested {2} else if mapping {1} else {0})
     count=count+1
     ty=n.b
   }
-  let r=Record{state:state,tag:fresh.a,unit:unit,count:count,width:w,levels:move levels,addresses:addresses,slots:move physical,offsets:move offsets,bits:move sizes}
-  let first=run body(&c.*,b,b"empty__state")
+  let tagId=W.nameId(b,b"access_3a_TransientSlot")
+  let transientTag=if tagId==K.NONE {K.NONE} else {run c.put(K.LAB,1,tagId,0,0)}
+  let r=Record{temporary:temporary,transientTag:transientTag,state:state,tag:fresh.a,unit:unit,count:count,width:w,levels:move levels,addresses:addresses,slots:move physical,offsets:move offsets,bits:move sizes}
+  let first=run body(&c.*,b,emptyState)
   let initial=run fields(&mut c.*,&r,first,&mut fuel.*)
   let mut i:usize=0
   while i<count {
     if r.levels.get(i)!=0 {
       let value=run whnf(&mut c.*,initial.get(i),&mut fuel.*)
       if !empty(&c.*,b,value,b"None") {fail ProjectionError.Unsupported}
-    } else if (run W.readWidth(&mut c.*,b,initial.get(i),r.bits.get(i),&mut fuel.*)).byteLength()!=0 {fail ProjectionError.Unsupported}
+    } else {
+      let value=run fieldWord(&mut c.*,&r,i,initial.get(i),&mut fuel.*)
+      if (run W.readWidth(&mut c.*,b,value,r.bits.get(i),&mut fuel.*)).byteLength()!=0 {fail ProjectionError.Unsupported}
+    }
     i=i+1
+  }
+  if temporary!=0 {
+    // The physical transient bank is cleared at transaction boundaries. Check
+    // the source reset on arbitrary logical fields, including persistent ones.
+    let mut symbols=List<usize>.make()
+    let mut cleared=List<usize>.make()
+    i=0
+    while i<count {
+      let x=run c.put(K.VAR,1,i,0,0)
+      let field=run fieldTerm(&mut c.*,&r,i,x)
+      run symbols.append(field)
+      run cleared.append(if isAddress(temporary,i) {initial.get(i)} else {field})
+      i=i+1
+    }
+    let old=run data(&mut c.*,r.tag,r.unit,symbols.asSlice())
+    let expected=run data(&mut c.*,r.tag,r.unit,cleared.asSlice())
+    let clear=run body(&c.*,b,clearName)
+    let actual=run apply(&mut c.*,clear,&[old])
+    if !(run same(&mut c.*,actual,expected,&mut fuel.*)) {fail ProjectionError.Unsupported}
   }
   return move r
 }
@@ -610,11 +664,12 @@ effect fn snapshot(c:&mut Core,r:&Record,arity:usize,keys:&List<u32>,first:usize
   slots.clear()
   let mut i:usize=0
   while i<r.count {
-    run slots.append(run c.put(K.VAR,1,first+i,0,0))
+    let field=run c.put(K.VAR,1,first+i,0,0)
+    run slots.append(run fieldTerm(&mut c.*,r,i,field))
     let level=r.levels.get(i)
     let bits=r.bits.get(i)
     let offset=r.offsets.get(i)
-    let mut id=if level==2 {EMPTY_RESULT} else {run p.add(Flat.Load{slot:keys.get(i)})}
+    let mut id=if level==2 {EMPTY_RESULT} else if isAddress(r.temporary,i) {run p.add(Flat.TransientLoad{slot:keys.get(i)})} else {run p.add(Flat.Load{slot:keys.get(i)})}
     if offset!=0 {
       let shift=run p.add(Flat.Constant{value:Word.fromU64(usize.toU64(offset))})
       id=run p.apply(Operator.ShiftRight,&[id,shift])
@@ -690,6 +745,7 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
   let envTag=run c.put(K.LAB,1,W.nameId(b,b"chain_3a_Env"),0,0)
   let env=run data(&mut c.*,envTag,r.unit,envFields.asSlice())
   let mut bal=run c.put(K.VAR,1,base+8,0,0)
+  run bind(&mut symbols,base+8,Symbol{id:run program.add(Flat.Environment{fact:Fact.Balance}),mapping:false,address:false,caller:false,bits:256,cells:0})
   let k=run c.put(K.VAR,1,base+9,0,0)
   let mut tx=run apply(&mut c.*,payload.a,&[env,record,bal,k])
   let mut writes:usize=0
@@ -770,12 +826,14 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
       if recipient==EMPTY_RESULT {fail ProjectionError.Unsupported}
       let raw=run c.put(K.VAR,1,fresh,0,0)
       let bytes=run c.put(K.VAR,1,fresh+1,0,0)
-      let funds=run c.put(K.VAR,1,fresh+2,0,0)
+      let balanceIndex=fresh+2
+      let funds=run c.put(K.VAR,1,balanceIndex,0,0)
       let inner=run c.put(K.VAR,1,fresh+3,0,0)
       fresh=fresh+4
       let mut newFields=List<usize>.make()
       let mut field:usize=0
-      while field<r.count {run newFields.append(run c.put(K.VAR,1,fresh+field,0,0))
+      while field<r.count {let value=run c.put(K.VAR,1,fresh+field,0,0)
+        run newFields.append(run fieldTerm(&mut c.*,r,field,value))
         field=field+1}
       let back=run data(&mut c.*,r.tag,r.unit,newFields.asSlice())
       let classify=run apply(&mut c.*,step.args[5],&[raw,back,funds])
@@ -799,6 +857,7 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
       let reason=program.bytes.length()
       run program.bytes.appendSlice(bad.bytes.asSlice())
       drop run program.add(Flat.OptionalWordCall{target:symbols.get(address.a).id,selector:usize.toU32(u64.toUsize(bytes4.limbs[0])),recipient:recipient,amount:amount,reason:usize.toU32(reason),size:usize.toU32(bad.bytes.length())})
+      run bind(&mut symbols,balanceIndex,Symbol{id:run program.add(Flat.Environment{fact:Fact.Balance}),mapping:false,address:false,caller:false,bits:256,cells:0})
       // Reapply the source continuation at a freshly decomposed account. Its
       // fields are read after the CALL. Pre-call lexical bindings stay intact.
       run snapshot(&mut c.*,r,arity,&keys,fresh,&mut symbols,&mut cells,&mut slots,&mut program)
@@ -868,9 +927,12 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
       drop run program.add(Flat.Send{target:target,amount:amount,stipend:stipend})
       // A successful call resumes with an arbitrary callback account. These
       // neutrals differ from all pre-call state, funds, and prior evidence.
-      record=run c.put(K.VAR,1,fresh,0,0)
-      bal=run c.put(K.VAR,1,fresh+1,0,0)
-      fresh=fresh+2
+      run snapshot(&mut c.*,r,arity,&keys,fresh,&mut symbols,&mut cells,&mut slots,&mut program)
+      fresh=fresh+r.count
+      record=run data(&mut c.*,r.tag,r.unit,slots.asSlice())
+      bal=run c.put(K.VAR,1,fresh,0,0)
+      run bind(&mut symbols,fresh,Symbol{id:run program.add(Flat.Environment{fact:Fact.Balance}),mapping:false,address:false,caller:false,bits:256,cells:0})
+      fresh=fresh+1
       if stipend {
         let bytes=run c.put(K.VAR,1,fresh,0,0)
         fresh=fresh+1
@@ -992,7 +1054,6 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
     if emitting {
       run log(&mut c.*,b,step.args[1],r,symbols.asSlice(),cells.asSlice(),&mut fuel.*,&mut program)
     } else {
-      if sent {fail ProjectionError.Unsupported}
       let updated=run apply(&mut c.*,step.args[1],&[record])
       let next=run fields(&mut c.*,r,updated,&mut fuel.*)
       let mut change=r.count
@@ -1013,7 +1074,7 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
         let key=run whnf(&mut c.*,update.args[1],&mut fuel.*)
         if !variable(&c.*,key,base+1) {fail ProjectionError.Unsupported}
         update.args[2]
-      } else {next.get(change)}
+      } else {run fieldWord(&mut c.*,r,change,next.get(change),&mut fuel.*)}
       let fieldWidth=run W.natural(&mut c.*,b,r.bits.get(change),&mut fuel.*)
       let mut value=run arithmetic(&mut c.*,b,expression,symbols.asSlice(),cells.asSlice(),fieldWidth,0,&mut fuel.*,&mut program)
       if r.bits.get(change)<256 {
@@ -1030,7 +1091,8 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
         }
         value=run program.apply(Operator.Or,&[high,value])
       }
-      drop run program.add(Flat.Store{slot:keys.get(change),value:value})
+      if isAddress(r.temporary,change) {drop run program.add(Flat.TransientStore{slot:keys.get(change),value:value})}
+      else {drop run program.add(Flat.Store{slot:keys.get(change),value:value})}
       slots=move next
       record=run data(&mut c.*,r.tag,r.unit,slots.asSlice())
     }
@@ -1084,7 +1146,55 @@ effect fn argumentSpine(c:&Core,book:&Book,call:usize,first:usize) -> Decoded ! 
   return Decoded{tag:decoded.a,arity:arity,addresses:addresses,padded:padded}
 }
 
+fn modulePrefix(name:&[u8],suffix:&[u8]) -> usize {
+  if equal(name,suffix) {return 0}
+  if name.length<=suffix.length+10 || !equal(Slice.view(name,0,6),b"module") {return usize.MAX}
+  let mut i:usize=6
+  while i<name.length && name[i]>=48 && name[i]<=57 {i=i+1}
+  if i==6 || name.length!=i+4+suffix.length || !equal(Slice.view(name,i,4),b"_3a_") ||
+    !equal(Slice.view(name,i+4,suffix.length),suffix) {return usize.MAX}
+  return i+4
+}
+effect fn qualified(prefix:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut full=run Bytes.copy(prefix)
+  run full.append(name)
+  return move full
+}
+
 pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Allocator {
+  let mut index:usize=0
+  let mut owner=usize.MAX
+  let mut length:usize=0
+  while index<book.defs.length() {
+    let id=u32.toUsize(book.defs.get(index).name.index)
+    let size=modulePrefix(book.names.asSlice()[id].asSlice(),b"observed__entry")
+    if size!=usize.MAX {
+      if owner!=usize.MAX {fail ProjectionError.Unsupported}
+      owner=id
+      length=size
+    }
+    index=index+1
+  }
+  if owner==usize.MAX {fail ProjectionError.Unsupported}
+  return run projectFor(book,Slice.view(book.names.asSlice()[owner].asSlice(),0,length))
+}
+/// The selector is recorded once the authenticated decoder identifies an entry.
+pub struct Site {pub method:bool,pub selector:u32}
+pub effect fn projectFor(book:&Book,prefix:&[u8]) -> Contract ! Error | FormatError ? &mut Allocator {
+  let mut site=Site{method:false,selector:0}
+  return run projectAt(book,prefix,&mut site)
+}
+pub effect fn projectAt(book:&Book,prefix:&[u8],site:&mut Site) -> Contract ! Error | FormatError ? &mut Allocator {
+  let key_entry=run qualified(prefix,b"entry")
+  let key_init=run qualified(prefix,b"init")
+  let key_decode=run qualified(prefix,b"decode")
+  let key_step=run qualified(prefix,b"step")
+  let key_method=run qualified(prefix,b"method")
+  let key_empty_state=run qualified(prefix,b"empty__state")
+  let key_observed_entry=run qualified(prefix,b"observed__entry")
+  let key_observed_init=run qualified(prefix,b"observed__init")
+
+  let key_clear=run qualified(prefix,b"clear__transient")
   let distinctGasPolicies=W.nameId(book,b"trace_3a_Stipend")!=K.NONE
   if !(run authentic(book,distinctGasPolicies)) {fail ProjectionError.Unauthenticated}
   let mut c=run K.read(book)
@@ -1094,9 +1204,9 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
   // The complete unrolled Vault guards, storage updates and continuations
   // share a single bounded normalization budget.
   let mut fuel:usize=12000000
-  let entry=run application(&c,book,(run asNode(&c,run body(&c,book,b"entry"),K.LAM)).a,b"uniform_3a_entry",5)
+  let entry=run application(&c,book,(run asNode(&c,run body(&c,book,key_entry.asSlice()),K.LAM)).a,b"uniform_3a_entry",5)
   let state=entry.args[0]
-  let record=run shape(&mut c,book,state,&mut fuel)
+  let record=run shape(&mut c,book,state,key_empty_state.asSlice(),key_clear.asSlice(),&mut fuel)
   if !distinctGasPolicies && W.nameId(book,b"map__words_3a_NestedTable")!=K.NONE {
     let mut field:usize=0
     while field<record.count {if record.levels.get(field)==2 {fail ProjectionError.Unsupported}
@@ -1131,7 +1241,7 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
   if distinctGasPolicies && W.nameId(book,b"Cmp.is__le")!=K.NONE {run stop(&mut c,book,b"Cmp.is__le")}
   if distinctGasPolicies && W.nameId(book,b"Word.cmp")!=K.NONE {run stop(&mut c,book,b"Word.cmp")}
   let mut initial=emptyInitializer()
-  let initializer=run body(&c,book,b"init")
+  let initializer=run body(&c,book,key_init.asSlice())
   if c.nodes.get(initializer).op==K.LAM {
     let ctor=run application(&c,book,c.nodes.get(initializer).a,b"uniform_3a_entry",5)
     if ctor.args[0]!=state || !variable(&c,ctor.args[4],0) {fail ProjectionError.Unsupported}
@@ -1141,15 +1251,15 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
     initial=run specialize(&mut c,book,&record,ctor.args[3],arguments.tag,arguments.arity,arguments.addresses,0,false,false,true,&mut fuel)
     if initial.result!=EMPTY_RESULT {fail ProjectionError.Unsupported}
   } else if (run application(&c,book,initializer,b"runtime_3a_init",1)).args[0]!=state {fail ProjectionError.Unsupported}
-  run observation(&c,book,b"observed__entry",b"entry",state)
-  run observation(&c,book,b"observed__init",b"init",state)
-  if entry.args[0]!=state || !named(&c,book,entry.args[2],K.REF,b"decode") ||
-    !named(&c,book,entry.args[3],K.REF,b"method") || !variable(&c,entry.args[4],0) {fail ProjectionError.Unsupported}
+  run observation(&c,book,key_observed_entry.asSlice(),key_entry.asSlice(),state)
+  run observation(&c,book,key_observed_init.asSlice(),key_init.asSlice(),state)
+  if entry.args[0]!=state || !named(&c,book,entry.args[2],K.REF,key_decode.asSlice()) ||
+    !named(&c,book,entry.args[3],K.REF,key_method.asSlice()) || !variable(&c,entry.args[4],0) {fail ProjectionError.Unsupported}
   let call=entry.args[1]
-  let stepBody=run asNode(&c,run body(&c,book,b"step"),K.LAM)
+  let stepBody=run asNode(&c,run body(&c,book,key_step.asSlice()),K.LAM)
   let step=run application(&c,book,stepBody.a,b"uniform_3a_step",4)
   if step.args[0]!=state || step.args[1]!=call || step.args[2]!=entry.args[3] || !variable(&c,step.args[3],0) {fail ProjectionError.Unsupported}
-  let decode=run application(&c,book,(run asNode(&c,run body(&c,book,b"decode"),K.LAM)).a,b"dispatch_3a_selected",3)
+  let decode=run application(&c,book,(run asNode(&c,run body(&c,book,key_decode.asSlice()),K.LAM)).a,b"dispatch_3a_selected",3)
   if decode.args[0]!=call || !variable(&c,decode.args[1],0) {fail ProjectionError.Unsupported}
   let mut arms=(run asNode(&c,(run asNode(&c,decode.args[2],K.LAM)).a,K.LAM)).a
   let mut contract=Contract{initializer:move initial,methods:List<Method>.make(),branches:List<Method>.make()}
@@ -1158,6 +1268,7 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
     if arm.args[0]!=call || !variable(&c,arm.args[1],1) {fail ProjectionError.Unsupported}
     let selectorWord=run W.readWidth(&mut c,book,arm.args[2],32,&mut fuel)
     let selector=usize.toU32(u64.toUsize(selectorWord.limbs[0]))
+    site.*=Site{method:true,selector:selector}
     let mut i:usize=0
     while i<contract.methods.length() {
       if contract.methods.asSlice()[i].selector==selector {fail ProjectionError.Unsupported}
@@ -1165,7 +1276,7 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
     }
     let arguments=run argumentSpine(&c,book,call,arm.args[3])
     if arguments.padded && !distinctGasPolicies {fail ProjectionError.Unsupported}
-    let selected=run body(&c,book,b"method")
+    let selected=run body(&c,book,key_method.asSlice())
     let mut method=run specialize(&mut c,book,&record,selected,arguments.tag,arguments.arity,arguments.addresses,selector,arguments.padded,distinctGasPolicies,true,&mut fuel)
     if method.alternate!=usize.MAX {
       let mut other=run specialize(&mut c,book,&record,selected,arguments.tag,arguments.arity,arguments.addresses,selector,arguments.padded,distinctGasPolicies,false,&mut fuel)
