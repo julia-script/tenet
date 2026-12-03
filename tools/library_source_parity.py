@@ -17,6 +17,8 @@ MODULES = [
     ("shifts.tenet", "Shifts", "Sh"),
     ("checked_words.tenet", "CheckedWords", "Ck"),
     ("word_exact.bend", "WordExact", "Ex"),
+    ("surface.tenet", "Surface", "Surf"),
+    ("word_map.tenet", "WordMap", "WM"),
 ]
 
 
@@ -80,8 +82,24 @@ def function_signature(text):
 
 
 
+def compare(stem, root, directory, tenet, symbols, definitions, run):
+    book = (directory / f"{stem}.bendtt").read_text()
+    actual = definitions(book)
+    expected = definitions((directory / f"{stem}-reference.bendtt").read_text())
+    comparisons = []
+    for i, name in enumerate(symbols):
+        signature, body = expected[name]
+        comparisons.append(f"libEq{i} : {{{actual[name][1].strip()} == {body.strip()} : {signature}}} =\n  {{==}}")
+    combined = directory / f"{stem}-equality.bendtt"
+    combined.write_text(book + "\n\n".join(comparisons) + "\n")
+    run([tenet, "kernel", combined], directory)
+    run(["bun", root / "runtime/verifier.mjs", combined], directory)
+
+
 def check(root, directory, tenet, frontend, native_env, run, definitions):
     native_imports, reference_imports, wrappers, symbols = ["import Base"], ["import Base"], [], []
+    native_imports.append("import Tenet.Frame as F")
+    reference_imports.append("import ./trace.bend as F")
     for filename, public, alias in MODULES:
         module = root / "base" / filename
         local = module.with_suffix(".bend").name
@@ -120,20 +138,22 @@ def both_present() -> {sparse(Some{Unit{}},Some{Unit{}}) == True{} : Bool}: {==}
     run([tenet, "prove", "--check-only", native], directory, native_env)
     run([tenet, "prove", "--verdict", native, "-o", "modules.bendtt"], directory)
     run(["bun", frontend / "main.ts", reference, "-o", "modules-reference.bendtt"], directory)
-    book = (directory / "modules.bendtt").read_text()
-    actual = definitions(book)
-    expected = definitions((directory / "modules-reference.bendtt").read_text())
-    comparisons = []
-    for i, name in enumerate(symbols):
-        signature, body = expected[name]
-        comparisons.append(f"libEq{i} : {{{actual[name][1].strip()} == {body.strip()} : {signature}}} =\n  {{==}}")
-    combined = directory / "modules-equality.bendtt"
-    combined.write_text(book + "\n\n".join(comparisons) + "\n")
-    run([tenet, "kernel", combined], directory)
-    run(["bun", root / "runtime/verifier.mjs", combined], directory)
+    compare("modules", root, directory, tenet, symbols, definitions, run)
+    accounts = (root / "base/accounts.bend").read_text()
+    # Accounts is an internal dependency. Check its entire original source as a root.
+    aliases = {filename.split(".")[0]: public for filename, public, _ in MODULES}
+    source = re.sub(r"^import \./(\w+)\.bend as", lambda m: f"import Tenet.{aliases[m[1]]} as",
+                    accounts, flags=re.M)
+    internal = directory / "accounts-native.tenet"
+    internal.write_text(source)
+    run([tenet, "prove", "--check-only", internal], directory, native_env)
+    run([tenet, "prove", "--verdict", internal, "-o", "accounts.bendtt"], directory)
+    run(["bun", frontend / "main.ts", "accounts.bend", "-o", "accounts-reference.bendtt"], directory)
+    account_symbols = [name.replace("_", "__") for _, name, _ in declarations(accounts)]
+    compare("accounts", root, directory, tenet, account_symbols, definitions, run)
     for source in [native, reference]:
         source.write_text(source.read_text().replace(
             "Some{S.OnlyRight{Unit{}}}) == None{}", "Some{S.OnlyRight{Unit{}}}) == Some{Unit{}}"))
     run([tenet, "prove", "--check-only", native], directory, native_env, False)
     run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
-    print(f"{len(symbols)} open Tenet library definitions agree in both kernels")
+    print(f"{len(symbols) + len(account_symbols)} open Tenet library definitions agree in both kernels")
