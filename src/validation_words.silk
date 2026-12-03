@@ -57,21 +57,25 @@ pub struct Store {
   pub conditions:List<Condition>,
   pub impossible:bool,
   pub rejected:bool,
+  pub staticFault:bool,
   pub selector:u32,
   pub reason:List<usize>,
   pub writes:List<Assignment>,
   pub fresh:bool,
   // An event encodes topic count, data word count, then both ordered ranges.
   pub logs:List<usize>,
+  // Journal length at each emitted event in this uninterrupted stretch.
+  pub logPrefixes:List<usize>,
 }
 impl Store {
-  pub fn empty() -> Store {return Store{generation:0,target:OTHER,amount:OTHER,stipend:false,prefixed:false,bubble:false,callRejected:false,conditions:List<Condition>.make(),impossible:false,rejected:false,selector:0,reason:List<usize>.make(),writes:List<Assignment>.make(),fresh:false,logs:List<usize>.make()}}
+  pub fn empty() -> Store {return Store{generation:0,target:OTHER,amount:OTHER,stipend:false,prefixed:false,bubble:false,callRejected:false,conditions:List<Condition>.make(),impossible:false,rejected:false,staticFault:false,selector:0,reason:List<usize>.make(),writes:List<Assignment>.make(),fresh:false,logs:List<usize>.make(),logPrefixes:List<usize>.make()}}
   pub effect fn write(self:&mut Self,temporary:bool,slot:usize,value:usize) -> () ! Refusal | OutOfMemoryError ? &mut Allocator {
     if self.writes.length()>=256 {fail Refusal.Unsupported}
     run self.writes.append(Assignment{temporary:temporary,slot:slot,value:value})
   }
   pub effect fn beginLog(self:&mut Self,topics:usize,words:usize) -> () ! Refusal | OutOfMemoryError ? &mut Allocator {
     if topics>4 || words>256 || self.logs.length()>8192 {fail Refusal.Unsupported}
+    run self.logPrefixes.append(self.writes.length())
     run self.logs.append(topics)
     run self.logs.append(words)
   }
@@ -118,10 +122,13 @@ impl Arena {
     return run self.node(DIGEST,Word.zero(),key,base)
   }
   pub effect fn read(self:&mut Self,store:&Store,temporary:bool,key:usize) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
+    return run self.readThrough(store,temporary,key,store.writes.length())
+  }
+  effect fn readThrough(self:&mut Self,store:&Store,temporary:bool,key:usize,limit:usize) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
     let mut result=if store.fresh {run self.natural(0)} else {run self.node(if temporary {INITIAL_TRANSIENT} else {INITIAL_STORAGE},Word.zero(),key,store.generation)}
     let a=self.nodes.get(key)
     let mut i:usize=0
-    while i<store.writes.length() {
+    while i<limit {
       let change=store.writes.get(i)
       if change.temporary==temporary {
         if change.slot==key {result=change.value}
@@ -140,23 +147,35 @@ impl Arena {
     }
     return result
   }
-  pub effect fn sameStore(self:&mut Self,x:&Store,y:&Store) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+  effect fn sameAccount(self:&mut Self,x:&Store,y:&Store,n:usize,m:usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+    if x.fresh!=y.fresh || x.generation!=y.generation || n>x.writes.length() || m>y.writes.length() {return false}
+    // Only journaled positions can differ from the shared arbitrary prestate.
     let mut i:usize=0
-    if x.logs.length()!=y.logs.length() {return false}
+    while i<n+m {
+      let item=if i<n {x.writes.get(i)} else {y.writes.get(i-n)}
+      let left=run self.readThrough(x,item.temporary,item.slot,n)
+      let right=run self.readThrough(y,item.temporary,item.slot,m)
+      if left!=right {return false}
+      i=i+1
+    }
+    return true
+  }
+  pub effect fn sameEmissions(self:&mut Self,x:&Store,y:&Store) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+    if x.logs.length()!=y.logs.length() || x.logPrefixes.length()!=y.logPrefixes.length() {return false}
+    let mut i:usize=0
     while i<x.logs.length() {
       if x.logs.get(i)!=y.logs.get(i) {return false}
       i=i+1
     }
     i=0
-    // Only journaled positions can differ from the shared arbitrary prestate.
-    while i<x.writes.length()+y.writes.length() {
-      let item=if i<x.writes.length() {x.writes.get(i)} else {y.writes.get(i-x.writes.length())}
-      let left=run self.read(x,item.temporary,item.slot)
-      let right=run self.read(y,item.temporary,item.slot)
-      if left!=right {return false}
+    while i<x.logPrefixes.length() {
+      if !(run self.sameAccount(x,y,x.logPrefixes.get(i),y.logPrefixes.get(i))) {return false}
       i=i+1
     }
     return true
+  }
+  pub effect fn sameStore(self:&mut Self,x:&Store,y:&Store) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+    return (run self.sameEmissions(x,y)) && (run self.sameAccount(x,y,x.writes.length(),y.writes.length()))
   }
   pub effect fn input(self:&mut Self,op:u8,inputs:&Inputs<'_>) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
     let id=run self.atom(op,0)
@@ -299,6 +318,9 @@ impl Arena {
           store.amount=run previous(&ids,amount)
           run handoff.writes.appendSlice(store.writes.asSlice())
           run handoff.logs.appendSlice(store.logs.asSlice())
+          run handoff.logPrefixes.appendSlice(store.logPrefixes.asSlice())
+          store.logs.clear()
+          store.logPrefixes.clear()
           // All bounded failures bubble their bytes. Both statuses above the
           // cap revert empty. An unaffordable CALL returns the empty failure.
           if !reply.success || reply.size==ReplySize.Oversize {
@@ -308,7 +330,6 @@ impl Arena {
             return OTHER
           }
           store.writes.clear()
-          store.logs.clear()
           store.generation=1
           OTHER
         }
@@ -342,8 +363,9 @@ impl Arena {
           let t=u32.toUsize(topics)
           let d=u32.toUsize(data)
           if t>p.operands.length() || n>p.operands.length()-t || d>p.operands.length() || m>p.operands.length()-d {fail Refusal.Unsupported}
+          if readOnly {store.staticFault=true
+            return OTHER}
           run store.beginLog(n,m)
-          if readOnly {return OTHER}
           let mut j:usize=0
           while j<n+m {
             let at=if j<n {t+j} else {d+(j-n)}
@@ -361,13 +383,15 @@ impl Arena {
           run self.read(&store.*,true,key)
         }
         Flat.Store{slot,value} => {
+          if readOnly {store.staticFault=true
+            return OTHER}
           run store.write(false,run previous(&ids,slot),run previous(&ids,value))
-          if readOnly {return OTHER}
           OTHER
         }
         Flat.TransientStore{slot,value} => {
+          if readOnly {store.staticFault=true
+            return OTHER}
           run store.write(true,run previous(&ids,slot),run previous(&ids,value))
-          if readOnly {return OTHER}
           OTHER
         }
         Flat.Primitive{operator,arguments,count} => {
