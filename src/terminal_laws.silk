@@ -4,7 +4,7 @@ import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_actions as Actions
 import contract_abi as ABI
-import law_terms as LawTerms { Scope, field, prior, word }
+import law_terms as LawTerms { Binding, Scope, field, prior, word }
 import law_case_groups as CaseGroups
 import entry_laws as Entry { Claims }
 import uniform_contract as Uniform { Origin, symbol }
@@ -199,11 +199,7 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
     run CS.done(&mut head.*)}
   let limit=CS.after(tree,node)
   if limit<node+5 {fail ContractError.Syntax}
-  let mut loc=node+1
-  while loc<limit {
-    if tree.nodes.get(loc).parent!=(if loc<=node+3 {node} else {node+3}) {fail ContractError.Syntax}
-    loc=loc+1
-  }
+  if tree.nodes.get(node+1).parent!=node || tree.nodes.get(node+2).parent!=node {fail ContractError.Syntax}
   let mut begins=CS.row(src,tree,node+1)
   run CS.need(&mut begins,b"begins Call{")
   let env=run Entry.bind(&mut begins,&mut names)
@@ -215,13 +211,48 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
   run CS.need(&mut from,b",")
   let balance=run Entry.bind(&mut from,&mut names)
   run CS.done(&mut from)
-  let mut caseHeader=CS.row(src,tree,node+3)
-  run CS.need(&mut caseHeader,b"cases:")
-  run CS.done(&mut caseHeader)
   let record=run symbol(prefix,contractName)
   let fields=run symbol(record.asSlice(),b".read.")
-  let scope=Scope{source:source,lawSource:src,contract:contract,fields:fields.asSlice(),types:method.args.asSlice(),locals:&[],parameters:Slice.view(names.asSlice(),0,count),env:CS.bytes(src,env),state:CS.bytes(src,initial),balance:CS.bytes(src,balance)}
-  let clauses=run CaseGroups.expand(src,tree,node+3,names.asSlice(),&mut at.*)
+  let mut scope=Scope{source:source,lawSource:src,contract:contract,fields:fields.asSlice(),types:method.args.asSlice(),locals:List<Binding>.make(),parameters:Slice.view(names.asSlice(),0,count),env:CS.bytes(src,env),state:CS.bytes(src,initial),balance:CS.bytes(src,balance)}
+  let mut bound=List<Span>.make()
+  run bound.appendSlice(names.asSlice())
+  let mut encoded=false
+  if tabular {
+    let mut j:usize=0
+    while j<bound.length() {
+      let local=CS.bytes(src,bound.get(j))
+      if equal(local,CS.bytes(src,binders.view)) || (binders.paired() && equal(local,CS.bytes(src,binders.answer))) {fail ContractError.Duplicate}
+      j=j+1
+    }
+    run bound.append(binders.view)
+    if binders.paired() {
+      run bound.append(binders.answer)
+      let mut peek=Cursor{source:head.source,at:head.at,end:head.end}
+      encoded=CS.take(&mut peek,b"Abi.") || CS.take(&mut peek,b"0x")
+      if !encoded {
+        let v=run LawTerms.value(&mut b.*,&mut head.*,&scope,256,0)
+        run scope.locals.append(Binding{name:binders.answer,value:v})
+      }
+    }
+  }
+  let mut cases=node+3
+  while cases<limit {
+    let n=tree.nodes.get(cases)
+    if n.parent!=node {fail ContractError.Syntax}
+    let mut line=CS.row(src,tree,cases)
+    if CS.take(&mut line,b"cases:") {run CS.done(&mut line)
+      break}
+    at.*=Span{start:n.start,end:n.end}
+    run CS.need(&mut line,b"let ")
+    let local=run Entry.bind(&mut line,&mut bound)
+    run CS.need(&mut line,b"=")
+    let v=run LawTerms.value(&mut b.*,&mut line,&scope,256,0)
+    run CS.done(&mut line)
+    run scope.locals.append(Binding{name:local,value:v})
+    cases=cases+1
+  }
+  if cases==limit || CS.after(tree,cases)!=limit {fail ContractError.Syntax}
+  let clauses=run CaseGroups.expand(src,tree,cases,bound.asSlice(),&mut at.*)
   if clauses.rows.length()==0 {fail ContractError.Syntax}
   let last=clauses.rows.get(clauses.rows.length()-1)
   let mut row=Cursor{source:clauses.source.asSlice(),at:last.text.start,end:last.text.end}
@@ -230,13 +261,7 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
   run CS.need(&mut row,b"=>")
   run CS.need(&mut row,b"Returned{")
   let nil=run constructor(&mut b.*,b"Nil",&[])
-  let data=if binders.paired() {
-    let mut idx:usize=0
-    while idx<names.length() {
-      let local=CS.bytes(src,names.get(idx))
-      if equal(local,CS.bytes(src,binders.view)) || equal(local,CS.bytes(src,binders.answer)) {fail ContractError.Duplicate}
-      idx=idx+1
-    }
+  let data=if encoded {
     run Entry.expectName(&mut row,CS.bytes(src,binders.answer))
     run answerBytes(&mut b.*,&mut head.*,&scope,nil)
   } else {run answerBytes(&mut b.*,&mut row,&scope,nil)}
@@ -255,7 +280,7 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
   }
   let mut seenPay=false
   let mut seenStatic=false
-  loc=clauses.rows.length()-1
+  let mut loc=clauses.rows.length()-1
   while loc>0 {
     loc=loc-1
     let arm=clauses.rows.get(loc)
