@@ -3667,6 +3667,7 @@ effect fn load(dir:&Path,name:&[u8],ctx:&mut Trust.Context,root:&[u8],seen:&mut 
         run load(dir,b"dispatch",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
       } else if node.form==Form.Invariant || node.form==Form.Transition {
         module.structured=true
+        run load(dir,b"deep_observations",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
         run load(dir,b"surface",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
       } else if node.form==Form.Ensures {
         run load(dir,b"view_traces",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,depth+1)
@@ -4062,12 +4063,21 @@ effect fn finishStructured(st:&mut State,m:&Module,modules:&[Module],last:usize)
   let step=run Terms.call(&mut st.book,b"chain_3a_StepRule",&[state,event,invariant,tr,entry],0)
   let rules=[initial,gift,step]
   let suffixes:[&[u8];3]=[b"init",b"gift",b"step"]
+  let mut premises=List<TermId>.make()
   i=0
   while i<3 {
     let name=run Uniform.symbol(sourceHead.asSlice(),suffixes[i])
     run structuredRule(&mut st.*,m,name.asSlice(),rules[i],last)
+    let key=run qualified(&st.*,m.name.asSlice(),name.asSlice())
+    run premises.append(run Terms.reference(&mut st.book,key.asSlice()))
     i=i+1
   }
+  let laws=run qualified(&st.*,m.name.asSlice(),b"")
+  let module=run intern(&mut st.book,m.name.asSlice())
+  let lastNode=m.tree.nodes.get(last)
+  let facts=Execution{state:state,protected:event,invariant:invariant,projection:tr,entry:entry,
+    gifts:premises.get(1),steps:premises.get(2),clear:unit,empty:empty,init:init,initialized:premises.get(0)}
+  run observeTheorem(&mut st.*,facts,laws.asSlice(),module,Span{start:lastNode.start,end:lastNode.end})
   i=0
   while i<=last {
     if m.tree.nodes.get(i).form==Form.Transition {
@@ -4141,7 +4151,7 @@ effect fn stretchTheorem(st:&mut State,f:Execution,theory:&[u8],law:TermId,local
   let id=run lawInstance(&mut st.*,theory,&[f.state,f.protected,f.invariant,f.projection,law,f.entry,f.gifts,f.steps,local,f.clear,f.empty,f.init,f.initialized])
   run publishTheorem(&mut st.*,prefix,title,id,module,span)
 }
-effect fn frameTheorems(st:&mut State,v:EntryLaws.ViewTable,prefix:&[u8],module:NameId,span:Span) -> ()
+effect fn frameTheorems(st:&mut State,v:EntryLaws.ViewTable,prefix:&[u8],module:NameId,span:Span,includeObservations:bool) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let unit=run Terms.reference(&mut st.book,b"Unit")
   let clear=run constructor(&mut st.book,b"Unit",&[])
@@ -4166,7 +4176,7 @@ effect fn frameTheorems(st:&mut State,v:EntryLaws.ViewTable,prefix:&[u8],module:
   let initialized=run Terms.call(&mut st.book,b"runtime_3a_initial__body",&[v.state,inv,v.empty,start],2)
   let facts=Execution{state:v.state,protected:unit,invariant:inv,projection:projection,entry:v.entry,
     gifts:gifts,steps:steps,clear:clear,empty:v.empty,init:v.init,initialized:initialized}
-  run observeTheorem(&mut st.*,facts,prefix,module,span)
+  if includeObservations {run observeTheorem(&mut st.*,facts,prefix,module,span)}
   run stretchTheorem(&mut st.*,facts,b"stretch_3a_deployed",law,local,prefix,b"execution.stretches",module,span)
 }
 effect fn finishEntries(st:&mut State,m:&Module,modules:&[Module],node:usize,at:&mut Span) -> ()
@@ -4212,7 +4222,7 @@ effect fn finishEntries(st:&mut State,m:&Module,modules:&[Module],node:usize,at:
     i=i+1
   }
   run st.pending.appendRepeated(false,origins.length())
-  run frameTheorems(&mut st.*,move table,laws.asSlice(),module,at.*)
+  run frameTheorems(&mut st.*,move table,laws.asSlice(),module,at.*,!m.structured)
 }
 
 pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {

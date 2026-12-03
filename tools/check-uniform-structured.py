@@ -69,8 +69,12 @@ def main():
             ("contract", "self.second := end", "self.second := start"),
             ("contract", "self.paid := Tx.value()", "self.paid := start"),
             ("PROOF", "V.empty_state(),RT.init(V.Seed))) -> Empty", "V.empty_state(),V.init)) -> Empty"),
+            ("PROOF", "D.Original{O.Between{}}", "D.Original{O.AtReturn{}}"),
+            ("PROOF", "C.Frame{V.observed_init(V.empty_state(),N.U256.add_wrap(pre,C.pay(e)),e,args)}",
+             "C.Frame{U.run(V.Seed,RT.init(V.Seed,args),e,V.empty_state(),N.U256.add_wrap(pre,C.pay(e)))}"),
+            ("PROOF", "{V.Seed.read.mask(mid) == Word.not(256n,Word.zero(256n))", "{V.Seed.read.mask(mid) == Word.zero(256n)"),
         ])
-    print("Both kernels accepted Box and Seed proofs. Eight invalid variants were rejected.")
+    print("Both kernels accepted Box and Seed proofs. Eleven invalid variants were rejected.")
     vault = Path(__file__).resolve().parents[1] / "examples/vault/UNIFORM_PROOF.tenet"
     check(binary, vault, "--check-only", True)
     check(binary, vault, "--verdict", True)
