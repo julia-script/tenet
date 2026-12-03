@@ -1,4 +1,6 @@
 import Base
+import ./signed.bend as Signed
+import ./bytes32.bend as Digest
 import ./cancel.bend as Counter
 import ./boolean_abi.bend as Flags
 import ./abi.bend as A
@@ -134,3 +136,22 @@ def same(left: F.Bytes,right: F.Bytes) -> Bool:
     case Con{x,xs}: same_head(x,right,ys => same(xs,ys))
 def canonical(-T: Data,input: F.Bytes,encoding: F.Bytes,value: T) -> Maybe<&2,T>:
   Bool.pick(Maybe<&2,T>,same(input,encoding),Some{value},None{})
+
+
+# A successful foreign return uses the declared result's strict ABI decoder.
+def decode_flag(data: F.Bytes) -> Maybe<&2,Bool>: R.flag_result(A.Abi.word(data))
+def signed_word(value: Maybe<&2,N.U256>) -> Maybe<&2,Signed.I256>:
+  match value:
+    case None{}: None{}
+    case Some{w}: Some{Signed.from_word(w)}
+def decode_signed(data: F.Bytes) -> Maybe<&2,Signed.I256>: signed_word(A.Abi.word(data))
+def digest_word(value: Maybe<&2,N.U256>) -> Maybe<&2,Digest.Bytes32>:
+  match value:
+    case None{}: None{}
+    case Some{w}: Some{Digest.from_word(w)}
+def decode_digest(data: F.Bytes) -> Maybe<&2,Digest.Bytes32>: digest_word(A.Abi.word(data))
+def canonical_blob(data: F.Bytes,+value: F.Bytes) -> Maybe<&2,F.Bytes>:
+  canonical(F.Bytes,data,encode_blob(value),value)
+def decode_canonical_blob(+data: F.Bytes) -> Maybe<&2,F.Bytes>:
+  blob(F.Bytes,data,data,value => rest => canonical_blob(data,value))
+def decode_blob(data: F.Bytes) -> Maybe<&2,F.Bytes>: decode_canonical_blob(data)

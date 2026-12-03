@@ -67,6 +67,12 @@ def reply_case(-S: Data,reply: F.Reply,good: F.Bytes -> C.Tx(S,F.Bytes),bad: F.B
     case F.Good{data}: good(data)
     case F.Bad{reason}: bad(reason)
 
+# Resume at the post-call frame and produce the declared binder type.
+def reply_value(-S: Data,-A: Data,reply: F.Reply,good: F.Bytes -> C.Tx(S,A),bad: F.Bytes -> C.Tx(S,A)) -> C.Tx(S,A):
+  match reply:
+    case F.Good{data}: good(data)
+    case F.Bad{reason}: bad(reason)
+
 # A checked arithmetic failure returns the bytes from its source helper.
 def fit_or(-S: Data,checked: W.GuardedWord,reason: F.Bytes) -> C.Tx(S,N.U256):
   match checked:

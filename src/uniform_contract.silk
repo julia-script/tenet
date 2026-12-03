@@ -1,6 +1,7 @@
 //! Elaborate a contract into the same kernel term arena as ordinary source.
 //! An ABI call has one constructor per method; the decoder constructs that
 //! value and the uniform library interprets the selected method's payability.
+import contract_tuple_abi as Tuple
 import contract_abi as ABI
 import contract_interfaces as Interfaces
 import contract_loops as Loops
@@ -10,7 +11,7 @@ import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Member, Parameter, Span }
 import contract_actions as Actions { Component, Lens, RecordCell, Value }
 import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
-import kernel_terms { add, apply, arrow, call, constructor, intern, label, lam, literalSelector, literalWord, nat, reference, variable }
+import kernel_terms { add, apply, arrow, call, constructor, intern, label, lam, literalSelector, nat, reference, variable }
 import syntax { Form, Syntax, equal, ROOT }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
@@ -122,51 +123,6 @@ effect fn abiVariant(b:&mut Book,tag:&[u8],source:&[u8],args:&[Parameter]) -> Va
   }
   return Variant{tag:run intern(&mut b.*,tag),fields:move fields}
 }
-// Encode the complete parameter tuple from its checked typed values. Comparing
-// it with the supplied argument area enforces ordered offsets and full padding.
-effect fn canonicalArguments(b:&mut Book,source:&[u8],parameters:&[Parameter],values:&[TermId]) -> TermId
-  ! OutOfMemoryError ? &mut Allocator {
-  let empty=run constructor(&mut b.*,b"Nil",&[])
-  let mut tail=empty
-  let mut heads=List<TermId>.make()
-  let mut size=32*parameters.length
-  let mut raw:[u8;32]=[0;32]
-  let mut j:usize=32
-  while size>0 {
-    j=j-1
-    raw[j]=usize.toU8(size%256)
-    size=size/256
-  }
-  let mut offset=run literalWord(&mut b.*,&raw)
-  let mut i:usize=0
-  while i<parameters.length {
-    let name=CS.bytes(source,parameters[i].typeName)
-    if ABI.dynamic(name) {
-      run heads.append(offset)
-      if i+1<parameters.length {
-        let segment=run call(&mut b.*,b"dispatch_3a_append__blob",&[values[i],empty],0)
-        let length=run call(&mut b.*,b"runtime_3a_byte__length",&[segment],0)
-        let width=run nat(&mut b.*,256)
-        offset=run call(&mut b.*,b"Word.add",&[width,offset,length],0)
-      }
-    } else {run heads.append(values[i])}
-    i=i+1
-  }
-  while i>0 {
-    i=i-1
-    if ABI.dynamic(CS.bytes(source,parameters[i].typeName)) {
-      tail=run call(&mut b.*,b"dispatch_3a_append__blob",&[values[i],tail],0)
-    }
-  }
-  i=parameters.length
-  while i>0 {
-    i=i-1
-    let name=CS.bytes(source,parameters[i].typeName)
-    if ABI.dynamic(name) {tail=run call(&mut b.*,b"runtime_3a_bytes",&[heads.get(i),tail],0)}
-    else {tail=run ABI.output(&mut b.*,name,heads.get(i),tail)}
-  }
-  return tail
-}
 // Each decoded head binds a value and a remainder. Dynamic offsets refer
 // to the complete argument region that the selector continuation captured.
 effect fn arguments(b:&mut Book,callType:TermId,tag:&[u8],source:&[u8],parameters:&[Parameter],legacy:bool,solidity:bool) -> TermId ! OutOfMemoryError ? &mut Allocator {
@@ -184,7 +140,7 @@ effect fn arguments(b:&mut Book,callType:TermId,tag:&[u8],source:&[u8],parameter
   let strict=hasTail && !solidity && !legacy
   let mut body=if strict {
     let original=run variable(&mut b.*,2*parameters.length)
-    let encoded=run canonicalArguments(&mut b.*,source,parameters,args.asSlice())
+    let encoded=run Tuple.encode(&mut b.*,source,parameters,args.asSlice())
     run call(&mut b.*,b"dispatch_3a_canonical",&[callType,original,encoded,value],1)
   } else if solidity || legacy {run constructor(&mut b.*,b"Some",&[value])}
     else {run call(&mut b.*,b"dispatch_3a_finish",&[callType,data,value],1)}
