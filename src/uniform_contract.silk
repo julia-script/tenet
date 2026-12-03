@@ -243,13 +243,15 @@ effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:T
     let getter=run symbol(get.asSlice(),CS.bytes(source,span))
     let setter=run symbol(set.asSlice(),CS.bytes(source,span))
     let old=run variable(&mut b.*,fields.length-i-1)
-    let body=run recordCases(&mut b.*,tag,fields,old)
+    let fieldValue=if f.transient {run call(&mut b.*,b"access_3a_transient__value",&[ty,old],1)} else {old}
+    let body=run recordCases(&mut b.*,tag,fields,fieldValue)
     let read=run define(&mut b.*,getter.asSlice(),getterType,body,span,&mut origins.*)
     let mut updated=List<TermId>.make()
     let mut j:usize=0
     while j<fields.length {
       let at=if i==j {fields.length} else {fields.length-j-1}
-      run updated.append(run variable(&mut b.*,at))
+      let part=run variable(&mut b.*,at)
+      run updated.append(if i==j && f.transient {run constructor(&mut b.*,b"access_3a_TransientSlot",&[part])} else {part})
       j=j+1
     }
     let record=run constructor(&mut b.*,name,updated.asSlice())
@@ -290,7 +292,9 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let mut fieldTypes=List<TermId>.make()
   let mut k:usize=0
   while k<c.fields.length() {
-    run fieldTypes.append(run fieldType(&mut b.*,source,c.fields.get(k)))
+    let f=c.fields.get(k)
+    let ty=run fieldType(&mut b.*,source,f)
+    run fieldTypes.append(if f.transient {run call(&mut b.*,b"access_3a_TransientSlot",&[ty],1)} else {ty})
     k=k+1
   }
   run records.append(Variant{tag:run intern(&mut b.*,stateName.asSlice()),fields:move fieldTypes})
@@ -301,16 +305,35 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   k=0
   while k<c.fields.length() {
     let f=c.fields.get(k)
-    if f.outer!=0 {run initial.append(none)}
-    else if equal(CS.bytes(source,f.typeName),b"Bool") {run initial.append(run constructor(&mut b.*,b"False",&[]))}
-    else {
-      let width=run nat(&mut b.*,ABI.bits(CS.bytes(source,f.typeName)))
-      run initial.append(run call(&mut b.*,b"Word.zero",&[width],0))
-    }
+    let value=if f.outer!=0 {none}
+      else if equal(CS.bytes(source,f.typeName),b"Bool") {run constructor(&mut b.*,b"False",&[])}
+      else {
+        let width=run nat(&mut b.*,ABI.bits(CS.bytes(source,f.typeName)))
+        run call(&mut b.*,b"Word.zero",&[width],0)
+      }
+    run initial.append(if f.transient {run constructor(&mut b.*,b"access_3a_TransientSlot",&[value])} else {value})
     k=k+1
   }
   let fresh=run constructor(&mut b.*,stateName.asSlice(),initial.asSlice())
   drop run expose(&mut b.*,prefix,b"empty__state",state,fresh,c.name,&mut origins.*)
+  // A transaction boundary clears only the transient bank. Ordinary nested
+  // invocations use the state handed to them and retain those same cells.
+  let mut cleared=List<TermId>.make()
+  let mut hasTransient=false
+  k=0
+  while k<c.fields.length() {
+    let temporary=c.fields.get(k).transient
+    hasTransient=hasTransient || temporary
+    run cleared.append(if temporary {initial.get(k)} else {run variable(&mut b.*,c.fields.length()-k-1)})
+    k=k+1
+  }
+  if hasTransient {
+    let clearedState=run constructor(&mut b.*,stateName.asSlice(),cleared.asSlice())
+    let tag=run intern(&mut b.*,stateName.asSlice())
+    let clear=run recordCases(&mut b.*,tag,c.fields.asSlice(),clearedState)
+    let endomorphism=run arrow(&mut b.*,Quantity.Affine,state,state)
+    drop run expose(&mut b.*,prefix,b"clear__transient",endomorphism,clear,c.name,&mut origins.*)
+  }
   let mut variants=List<Variant>.make()
   let mut methods=List<usize>.make()
   let mut initIndex=usize.MAX
