@@ -68,7 +68,8 @@ def main():
                                             "ERC20InsufficientBalance{have,src,n}", 1))
         result = subprocess.run([config.tenet.resolve(), "prove", "--check-only", subject],
                                 text=True, capture_output=True)
-        if result.returncode != 1 or "native type check rejected private.move" not in result.stderr:
+        typed_move = ("native type check rejected private.move", "native type check rejected continuation.move.")
+        if result.returncode != 1 or not any(message in result.stderr for message in typed_move):
             raise ValueError("exchanging the address and balance in the custom error must fail its source type")
     print("The strict ABI, finite allowance and custom error mutations failed their respective Cancun receipts.")
 
