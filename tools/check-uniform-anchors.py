@@ -183,6 +183,7 @@ def check_scalar_projection(specs, fields, mapping, base_slots, constants):
     if set(specs) != expected:
         raise ValueError("each scalar field needs an explicit reference source")
     occupied = list(base_slots.values()) + list(constants)
+    masks = {}
     for spec in specs.values():
         if "type" in spec:
             if spec["type"] not in ("I256", "Bytes32") or spec["bits"] != 256:
@@ -194,9 +195,17 @@ def check_scalar_projection(specs, fields, mapping, base_slots, constants):
             occupied.append(("transient", spec["transient"]))
         elif set(spec) == {"slot", "bits"} and spec["slot"] >= 0:
             occupied.append(spec["slot"])
+        elif set(spec) == {"slot", "offset", "bits"}:
+            slot, offset, bits = (spec[k] for k in ("slot", "offset", "bits"))
+            if slot < 0 or offset < 0 or offset+bits > 256:
+                raise ValueError("invalid packed scalar projection")
+            mask = ((1 << bits)-1) << offset
+            if masks.get(slot,0) & mask:
+                raise ValueError("overlapping packed fields in the reference projection")
+            masks[slot] = masks.get(slot,0) | mask
         elif set(spec) != {"immutableOffsets", "bits"} or not spec["immutableOffsets"]:
             raise ValueError("invalid scalar slot or immutable projection")
-    if len(occupied) != len(set(occupied)):
+    if len(occupied) != len(set(occupied)) or set(occupied) & masks.keys():
         raise ValueError("overlapping physical fields in the reference projection")
 
 
@@ -219,6 +228,15 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
             value = transient.pop(spec["transient"], 0)
         elif "slot" in spec:
             value = slots.pop(spec["slot"], 0)
+        elif set(spec) == {"slot", "offset", "bits"}:
+            slot, offset, bits = (spec[k] for k in ("slot", "offset", "bits"))
+            mask = (1 << bits)-1
+            value = (slots.get(slot,0) >> offset) & mask
+            remaining = slots.get(slot,0) & ~(mask << offset)
+            if remaining:
+                slots[slot] = remaining
+            else:
+                slots.pop(slot,None)
         elif set(spec) == {"immutableOffsets", "bits"}:
             offsets = spec["immutableOffsets"]
             if not offsets or any(at < 0 or (code and at + 32 > len(code)) for at in offsets):
