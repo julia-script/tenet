@@ -43,17 +43,38 @@ def main():
             ("LAWS", "to last: V.Box", "to first: V.Box"),
             ("PROOF", "def L.Box.gift(): s => b => g => fit => h => h", ""),
         ]
-        for filename, old, new in mutations:
-            path = case / f"{filename}.tenet"
-            original = path.read_text()
-            if original.count(old) != 1:
-                raise ValueError(f"mutation site changed in {filename}")
-            path.write_text(original.replace(old, new))
-            try:
-                check(binary, root, "--check-only", False)
-            except RuntimeError as failure:
-                raise RuntimeError(f"{filename} mutation {old!r}: {failure}") from failure
-            path.write_text(original)
+
+        def reject_mutations(mutations):
+            for filename, old, new in mutations:
+                path = case / f"{filename}.tenet"
+                original = path.read_text()
+                if original.count(old) != 1:
+                    raise ValueError(f"mutation site changed in {filename}")
+                path.write_text(original.replace(old, new))
+                try:
+                    check(binary, root, "--check-only", False)
+                except RuntimeError as failure:
+                    raise RuntimeError(f"{filename} mutation {old!r}: {failure}") from failure
+                path.write_text(original)
+
+        reject_mutations(mutations)
+        seed = fixture.parent / "uniform-seed-law"
+        shutil.copyfile(fixture.parents[2] / "examples/constructor/main.tenet", case / "contract.tenet")
+        for name in ("LAWS.tenet", "PROOF.tenet"):
+            shutil.copyfile(seed / name, case / name)
+        check(binary, root, "--check-only", True)
+        check(binary, root, "--verdict", True)
+        reject_mutations([
+            ("contract", "      self.mask := 0x" + "f" * 64 + "\n", ""),
+            ("contract", "self.second := end", "self.second := start"),
+            ("contract", "self.paid := Tx.value()", "self.paid := start"),
+            ("PROOF", "V.empty_state(),RT.init(V.Seed))) -> Empty", "V.empty_state(),V.init)) -> Empty"),
+            ("PROOF", "D.Original{O.Between{}}", "D.Original{O.AtReturn{}}"),
+            ("PROOF", "C.Frame{V.observed_init(V.empty_state(),N.U256.add_wrap(pre,C.pay(e)),e,args)}",
+             "C.Frame{U.run(V.Seed,RT.init(V.Seed,args),e,V.empty_state(),N.U256.add_wrap(pre,C.pay(e)))}"),
+            ("PROOF", "{V.Seed.read.mask(mid) == Word.not(256n,Word.zero(256n))", "{V.Seed.read.mask(mid) == Word.zero(256n)"),
+        ])
+    print("Both kernels accepted Box and Seed proofs. Eleven invalid variants were rejected.")
     vault = Path(__file__).resolve().parents[1] / "examples/vault/UNIFORM_PROOF.tenet"
     check(binary, vault, "--check-only", True)
     check(binary, vault, "--verdict", True)
@@ -90,7 +111,6 @@ def main():
             check(binary, case / root.name, "--check-only", False)
     print("Both kernels accepted Indicator and Guarded-init. A changed storage write and a wrong error selector failed.")
     print("Both kernels accepted the original vault proofs. Swapping its deposit writes failed at deposited.")
-    print("Both kernels accepted the structured laws; four invalid variants were rejected.")
 
 
 if __name__ == "__main__":

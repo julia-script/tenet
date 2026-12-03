@@ -2,6 +2,8 @@
 //! annotation and body are checked against the complete book; the separate
 //! live pass enforces which references can execute.
 import kernel { Book }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
 import kernel_core as K { Core, Node, CheckError }
 import kernel_eval as E { Mode, Relation }
 import silk.collections.list { List }
@@ -15,7 +17,8 @@ struct Scope {
   types: List<usize>,
   values: List<usize>,
   lets: usize,
-  transparent: bool
+  transparent: bool,
+  missingName:usize
 }
 
 impl Scope {
@@ -133,6 +136,7 @@ effect fn infer(c: &mut Core, s: &mut Scope, t: usize) -> usize
   if n.op == K.REF {
     let i = c.indices.get(n.a)
     if i == K.NONE {
+      s.missingName=n.a
       fail CheckError.UnknownName
     }
     return c.defs.get(i).ty
@@ -356,27 +360,45 @@ effect fn visit(c: &mut Core, s: &mut Scope, t: usize, ty: usize, steps:&mut Lis
   }
 }
 
-pub effect fn book(b: &Book, index: &mut usize) -> ()
-  ! CheckError | OutOfMemoryError
-  ? &mut Allocator {
-  let mut c = run K.read(b)
+pub struct MissingReference { pub name:usize, pub binders:usize }
+
+fn scope() -> Scope {
+  return Scope{types:List<usize>.make(),values:List<usize>.make(),lets:0,transparent:false,missingName:K.NONE}
+}
+
+effect fn definitions(c:&mut Core,s:&mut Scope,index:&mut usize) -> () ! CheckError | OutOfMemoryError ? &mut Allocator {
+  index.*=0
+  while index.*<c.defs.length() {
+    let d=c.defs.get(index.*)
+    s.transparent=d.opaque
+    let type1=c.type1
+    run check(&mut c.*,&mut s.*,d.ty,type1)
+    run check(&mut c.*,&mut s.*,d.body,d.ty)
+    index.*=index.*+1
+  }
+}
+
+pub effect fn book(b:&Book,index:&mut usize) -> () ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut c=run K.read(b)
   c.memoizeClosedHeads=true
-  // Scope.zeta performs any context substitution before conversion. Head
-  // reduction itself depends only on the term and evaluation mode.
   c.memoizeOpenHeads=true
-  let mut s = Scope {
-    types: List<usize>.make(),
-    values: List<usize>.make(),
-    lets: 0,
-    transparent: false,
+  let mut s=scope()
+  run definitions(&mut c,&mut s,&mut index.*)
+}
+
+// Use the same checker and ordering to locate the first unresolved reference
+// in context. Other type, resource and environment failures stay distinct.
+pub effect fn missing(b:&Book,index:&mut usize) -> MissingReference ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut c=run K.read(b)
+  c.memoizeClosedHeads=true
+  c.memoizeOpenHeads=true
+  let mut s=scope()
+  match move run Effect.result(definitions(&mut c,&mut s,&mut index.*)) {
+    Result<(),CheckError | OutOfMemoryError>.Success{value} => {drop value}
+    Result<(),CheckError | OutOfMemoryError>.Failure{error} => match move error {
+      CheckError why => {if why!=CheckError.UnknownName {fail why}}
+      OutOfMemoryError oom => {fail move oom}
+    }
   }
-  index.* = 0
-  while index.* < c.defs.length() {
-    let d = c.defs.get(index.*)
-    s.transparent = d.opaque
-    let type1 = c.type1
-    run check(&mut c, &mut s, d.ty, type1)
-    run check(&mut c, &mut s, d.body, d.ty)
-    index.* = index.* + 1
-  }
+  return MissingReference{name:s.missingName,binders:s.types.length()}
 }
