@@ -36,3 +36,13 @@ python tools/weth/record.py --ds-weth-artifact ../weth-reference/WETH9_.json \
   --anchor-tools ../weth-input/tools --output /tmp/ds-weth9.json.gz
 cmp tools/weth/ds-weth9.json.gz /tmp/ds-weth9.json.gz
 ```
+
+The full 2992-byte Cancun runtime is built from the frozen source and the source-connected withdrawal and supply proofs. Its image validator checks both outcomes of the allowance test, including the shared token-transfer continuation, against arbitrary account state under the reported storage and gas assumptions. The runtime gate compares every recorded result, storage image, nested account, event and stipend. Two alternate images change the allowance conjunction to a disjunction and fail validation. Independent Cancun execution distinguishes each altered branch.
+
+After compiling the pinned upstream harness as above, run the complete release check from the compiler checkout.
+
+```sh
+python tools/weth/check_runtime.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../weth-input/spike/s2/contracts/weth/weth.tenet \
+  --upstream-harness ../weth-reference/WETH9Test.json
+```
