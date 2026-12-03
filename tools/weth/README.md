@@ -1,0 +1,32 @@
+# WETH9 source-entry replay
+
+The corpus preserves the raw py-evm Cancun frames of ds-weth at revision `72355fbac1755331aeab354b3e4a92ca47d06b35`, compiled with solc `0.4.26+commit.4563c3fc`. It includes 30 top-level calls or deployments and four child calls. The source pin identifies the reviewed, quantity-annotated S2 WETH9 contract at revision `ee169859efc9a476e4e8fa3e45ea4022d0246993`.
+
+Run the following commands from the compiler checkout with the pinned Silk, Bun, and BendTT tools and a Python installation with `py-evm==0.12.1b1` and `eth-hash[pycryptodome]`.
+
+```sh
+git worktree add --detach ../weth-input ee169859efc9a476e4e8fa3e45ea4022d0246993
+silk build
+python tools/weth/check.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../weth-input/spike/s2/contracts/weth/weth.tenet
+```
+
+Both kernels evaluate the exported source entry against the recorded inputs, outputs, storage, logs and handoffs. The receiver cases include a successful payment, a reverting recipient that returns four bytes and a storage-writing recipient whose zero-value call exhausts the stipend. Separate tests change finite-allowance handling and the withdrawal debit in the source and check the affected receipt equations fail.
+
+The comparison verifies the reference metadata in physical slots 0, 1 and 2. It recovers balance and allowance entries from Keccak-derived physical slots rooted at 3 and 4, projecting them into the Tenet state’s two map fields. The stored reference snapshots retain their original slot indices and values. Frozen input hashes protect the source, bytecode, calldata, outputs and raw account snapshots.
+
+To reproduce the corpus, use an isolated checkout of the reference repository and the same suite patch and compiler settings as the upstream test runner.
+
+```sh
+git clone https://github.com/dapphub/ds-weth.git ../weth-reference
+git -C ../weth-reference checkout 72355fbac1755331aeab354b3e4a92ca47d06b35
+git -C ../weth-reference submodule update --init --recursive
+suite="$(realpath ../weth-input/spike/s2/suites/weth)"
+git -C ../weth-reference apply "$suite/suite.patch"
+npm install --prefix ../weth-solc solc@0.4.26
+solc="$(realpath ../weth-solc/node_modules/solc)"
+(cd ../weth-reference && SOLC_JS="$solc" node "$suite/compile.cjs")
+python tools/weth/record.py --ds-weth-artifact ../weth-reference/WETH9_.json \
+  --anchor-tools ../weth-input/tools --output /tmp/ds-weth9.json.gz
+cmp tools/weth/ds-weth9.json.gz /tmp/ds-weth9.json.gz
+```
