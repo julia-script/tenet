@@ -183,7 +183,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       run stack.append(run arena.atom(W.AVAILABLE_GAS,pc))
     } else if op==0xf1 || op==0xfa {
       let query=op==0xfa
-      if (readOnly && !query) || creating || called || desired.target==W.OTHER || query!=desired.query {return false}
+      if (readOnly && !query && !desired.optionalResult) || creating || called || desired.target==W.OTHER || query!=desired.query {return false}
       let gas=run pop(&mut stack)
       let to=run pop(&mut stack)
       let payment=if query {zero} else {run pop(&mut stack)}
@@ -199,8 +199,9 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
         run arena.op(0x02,noPayment,limit,inputs)
       } else {run arena.atom(W.AVAILABLE_GAS,pc-1)}
       if gas!=requestGas || to!=desired.target || outputSize!=zero || !(run arena.sameStore(&handoff,&actual)) {return false}
-      if query {
-        let n:usize=if desired.selfArgument {36} else {4}
+      if query || desired.optionalResult {
+        if payment!=zero {return false}
+        let n:usize=if desired.optionalResult {68} else if desired.selfArgument {36} else {4}
         if inputSize!=(run arena.natural(n)) {return false}
         let offset=run arena.literal(input)
         run space(&mut memory,offset,n,zero)
@@ -210,7 +211,9 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
           if (run octet(&arena,memory.get(offset+j)))!=selector.lowByte(3-j) {return false}
           j=j+1
         }
-        if desired.selfArgument {
+        if desired.optionalResult {
+          if (run memoryWord(&mut arena,&memory,offset+4))!=desired.argument || (run memoryWord(&mut arena,&memory,offset+36))!=desired.quantity {return false}
+        } else if desired.selfArgument {
           let argument=run memoryWord(&mut arena,&memory,offset+4)
           if argument!=(run arena.atom(W.SELF_ADDRESS,0)) {return false}
         }
@@ -227,7 +230,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       run stack.append(run arena.natural(if reply.success {1} else {0}))
       actual.logs.clear()
       actual.logPrefixes.clear()
-      if !query && reply.success {
+      if !query && !readOnly && reply.success {
         // Mutable callback storage is independent of every pre-call cell.
         actual.writes.clear()
         actual.generation=1
@@ -237,10 +240,13 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let destination=run arena.literal(run pop(&mut stack))
       let source=run pop(&mut stack)
       let count=run pop(&mut stack)
-      if source!=zero || count!=replyLength || !called || reply.size==ReplySize.Oversize {fail Refusal.Unsupported}
-      if desired.query && reply.success && reply.size==ReplySize.Word {
+      if source!=zero || !called || reply.size==ReplySize.Oversize {fail Refusal.Unsupported}
+      let prefix=desired.optionalResult && reply.success && (reply.size==ReplySize.Word || reply.size==ReplySize.Long) && count==(run arena.natural(32))
+      if !prefix && count!=replyLength {fail Refusal.Unsupported}
+      if prefix || (desired.query && reply.success && reply.size==ReplySize.Word) {
         run space(&mut memory,destination,32,zero)
-        let value=run arena.atom(W.REPLY_WORD,if reply.dirty {1} else {0})
+        let value=if prefix {if reply.nonzero {run arena.atom(W.NONZERO_WORD,0)} else {zero}}
+          else {run arena.atom(W.REPLY_WORD,if reply.dirty {1} else {0})}
         let mut j:usize=0
         while j<32 {
           memory.set(destination+j,Byte{id:value,part:j})
@@ -306,6 +312,15 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       // event, its payload or the full account at that execution prefix.
       if op==0xfd && !(run arena.sameEmissions(&desired,&actual)) {return false}
       if op==0xfd && desired.target!=W.OTHER && desired.callRejected {
+        if desired.failureBytes.length()!=0 {
+          let count=desired.failureBytes.length()
+          if size!=(run arena.natural(count)) {return false}
+          run space(&mut memory,offset,count,zero)
+          let mut j:usize=0
+          while j<count {if (run octet(&arena,memory.get(offset+j)))!=desired.failureBytes.get(j) {return false}
+            j=j+1}
+          return true
+        }
         if desired.bubble {return size==replyLength && copiedAt(copied,offset)}
         return size==zero
       }
@@ -355,12 +370,13 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
     while i<program.nodes.length() {
       if let Flat.Send{..}=program.nodes.get(i) {if !readOnly {replies=6}}
       if let Flat.StaticQuery{..}=program.nodes.get(i) {replies=12}
+      if let Flat.OptionalWordCall{..}=program.nodes.get(i) {replies=14}
       i=i+1
     }
   }
   let mut reply:usize=0
   while reply<replies {
-    let response=if replies==12 {W.queryReply(reply)} else {W.replyClass(reply)}
+    let response=if replies==14 {W.optionalReply(reply)} else if replies==12 {W.queryReply(reply)} else {W.replyClass(reply)}
     if accepts {
       let m=if creating {&contract.initializer} else {&contract.methods.asSlice()[method]}
       let mut i:usize=0

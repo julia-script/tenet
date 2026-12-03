@@ -22,6 +22,10 @@ if "--typed-query" in sys.argv:
     sys.argv.remove("--typed-query")
     roots += """uniform_3a_ask abi_3a_Abi.word runtime_3a_address__result
                 numbers_3a_Word.low numbers_3a_Word.num trace_3a_Address""".split()
+if "--optional-result" in sys.argv:
+    sys.argv.remove("--optional-result")
+    roots += """uniform_3a_try__call Cmp.is__eq Cmp.is__ge Bool.not
+                runtime_3a_byte__length access_3a_prefix__word dispatch_3a_encode__blob""".split()
 records = {}
 variants = {}
 declarations = [
