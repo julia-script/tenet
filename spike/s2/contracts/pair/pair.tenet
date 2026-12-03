@@ -1,0 +1,227 @@
+import Base
+
+interface Asset:
+  view balanceOf(account: Address) -> U256
+  entry transfer(to: Address, amount: U256) -> Bool
+interface Factory:
+  view feeTo() -> Address
+interface Callee:
+  entry uniswapV2Call(sender: Address, amount0: U256, amount1: U256, data: Bytes)
+
+event Transfer{src: indexed Address, dst: indexed Address, amount: U256}
+event Approval{owner: indexed Address, spender: indexed Address, amount: U256}
+event Mint{sender: indexed Address, amount0: U256, amount1: U256}
+event Burn{sender: indexed Address, amount0: U256, amount1: U256, to: indexed Address}
+event Swap{sender: indexed Address, in0: U256, in1: U256, out0: U256, out1: U256, to: indexed Address}
+event Sync{reserve0: U112, reserve1: U112}
+
+# The pinned pair uses ds-math's Error(string), including errors on extreme foreign replies.
+def add(x: U256, y: U256) -> Tx<A,U256>: Tx.fit_or(x +? y,Error{"ds-math-add-overflow"})
+def sub(x: U256, y: U256) -> Tx<A,U256>: Tx.fit_or(x -? y,Error{"ds-math-sub-underflow"})
+def mul(x: U256, y: U256) -> Tx<A,U256>: Tx.fit_or(x *? y,Error{"ds-math-mul-overflow"})
+def quotient(x: U256, y: U256) -> Tx<A,U256>:
+  Tx.require(y != 0,Bytes.empty())
+  return U256.div_floor(x,y)
+
+def sqrt(x: U256) -> U256:
+  if x == 0: return 0
+  if x <= 3: return 1
+  hi = x
+  guess = x / 2 + 1
+  # The upper estimate loses roughly half its excess bits each iteration.
+  repeat at most 256:
+    if guess >= hi: return hi
+    hi = guess
+    guess = (x / guess + guess) / 2
+  return hi
+
+contract LiquidityPair:
+  state:
+    supply: U256
+    shares: Map<Address,U256>
+    approvals: Map<Address,Map<Address,U256>>
+    source: Address
+    asset0: Address
+    asset1: Address
+    r0: U112
+    r1: U112
+    timestamp: U32
+    p0: U256
+    p1: U256
+    k: U256
+    unlocked: U256
+
+  init(factory: Address, token0: Address, token1: Address):
+    do Tx<LiquidityPair,Unit>:
+      self.source := factory
+      self.asset0 := token0
+      self.asset1 := token1
+      self.unlocked := 1
+
+  view name() -> String: "Uniswap V2"
+  view symbol() -> String: "UNI-V2"
+  view decimals() -> U8: 18
+  view totalSupply() -> U256: self.supply
+  view balanceOf(who: Address) -> U256: self.shares[who]
+  view allowance(who: Address, spender: Address) -> U256: self.approvals[who][spender]
+  view factory() -> Address: self.source
+  view token0() -> Address: self.asset0
+  view token1() -> Address: self.asset1
+  view MINIMUM_LIQUIDITY() -> U256: 1000
+  view getReserves() -> (U112,U112,U32): (self.r0,self.r1,self.timestamp)
+  view price0CumulativeLast() -> U256: self.p0
+  view price1CumulativeLast() -> U256: self.p1
+  view kLast() -> U256: self.k
+
+  action lock():
+    Tx.require(self.unlocked == 1,Error{"UniswapV2: LOCKED"})
+    self.unlocked := 0
+
+  action issue(to: Address, amount: U256):
+    self.supply := add(self.supply,amount)
+    self.shares[to] := add(self.shares[to],amount)
+    Tx.emit(Transfer{Address.zero(),to,amount})
+
+  action destroy(src: Address, amount: U256):
+    self.shares[src] := sub(self.shares[src],amount)
+    self.supply := sub(self.supply,amount)
+    Tx.emit(Transfer{src,Address.zero(),amount})
+
+  action move(src: Address, dst: Address, amount: U256):
+    self.shares[src] := sub(self.shares[src],amount)
+    self.shares[dst] := add(self.shares[dst],amount)
+    Tx.emit(Transfer{src,dst,amount})
+
+  entry transfer(dst: Address, amount: U256) -> Bool:
+    do Tx<LiquidityPair,Bool>:
+      self.move(Tx.caller(),dst,amount)
+      return True{}
+
+  entry approve(spender: Address, amount: U256) -> Bool:
+    do Tx<LiquidityPair,Bool>:
+      self.approvals[Tx.caller()][spender] := amount
+      Tx.emit(Approval{Tx.caller(),spender,amount})
+      return True{}
+
+  entry transferFrom(src: Address, dst: Address, amount: U256) -> Bool:
+    do Tx<LiquidityPair,Bool>:
+      allowed = self.approvals[src][Tx.caller()]
+      if allowed != U256.max():
+        self.approvals[src][Tx.caller()] := sub(allowed,amount)
+      self.move(src,dst,amount)
+      return True{}
+
+  action sendToken(token: Address, to: Address, n: U256):
+    reply: Reply <- Tx.try_call(Asset.transfer(to,n),token,0)
+    match reply:
+      case Bad{reason}: Tx.revert(Error{"UniswapV2: TRANSFER_FAILED"})
+      case Good{data}:
+        if Bytes.length(data) != 0:
+          # Solidity 0.5.16's legacy decoder accepts trailing bytes.
+          accepted: Bool <- Abi.decode_legacy_bool(data)
+          Tx.require(accepted,Error{"UniswapV2: TRANSFER_FAILED"})
+
+  action update(b0: U256, b1: U256, old0: U256, old1: U256):
+    Tx.require(b0 <= U112.max() && b1 <= U112.max(),Error{"UniswapV2: OVERFLOW"})
+    now = U32.low(Tx.timestamp())
+    elapsed = U32.sub_wrap(now,self.timestamp)
+    if elapsed != 0 && old0 != 0 && old1 != 0:
+      self.p0 := U256.add_wrap(self.p0,((old1 << 112) / old0) * U256.from(elapsed))
+      self.p1 := U256.add_wrap(self.p1,((old0 << 112) / old1) * U256.from(elapsed))
+    self.r0 := U112.low(b0)
+    self.r1 := U112.low(b1)
+    self.timestamp := now
+    Tx.emit(Sync{self.r0,self.r1})
+
+  action mintFee(old0: U256, old1: U256) -> Bool:
+    recipient: Address <- Tx.ask(Factory.feeTo(),self.source)
+    on = recipient != Address.zero()
+    if on && self.k != 0:
+      root = sqrt(mul(old0,old1))
+      previous = sqrt(self.k)
+      if root > previous:
+        n = quotient(mul(self.supply,root - previous),add(mul(root,5),previous))
+        if n > 0: self.issue(recipient,n)
+    if !on && self.k != 0: self.k := 0
+    return on
+
+  entry mint(to: Address) -> U256:
+    do Tx<LiquidityPair,U256>:
+      self.lock()
+      old0, old1 = U256.from(self.r0), U256.from(self.r1)
+      b0: U256 <- Tx.ask(Asset.balanceOf(Tx.address()),self.asset0)
+      b1: U256 <- Tx.ask(Asset.balanceOf(Tx.address()),self.asset1)
+      a0, a1 = sub(b0,old0), sub(b1,old1)
+      on: Bool <- self.mintFee(old0,old1)
+      if self.supply == 0:
+        n = sub(sqrt(mul(a0,a1)),1000)
+        self.issue(Address.zero(),1000)
+      else:
+        n = U256.min(quotient(mul(a0,self.supply),old0),quotient(mul(a1,self.supply),old1))
+      Tx.require(n > 0,Error{"UniswapV2: INSUFFICIENT_LIQUIDITY_MINTED"})
+      self.issue(to,n)
+      self.update(b0,b1,old0,old1)
+      if on: self.k := mul(b0,b1)
+      Tx.emit(Mint{Tx.caller(),a0,a1})
+      self.unlocked := 1
+      return n
+
+  entry burn(to: Address) -> (U256,U256):
+    do Tx<LiquidityPair,(U256,U256)>:
+      self.lock()
+      old0, old1 = U256.from(self.r0), U256.from(self.r1)
+      here = Tx.address()
+      b0: U256 <- Tx.ask(Asset.balanceOf(here),self.asset0)
+      b1: U256 <- Tx.ask(Asset.balanceOf(here),self.asset1)
+      n = self.shares[here]
+      on: Bool <- self.mintFee(old0,old1)
+      a0, a1 = quotient(mul(n,b0),self.supply), quotient(mul(n,b1),self.supply)
+      Tx.require(a0 > 0 && a1 > 0,Error{"UniswapV2: INSUFFICIENT_LIQUIDITY_BURNED"})
+      self.destroy(here,n)
+      self.sendToken(self.asset0,to,a0)
+      self.sendToken(self.asset1,to,a1)
+      final0: U256 <- Tx.ask(Asset.balanceOf(here),self.asset0)
+      final1: U256 <- Tx.ask(Asset.balanceOf(here),self.asset1)
+      self.update(final0,final1,old0,old1)
+      if on: self.k := mul(final0,final1)
+      Tx.emit(Burn{Tx.caller(),a0,a1,to})
+      self.unlocked := 1
+      return (a0,a1)
+
+  entry swap(out0: U256, out1: U256, to: Address, data: Bytes):
+    do Tx<LiquidityPair,Unit>:
+      self.lock()
+      Tx.require(out0 != 0 || out1 != 0,Error{"UniswapV2: INSUFFICIENT_OUTPUT_AMOUNT"})
+      old0, old1 = U256.from(self.r0), U256.from(self.r1)
+      Tx.require(out0 < old0 && out1 < old1,Error{"UniswapV2: INSUFFICIENT_LIQUIDITY"})
+      Tx.require(to != self.asset0 && to != self.asset1,Error{"UniswapV2: INVALID_TO"})
+      if out0 != 0: self.sendToken(self.asset0,to,out0)
+      if out1 != 0: self.sendToken(self.asset1,to,out1)
+      if Bytes.length(data) != 0:
+        Tx.call(Callee.uniswapV2Call(Tx.caller(),out0,out1,data),to,0)
+      b0: U256 <- Tx.ask(Asset.balanceOf(Tx.address()),self.asset0)
+      b1: U256 <- Tx.ask(Asset.balanceOf(Tx.address()),self.asset1)
+      in0, in1 = U256.saturating_sub(b0,old0 - out0), U256.saturating_sub(b1,old1 - out1)
+      Tx.require(in0 != 0 || in1 != 0,Error{"UniswapV2: INSUFFICIENT_INPUT_AMOUNT"})
+      x, y = sub(mul(b0,1000),mul(in0,3)), sub(mul(b1,1000),mul(in1,3))
+      Tx.require(mul(x,y) >= old0 * old1 * 1000000,Error{"UniswapV2: K"})
+      self.update(b0,b1,old0,old1)
+      Tx.emit(Swap{Tx.caller(),in0,in1,out0,out1,to})
+      self.unlocked := 1
+
+  entry skim(to: Address):
+    do Tx<LiquidityPair,Unit>:
+      self.lock()
+      b0: U256 <- Tx.ask(Asset.balanceOf(Tx.address()),self.asset0)
+      self.sendToken(self.asset0,to,sub(b0,U256.from(self.r0)))
+      b1: U256 <- Tx.ask(Asset.balanceOf(Tx.address()),self.asset1)
+      self.sendToken(self.asset1,to,sub(b1,U256.from(self.r1)))
+      self.unlocked := 1
+
+  entry sync():
+    do Tx<LiquidityPair,Unit>:
+      self.lock()
+      b0: U256 <- Tx.ask(Asset.balanceOf(Tx.address()),self.asset0)
+      b1: U256 <- Tx.ask(Asset.balanceOf(Tx.address()),self.asset1)
+      self.update(b0,b1,U256.from(self.r0),U256.from(self.r1))
+      self.unlocked := 1
