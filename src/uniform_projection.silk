@@ -9,7 +9,7 @@ import kernel_text { FormatError }
 import refinement_base { authentic }
 import flat { Flat, Program, Operator, Fact }
 import word { Word }
-import uniform_semantics { Contract, Method, EMPTY_RESULT, isAddress, emptyInitializer }
+import uniform_semantics { CalldataSize, Contract, Method, EMPTY_RESULT, isAddress, emptyInitializer }
 import silk.collections.list { List }
 import silk.collections.bytes { Bytes }
 import silk.collections.slice { Slice }
@@ -313,7 +313,7 @@ effect fn rejection(c:&mut Core,b:&Book,reason:usize,failure:u32,r:&Record,symbo
 }
 
 effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:usize,addresses:u64,selector:u32,
-                     padded:bool,allowSend:bool,fuel:&mut usize) -> Method ! Error ? &mut Allocator {
+                     size:CalldataSize,allowSend:bool,fuel:&mut usize) -> Method ! Error ? &mut Allocator {
   let mut args=List<usize>.make()
   let mut i:usize=0
   while i<arity {run args.append(run c.put(K.VAR,1,i,0,0))
@@ -494,7 +494,7 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
         if !empty(&c.*,b,rest,b"Nil") {fail ProjectionError.Unsupported}
         result=run arithmetic(&mut c.*,b,encoded.args[0],symbols.asSlice(),cells.asSlice(),r.width,0,&mut fuel.*,&mut program)
       }
-      return Method{selector:selector,payable:payable,addresses:addresses,padded:padded,value:move program,result:result}
+      return Method{selector:selector,payable:payable,addresses:addresses,size:size,value:move program,result:result}
     }
     let step=run spine(&c.*,term,6)
     if step.args[0]!=r.state || !(run same(&mut c.*,step.args[2],env,&mut fuel.*)) ||
@@ -553,7 +553,7 @@ effect fn qualified(prefix:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut 
   run full.append(name)
   return move full
 }
-struct Decoded {tag:usize,arity:usize,addresses:u64,padded:bool}
+struct Decoded {tag:usize,arity:usize,addresses:u64,size:CalldataSize}
 effect fn argumentSpine(c:&Core,book:&Book,call:usize,first:usize) -> Decoded ! ProjectionError {
   let mut clause=first
   let mut arity:usize=0
@@ -571,13 +571,15 @@ effect fn argumentSpine(c:&Core,book:&Book,call:usize,first:usize) -> Decoded ! 
     clause=(run asNode(c,(run asNode(c,decoder.args[2],K.LAM)).a,K.LAM)).a
     arity=arity+1
   }
-  let selected=if padded {
+  let trailing=c.nodes.get(clause).op==K.TUP
+  let selected=if trailing {
     let some=run asNode(c,clause,K.TUP)
     if !named(c,book,some.a,K.LAB,b"Some") {fail ProjectionError.Unsupported}
     let payload=run asNode(c,some.b,K.TUP)
     if !named(c,book,payload.b,K.LAB,b"()") {fail ProjectionError.Unsupported}
     payload.a
   } else {
+    if padded {fail ProjectionError.Unsupported}
     let finish=run application(c,book,clause,b"dispatch_3a_finish",3)
     if finish.args[0]!=call || !variable(c,finish.args[1],0) {fail ProjectionError.Unsupported}
     finish.args[2]
@@ -593,7 +595,8 @@ effect fn argumentSpine(c:&Core,book:&Book,call:usize,first:usize) -> Decoded ! 
     i=i+1
   }
   if !named(c,book,parameters,K.LAB,b"()") {fail ProjectionError.Unsupported}
-  return Decoded{tag:decoded.a,arity:arity,addresses:addresses,padded:padded}
+  let size=if padded {CalldataSize.Padded} else if trailing {CalldataSize.AtLeast} else {CalldataSize.Exact}
+  return Decoded{tag:decoded.a,arity:arity,addresses:addresses,size:size}
 }
 
 pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Allocator {
@@ -672,8 +675,8 @@ pub effect fn projectAt(book:&Book,prefix:&[u8],site:&mut Site) -> Contract ! Er
     let decodeInit=if decoderTerm.op==K.REF {run body(&c,book,book.names.asSlice()[decoderTerm.a].asSlice())} else {ctor.args[2]}
     let decoder=run asNode(&c,decodeInit,K.LAM)
     let arguments=run argumentSpine(&c,book,ctor.args[1],decoder.a)
-    if arguments.padded {fail ProjectionError.Unsupported}
-    initial=run specialize(&mut c,book,&record,ctor.args[3],arguments.tag,arguments.arity,arguments.addresses,0,false,false,&mut fuel)
+    if arguments.size!=CalldataSize.Exact {fail ProjectionError.Unsupported}
+    initial=run specialize(&mut c,book,&record,ctor.args[3],arguments.tag,arguments.arity,arguments.addresses,0,CalldataSize.Exact,false,&mut fuel)
     if initial.result!=EMPTY_RESULT {fail ProjectionError.Unsupported}
   } else if (run application(&c,book,initializer,b"runtime_3a_init",1)).args[0]!=state {fail ProjectionError.Unsupported}
   run observation(&c,book,key_observed_entry.asSlice(),key_entry.asSlice(),state)
@@ -704,9 +707,9 @@ pub effect fn projectAt(book:&Book,prefix:&[u8],site:&mut Site) -> Contract ! Er
       i=i+1
     }
     let arguments=run argumentSpine(&c,book,call,arm.args[3])
-    if arguments.padded && !distinctGasPolicies {fail ProjectionError.Unsupported}
+    if arguments.size==CalldataSize.Padded && !distinctGasPolicies {fail ProjectionError.Unsupported}
     let selected=run body(&c,book,key_method.asSlice())
-    run contract.methods.append(run specialize(&mut c,book,&record,selected,arguments.tag,arguments.arity,arguments.addresses,selector,arguments.padded,distinctGasPolicies,&mut fuel))
+    run contract.methods.append(run specialize(&mut c,book,&record,selected,arguments.tag,arguments.arity,arguments.addresses,selector,arguments.size,distinctGasPolicies,&mut fuel))
     arms=arm.args[4]
   }
   return move contract
