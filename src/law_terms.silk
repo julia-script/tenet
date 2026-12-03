@@ -1,0 +1,231 @@
+//! Elaborate receipt expressions against a fixed environment, before-state,
+//! entered balance, and the actual method parameter types.
+import contract_abi as ABI
+import contract_actions as Actions
+import contract_syntax as CS { Contract, ContractError, Cursor, Parameter, Span }
+import uniform_contract { symbol }
+import kernel { Book, TermId }
+import kernel_terms { call, constructor, nat, reference, variable }
+import syntax { equal }
+import silk.core.ownership { Copy }
+import silk.collections.list { List }
+import silk.num.usize
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub struct Value {pub term:TermId,pub width:usize,pub map:bool,pub inner:usize}
+impl Copy for Value {}
+pub struct Binding {pub name:Span,pub value:Value}
+impl Copy for Binding {}
+pub struct Scope<'a> {
+  pub source:&'a [u8],pub lawSource:&'a [u8],pub contract:&'a Contract,pub fields:&'a [u8],
+  pub parameters:&'a [Span],pub types:&'a [Parameter],pub locals:List<Binding>,
+  pub env:&'a [u8],pub state:&'a [u8],pub balance:&'a [u8]
+}
+fn scalar(term:TermId,width:usize) -> Value {return Value{term:term,width:width,map:false,inner:0}}
+fn namedValue(scope:&Scope<'_>,p:Parameter,term:TermId) -> Value {
+  if p.outer!=0 {return Value{term:term,width:p.outer,map:true,inner:p.inner}}
+  let name=CS.bytes(scope.source,p.typeName)
+  let bits=ABI.unsignedBits(name)
+  return scalar(term,if equal(name,b"Address") {160} else if equal(name,b"Bool") {0}
+    else if bits!=0 {bits} else {usize.MAX})
+}
+pub effect fn field(scope:&Scope<'_>,key:&[u8]) -> usize ! ContractError {
+  let mut i:usize=0
+  while i<scope.contract.fields.length() {
+    if equal(CS.bytes(scope.source,scope.contract.fields.get(i).name),key) {return i}
+    i=i+1
+  }
+  fail ContractError.Unknown
+}
+pub effect fn prior(b:&mut Book,scope:&Scope<'_>,i:usize) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let name=run symbol(scope.fields,CS.bytes(scope.source,scope.contract.fields.get(i).name))
+  let state=run variable(&mut b.*,1)
+  return run call(&mut b.*,name.asSlice(),&[state],0)
+}
+effect fn kind(b:&mut Book,v:Value) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if v.map {
+    if v.width!=160 || (v.inner!=0 && v.inner!=160) {fail ContractError.Unsupported}
+    return run reference(&mut b.*,if v.inner==0 {b"map__words_3a_Table"} else {b"map__words_3a_NestedTable"})
+  }
+  if v.width==0 {return run reference(&mut b.*,b"Bool")}
+  if v.width==usize.MAX {fail ContractError.Unsupported}
+  let bits=run nat(&mut b.*,v.width)
+  return run call(&mut b.*,b"Word",&[bits],0)
+}
+fn numeric(v:Value) -> bool {return !v.map && v.width!=0 && v.width!=usize.MAX}
+fn digit(c:&Cursor<'_>) -> bool {return c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57}
+effect fn boolTerm(v:Value) -> TermId ! ContractError {
+  if v.map || v.width!=0 {fail ContractError.Syntax}
+  return v.term
+}
+effect fn wordTerm(v:Value,bits:usize) -> TermId ! ContractError {
+  if !numeric(v) || v.width!=bits {fail ContractError.Syntax}
+  return v.term
+}
+effect fn name(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> Value ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let key=CS.bytes(c.source,run CS.ident(&mut c.*))
+  if equal(key,scope.state) {
+    run CS.need(&mut c.*,b".")
+    let i=run field(scope,CS.bytes(c.source,run CS.ident(&mut c.*)))
+    let value=run prior(&mut b.*,scope,i)
+    return namedValue(scope,scope.contract.fields.get(i),value)
+  }
+  if equal(key,scope.env) {
+    run CS.need(&mut c.*,b".")
+    let e=run variable(&mut b.*,2)
+    if CS.take(&mut c.*,b"caller") {return scalar(run call(&mut b.*,b"uniform_3a_caller",&[e],0),160)}
+    if CS.take(&mut c.*,b"readonly") {return scalar(run call(&mut b.*,b"uniform_3a_static",&[e],0),0)}
+    run CS.need(&mut c.*,b"value")
+    return scalar(run call(&mut b.*,b"chain_3a_pay",&[e],0),256)
+  }
+  if equal(key,scope.balance) {return scalar(run variable(&mut b.*,0),256)}
+  let mut i:usize=0
+  while i<scope.locals.length() {
+    if equal(key,CS.bytes(scope.lawSource,scope.locals.get(i).name)) {return scope.locals.get(i).value}
+    i=i+1
+  }
+  i=0
+  while i<scope.parameters.length {
+    if equal(key,CS.bytes(scope.lawSource,scope.parameters[i])) {
+      let v=run variable(&mut b.*,scope.parameters.length+2-i)
+      return namedValue(scope,scope.types[i],v)
+    }
+    i=i+1
+  }
+  if equal(key,b"True") || equal(key,b"False") {
+    run CS.need(&mut c.*,b"{}")
+    return scalar(run constructor(&mut b.*,key,&[]),0)
+  }
+  if !equal(key,b"U256") {fail ContractError.Unknown}
+  run CS.need(&mut c.*,b".")
+  let op=CS.bytes(c.source,run CS.ident(&mut c.*))
+  run CS.need(&mut c.*,b"(")
+  let width=run nat(&mut b.*,256)
+  if equal(op,b"zero") || equal(op,b"max") {run CS.need(&mut c.*,b")")
+    return scalar(if equal(op,b"max") {run reference(&mut b.*,b"numbers_3a_U256.max")}
+      else {run call(&mut b.*,b"Word.zero",&[width],0)},256)}
+  let fnName=if equal(op,b"add_wrap") {b"Word.add"} else if equal(op,b"sub_wrap") {b"Word.sub"} else if equal(op,b"mul_wrap") {b"Word.mul"} else {fail ContractError.Unknown}
+  let left=run wordTerm(run value(&mut b.*,&mut c.*,scope,256,depth+1),256)
+  run CS.need(&mut c.*,b",")
+  let right=run wordTerm(run value(&mut b.*,&mut c.*,scope,256,depth+1),256)
+  run CS.need(&mut c.*,b")")
+  return scalar(run call(&mut b.*,fnName,&[width,left,right],0),256)
+}
+effect fn mapValue(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,map:Value,depth:usize) -> Value ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if map.width!=160 || (map.inner!=0 && map.inner!=160) {fail ContractError.Unsupported}
+  let mut table=map
+  while CS.take(&mut c.*,b".") {
+    run CS.need(&mut c.*,if map.inner==0 {b"set("} else {b"set2("})
+    let a=run wordTerm(run value(&mut b.*,&mut c.*,scope,map.width,depth+1),map.width)
+    run CS.need(&mut c.*,b",")
+    if map.inner==0 {
+      let x=run wordTerm(run value(&mut b.*,&mut c.*,scope,256,depth+1),256)
+      table.term=run call(&mut b.*,b"map__words_3a_put",&[table.term,a,x],0)
+    } else {
+      let inner=run wordTerm(run value(&mut b.*,&mut c.*,scope,map.inner,depth+1),map.inner)
+      run CS.need(&mut c.*,b",")
+      let x=run wordTerm(run value(&mut b.*,&mut c.*,scope,256,depth+1),256)
+      table.term=run call(&mut b.*,b"map__words_3a_nested__put",&[table.term,a,inner,x],0)
+    }
+    run CS.need(&mut c.*,b")")
+  }
+  if !CS.take(&mut c.*,b"[") {return table}
+  let a=run wordTerm(run value(&mut b.*,&mut c.*,scope,map.width,depth+1),map.width)
+  run CS.need(&mut c.*,b"]")
+  if map.inner==0 {return scalar(run call(&mut b.*,b"map__words_3a_get",&[table.term,a],0),256)}
+  run CS.need(&mut c.*,b"[")
+  let inner=run wordTerm(run value(&mut b.*,&mut c.*,scope,map.inner,depth+1),map.inner)
+  run CS.need(&mut c.*,b"]")
+  return scalar(run call(&mut b.*,b"map__words_3a_nested__get",&[table.term,a,inner],0),256)
+}
+effect fn atom(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,bits:usize,depth:usize) -> Value ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if depth>=64 {fail ContractError.Unsupported}
+  CS.skip(&mut c.*)
+  if digit(&c.*) {return scalar(run Actions.decimalWord(&mut b.*,&mut c.*,bits),bits)}
+  if CS.take(&mut c.*,b"!") {
+    let cond=run boolTerm(run relation(&mut b.*,&mut c.*,scope,depth+1))
+    return scalar(run call(&mut b.*,b"Bool.not",&[cond],0),0)
+  }
+  if CS.take(&mut c.*,b"(") {
+    let r=run value(&mut b.*,&mut c.*,scope,bits,depth+1)
+    run CS.need(&mut c.*,b")")
+    return r
+  }
+  if CS.take(&mut c.*,b"if ") {
+    let cond=run predicate(&mut b.*,&mut c.*,scope,depth+1)
+    run CS.need(&mut c.*,b"then ")
+    let yes=run value(&mut b.*,&mut c.*,scope,bits,depth+1)
+    run CS.need(&mut c.*,b"else ")
+    let no=run value(&mut b.*,&mut c.*,scope,bits,depth+1)
+    if yes.width!=no.width || yes.map!=no.map || yes.inner!=no.inner {fail ContractError.Syntax}
+    let ty=run kind(&mut b.*,yes)
+    return Value{term:run call(&mut b.*,b"Bool.pick",&[ty,cond,yes.term,no.term],1),width:yes.width,map:yes.map,inner:yes.inner}
+  }
+  let v=run name(&mut b.*,&mut c.*,scope,depth)
+  return if v.map {run mapValue(&mut b.*,&mut c.*,scope,v,depth)} else {v}
+}
+effect fn sum(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,bits:usize,depth:usize) -> Value ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut v=run atom(&mut b.*,&mut c.*,scope,bits,depth)
+  while true {
+    let plus=CS.take(&mut c.*,b"+")
+    if !plus && !CS.take(&mut c.*,b"-") {return v}
+    if !numeric(v) {fail ContractError.Syntax}
+    let right=run wordTerm(run atom(&mut b.*,&mut c.*,scope,v.width,depth),v.width)
+    let width=run nat(&mut b.*,v.width)
+    v.term=run call(&mut b.*,if plus {b"Word.add"} else {b"Word.sub"},&[width,v.term,right],0)
+  }
+  fail ContractError.Syntax
+}
+effect fn relation(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> Value ! ContractError | OutOfMemoryError ? &mut Allocator {
+  CS.skip(&mut c.*)
+  let leftStart=c.at
+  let lit=digit(&c.*)
+  let mut left=run sum(&mut b.*,&mut c.*,scope,256,depth)
+  let leftEnd=c.at
+  let invert=CS.take(&mut c.*,b"!=")
+  let op=if invert || CS.take(&mut c.*,b"==") {b"Cmp.is__eq"} else if CS.take(&mut c.*,b"<=") {b"Cmp.is__le"}
+    else if CS.take(&mut c.*,b">=") {b"Cmp.is__ge"} else if CS.take(&mut c.*,b"<") {b"Cmp.is__lt"}
+    else if CS.take(&mut c.*,b">") {b"Cmp.is__gt"} else {return left}
+  if !numeric(left) {fail ContractError.Syntax}
+  let right=run sum(&mut b.*,&mut c.*,scope,left.width,depth)
+  if lit && numeric(right) && left.width!=right.width {
+    let mut prefix=Cursor{source:c.source,at:leftStart,end:leftEnd}
+    left=run sum(&mut b.*,&mut prefix,scope,right.width,depth)
+    run CS.done(&mut prefix)
+  }
+  drop run wordTerm(right,left.width)
+  let width=run nat(&mut b.*,left.width)
+  let cmp=run call(&mut b.*,b"Word.cmp",&[width,left.term,right.term],0)
+  let flag=run call(&mut b.*,op,&[cmp],0)
+  return scalar(if invert {run call(&mut b.*,b"Bool.not",&[flag],0)} else {flag},0)
+}
+effect fn conjunction(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> Value ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut v=run relation(&mut b.*,&mut c.*,scope,depth)
+  while CS.take(&mut c.*,b"&&") {
+    let left=run boolTerm(v)
+    let right=run boolTerm(run relation(&mut b.*,&mut c.*,scope,depth))
+    v=scalar(run call(&mut b.*,b"Bool.and",&[left,right],0),0)
+  }
+  return v
+}
+pub effect fn value(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,bits:usize,depth:usize) -> Value ! ContractError | OutOfMemoryError ? &mut Allocator {
+  // Narrow integer literals inherit their surrounding ABI or mapping width.
+  CS.skip(&mut c.*)
+  if bits!=256 && digit(&c.*) {return run sum(&mut b.*,&mut c.*,scope,bits,depth)}
+  let mut v=run conjunction(&mut b.*,&mut c.*,scope,depth)
+  while CS.take(&mut c.*,b"||") {
+    let left=run boolTerm(v)
+    let right=run boolTerm(run conjunction(&mut b.*,&mut c.*,scope,depth))
+    v=scalar(run call(&mut b.*,b"Bool.or",&[left,right],0),0)
+  }
+  return v
+}
+pub effect fn disjunct(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  return run boolTerm(run conjunction(&mut b.*,&mut c.*,scope,0))
+}
+pub effect fn predicate(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  return run boolTerm(run value(&mut b.*,&mut c.*,scope,256,depth))
+}
+pub effect fn word(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  return (run value(&mut b.*,&mut c.*,scope,256,depth)).term
+}

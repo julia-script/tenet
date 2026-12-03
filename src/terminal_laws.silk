@@ -3,11 +3,12 @@ import contract_syntax as CS { Contract, ContractError, Cursor, Span }
 import contract_events as Events { Decl }
 import contract_actions as Actions
 import contract_abi as ABI
+import law_terms as LawTerms { Binding, Scope, field, prior, word }
 import law_case_groups as CaseGroups
 import entry_laws as Entry { Claims }
 import uniform_contract as Uniform { Origin, symbol }
 import kernel { Book, NameId, Quantity, Term, TermId }
-import kernel_terms { add, arrow, call, constructor, intern, lam, nat, reference, variable }
+import kernel_terms { add, arrow, call, constructor, intern, lam, reference, variable }
 import syntax { Form, Syntax, equal }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
@@ -21,96 +22,6 @@ pub fn applies(contract:&Contract) -> bool {
     i=i+1
   }
   return false
-}
-struct Scope<'a> {source:&'a [u8],lawSource:&'a [u8],contract:&'a Contract,fields:&'a [u8],parameters:&'a [Span],env:&'a [u8],state:&'a [u8],balance:&'a [u8]}
-effect fn field(scope:&Scope<'_>,key:&[u8]) -> usize ! ContractError {
-  let mut i:usize=0
-  while i<scope.contract.fields.length() {
-    let f=scope.contract.fields.get(i)
-    if equal(CS.bytes(scope.source,f.name),key) {
-      return i
-    }
-    i=i+1
-  }
-  fail ContractError.Unknown
-}
-effect fn prior(b:&mut Book,scope:&Scope<'_>,i:usize) -> TermId ! OutOfMemoryError ? &mut Allocator {
-  let name=run symbol(scope.fields,CS.bytes(scope.source,scope.contract.fields.get(i).name))
-  let state=run variable(&mut b.*,1)
-  return run call(&mut b.*,name.asSlice(),&[state],0)
-}
-effect fn word(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
-  if depth>=64 {fail ContractError.Unsupported}
-  let mut value=run atom(&mut b.*,&mut c.*,scope,depth)
-  while true {
-    let plus=CS.take(&mut c.*,b"+")
-    if !plus && !CS.take(&mut c.*,b"-") {return value}
-    let right=run atom(&mut b.*,&mut c.*,scope,depth)
-    let width=run nat(&mut b.*,256)
-    value=run call(&mut b.*,if plus {b"Word.add"} else {b"Word.sub"},&[width,value,right],0)
-  }
-  fail ContractError.Syntax
-}
-effect fn atom(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
-  let key=CS.bytes(c.source,run CS.ident(&mut c.*))
-  if equal(key,scope.state) {
-    run CS.need(&mut c.*,b".")
-    let i=run field(scope,CS.bytes(c.source,run CS.ident(&mut c.*)))
-    let f=scope.contract.fields.get(i)
-    let mut value=run prior(&mut b.*,scope,i)
-    if f.outer==0 {return value}
-    while CS.take(&mut c.*,b".") {
-      run CS.need(&mut c.*,if f.inner==0 {b"set("} else {b"set2("})
-      let outer=run word(&mut b.*,&mut c.*,scope,depth+1)
-      run CS.need(&mut c.*,b",")
-      if f.inner==0 {
-        let v=run word(&mut b.*,&mut c.*,scope,depth+1)
-        value=run call(&mut b.*,b"map__words_3a_put",&[value,outer,v],0)
-      } else {
-        let inner=run word(&mut b.*,&mut c.*,scope,depth+1)
-        run CS.need(&mut c.*,b",")
-        let v=run word(&mut b.*,&mut c.*,scope,depth+1)
-        value=run call(&mut b.*,b"map__words_3a_nested__put",&[value,outer,inner,v],0)
-      }
-      run CS.need(&mut c.*,b")")
-    }
-    if !CS.take(&mut c.*,b"[") {return value}
-    let outerKey=run word(&mut b.*,&mut c.*,scope,depth+1)
-    run CS.need(&mut c.*,b"]")
-    if f.inner==0 {return run call(&mut b.*,b"map__words_3a_get",&[value,outerKey],0)}
-    run CS.need(&mut c.*,b"[")
-    let innerKey=run word(&mut b.*,&mut c.*,scope,depth+1)
-    run CS.need(&mut c.*,b"]")
-    return run call(&mut b.*,b"map__words_3a_nested__get",&[value,outerKey,innerKey],0)
-  }
-  if equal(key,scope.env) {
-    run CS.need(&mut c.*,b".")
-    let env=run variable(&mut b.*,2)
-    if CS.take(&mut c.*,b"caller") {return run call(&mut b.*,b"uniform_3a_caller",&[env],0)}
-    run CS.need(&mut c.*,b"value")
-    return run call(&mut b.*,b"chain_3a_pay",&[env],0)
-  }
-  if equal(key,scope.balance) {return run variable(&mut b.*,0)}
-  let mut i:usize=0
-  while i<scope.parameters.length {
-    if equal(key,CS.bytes(scope.lawSource,scope.parameters[i])) {return run variable(&mut b.*,scope.parameters.length+2-i)}
-    i=i+1
-  }
-  if !equal(key,b"U256") {fail ContractError.Unknown}
-  run CS.need(&mut c.*,b".")
-  let op=CS.bytes(c.source,run CS.ident(&mut c.*))
-  run CS.need(&mut c.*,b"(")
-  let width=run nat(&mut b.*,256)
-  if equal(op,b"max") {run CS.need(&mut c.*,b")")
-    return run reference(&mut b.*,b"numbers_3a_U256.max")}
-  if equal(op,b"zero") {run CS.need(&mut c.*,b")")
-    return run call(&mut b.*,b"Word.zero",&[width],0)}
-  let fnName=if equal(op,b"add_wrap") {b"Word.add"} else if equal(op,b"sub_wrap") {b"Word.sub"} else if equal(op,b"mul_wrap") {b"Word.mul"} else {fail ContractError.Unknown}
-  let a=run word(&mut b.*,&mut c.*,scope,depth+1)
-  run CS.need(&mut c.*,b",")
-  let v=run word(&mut b.*,&mut c.*,scope,depth+1)
-  run CS.need(&mut c.*,b")")
-  return run call(&mut b.*,fnName,&[width,a,v],0)
 }
 effect fn after(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,tag:&[u8]) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
   run Entry.expectName(&mut c.*,scope.state)
@@ -254,11 +165,7 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
     run CS.done(&mut head.*)}
   let limit=CS.after(tree,node)
   if limit<node+5 {fail ContractError.Syntax}
-  let mut loc=node+1
-  while loc<limit {
-    if tree.nodes.get(loc).parent!=(if loc<=node+3 {node} else {node+3}) {fail ContractError.Syntax}
-    loc=loc+1
-  }
+  if tree.nodes.get(node+1).parent!=node || tree.nodes.get(node+2).parent!=node {fail ContractError.Syntax}
   let mut begins=CS.row(src,tree,node+1)
   run CS.need(&mut begins,b"begins Call{")
   let env=run Entry.bind(&mut begins,&mut names)
@@ -270,13 +177,48 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
   run CS.need(&mut from,b",")
   let balance=run Entry.bind(&mut from,&mut names)
   run CS.done(&mut from)
-  let mut caseHeader=CS.row(src,tree,node+3)
-  run CS.need(&mut caseHeader,b"cases:")
-  run CS.done(&mut caseHeader)
   let record=run symbol(prefix,contractName)
   let fields=run symbol(record.asSlice(),b".read.")
-  let scope=Scope{source:source,lawSource:src,contract:contract,fields:fields.asSlice(),parameters:Slice.view(names.asSlice(),0,count),env:CS.bytes(src,env),state:CS.bytes(src,initial),balance:CS.bytes(src,balance)}
-  let clauses=run CaseGroups.expand(src,tree,node+3,names.asSlice(),&mut at.*)
+  let mut scope=Scope{source:source,lawSource:src,contract:contract,fields:fields.asSlice(),types:method.args.asSlice(),locals:List<Binding>.make(),parameters:Slice.view(names.asSlice(),0,count),env:CS.bytes(src,env),state:CS.bytes(src,initial),balance:CS.bytes(src,balance)}
+  let mut bound=List<Span>.make()
+  run bound.appendSlice(names.asSlice())
+  let mut encoded=false
+  if tabular {
+    let mut j:usize=0
+    while j<bound.length() {
+      let local=CS.bytes(src,bound.get(j))
+      if equal(local,CS.bytes(src,binders.view)) || (binders.paired() && equal(local,CS.bytes(src,binders.answer))) {fail ContractError.Duplicate}
+      j=j+1
+    }
+    run bound.append(binders.view)
+    if binders.paired() {
+      run bound.append(binders.answer)
+      let mut peek=Cursor{source:head.source,at:head.at,end:head.end}
+      encoded=CS.take(&mut peek,b"Abi.") || CS.take(&mut peek,b"0x")
+      if !encoded {
+        let v=run LawTerms.value(&mut b.*,&mut head.*,&scope,256,0)
+        run scope.locals.append(Binding{name:binders.answer,value:v})
+      }
+    }
+  }
+  let mut cases=node+3
+  while cases<limit {
+    let n=tree.nodes.get(cases)
+    if n.parent!=node {fail ContractError.Syntax}
+    let mut line=CS.row(src,tree,cases)
+    if CS.take(&mut line,b"cases:") {run CS.done(&mut line)
+      break}
+    at.*=Span{start:n.start,end:n.end}
+    run CS.need(&mut line,b"let ")
+    let local=run Entry.bind(&mut line,&mut bound)
+    run CS.need(&mut line,b"=")
+    let v=run LawTerms.value(&mut b.*,&mut line,&scope,256,0)
+    run CS.done(&mut line)
+    run scope.locals.append(Binding{name:local,value:v})
+    cases=cases+1
+  }
+  if cases==limit || CS.after(tree,cases)!=limit {fail ContractError.Syntax}
+  let clauses=run CaseGroups.expand(src,tree,cases,bound.asSlice(),&mut at.*)
   if clauses.rows.length()==0 {fail ContractError.Syntax}
   let last=clauses.rows.get(clauses.rows.length()-1)
   let mut row=Cursor{source:clauses.source.asSlice(),at:last.text.start,end:last.text.end}
@@ -285,13 +227,7 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
   run CS.need(&mut row,b"=>")
   run CS.need(&mut row,b"Returned{")
   let nil=run constructor(&mut b.*,b"Nil",&[])
-  let data=if binders.paired() {
-    let mut idx:usize=0
-    while idx<names.length() {
-      let local=CS.bytes(src,names.get(idx))
-      if equal(local,CS.bytes(src,binders.view)) || equal(local,CS.bytes(src,binders.answer)) {fail ContractError.Duplicate}
-      idx=idx+1
-    }
+  let data=if encoded {
     run Entry.expectName(&mut row,CS.bytes(src,binders.answer))
     run answerBytes(&mut b.*,&mut head.*,&scope,nil)
   } else {run answerBytes(&mut b.*,&mut row,&scope,nil)}
@@ -310,7 +246,7 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
   }
   let mut seenPay=false
   let mut seenStatic=false
-  loc=clauses.rows.length()-1
+  let mut loc=clauses.rows.length()-1
   while loc>0 {
     loc=loc-1
     let arm=clauses.rows.get(loc)
@@ -318,22 +254,27 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
     at.*=arm.origin
     let mut conditions=List<TermId>.make()
     while true {
-      run Entry.expectName(&mut guard,scope.env)
-      run CS.need(&mut guard,b".")
-      let e=run variable(&mut b.*,2)
-      let condition=if CS.take(&mut guard,b"value") {
-        if seenPay {fail ContractError.Duplicate}
-        seenPay=true
-        run CS.need(&mut guard,b"!=")
-        run CS.need(&mut guard,b"0")
-        let amount=run call(&mut b.*,b"chain_3a_pay",&[e],0)
-        let zero=run call(&mut b.*,b"runtime_3a_zero",&[amount],0)
-        run call(&mut b.*,b"Bool.not",&[zero],0)
-      } else {
-        run CS.need(&mut guard,b"readonly")
-        if seenStatic {fail ContractError.Duplicate}
-        seenStatic=true
-        run call(&mut b.*,b"uniform_3a_static",&[e],0)
+      let start=guard.at
+      let mut condition=run LawTerms.disjunct(&mut b.*,&mut guard,&scope)
+      let mut frameTest=Cursor{source:guard.source,at:start,end:guard.at}
+      if CS.take(&mut frameTest,scope.env) && CS.take(&mut frameTest,b".") {
+        if CS.take(&mut frameTest,b"value") && CS.take(&mut frameTest,b"!=") && CS.take(&mut frameTest,b"0") {
+          CS.skip(&mut frameTest)
+          if frameTest.at==frameTest.end {
+            if seenPay {fail ContractError.Duplicate}
+            seenPay=true
+            let e=run variable(&mut b.*,2)
+            let amount=run call(&mut b.*,b"chain_3a_pay",&[e],0)
+            let zero=run call(&mut b.*,b"runtime_3a_zero",&[amount],0)
+            condition=run call(&mut b.*,b"Bool.not",&[zero],0)
+          }
+        } else if CS.take(&mut frameTest,b"readonly") {
+          CS.skip(&mut frameTest)
+          if frameTest.at==frameTest.end {
+            if seenStatic {fail ContractError.Duplicate}
+            seenStatic=true
+          }
+        }
       }
       run conditions.append(condition)
       if !CS.take(&mut guard,b"||") {break}

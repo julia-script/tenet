@@ -1,0 +1,79 @@
+import Base
+import ./weth.tenet as W
+import ./transfers.tenet as T
+import ./ledger.tenet as K
+import ./withdraw.tenet as V
+import ./orders.tenet as O
+import Tenet.TerminalReceipts as R
+import Tenet.Frame as F
+import Tenet.Maps as M
+import Tenet.Numbers as N
+import Tenet.Chain as C
+import Tenet.Runtime as RT
+import Tenet.Uniform as U
+
+# All of these values are taken from the law's original state. The
+# destination amount is taken from the map after debiting the source.
+def debited(+m: T.Move,+s: W.WrappedEther) -> M.Table:
+  M.put(W.WrappedEther.read.balances(s),T.src(m),Word.sub(256n,V.credited(s,T.src(m)),T.wad(m)))
+def balances(+m: T.Move,+s: W.WrappedEther) -> M.Table:
+  +prior = debited(m,s)
+  M.put(prior,T.dst(m),Word.add(256n,M.get(prior,T.dst(m)),T.wad(m)))
+def next_state(spend: Bool,+m: T.Move,+s: W.WrappedEther) -> W.WrappedEther:
+  +old = W.WrappedEther.read.allowances(s)
+  W.WrappedEther{balances(m,s),Bool.pick(M.NestedTable,spend,
+    M.nested_put(old,T.src(m),T.caller(m),Word.sub(256n,T.limit(m,s),T.wad(m))),old)}
+def emitted(spend: Bool,+m: T.Move,+s: W.WrappedEther) -> R.Receipt<W.WrappedEther>:
+  R.Emitted{W.event.Transfer(T.src(m),T.dst(m),T.wad(m)),R.Returned{next_state(spend,m,s),K.yes()}}
+def guards(free: Bool,lack: Bool,+spend: Bool,under: Bool,ro: Bool,m: T.Move,s: W.WrappedEther) -> R.Receipt<W.WrappedEther>:
+  R.reject_if(W.WrappedEther,Bool.not(free),
+    R.reject_if(W.WrappedEther,lack,
+      R.reject_if(W.WrappedEther,Bool.and(spend,under),
+        R.reject_if(W.WrappedEther,ro,emitted(spend,m,s)))))
+def spending(+m: T.Move,s: W.WrappedEther) -> Bool:
+  Bool.and(Bool.not(Cmp.is_eq(Word.cmp(160n,T.src(m),T.caller(m)))),Bool.not(Cmp.is_eq(Word.cmp(256n,T.limit(m,s),N.U256.max()))))
+def short(+m: T.Move,s: W.WrappedEther) -> Bool: Cmp.is_lt(Word.cmp(256n,V.credited(s,T.src(m)),T.wad(m)))
+def under(+m: T.Move,s: W.WrappedEther) -> Bool: Cmp.is_lt(Word.cmp(256n,T.limit(m,s),T.wad(m)))
+def predicted(+m: T.Move,+s: W.WrappedEther,+e: C.Env) -> R.Receipt<W.WrappedEther>:
+  guards(RT.zero(C.pay(e)),short(m,s),spending(m,s),under(m,s),U.static(e),m,s)
+def same_spend(+m: T.Move,+s: W.WrappedEther) -> {T.spending(m,s) == spending(m,s) : Bool}:
+  Equal.cong(Bool,Bool,x => Bool.and(Bool.not(x),Bool.not(Cmp.is_eq(Word.cmp(256n,T.limit(m,s),N.U256.max())))),
+    Cmp.is_eq(Word.cmp(160n,T.caller(m),T.src(m))),Cmp.is_eq(Word.cmp(160n,T.src(m),T.caller(m))),O.symmetric(160n,T.caller(m),T.src(m)))
+def positive(x: Bool) -> {Bool.not(Bool.not(x)) == x : Bool}:
+  match x:
+    case True{}: {==}
+    case False{}: {==}
+def denied(+a: N.U256,+b: N.U256) -> {Bool.not(Cmp.is_le(Word.cmp(256n,a,b))) == Cmp.is_lt(Word.cmp(256n,b,a)) : Bool}:
+  %Equal.sym(Bool,Cmp.is_le(Word.cmp(256n,a,b)),Bool.not(Cmp.is_lt(Word.cmp(256n,b,a))),O.enough(256n,a,b)) : {Bool.not(_) == Cmp.is_lt(Word.cmp(256n,b,a)) : Bool}
+  positive(Cmp.is_lt(Word.cmp(256n,b,a)))
+def writable_fields(spend: Bool,+m: T.Move,+balance_map: M.Table,+limit_map: M.NestedTable) ->
+    {T.wanted(m,W.WrappedEther{balance_map,limit_map},spend,False{}) == R.tree(W.WrappedEther,emitted(spend,m,W.WrappedEther{balance_map,limit_map})) : F.Run<W.WrappedEther>}:
+  match spend:
+    case True{}: {==}
+    case False{}: {==}
+def layout(ro: Bool,spend: Bool,+m: T.Move,+s: W.WrappedEther) ->
+    {T.wanted(m,s,spend,ro) == R.tree(W.WrappedEther,R.reject_if(W.WrappedEther,ro,emitted(spend,m,s))) : F.Run<W.WrappedEther>}:
+  match ro:
+    case True{}: {==}
+    case False{}:
+      match s:
+        case W.WrappedEther{balance_map,limit_map}: writable_fields(spend,m,balance_map,limit_map)
+def evaluation(free: Bool,enough: Bool,spend: Bool,allowed: Bool,ro: Bool,+m: T.Move,+s: W.WrappedEther) ->
+    {T.wanted(m,s,spend,K.refuse(free,K.refuse(enough,T.refused(spend,allowed,ro)))) == R.tree(W.WrappedEther,guards(free,Bool.not(enough),spend,Bool.not(allowed),ro,m,s)) : F.Run<W.WrappedEther>}:
+  match free enough spend allowed:
+    case False{} a b c: {==}
+    case True{} False{} b c: {==}
+    case True{} True{} False{} c: layout(ro,False{},m,s)
+    case True{} True{} True{} False{}: {==}
+    case True{} True{} True{} True{}: layout(ro,True{},m,s)
+
+def agreed(+m: T.Move,+s: W.WrappedEther,+e: C.Env) ->
+    {T.wanted(m,s,T.spending(m,s),T.blocked(RT.zero(C.pay(e)),m,s,U.static(e))) == R.tree(W.WrappedEther,predicted(m,s,e)) : F.Run<W.WrappedEther>}:
+  %denied(T.wad(m),V.credited(s,T.src(m))) : {T.wanted(m,s,T.spending(m,s),T.blocked(RT.zero(C.pay(e)),m,s,U.static(e))) == R.tree(W.WrappedEther,guards(RT.zero(C.pay(e)),_,spending(m,s),under(m,s),U.static(e),m,s)) : F.Run<W.WrappedEther>}
+  %same_spend(m,s) : {T.wanted(m,s,T.spending(m,s),T.blocked(RT.zero(C.pay(e)),m,s,U.static(e))) == R.tree(W.WrappedEther,guards(RT.zero(C.pay(e)),Bool.not(T.funded(m,s)),_,under(m,s),U.static(e),m,s)) : F.Run<W.WrappedEther>}
+  %denied(T.wad(m),T.limit(m,s)) : {T.wanted(m,s,T.spending(m,s),T.blocked(RT.zero(C.pay(e)),m,s,U.static(e))) == R.tree(W.WrappedEther,guards(RT.zero(C.pay(e)),Bool.not(T.funded(m,s)),T.spending(m,s),_,U.static(e),m,s)) : F.Run<W.WrappedEther>}
+  evaluation(RT.zero(C.pay(e)),T.funded(m,s),T.spending(m,s),T.allowed(m,T.limit(m,s)),U.static(e),m,s)
+def transfer(+route: T.Route,+e: C.Env,+s: W.WrappedEther,+b: N.U256) ->
+    {U.run(W.WrappedEther,U.step(W.WrappedEther,W.Call,W.method,T.method(route)),e,s,b) == R.tree(W.WrappedEther,predicted(T.movement(route,U.caller(e)),s,e)) : F.Run<W.WrappedEther>}:
+  %Equal.sym(F.Run<W.WrappedEther>,V.chosen(Some{T.method(route)},s,b,e),T.expected(route,s,e),T.typed(route,s,b,e)) : {_ == R.tree(W.WrappedEther,predicted(T.movement(route,U.caller(e)),s,e)) : F.Run<W.WrappedEther>}
+  agreed(T.movement(route,U.caller(e)),s,e)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the frozen WETH9 getter, deposit and approval declarations at their selected raw entries."""
+"""Check the frozen WETH9 getter, deposit, approval and transfer declarations at their selected raw entries."""
 import argparse
 from pathlib import Path
 import sys
@@ -10,7 +10,7 @@ from frozen_receipts import check
 
 FROZEN = ROOT / "spike/s2/contracts/weth"
 METHODS = ("name", "symbol", "decimals", "totalSupply", "balanceOf", "allowance",
-           "receive", "fallback", "deposit", "approve")
+           "receive", "fallback", "deposit", "approve", "transfer", "transferFrom")
 
 
 def main():
@@ -21,10 +21,13 @@ def main():
     imports = "".join(f"import Tenet.{module} as {alias}\n" for module, alias in (
         ("TerminalReceipts", "R"), ("Runtime", "RT"), ("Frame", "F"), ("Chain", "C"),
         ("Numbers", "N"), ("Maps", "M"), ("Uniform", "U")))
+    imports += "import ./transfers.tenet as T\nimport ./transfer_row_model.tenet as P\n"
     laws = (imports + text[:text.index("invariant ")] +
-            text[text.index("for view,answer in ["):text.index("for method,src in [")] +
+            text[text.index("for view,answer in ["):text.index("ensures W.WrappedEther.withdraw")] +
             "\n".join(Path(__file__).with_name(f"{group}.tenet.inc").read_text()
-                       for group in ("getters", "credits", "approval")))
+                       for group in ("getters", "credits", "approval", "transfer-rows")))
+    dependencies = [Path(__file__).with_name(f"{name}.tenet") for name in (
+        "orders", "ledger", "transfers", "transfer_row_model", "solvency", "guarded", "stretch", "withdraw")]
     check(tool, FROZEN / "weth.tenet", laws, METHODS, [
         ('Abi.string("Wrapped Ether")', 'Abi.string("Other")', "name"),
         ("Abi.word(balance)", "Abi.word(U256.zero())", "totalSupply"),
@@ -32,8 +35,10 @@ def main():
         ("s.balances[ctx.caller]+ctx.value", "s.balances[ctx.caller]-ctx.value", "credit"),
         ("set2(ctx.caller,guy,wad)", "set2(guy,ctx.caller,wad)", "approval"),
         ("W.Approval{ctx.caller,guy,wad}", "W.Approval{guy,ctx.caller,wad}", "approval"),
-    ])
-    print("Both kernels checked the ten frozen WETH9 getter, credit and approval rows and their raw-entry claims.")
+        ("debited[dst]+wad", "s.balances[dst]+wad", "direct"),
+        ("src != ctx.caller && limit != U256.max()", "src == ctx.caller && limit != U256.max()", "direct"),
+    ], dependencies)
+    print("Both kernels checked the twelve frozen WETH9 getter, credit, approval and transfer rows and their raw-entry claims.")
 
 
 if __name__ == "__main__":
