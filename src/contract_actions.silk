@@ -5,8 +5,8 @@ import contract_branches as Branch
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Cursor, Member, Span }
-import kernel { Book, Quantity, TermId }
-import kernel_terms { apply, call, constructor, lam, literalWord, nat, reference, variable }
+import kernel { Book, Quantity, Term, TermId }
+import kernel_terms { add, apply, call, constructor, lam, literalWord, nat, reference, variable }
 import syntax { Form, Syntax, equal }
 import silk.collections.bytes { Bytes }
 import silk.collections.slice { Slice }
@@ -422,7 +422,37 @@ effect fn pureBranch(b:&mut Book,ctx:&Context<'_>,tree:&Syntax,m:&Member,locals:
   let select=run Branch.choose(&mut b.*,yes,no)
   return run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,bool,ctx.bytes,inspected,select],3)
 }
-pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span) -> TermId
+// Evaluate a private call's arguments against the same frame and state, then
+// run its transaction. Internal calls bypass public ABI and payability checks.
+effect fn privateCall(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>,
+                      prefix:&[u8],members:&[Member],name:Span) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let key=CS.bytes(ctx.source,name)
+  let mut index:usize=0
+  while index<members.length && !(members[index].form==Form.Action && equal(key,CS.bytes(ctx.source,members[index].name))) {index=index+1}
+  if index==members.length {fail ContractError.Unknown}
+  let target=&members[index]
+  let mut path=run Bytes.copy(prefix)
+  run path.append(b"private.")
+  run path.append(key)
+  let mut invoked=run reference(&mut b.*,path.asSlice())
+  let mut i:usize=0
+  while i<target.args.length() {
+    if i!=0 {run CS.need(&mut row.*,b",")}
+    let value=run expression(&mut b.*,&mut row.*,ctx,locals,2,0)
+    invoked=run add(&mut b.*,Term.App{quantity:target.args.get(i).quantity,function:invoked,argument:value})
+    i=i+1
+  }
+  run CS.need(&mut row.*,b")")
+  run CS.done(&mut row.*)
+  let tx=run call(&mut b.*,b"chain_3a_Tx",&[ctx.state,ctx.bytes],0)
+  let captured=run inspect(&mut b.*,ctx,invoked,tx)
+  let result=run variable(&mut b.*,0)
+  let resume=run lam(&mut b.*,Quantity.Affine,result)
+  return run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,tx,ctx.bytes,captured,resume],3)
+}
+
+pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,contract:Span,fields:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span,prefix:&[u8],members:&[Member]) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let ctx=Context{source:source,fields:fields,errors:errors,events:events,state:state,word:run reference(&mut b.*,b"numbers_3a_U256"),
     bytes:run reference(&mut b.*,b"trace_3a_Bytes"),unit:run reference(&mut b.*,b"Unit"),width:run nat(&mut b.*,256)}
@@ -444,26 +474,31 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
     if inlineView {run result(&mut b.*,&ctx,&mut c,&locals,m,false)}
     else {run pureBranch(&mut b.*,&ctx,tree,m,&locals,first,m.limit,&mut at.*,0)}
   } else {
-    run CS.need(&mut c,b"do Tx<")
-    let stateType=run CS.ident(&mut c)
-    if !equal(CS.bytes(source,stateType),CS.bytes(source,contract)) {fail ContractError.Syntax}
-    run CS.need(&mut c,b",")
-    let res=run CS.resultType(&mut c)
-    let unit=equal(CS.bytes(source,res),b"Unit")
-    if (!unit && source[res.start]!=40 && !ABI.known(CS.bytes(source,res))) || (m.result.start==m.result.end && !unit) ||
-      (m.result.start!=m.result.end && !CS.sameType(source,res,m.result)) {fail ContractError.Syntax}
-    run CS.need(&mut c,b">:")
-    CS.skip(&mut c)
-    let inlineStatement=c.at!=c.end
-    if inlineStatement && first+1!=m.limit {fail ContractError.Syntax}
+    let private=m.form==Form.Action
+    let mut unit=true
+    let mut inlineStatement=false
+    if !private {
+      run CS.need(&mut c,b"do Tx<")
+      let stateType=run CS.ident(&mut c)
+      if !equal(CS.bytes(source,stateType),CS.bytes(source,contract)) {fail ContractError.Syntax}
+      run CS.need(&mut c,b",")
+      let res=run CS.resultType(&mut c)
+      unit=equal(CS.bytes(source,res),b"Unit")
+      if (!unit && source[res.start]!=40 && !ABI.known(CS.bytes(source,res))) || (m.result.start==m.result.end && !unit) ||
+        (m.result.start!=m.result.end && !CS.sameType(source,res,m.result)) {fail ContractError.Syntax}
+      run CS.need(&mut c,b">:")
+      CS.skip(&mut c)
+      inlineStatement=c.at!=c.end
+      if inlineStatement && first+1!=m.limit {fail ContractError.Syntax}
+    }
     let nil=run constructor(&mut b.*,b"Nil",&[])
     let mut term=run call(&mut b.*,b"chain_3a_Tx.pure",&[state,ctx.bytes,nil],2)
     let mut steps=List<Step>.make()
     let mut returned=false
-    i=if inlineStatement {first} else {first+1}
+    i=if private || inlineStatement {first} else {first+1}
     while i<m.limit {
-      if (i!=first && tree.nodes.get(i).parent!=first) || returned {fail ContractError.Unsupported}
-      let mut row=if i==first {Cursor{source:source,at:c.at,end:c.end}} else {CS.row(source,tree,i)}
+      if (i!=first && tree.nodes.get(i).parent!=(if private {m.node} else {first})) || returned {fail ContractError.Unsupported}
+      let mut row=if inlineStatement && i==first {Cursor{source:source,at:c.at,end:c.end}} else {CS.row(source,tree,i)}
       at.*=Span{start:row.at,end:row.end}
       if CS.take(&mut row,b"return ") {
         term=run result(&mut b.*,&ctx,&mut row,&locals,m,unit)
@@ -491,7 +526,15 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
         run steps.append(Step{action:action,result:ctx.unit,binder:Quantity.Affine})
         run locals.append(Span{start:row.at,end:row.at})
       } else if CS.take(&mut row,b"self.") {
-        let f=run field(&ctx,run CS.ident(&mut row))
+        let target=run CS.ident(&mut row)
+        if CS.take(&mut row,b"(") {
+          let action=run privateCall(&mut b.*,&mut row,&ctx,&locals,prefix,members,target)
+          run steps.append(Step{action:action,result:ctx.bytes,binder:Quantity.Affine})
+          run locals.append(Span{start:row.at,end:row.at})
+          i=i+1
+          continue
+        }
+        let f=run field(&ctx,target)
         let keys=run mapKeys(&mut b.*,&mut row,&ctx,&locals,f,0)
         run CS.need(&mut row,b":=")
         let value=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
@@ -547,5 +590,6 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
     }
     term
   }
+  if m.form==Form.Action {return action}
   return run constructor(&mut b.*,if m.payable {b"uniform_3a_Payable"} else {b"uniform_3a_Nonpayable"},&[action])
 }
