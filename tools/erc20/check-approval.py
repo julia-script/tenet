@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the frozen approval law to the actual public entry on recorded OpenZeppelin inputs."""
+"""Prove the frozen approval law for all raw calls and check its recorded OpenZeppelin transactions."""
 import argparse
 import gzip
 import json
@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "tools"
 FROZEN = ROOT / "spike/s2/contracts/erc20"
 sys.path.insert(0, str(TOOLS))
+from frozen_receipts import check
+
 anchor = runpy.run_path(str(TOOLS / "check-uniform-anchors.py"))
 short_string = runpy.run_path(str(TOOLS / "erc20/check.py"))["short_string"]
 word, data, apply = (anchor[name] for name in ("word", "data", "applications"))
@@ -75,6 +77,12 @@ def main():
     approval = (text[:text.index("invariant ")] +
                 text[text.index("cases nonpayable(ctx):"):text.index("cases receiver(dst):")] +
                 text[text.index("ensures T.Token.approve("):text.index("ensures T.Token.mint(")])
+    proof = (TOOLS / "erc20/approval.tenet.inc").read_text()
+    check(tool, FROZEN / "token.tenet", approval + "\n" + proof, ("approve",), [
+        ("T.ERC20InvalidSpender{spender}", "T.ERC20InvalidApprover{spender}", "model"),
+        ("[T.Approval{ctx.caller,spender,n}]", "[T.Approval{spender,ctx.caller,n}]", "model"),
+        ("s.allowances.set2(ctx.caller,spender,n)", "s.allowances.set2(spender,ctx.caller,n)", "model"),
+    ])
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp)
         env = {"HOME": temp, "PATH": "/nonexistent", "TENET_BENDTT": verifier}
@@ -88,12 +96,12 @@ def main():
                            stdout=subprocess.DEVNULL, check=True)
             assert "ensures.approve_7e_statement :" in file.read_text()
             approval_cases(corpus, file)
-            for kernel in ([tool, "kernel", file], [verifier, file]):
+            for kernel in ([tool, "kernel", "--native", file], [verifier, file]):
                 result = subprocess.run(kernel, cwd=project, env=env, capture_output=True)
                 assert (result.returncode == 0) == (source == approval), result
                 if source == wrong:
                     assert invalid_spender in result.stdout + result.stderr, result
-    print("The frozen approval receipt matched all four recorded OpenZeppelin calls. Both kernels rejected the wrong error selector.")
+    print("Both kernels proved the frozen approval receipt for every selected raw call and checked all four recorded OpenZeppelin cases.")
 
 
 if __name__ == "__main__":
