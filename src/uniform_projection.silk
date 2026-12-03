@@ -344,9 +344,7 @@ effect fn arithmetic(c:&mut Core,b:&Book,t:usize,symbols:&[Symbol],cells:&mut Ma
   }
   let fnNode=c.nodes.get(invocation.root)
   if p.valueLoops && fnNode.op==K.REF && c.indices.get(fnNode.a)!=K.NONE && invocation.count>=2 {
-    let def=c.defs.get(c.indices.get(fnNode.a))
-    let ty=c.nodes.get(def.ty)
-    if def.opaque && ty.op==K.ALL && named(&c.*,b,ty.a,K.REF,b"Nat") && c.nodes.get(def.body).op==K.PRJ {
+    if Loops.candidate(&c.*,b,c.indices.get(fnNode.a)) {
       let mut desc=run Loops.extract(&mut c.*,b,fnNode.a,&mut fuel.*)
       if desc.registers+1!=invocation.count || (run wordBits(&mut c.*,b,width,&mut fuel.*))!=256 {fail ProjectionError.Unsupported}
       let mut bound:usize=0
@@ -803,7 +801,7 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
   let mut cells=MapReads.make()
   let collected=run specializePass(&mut c.*,b,r,method,tag,arity,addresses,lowAddresses,selector,size,rawInput,allowForeign,choices,&mut cells,&mut fuel.*)
   if cells.reads.length()==0 {return move collected}
-  cells.replay()
+  cells.reset(false)
   return run specializePass(&mut c.*,b,r,method,tag,arity,addresses,lowAddresses,selector,size,rawInput,allowForeign,choices,&mut cells,&mut fuel.*)
 }
 
@@ -884,7 +882,7 @@ effect fn specializePass(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,ar
     let mut head=term
     while c.nodes.get(head).op==K.APP {head=c.nodes.get(head).a}
     if c.nodes.get(head).op==K.PRJ {
-      if !allowForeign || choiceCount>=64 {fail ProjectionError.Unsupported}
+      if !allowForeign || choiceCount>=63 {fail ProjectionError.Unsupported}
       let take=!isAddress(choices,choiceCount)
       let mut path=List<usize>.make()
       let mut part=term
@@ -906,6 +904,8 @@ effect fn specializePass(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,ar
         let arg=c.nodes.get(path.get(j))
         tx=run c.put(K.APP,arg.q,tx,arg.b,0)
       }
+      cells.path=cells.path*2
+      if !take {cells.path=cells.path+1}
       choiceCount=choiceCount+1
       continue
     }
@@ -1260,14 +1260,14 @@ impl Copy for PathChoice {}
 
 // Each pending path inherits its parent's decisions through one false edge.
 // Discover edges only beyond that prefix, so an earlier effect runs once.
-effect fn discover(method:&mut Method,chosen:PathChoice,base:usize,pending:&mut List<PathChoice>) -> () ! Error ? &mut Allocator {
+effect fn discover(method:&mut Method,chosen:PathChoice,base:usize,pending:&mut List<PathChoice>,emitting:bool) -> () ! Error ? &mut Allocator {
   let mut ordinal:usize=0
   let mut i:usize=0
   while i<method.value.nodes.length() {
     if let Flat.Assume{take,..}=method.value.nodes.get(i) {
       if ordinal==63 || take==isAddress(chosen.mask,ordinal) {fail ProjectionError.Unsupported}
       if chosen.consumed!=0 && ordinal+1==chosen.consumed {
-        if take || i!=chosen.split {fail ProjectionError.Unsupported}
+        if take || (emitting && i!=chosen.split) {fail ProjectionError.Unsupported}
         method.pathStart=i+1
       }
       if ordinal>=chosen.consumed {
@@ -1545,22 +1545,38 @@ pub effect fn projectAt(book:&Book,prefix:&[u8],site:&mut Site) -> Contract ! Er
     }
     let arguments=run argumentSpine(&c,book,call,arm.args[3])
     if arguments.size==CalldataSize.Padded && !distinctGasPolicies {fail ProjectionError.Unsupported}
-    let mut paths=List<PathChoice>.make()
     let firstBranch=contract.branches.length()
     let root=PathChoice{mask:0,consumed:0,split:0}
-    let mut method=run specialize(&mut c,book,&record,selected,arguments.tag,arguments.arity,arguments.addresses,arguments.lowAddresses,selector,arguments.size,false,distinctGasPolicies,0,&mut fuel)
-    run discover(&mut method,root,firstBranch,&mut paths)
-    let mut path:usize=0
-    while path<paths.length() {
-      let chosen=paths.get(path)
-      let mut other=run specialize(&mut c,book,&record,selected,arguments.tag,arguments.arity,arguments.addresses,arguments.lowAddresses,selector,arguments.size,false,distinctGasPolicies,chosen.mask,&mut fuel)
-      run discover(&mut other,chosen,firstBranch,&mut paths)
-      run contract.branches.append(move other)
-      path=path+1
+    let mut cells=MapReads.make()
+    let mut collecting=true
+    while true {
+      let mut paths=List<PathChoice>.make()
+      cells.reset(collecting)
+      let mut method=run specializePass(&mut c,book,&record,selected,arguments.tag,arguments.arity,arguments.addresses,arguments.lowAddresses,selector,arguments.size,false,distinctGasPolicies,0,&mut cells,&mut fuel)
+      run discover(&mut method,root,firstBranch,&mut paths,!collecting)
+      if paths.length()==0 && cells.reads.length()==0 {
+        run contract.methods.append(move method)
+        break
+      }
+      let mut path:usize=0
+      while path<paths.length() {
+        let chosen=paths.get(path)
+        cells.reset(collecting)
+        let mut other=run specializePass(&mut c,book,&record,selected,arguments.tag,arguments.arity,arguments.addresses,arguments.lowAddresses,selector,arguments.size,false,distinctGasPolicies,chosen.mask,&mut cells,&mut fuel)
+        run discover(&mut other,chosen,firstBranch,&mut paths,!collecting)
+        if !collecting {run contract.branches.append(move other)}
+        path=path+1
+      }
+      if !collecting {
+        if path!=0 {method.alternate=firstBranch
+          method.branchCount=path}
+        run contract.methods.append(move method)
+        break
+      }
+      // Record all reads at each shared logical snapshot before allocating
+      // branch-local SSA operands. Both successors inherit exactly these loads.
+      collecting=false
     }
-    if path!=0 {method.alternate=firstBranch
-      method.branchCount=path}
-    run contract.methods.append(move method)
     arms=arm.args[4]
   }
   if receiveTag!=K.NONE {

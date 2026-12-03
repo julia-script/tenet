@@ -37,6 +37,15 @@ WRAPPERS = """  entry issueFee(n: U256):
       self.issue(self.asset0,n)
 
   view fees() -> U256: self.shares[self.source]
+
+  entry mintEither(+mode: U256, +who: Address, +amount: U256):
+    do Tx<LiquidityPair,Unit>:
+      recipient: Address <- Tx.ask(Factory.feeTo(),self.source)
+      if mode != 0:
+        self.issue(recipient,amount)
+      else:
+        self.issue(who,amount)
+        self.issue(Address.zero(),amount)
 """
 SOL = """pragma solidity =0.5.16;
 import './UniswapV2ERC20.sol';
@@ -48,6 +57,11 @@ contract Subject is UniswapV2ERC20 {
   function seed() external { _mint(address(0), 1000); }
   function burnHere(uint n) external { _burn(address(this), n); }
   function issueToken(uint n) external { _mint(token, n); }
+  function mintEither(uint mode,address who,uint n) external {
+    address recipient = Factory(factory).feeTo();
+    if(mode != 0) _mint(recipient,n);
+    else { _mint(who,n); _mint(address(0),n); }
+  }
   function fees() external view returns(uint) { return balanceOf[factory]; }
 }"""
 
@@ -190,6 +204,12 @@ def main():
         add("fees()")
         for token in (PAIR, OWNER, bytes(20), TOKEN):
             add("issueToken(uint256)", (3,), field=token)
+        for mode in (0, 1):
+            for who in (bytes(20), OWNER, FEE):
+                add(
+                    "mintEither(uint256,address,uint256)",
+                    (mode, int.from_bytes(who, "big"), 5),
+                )
         for case in cases:
             for static in (False, True):
                 actual = execute(runtime, case, True, static)

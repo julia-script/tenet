@@ -153,6 +153,24 @@ contract Sequence:
             run([tenet,'kernel',book])
             rejection=run(checked,ok=False)
             assert 'untrusted' in rejection.lower() or 'unauthentic' in rejection.lower() or 'refinement rejected' in rejection.lower(),rejection
+        # A loop in the same book as ABI casts, packed tuple results and
+        # transactional helpers must preserve each of their established rules.
+        lp = runpy.run_path(str(TOOLS/'check-pair-lp-refinement.py'))
+        mixed = lp['source'](original).replace('@abi(solidity_v1)\ncontract LiquidityPair:',
+                                               text + '@abi(solidity_v1)\ncontract LiquidityPair:')
+        mixed += '\n  view root(x: U256) -> U256: sqrt(x)\n'
+        source.write_text(mixed)
+        run([frontend,'prove','--verdict',source,'-o',book], cwd=frontend.parents[3])
+        run([tenet,'lower-book',book,'-o',output])
+        image = json.loads(output.read_bytes())
+        raw = bytes.fromhex(image['deployedBytecode'][2:])
+        init = bytes.fromhex(image['bytecode'][2:])
+        code.write_bytes(raw)
+        creation.write_bytes(init)
+        assert 'bytecode refinement checked' in run(checked)
+        for data, expected in [(keccak(b'decimals()')[:4], 18),
+                               (keccak(b'root(uint256)')[:4]+(121).to_bytes(32,'big'), 11)]:
+            assert lp['invoke'](raw, data, original=False)==(False, expected.to_bytes(32,'big'))
         print(f'{len(samples)*5} independent Cancun comparisons, eight bytecode mutations and two incompatible checked source definitions rejected.')
 
 
