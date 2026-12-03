@@ -1,0 +1,347 @@
+//! Resolve, authenticate and execute the platform's immutable BendTT release.
+import silk.build.source { Source }
+import silk.collections.bytes { Bytes }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.crypto.sha2 { Sha256 }
+import silk.http.client { Http, HttpError, Request }
+import silk.http.client_native { NativeHttp }
+import silk.io.writer { WriterError }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.pointer { Pointer }
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.child_process_native { OsChildProcess }
+import silk.system.filesystem { FileSystem, FileError, Path, AtomicWriteError }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.text.string { String }
+import silk.num.u8
+import console { write }
+import syntax { equal }
+
+struct Pin {
+  release: Bytes,
+  digest: Bytes
+}
+
+pub enum VerifyError {
+  Configuration,
+  Hash,
+  Download,
+  Permissions
+}
+
+fn platform() -> string<'static> {
+  static if Intrinsic.targetOperatingSystem() == "linux"
+    && Intrinsic.targetArchitecture() == "x86_64" {
+    return "x86_64-linux"
+  }
+  static if Intrinsic.targetOperatingSystem() == "linux"
+    && Intrinsic.targetArchitecture() == "aarch64" {
+    return "aarch64-linux"
+  }
+  static if Intrinsic.targetOperatingSystem() == "darwin"
+    && Intrinsic.targetArchitecture() == "x86_64" {
+    return "x86_64-darwin"
+  }
+  static if Intrinsic.targetOperatingSystem() == "darwin"
+    && Intrinsic.targetArchitecture() == "aarch64" {
+    return "aarch64-darwin"
+  }
+  return ""
+}
+
+effect fn pin() -> Pin
+  ! VerifyError | OutOfMemoryError
+  ? &mut Allocator {
+  let json = match move run Effect.result(Json.parse(Source.read("runtime/verifiers.json"))) {
+    Result<Value, JsonError | OutOfMemoryError>.Success { value } => move value
+    Result<Value, JsonError | OutOfMemoryError>.Failure { error } => {
+      drop error
+      fail VerifyError.Configuration
+    }
+  }
+  let hashes = match Json.field(&json, "sha256") {
+    Option<&Value>.Some { value } => value
+    Option<&Value>.None => {
+      fail VerifyError.Configuration
+    }
+  }
+  let digest = Json.asString(Json.field(hashes, platform())).unwrapOr("")
+  let release = Json.asString(Json.field(&json, "release")).unwrapOr("")
+  if String.utf8Bytes(digest).length != 64 || String.utf8Bytes(release).length == 0 {
+    fail VerifyError.Configuration
+  }
+  return Pin {
+    release: run Bytes.copy(String.utf8Bytes(release)),
+    digest: run Bytes.copy(String.utf8Bytes(digest)),
+  }
+}
+
+fn verifies(bytes: &[u8], pin: &Pin) -> bool {
+  let hashed = Sha256.hash(bytes)
+  let digits = b"0123456789abcdef"
+  let expected = pin.digest.asSlice()
+  let mut i: usize = 0
+  while i < 32 {
+    if expected[i * 2] != digits[u8.toUsize(hashed[i] / 16)]
+      || expected[i * 2 + 1] != digits[u8.toUsize(hashed[i] % 16)] {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+effect fn download(pin: &Pin) -> Bytes
+  ! VerifyError | HttpError | HostInputError | OutOfMemoryError
+  ? &mut Allocator | &mut HostInput {
+  let mut url = run Bytes.copy(b"https://github.com/julia-script/tenet/releases/download/")
+  run url.append(pin.release.asSlice())
+  run url.append(b"/bendtt-")
+  run url.append(String.utf8Bytes(platform()))
+  let address = String.fromUtf8(url.asSlice()).unwrapOr("")
+  let mut http = run NativeHttp.fromEnvironment()
+  let request = Request.get(address).timeoutSeconds(90).maxBodyBytes(16 * 1024 * 1024).maxRedirects(
+    6,
+  )
+  let response = run Http.send(move request) |> Effect.provideMut<Http>(&mut http)
+  if response.status() != 200 {
+    fail VerifyError.Download
+  }
+  return move response.intoBody()
+}
+
+effect fn absolute(dir: &Path, raw: &[u8]) -> Path
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  if raw.length > 0 && raw[0] == 47 {
+    return run Path.fromBytes(raw)
+  }
+  return run Path.resolveBytes(dir, raw)
+}
+
+// The former release tool treats an empty environment value as unset.
+effect fn configured(name: string) -> Option<Bytes>
+  ! HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator {
+  let value = run HostInput.variableNamed(name)
+  if let Option<Bytes>.Some { value: bytes } = &value {
+    if bytes.asSlice().length > 0 {
+      return move value
+    }
+  }
+  return Option<Bytes>.none()
+}
+
+effect fn cacheDir(dir: &Path, pin: &Pin) -> Path
+  ! VerifyError | FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator {
+  let cache = run configured("XDG_CACHE_HOME")
+  let root = if let Option<Bytes>.Some { value } = &cache {
+    run absolute(dir, value.asSlice())
+  } else {
+    let home = match move run configured("HOME") {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => {
+        fail VerifyError.Configuration
+      }
+    }
+    let path = run absolute(dir, home.asSlice())
+    run Path.join(&path, ".cache")
+  }
+  let tenet = run Path.join(&root, "tenet")
+  let verifiers = run Path.join(&tenet, "verifiers")
+  return run Path.joinBytes(&verifiers, pin.digest.asSlice())
+}
+
+static if Intrinsic.targetOperatingSystem() == "darwin" {
+  unsafe extern "C" fn chmod(path: *const u8, mode: u16) -> i32
+} else {
+  unsafe extern "C" fn chmod(path: *const u8, mode: u32) -> i32
+}
+
+effect fn executable(path: &Path) -> ()
+  ! VerifyError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut terminated = run Bytes.copy(path.rawBytes())
+  run terminated.append(b"\x00")
+  if unsafe chmod(Pointer.fromRef(&terminated.asSlice()[0]), 448) != 0 {
+    fail VerifyError.Permissions
+  }
+}
+
+struct Asset {
+  path: Path,
+  bytes: Bytes,
+  supplied: bool
+}
+
+effect fn resolve() -> Asset
+  ! WriterError
+    | VerifyError
+    | HttpError
+    | FileError
+    | AtomicWriteError
+    | HostInputError
+    | OutOfMemoryError
+  ? &mut HostInput | &mut FileSystem | &mut Allocator {
+  let p = run pin()
+  let cwd = run HostInput.workingDirectory()
+  let dir = run Path.fromBytes(cwd.asSlice())
+  let override = run configured("TENET_BENDTT")
+  let path = if let Option<Bytes>.Some { value } = &override {
+    run absolute(&dir, value.asSlice())
+  } else {
+    let parent = run cacheDir(&dir, &p)
+    run Path.join(&parent, "bendtt")
+  }
+  let found = run Effect.result(FileSystem.readFile(&path))
+  let bytes = match move found {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        FileError e => {
+          if override.isSome() {
+            run write(b"could not read pinned verifier ", true)
+            run write(path.rawBytes(), true)
+            run write(b"\n", true)
+            fail move e
+          }
+          if FileSystem.reasonCode(move e.reason) != FileSystem.reasonCode(FileSystem.notFound()) {
+            fail VerifyError.Configuration
+          }
+        }
+        OutOfMemoryError e => {
+          fail move e
+        }
+      }
+      let content = run download(&p)
+      if !verifies(content.asSlice(), &p) {
+        fail VerifyError.Hash
+      }
+      let parent = run cacheDir(&dir, &p)
+      run FileSystem.createDirectoriesRecursively(&parent)
+      run FileSystem.writeFileAtomic(
+        &path,
+        content.asSlice(),
+        FileSystem.replaceExisting(),
+        FileSystem.buffered(),
+      )
+      return Asset { path: move path, bytes: move content, supplied: false }
+    }
+  }
+  if !verifies(bytes.asSlice(), &p) {
+    fail VerifyError.Hash
+  }
+  return Asset { path: move path, bytes: move bytes, supplied: override.isSome() }
+}
+
+// Installation prints the authenticated cache location. Replay executes a private
+// copy of the same bytes that were hashed, including for a non-executable override.
+effect fn action(scratch: &Path, book: &Option<Path>) -> bool
+  ! VerifyError
+    | HttpError
+    | AtomicWriteError
+    | FileError
+    | HostInputError
+    | ProcessError
+    | WriterError
+    | OutOfMemoryError
+  ? &mut HostInput | &mut FileSystem | &mut Allocator {
+  let asset = run resolve()
+  if let Option<Path>.Some { value: file } = &book.* {
+    let binary = run Path.join(scratch, "checked-verifier")
+    run FileSystem.writeFile(&binary, asset.bytes.asSlice())
+    run executable(&binary)
+    let mut req = run ChildProcess.requestWithin(&binary, scratch)
+    run ChildProcess.setVariableBytes(&mut req, b"LEAN_STACK_SIZE_KB", b"4194304")
+    run ChildProcess.addArgumentBytes(&mut req, file.rawBytes())
+    let mut child = OsChildProcess.make()
+    let result = run ChildProcess.submit(&req) |> Effect.provideMut<ChildProcess>(&mut child)
+    if ChildProcess.exitCode(&result).unwrapOr(1) == 0
+      && equal(ChildProcess.outputBytes(&result), b"ALL PROOFS CHECK\n") {
+      run write(b"Lean-built BendTT checked book\n", true)
+      return true
+    }
+    run write(ChildProcess.outputBytes(&result), true)
+    run write(ChildProcess.errorBytes(&result), true)
+    return false
+  }
+  let installed = if asset.supplied {
+    let p = run pin()
+    let cwd = run HostInput.workingDirectory()
+    let dir = run Path.fromBytes(cwd.asSlice())
+    let parent = run cacheDir(&dir, &p)
+    let target = run Path.join(&parent, "bendtt")
+    if !equal(target.rawBytes(), asset.path.rawBytes()) {
+      run FileSystem.createDirectoriesRecursively(&parent)
+      run FileSystem.writeFileAtomic(
+        &target,
+        asset.bytes.asSlice(),
+        FileSystem.replaceExisting(),
+        FileSystem.buffered(),
+      )
+    }
+    move target
+  } else {
+    move asset.path
+  }
+  run executable(&installed)
+  run write(installed.rawBytes(), false)
+  run write(b"\n", false)
+  return true
+}
+
+pub effect fn check(scratch: &Path, book: &Option<Path>) -> bool
+  ! WriterError
+  ? &mut HostInput | &mut FileSystem | &mut Allocator {
+  let result = run Effect.result(action(scratch, book))
+  return match move result {
+    Result<
+      bool,
+      VerifyError
+        | HttpError
+        | AtomicWriteError
+        | FileError
+        | HostInputError
+        | ProcessError
+        | WriterError
+        | OutOfMemoryError
+    >.Success {
+      value
+    } => value
+    Result<
+      bool,
+      VerifyError
+        | HttpError
+        | AtomicWriteError
+        | FileError
+        | HostInputError
+        | ProcessError
+        | WriterError
+        | OutOfMemoryError
+    >.Failure {
+      error
+    } => {
+      let message = match move error {
+        VerifyError why => match why {
+          VerifyError.Hash => b"BendTT SHA-256 mismatch"
+          VerifyError.Configuration => b"missing platform pin or verifier cache configuration"
+          VerifyError.Download => b"verifier asset download returned an unsuccessful HTTP status"
+          VerifyError.Permissions => b"could not mark the verified BendTT executable"
+        }
+        HttpError e => {
+          drop e
+          b"could not download the pinned BendTT release over HTTPS"
+        }
+        _ => b"could not read, install or execute the pinned BendTT release"
+      }
+      run write(message, true)
+      run write(b"\n", true)
+      return false
+    }
+  }
+}
