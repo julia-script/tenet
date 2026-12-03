@@ -24,6 +24,7 @@ import silk.num.u32
 import silk.num.usize
 
 pub enum ElabError { Unsupported, Invalid }
+pub struct LawContext { pub symbol:NameId, pub name:Bytes, pub statement:Bytes }
 struct Cursor<'a> { text:&'a [u8], at:usize }
 struct Alias { name:Bytes, module:Bytes }
 struct Module { name:Bytes, source:Bytes, tree:Syntax, aliases:List<Alias> }
@@ -3558,6 +3559,11 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
 }
 
 pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let mut laws=List<LawContext>.make()
+  return run projectReporting(dir,root,&mut ctx.*,&mut laws)
+}
+
+pub effect fn projectReporting(dir:&Path,root:&[u8],ctx:&mut Trust.Context,laws:&mut List<LawContext>) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let mut seen=List<Bytes>.make()
   let mut modules=List<Module>.make()
   let mut stateful=false
@@ -3588,6 +3594,31 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context) -> B
       while last<mod.tree.nodes.length() && mod.tree.nodes.get(last).parent!=S.ROOT {last=last+1}
       if mod.tree.nodes.get(i).form==Form.Type {run dataType(&mut state,mod,i,last)}
       else if mod.tree.nodes.get(i).form!=Form.Import {run declaration(&mut state,mod,i,last)}
+      if mod.tree.nodes.get(i).form==Form.Law {
+        let mut header=Cursor{text:line(mod,i),at:0}
+        run keyword(&mut header,b"law")
+        let first=run symbolName(&mut header)
+        let path=run dotted(&mut header,first.asSlice())
+        let key=run qualified(&state,mod.name.asSlice(),path.asSlice())
+        let symbol=lookupName(&state.book,key.asSlice())
+        if symbol!=usize.MAX {
+          let mut display=Bytes.make()
+          let entry=&modules.asSlice()[modules.length()-1]
+          let mut a:usize=0
+          while a<entry.aliases.length() {
+            let dependency=&entry.aliases.asSlice()[a]
+            if equal(dependency.module.asSlice(),mod.name.asSlice()) {run display.append(dependency.name.asSlice())
+              run display.append(b".")
+              break}
+            a=a+1
+          }
+          run display.append(path.asSlice())
+          let start=mod.tree.nodes.get(i).start
+          let size=mod.tree.nodes.get(last-1).end-start
+          let text=Slice.view(mod.source.asSlice(),start,if size>8192 {8192} else {size})
+          run laws.append(LawContext{symbol:NameId{index:usize.toU32(symbol)},name:move display,statement:run Bytes.copy(text)})
+        }
+      }
       if ctx.build {
         let form=mod.tree.nodes.get(i).form
         let comparison=equal(root,b"comparison") && equal(mod.name.asSlice(),root)
