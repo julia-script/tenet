@@ -1,7 +1,7 @@
 import chai, { expect } from 'chai'
 import { readFileSync } from 'fs'
 import { solidity, deployContract } from 'ethereum-waffle'
-import { keccak256 } from 'ethers/utils'
+import { keccak256, id } from 'ethers/utils'
 import { wallet, other } from './shared/tenet-provider'
 import FeeStub from '../build/FeeStub.json'
 import ProbeAsset from '../build/ProbeAsset.json'
@@ -19,6 +19,9 @@ describe('Tenet pair observations', () => {
     await a.report(p.address, 20000)
     await b.report(p.address, 30000)
     await expect(p.sync()).to.emit(p, 'Sync').withArgs(20000, 30000)
+    const trailingSync = id('sync()').slice(0, 10) + '001122'
+    await expect(wallet.sendTransaction({ to: p.address, data: trailingSync }))
+      .to.emit(p, 'Sync').withArgs(20000, 30000)
     let reserves = await p.getReserves()
     expect(reserves[0]).to.eq(20000)
     expect(reserves[1]).to.eq(30000)
