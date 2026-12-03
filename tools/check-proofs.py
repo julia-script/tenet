@@ -3,13 +3,26 @@
 
 import argparse
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BEND_REVISION = "6180be5b21c4af6895395b27ad3cde026909364e"
 OPEN_GOALS = {"dao.bend": "?at_the_call", "twice.bend": "?second_payment"}
+
+
+def stage_libraries(target):
+    """Give the upstream checker its required .bend names for Tenet library imports."""
+    library = ROOT / "base"
+    for source in sorted((*library.glob("*.tenet"), *library.glob("*.bend"))):
+        output = target / source.with_suffix(".bend").name
+        if output.exists():
+            raise ValueError(f"ambiguous library import {output.name}")
+        text = re.sub(r"(?m)^(import \./[\w-]+)\.tenet( as )", r"\1.bend\2", source.read_text())
+        output.write_text(text)
 
 
 def main():
@@ -32,6 +45,13 @@ def main():
                                      env=env, text=True).strip()
     env["BENDTT"] = kernel
     env.pop("BEND_DIR", None)
+    with tempfile.TemporaryDirectory(prefix="tenet-upstream-books-") as tmp:
+        staged = Path(tmp)
+        stage_libraries(staged)
+        return check_books(args, bend, kernel, env, staged)
+
+
+def check_books(args, bend, kernel, env, staged):
     failed = False
     books = sorted((ROOT / "spike").glob("*.bend"))
     if not args.require_agreement:
@@ -39,7 +59,7 @@ def main():
     for book in books:
         for flag in ("--check-only", "--verdict"):
             result = subprocess.run(
-                ["bun", bend / "bend2/main.ts", book, flag], env=env,
+                ["bun", bend / "bend2/main.ts", staged / book.name if book.parent == ROOT / "base" else book, flag], env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
             reason = OPEN_GOALS.get(book.name) if book.parent.name == "spike" else None

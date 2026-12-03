@@ -1,8 +1,8 @@
 import Base
-import ../../base/trace.bend as F
-import ../../base/chain.bend as C
-import ../../base/numbers.bend as N
-import ../../base/reply_bounds.bend as Replies
+import ./trace.bend as F
+import ./chain.bend as C
+import ./numbers.bend as N
+import ./reply_bounds.bend as Replies
 
 # One terminal representation for an ABI execution. An action's private
 # result type occurs in its continuation, including for returning actions.
@@ -105,8 +105,8 @@ def dispatch(-S: Data,selected: Method<S>) -> C.Tx(S,F.Bytes):
 def step(-S: Data,-Call: Data,method: Call -> Method<S>,call: Call) -> C.Tx(S,F.Bytes):
   dispatch(S,method(call))
 
-def decoded(-S: Data,-Call: Data,call: Maybe<&2,Call>,method: Call -> Method<S>) -> C.Tx(S,F.Bytes):
-  match call:
+def decoded(-S: Data,-Call: Data,incoming: Maybe<&2,Call>,method: Call -> Method<S>) -> C.Tx(S,F.Bytes):
+  match incoming:
     case None{}: halt(S,F.Bytes,Nil{})
     case Some{x}: step(S,Call,method,x)
 

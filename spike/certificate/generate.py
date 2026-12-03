@@ -4,7 +4,7 @@ from pathlib import Path
 
 HEADER = """import Base
 import ./opcodes.bend as E
-import ./uniform.bend as U
+import ../../base/uniform.bend as U
 import ../../base/chain.bend as C
 import ../../base/trace.bend as F
 import ../../base/numbers.bend as N

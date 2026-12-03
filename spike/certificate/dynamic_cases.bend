@@ -1,6 +1,6 @@
 import Base
 import ./targets.bend as T
-import ./uniform.bend as U
+import ../../base/uniform.bend as U
 import ../../base/trace.bend as F
 import ../../base/chain.bend as C
 import ../../base/numbers.bend as N
