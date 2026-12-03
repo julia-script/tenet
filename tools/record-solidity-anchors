@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""Record the M2 unsupported-feature controls from solc 0.8.30 on py-evm Cancun."""
+
+import argparse
+import gzip
+import json
+from math import isqrt
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from eth.constants import BLANK_ROOT_HASH
+from eth.db.atomic import AtomicDB
+from eth.vm.execution_context import ExecutionContext
+from eth.vm.message import Message
+from eth.vm.transaction_context import BaseTransactionContext
+from eth_abi import encode
+from eth_hash.auto import keccak
+
+from anchor_observations import Corpus, canonical, digest
+
+ROOT = Path(__file__).resolve().parents[1]
+SUITE = ROOT / "tools/fixtures/anchors/solidity"
+SETTINGS = {
+    "optimizer": {"enabled": True, "runs": 200},
+    "evmVersion": "cancun",
+    "metadata": {"bytecodeHash": "none", "appendCBOR": False},
+    "outputSelection": {
+        "*": {
+            "*": [
+                "abi",
+                "storageLayout",
+                "evm.bytecode.object",
+                "evm.deployedBytecode.object",
+            ]
+        }
+    },
+}
+SENDER = (0x1234).to_bytes(20, "big")
+TARGET = (0x4321).to_bytes(20, "big")
+
+
+def compile_all(solc, names):
+    version = subprocess.check_output([solc, "--version"], text=True)
+    if "0.8.30+commit.73712a01" not in version:
+        raise ValueError("the Solidity anchors require 0.8.30+commit.73712a01")
+    sources = {
+        name + ".sol": {
+            "content": (SUITE / "subjects" / name / "reference.sol").read_text()
+        }
+        for name in names
+    }
+    spec = {"language": "Solidity", "sources": sources, "settings": SETTINGS}
+    # solcjs needs seekable file descriptors for full-size standard JSON.
+    with tempfile.TemporaryFile() as inp, tempfile.TemporaryFile() as out:
+        inp.write(canonical(spec))
+        inp.seek(0)
+        subprocess.run([solc, "--standard-json"], stdin=inp, stdout=out, check=True)
+        out.seek(0)
+        raw = out.read()
+    output = json.loads(raw[raw.index(b"{") :])
+    errors = [
+        d["formattedMessage"]
+        for d in output.get("errors", [])
+        if d["severity"] == "error"
+    ]
+    if errors:
+        raise ValueError("\n".join(errors))
+    return output["contracts"]
+
+
+def calldata(signature, *args):
+    argtypes = signature.split("(", 1)[1][:-1]
+    return keccak(signature.encode())[:4] + encode(
+        argtypes.split(",") if argtypes else [], args
+    )
+
+
+def word(x):
+    return x.to_bytes(32, "big")
+
+
+def error(text):
+    return calldata("Error(string)", text)
+
+
+class Fixture:
+    def __init__(self, name, contracts):
+        c = contracts["Subject"]
+        self.contracts = contracts
+        self.corpus = Corpus(
+            name,
+            {
+                "bytecode": "0x" + c["evm"]["bytecode"]["object"],
+                "deployedBytecode": "0x" + c["evm"]["deployedBytecode"]["object"],
+            },
+        )
+        self.corpus.data.update(
+            {
+                "abi": contracts.get("LegacyABI", c)["abi"],
+                "storageLayout": c["storageLayout"],
+                "labels": [],
+                "solc": "0.8.30+commit.73712a01",
+                "solidity_source_sha256": digest(
+                    (SUITE / "subjects" / name / "reference.sol").read_bytes()
+                ),
+                "tenet_source_sha256": digest(
+                    (SUITE / "subjects" / name / "contract.tenet").read_bytes()
+                ),
+            }
+        )
+        vm = self.corpus.vm()
+        ctx = ExecutionContext(
+            bytes(20), 172800, 3, 0, bytes(32), 30_000_000, [], 1, 0, 0
+        )
+        self.state = vm.get_state_class()(AtomicDB(), ctx, BLANK_ROOT_HASH)
+        self.state.set_balance(SENDER, 10**18)
+        self.tx = BaseTransactionContext(0, SENDER)
+        self.vm = self.state.computation_class
+
+    def deploy(self, label, name="Subject", args=b"", value=0, address=TARGET, ok=True):
+        code = bytes.fromhex(self.contracts[name]["evm"]["bytecode"]["object"]) + args
+        msg = Message(4_000_000, b"", SENDER, value, b"", code, create_address=address)
+        res = self.vm.apply_create_message(self.state, msg, self.tx)
+        self.corpus.data["labels"].append(label)
+        assert res.is_error != ok, (label, res._error)
+        if ok:
+            expected = bytes.fromhex(
+                self.contracts[name]["evm"]["deployedBytecode"]["object"]
+            )
+            assert res.output == expected and self.state.get_code(address) == expected
+        return address
+
+    def call(self, label, payload, *, out=b"", ok=True, value=0, static=False):
+        msg = Message(
+            4_000_000,
+            TARGET,
+            SENDER,
+            value,
+            payload,
+            self.state.get_code(TARGET),
+            is_static=static,
+        )
+        res = self.vm.apply_message(self.state, msg, self.tx)
+        self.corpus.data["labels"].append(label)
+        assert res.is_error != ok and res.output == out, (
+            label,
+            res._error,
+            res.output.hex(),
+            out.hex(),
+        )
+        return res
+
+    def stored(self, slot=0):
+        return self.state.get_storage(TARGET, slot)
+
+
+def error_string(f):
+    f.deploy("deploy")
+    f.call("commit below limit", calldata("set(uint256)", 99))
+    f.call(
+        "revert at limit",
+        calldata("set(uint256)", 100),
+        ok=False,
+        out=error("amount exceeds limit"),
+    )
+    assert f.stored() == 99
+    f.call("read after failed write", calldata("stored()"), out=word(99), static=True)
+    f.call("static write", calldata("set(uint256)", 5), ok=False, static=True)
+
+
+def abi_string(f):
+    f.deploy("deploy")
+    for label, text in [
+        ("empty", ""),
+        ("embedded null", "one\0two"),
+        ("multiword UTF-8", "東京" * 12),
+    ]:
+        f.call(
+            label,
+            calldata("echo(string)", text),
+            out=encode(["string"], [text]),
+            static=True,
+        )
+    prefix = keccak(b"echo(string)")[:4]
+    f.call("offset outside input", prefix + word(128), ok=False)
+    f.call("truncated string body", prefix + word(32) + word(8) + b"abc", ok=False)
+    f.call("value on view", calldata("echo(string)", "abc"), ok=False, value=1)
+
+
+def bounded_loop(f):
+    f.deploy("deploy")
+    for label, raw in [
+        ("empty", b""),
+        ("interior zero", b"\x05\0\xff"),
+        ("maximum", bytes(range(32))),
+    ]:
+        f.call(label, calldata("sum(bytes)", raw), static=True, out=word(sum(raw)))
+    f.call(
+        "exceeds bound",
+        calldata("sum(bytes)", bytes(33)),
+        ok=False,
+        out=error("input exceeds 32"),
+    )
+    for x in (0, 1, 3, 4, 15, 16, (1 << 256) - 1):
+        f.call(
+            f"square root {x}",
+            calldata("sqrt(uint256)", x),
+            static=True,
+            out=word(isqrt(x)),
+        )
+
+
+def tuple_results(f):
+    f.deploy("deploy")
+    maximum = (1 << 256) - 1
+    f.call(
+        "first return",
+        calldata("exchange(uint256)", maximum),
+        out=word(0) + word(maximum),
+    )
+    f.call(
+        "second return", calldata("exchange(uint256)", 17), out=word(maximum) + word(17)
+    )
+    f.call("failed exchange", calldata("exchange(uint256)", 9), static=True, ok=False)
+    f.call(
+        "state after rejected call", calldata("previous()"), static=True, out=word(17)
+    )
+
+
+def packed_reserves(f):
+    mask = (1 << 112) - 1
+    f.deploy(
+        "noncanonical constructor",
+        args=word(mask + 1) + word(0) + word(0),
+        address=(0x5555).to_bytes(20, "big"),
+        ok=False,
+    )
+    f.deploy("pack constructor fields", args=word(mask) + word(13) + word(0xF00D))
+
+    def check(a, b, c):
+        assert f.stored() == a | b << 112 | c << 224
+        f.call(
+            "read packed " + str((a, b, c)),
+            calldata("reserves()"),
+            static=True,
+            out=word(a) + word(b) + word(c),
+        )
+
+    check(mask, 13, 0xF00D)
+    f.call("replace middle field", calldata("updateRight(uint112)", mask))
+    check(mask, mask, 0xF00D)
+    f.call("clear low field", calldata("updateLeft(uint112)", 0))
+    check(0, mask, 0xF00D)
+    f.call("fill high field", calldata("updateTime(uint32)", 2**32 - 1))
+    check(0, mask, 2**32 - 1)
+    f.call(
+        "reject noncanonical static argument",
+        keccak(b"updateTime(uint32)")[:4] + word(2**32),
+        ok=False,
+    )
+
+
+def bytes_callback(f):
+    f.deploy("deploy")
+    peer = f.deploy("deploy observer", "Observer", address=(0x1010).to_bytes(20, "big"))
+    for label, raw in [
+        ("empty callback", b""),
+        ("multiword callback", b"\x00abc" * 12),
+    ]:
+        r = f.call(label, calldata("visit(address,bytes)", peer, raw))
+        assert len(r.children) == 1 and len(r.children[0].children) == 1
+        assert r.children[0].msg.data_as_bytes == calldata(
+            "notify(address,bytes)", SENDER, raw
+        )
+        assert r.children[0].children[0].msg.is_static and r.children[0].children[
+            0
+        ].output == word(1)
+        topics = (int.from_bytes(keccak(b"Seen(address,bytes,uint256)"), "big"),)
+        assert r.get_log_entries() == (
+            (peer, topics, encode(["address", "bytes", "uint256"], [SENDER, raw, 1])),
+        )
+        assert f.stored() == 2
+    r = f.call(
+        "callback refuses after log",
+        calldata("visit(address,bytes)", peer, b"\xff"),
+        ok=False,
+        out=error("declined"),
+    )
+    assert r.children[0].is_error and not r.get_log_entries() and f.stored() == 2
+    f.call(
+        "static initial write",
+        calldata("visit(address,bytes)", peer, b"x"),
+        ok=False,
+        static=True,
+    )
+    f.call("view after failed callback", calldata("phase()"), static=True, out=word(2))
+
+
+def optional_token_reply(f):
+    f.deploy("deploy")
+    success = 0
+    kinds = [
+        "empty",
+        "true",
+        "false",
+        "short",
+        "noncanonical true",
+        "child reverts",
+        "at limit",
+        "above limit",
+    ]
+    for kind, name in enumerate(kinds):
+        token = f.deploy(
+            "deploy token " + name,
+            "TokenDouble",
+            args=word(kind),
+            address=(0x3000 + kind).to_bytes(20, "big"),
+        )
+        ok = kind in [0, 1, 4, 6]
+        msg = calldata("pay(address,address,uint256)", token, SENDER, 47)
+        r = f.call(
+            name, msg, ok=ok, out=error("transfer failed") if kind in [2, 5] else b""
+        )
+        assert len(r.children) == 1 and r.children[0].msg.data_as_bytes == calldata(
+            "transfer(address,uint256)", SENDER, 47
+        )
+        if kind >= 6:
+            assert len(r.children[0].output) == (4096 if kind == 6 else 4097)
+        success += int(ok)
+        assert f.stored() == success and f.state.get_storage(token, 1) == int(ok)
+    f.call(
+        "completed transfers", calldata("completed()"), out=word(success), static=True
+    )
+
+
+def stipend_transfer(f):
+    f.deploy("prefunded constructor", value=12)
+    for i, kind in enumerate(["Accept", "Refuse", "Store"]):
+        peer = f.deploy(
+            "deploy " + kind, kind, address=(0x2000 + i).to_bytes(20, "big")
+        )
+        for n in [0, 3]:
+            before = (f.state.get_balance(TARGET), f.state.get_balance(peer))
+            r = f.call(
+                f"{kind} value {n}",
+                calldata("pay(address,uint256)", peer, n),
+                ok=kind == "Accept",
+                out=error("declined") if kind == "Refuse" else b"",
+            )
+            assert (
+                len(r.children) == 1
+                and r.children[0].msg.gas == 2300
+                and r.children[0].msg.value == n
+            )
+            after = (f.state.get_balance(TARGET), f.state.get_balance(peer))
+            assert after == (
+                (before[0] - n, before[1] + n) if kind == "Accept" else before
+            )
+            if kind == "Store":
+                assert r.children[0].is_error and f.state.get_storage(peer, 0) == 0
+    receiver = (0x2000).to_bytes(20, "big")
+    static_zero = f.call(
+        "static zero payment",
+        calldata("pay(address,uint256)", receiver, 0),
+        static=True,
+    )
+    assert (
+        len(static_zero.children) == 1
+        and static_zero.children[0].msg.is_static
+        and static_zero.children[0].msg.gas == 2300
+    )
+    static_value = f.call(
+        "static positive payment",
+        calldata("pay(address,uint256)", receiver, 1),
+        static=True,
+        ok=False,
+    )
+    assert not static_value.children
+    insufficient = f.call(
+        "insufficient contract balance",
+        calldata("pay(address,uint256)", SENDER, 99),
+        ok=False,
+    )
+    assert not insufficient.children
+
+
+def legacy_static_arguments(f):
+    f.deploy("deploy")
+    amount = keccak(b"amount(uint256)")[:4]
+    who = keccak(b"who(address)")[:4]
+    f.call("missing word", amount, static=True, out=word(0))
+    f.call("right-padded word", amount + b"\x01", static=True, out=word(1 << 248))
+    f.call("trailing bytes", amount + word(7) + b"extra", static=True, out=word(7))
+    f.call(
+        "mask upper address bits",
+        who + b"\xff" * 12 + SENDER,
+        static=True,
+        out=bytes(12) + SENDER,
+    )
+    f.call("unknown selector", bytes(4), ok=False)
+    f.call("truncated selector", b"\x01", ok=False)
+
+
+PROJECTS = {
+    "error-string": error_string,
+    "abi-string": abi_string,
+    "bounded-loop": bounded_loop,
+    "tuple-results": tuple_results,
+    "packed-reserves": packed_reserves,
+    "bytes-callback": bytes_callback,
+    "optional-token-reply": optional_token_reply,
+    "stipend-transfer": stipend_transfer,
+    "legacy-static-arguments": legacy_static_arguments,
+}
+
+
+def walk(frames):
+    for f in frames:
+        yield f
+        yield from walk(f["children"])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--solc", default=os.environ.get("TENET_SOLC", "solc"))
+    how = p.add_mutually_exclusive_group(required=True)
+    how.add_argument(
+        "--output", type=Path, help="write a fresh corpus into this directory"
+    )
+    how.add_argument(
+        "--check",
+        action="store_true",
+        help="recompile and compare every frozen observation",
+    )
+    args = p.parse_args()
+    target = SUITE if args.check else args.output
+    target.mkdir(exist_ok=True, parents=True)
+    compiled = compile_all(args.solc, PROJECTS)
+    index = {}
+    for name, exercise in PROJECTS.items():
+        f = Fixture(name, compiled[name + ".sol"])
+        exercise(f)
+        data = f.corpus.data
+        assert len(data["cases"]) == len(data["labels"]) == len(set(data["labels"]))
+        frames = list(walk(data["cases"]))
+        records = canonical(data) + b"\n"
+        path = target / (name + ".json.gz")
+        if args.check:
+            assert gzip.decompress(path.read_bytes()) == records, (
+                f"{name}: recording changed"
+            )
+        else:
+            with (
+                path.open("wb") as fp,
+                gzip.GzipFile(fileobj=fp, filename="", mode="wb", mtime=0) as gz,
+            ):
+                gz.write(records)
+        index[name] = {
+            "sha256": digest(records),
+            "root_cases": len(data["cases"]),
+            "all_frames": len(frames),
+            "successful_deployments": sum(
+                "constructor_args" in fr and fr["status"] == "success" for fr in frames
+            ),
+            "runtime_calls": sum(
+                fr["kind"] == "call" and fr["code"] == data["runtime"] for fr in frames
+            ),
+        }
+        print(
+            name,
+            index[name]["root_cases"],
+            "root cases,",
+            len(frames),
+            "total frames",
+            flush=True,
+        )
+    if args.check:
+        assert json.loads((target / "index.json").read_text()) == index
+    else:
+        (target / "index.json").write_text(
+            json.dumps(index, sort_keys=True, indent=2) + "\n"
+        )
+
+
+if __name__ == "__main__":
+    main()
