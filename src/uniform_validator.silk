@@ -4,6 +4,7 @@
 import uniform_semantics { Contract, EMPTY_RESULT }
 import validation_words as W { Arena, Bounds, Inputs, Refusal, Store }
 import word { Word }
+import flat { Flat }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
 import silk.core.effect { Effect }
@@ -68,8 +69,8 @@ effect fn destinations(code:&[u8]) -> List<bool> ! OutOfMemoryError ? &mut Alloc
   return move dest
 }
 
-effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
-               method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
+               method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,failure:usize,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
   let mut arena=Arena.make()
   let zero=run arena.natural(0)
   let mut desired=Store.empty()
@@ -79,7 +80,8 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
   let mut expected=zero
   if accepts {
     let m=if creating {&contract.initializer} else {&contract.methods.asSlice()[method]}
-    expected=run arena.expected(&m.value,m.result,inputs,&mut desired)
+    expected=run arena.expected(&m.value,m.result,inputs,&mut desired,failure)
+    if desired.impossible {return true}
   }
   let staticFailure=readOnly && (desired.writes.length()!=0 || desired.logs.length()!=0)
   let mut memory=List<Byte>.make()
@@ -198,19 +200,33 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
         j=j+32}
     } else if op==0x56 || op==0x57 {
       let destination=run pop(&mut stack)
-      if op==0x56 || (run arena.truth(run pop(&mut stack),inputs)) {
+      if op==0x56 || (run arena.truth(run pop(&mut stack),inputs,desired.conditions.asSlice())) {
         let target=run arena.literal(destination)
         if target>=code.length || !jumps[target] {fail Refusal.Unsupported}
         pc=target
       }
     } else if op==0x5b {}
     else if op==0 {
-      return !creating && accepts && !staticFailure && expected==W.OTHER && (run arena.sameStore(&desired,&actual))
+      return !creating && accepts && !desired.rejected && !staticFailure && expected==W.OTHER && (run arena.sameStore(&desired,&actual))
     } else if op==0xf3 || op==0xfd {
       let offset=run arena.literal(run pop(&mut stack))
       let count=run arena.literal(run pop(&mut stack))
-      if op==0xfd {return !accepts && count==0}
-      if !accepts || staticFailure || !(run arena.sameStore(&desired,&actual)) {return false}
+      if op==0xfd {
+        if !accepts {return count==0}
+        if staticFailure || !desired.rejected || count!=4+32*desired.reason.length() {return false}
+        run space(&mut memory,offset,count,zero)
+        let selector=Word.fromU64(usize.toU64(u32.toUsize(desired.selector)))
+        let mut j:usize=0
+        while j<4 {if (run octet(&arena,memory.get(offset+j)))!=selector.lowByte(3-j) {return false}
+          j=j+1}
+        j=0
+        while j<desired.reason.length() {
+          if (run memoryWord(&mut arena,&memory,offset+4+32*j))!=desired.reason.get(j) {return false}
+          j=j+1
+        }
+        return true
+      }
+      if !accepts || desired.rejected || staticFailure || !(run arena.sameStore(&desired,&actual)) {return false}
       let required:usize=if creating {runtime.length} else if expected==W.OTHER {0} else {32}
       if count!=required {return false}
       if !creating && required==0 {return true}
@@ -225,6 +241,23 @@ effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creatin
     } else {fail Refusal.Unsupported}
   }
   return false
+}
+
+// One execution partition per first failing guard, plus the all-successful
+// partition. Later guards impose no conditions on an earlier failure.
+effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
+               method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+  if accepts {
+    let m=if creating {&contract.initializer} else {&contract.methods.asSlice()[method]}
+    let mut i:usize=0
+    while i<m.value.nodes.length() {
+      if let Flat.Guard{..}=m.value.nodes.get(i) {
+        if !(run outcome(contract,code,jumps,runtime,creating,method,accepts,readOnly,inputs,i,&mut work.*)) {return false}
+      }
+      i=i+1
+    }
+  }
+  return run outcome(contract,code,jumps,runtime,creating,method,accepts,readOnly,inputs,W.OTHER,&mut work.*)
 }
 
 effect fn insert(cuts:&mut List<usize>,n:usize) -> () ! OutOfMemoryError ? &mut Allocator {
