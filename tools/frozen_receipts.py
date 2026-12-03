@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 
-def check(tool, contract_file, original, methods, mutations):
+def check(tool, contract_file, original, methods, mutations, modules=()):
     independent = subprocess.check_output([tool, "verifier", "--install"], text=True).strip()
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
@@ -13,6 +13,8 @@ def check(tool, contract_file, original, methods, mutations):
         contract = project / contract_file.name
         laws = project / "LAWS.tenet"
         shutil.copy(contract_file, contract)
+        for module in modules:
+            shutil.copyfile(module, project / module.name)
         laws.write_text(original)
         book = project / "open.bendtt"
         command = [tool, "laws", "--core", contract, "-o", book]
