@@ -6,6 +6,7 @@ import entry_laws as EntryLaws
 import uniform_contract as Uniform { Constructor, Getter, Interface }
 import contract_syntax as CS { Span, ContractError }
 import kernel_terms { lookupName, intern, add, label, pair, constructor }
+import trust_native as Trust { Mark }
 import kernel_instance as InstanceCore
 import kernel { SourceOrigin, Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_slice as KernelSlice
@@ -28,9 +29,9 @@ import silk.num.u32
 import silk.num.usize
 
 pub enum ElabError { Unsupported, Invalid }
-pub struct Issue {pub module:Bytes,pub start:usize,pub end:usize,pub why:ContractError}
+pub struct Issue {pub ordinary:bool,pub module:Bytes,pub start:usize,pub end:usize,pub why:ContractError}
 impl Issue {
-  pub fn empty() -> Issue {return Issue{module:Bytes.make(),start:0,end:0,why:ContractError.Syntax}}
+  pub fn empty() -> Issue {return Issue{ordinary:false,module:Bytes.make(),start:0,end:0,why:ContractError.Syntax}}
 }
 struct Cursor<'a> { text:&'a [u8], at:usize }
 struct Alias { name:Bytes, module:Bytes }
@@ -112,21 +113,7 @@ fn definition(b:&Book,name:NameId) -> usize {
   return usize.MAX
 }
 effect fn qualified(st:&State,module:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
-  let mut result=Bytes.make()
-  if !equal(module,st.root.asSlice()) {
-    let mut i:usize=0
-    while i<module.length {
-      if module[i]==95 {run result.append(b"__")} else {run result.append(Slice.view(module,i,1))}
-      i=i+1
-    }
-    run result.append(b"_3a_")
-  }
-  let mut i:usize=0
-  while i<name.length {
-    if name[i]==95 {run result.append(b"__")} else {run result.append(Slice.view(name,i,1))}
-    i=i+1
-  }
-  return move result
+  return run Trust.qualified(st.root.asSlice(),module,name)
 }
 fn owner<'a>(m:&'a Module,alias:&[u8]) -> &'a [u8] {
   let mut i:usize=0
@@ -175,7 +162,7 @@ fn baseMember(name:&[u8],member:&[u8]) -> bool {
   if equal(name,b"Equal") {return equal(member,b"sym") || equal(member,b"trans") || equal(member,b"cong")}
   if equal(name,b"U32") {return equal(member,b"is_eq")}
   if equal(name,b"Pair") {return equal(member,b"fst") || equal(member,b"snd")}
-  if equal(name,b"Cmp") {return equal(member,b"is_lt") || equal(member,b"is_eq")}
+  if equal(name,b"Cmp") {return equal(member,b"is_lt") || equal(member,b"is_eq") || equal(member,b"is_le")}
   if !equal(name,b"Word") && !equal(name,b"Bool") {return false}
   if equal(name,b"Bool") && equal(member,b"pick") {return true}
   if equal(member,b"and") || equal(member,b"or") || equal(member,b"xor") || equal(member,b"not") {return true}
@@ -204,6 +191,7 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
       run local.append(path.asSlice())
       return run qualified(st,m.name.asSlice(),local.asSlice())
     }
+    if equal(name,b"Word") && equal(path.asSlice(),b"cmp.fin") {return run Bytes.copy(b"Word.cmp.fin")}
     if path.length()!=member.length() {fail ElabError.Unsupported}
     if !baseMember(name,member.asSlice()) {fail ElabError.Unsupported}
     let mut symbol=run Bytes.copy(name)
@@ -1838,7 +1826,7 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
       }
     }
     // The placeholder is inaccessible outside this stage. Every pending law
-    // must receive exactly one proof before the book is returned.
+    // must receive exactly one proof before kernel checking or export.
     let pending=run add(&mut st.book,Term.Rfl)
     run register(&mut st.*,key.asSlice(),ty,pending,true)
     if count!=0 {
@@ -1989,7 +1977,7 @@ fn libraryFile(versions:&[u8],name:&[u8]) -> bool {
   return false
 }
 
-effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Module>,stateful:&mut bool,advanced:&mut bool,depth:usize) -> () ! ElabError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+effect fn load(dir:&Path,name:&[u8],ctx:&mut Trust.Context,root:&[u8],seen:&mut List<Bytes>,modules:&mut List<Module>,stateful:&mut bool,advanced:&mut bool,depth:usize) -> () ! ElabError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   if depth>=64 {fail ElabError.Unsupported}
   let mut i:usize=0
   while i<modules.length() {if equal(modules.asSlice()[i].name.asSlice(),name) {return}
@@ -2015,7 +2003,13 @@ effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Modu
     drop seen.pop()
     return
   }
-  let source=run FileSystem.readFile(&path)
+  let mut source=run FileSystem.readFile(&path)
+  if ctx.build {
+    let mut ordinary=Bytes.make()
+    if !(run Trust.ordinarySource(&mut ctx.*,root,name,source.asSlice(),&mut ordinary)) {fail ElabError.Unsupported}
+    source=move ordinary
+    run Trust.metadata(&mut ctx.*,dir,root,name)
+  }
   let mut ds=List<Diagnostic>.make()
   let tree=run S.parse(source.asSlice(),&mut ds)
   if ds.length()!=0 {fail ElabError.Unsupported}
@@ -2040,7 +2034,7 @@ effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Modu
           let alias=run symbolName(&mut c)
           run end(&mut c)
           if baseName(alias.asSlice()) || owner(&module,alias.asSlice()).length!=0 {fail ElabError.Unsupported}
-          run load(dir,file.asSlice(),&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+          run load(dir,file.asSlice(),&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
           run module.aliases.append(Alias{name:move alias,module:move file})
         }
       } else if node.form==Form.Abi {
@@ -2049,15 +2043,15 @@ effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Modu
       } else if node.form==Form.Contract {
         if contract {fail ElabError.Invalid}
         contract=true
-        run load(dir,b"uniform",&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
-        run load(dir,b"map_words",&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
-        run load(dir,b"access",&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
-        run load(dir,b"dispatch",&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+        run load(dir,b"uniform",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+        run load(dir,b"map_words",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+        run load(dir,b"access",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+        run load(dir,b"dispatch",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
       } else if node.form==Form.Invariant || node.form==Form.Transition {
         module.structured=true
-        run load(dir,b"surface",&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+        run load(dir,b"surface",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
       } else if node.form==Form.Ensures {
-        run load(dir,b"law_receipts",&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+        run load(dir,b"law_receipts",&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
       } else if node.form!=Form.Definition && node.form!=Form.Law && node.form!=Form.Type {fail ElabError.Unsupported}
     }
     i=i+1
@@ -2206,6 +2200,7 @@ effect fn structuredPredicate(st:&mut State,m:&Module,modules:&[Module],i:usize,
     let keywordName=run ident(&mut row)
     drop q(&mut row)
     let binder=run symbolName(&mut row)
+    if owner(m,binder.asSlice()).length!=0 || equal(binder.asSlice(),b"ctx") {fail ElabError.Invalid}
     run need(&mut row,b":")
     if transition && equal(keywordName.asSlice(),b"for") {run extra.append(j)}
     else {
@@ -2214,7 +2209,7 @@ effect fn structuredPredicate(st:&mut State,m:&Module,modules:&[Module],i:usize,
       if ((!transition && equal(keywordName.asSlice(),b"for")) || (transition && equal(keywordName.asSlice(),b"from"))) && sameReference(&st.book,ty,state) {
         if role1.length()!=0 {fail ElabError.Invalid}
         role1=move binder
-      } else if ((!transition && equal(keywordName.asSlice(),b"for") && sameReference(&st.book,ty,balance)) ||
+      } else if ((!transition && equal(keywordName.asSlice(),b"for") && equal(binder.asSlice(),b"balance") && sameReference(&st.book,ty,balance)) ||
         (transition && equal(keywordName.asSlice(),b"to") && sameReference(&st.book,ty,state))) {
         if role2.length()!=0 {fail ElabError.Invalid}
         role2=move binder
@@ -2426,17 +2421,49 @@ effect fn finishEntries(st:&mut State,m:&Module,modules:&[Module],node:usize,at:
 }
 
 pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let mut ctx=Trust.context(false)
   let mut issue=Issue.empty()
-  return run projectAt(dir,root,&mut issue)
+  return run projectAt(dir,root,&mut ctx,&mut issue)
 }
-pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+
+// Inspection represents an open claim by its *type*, never by an inhabitant.
+// The ordinary compiler still rejects the first unfilled law.
+pub struct Claim { pub title:Bytes, pub statement:TermId }
+pub struct LawInspection {
+  pub obligations:List<Claim>, pub base:List<bool>, pub digest:[u8;32],
+}
+impl LawInspection {
+  effect fn record(self:&mut LawInspection,b:&Book,claim:Def) -> () ! OutOfMemoryError ? &mut Allocator {
+    let title=run Bytes.copy(b.names.asSlice()[u32.toUsize(claim.name.index)].asSlice())
+    run self.obligations.append(Claim{title:move title,statement:claim.annotation})
+  }
+  pub fn make() -> LawInspection {
+    return LawInspection{obligations:List<Claim>.make(),base:List<bool>.make(),digest:[0;32]}
+  }
+}
+pub effect fn inspectLaws(dir:&Path,root:&[u8],info:&mut LawInspection) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let mut ctx=Trust.context(false)
+  let mut issue=Issue.empty()
+  return run elaborateGraph(dir,root,&mut ctx,true,&mut info.*,&mut issue)
+}
+pub effect fn projectAt(dir:&Path,root:&[u8],ctx:&mut Trust.Context,issue:&mut Issue) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let mut info=LawInspection.make()
+  return run elaborateGraph(dir,root,&mut ctx.*,false,&mut info,&mut issue.*)
+}
+effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:bool,info:&mut LawInspection,issue:&mut Issue) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let mut seen=List<Bytes>.make()
   let mut modules=List<Module>.make()
   let mut stateful=false
   let mut advanced=false
-  run load(dir,root,&mut seen,&mut modules,&mut stateful,&mut advanced,0)
+  run load(dir,root,&mut ctx.*,root,&mut seen,&mut modules,&mut stateful,&mut advanced,0)
   let mut offset:usize=0
-  let prelude=run Text.parse(if advanced {Source.read("base/kernel/library.bendtt")} else if stateful {Source.read("base/kernel/stateful.bendtt")} else {Source.read("base/kernel/words.bendtt")},&mut offset)
+  let archive=if advanced {Source.read("base/kernel/library.bendtt")} else if stateful {Source.read("base/kernel/stateful.bendtt")} else {Source.read("base/kernel/words.bendtt")}
+  let prelude=run Text.parse(archive,&mut offset)
+  if inspect {info.digest=Sha256.hash(archive)
+    run info.base.appendRepeated(false,prelude.names.length())
+    let mut d:usize=0
+    while d<prelude.defs.length() {info.base.set(u32.toUsize(prelude.defs.get(d).name.index),true)
+      d=d+1}}
   let baseCount=prelude.defs.length()
   let mut state=State{getters:List<Getter>.make(),publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
   if stateful {run sourceNames(&mut state)}
@@ -2456,6 +2483,9 @@ pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabErr
   run basePattern(&mut state,b"Unit",b"Unit",0)
   run basePattern(&mut state,b"Bool",b"True",0)
   run basePattern(&mut state,b"Bool",b"False",0)
+  run basePattern(&mut state,b"Cmp",b"LT",0)
+  run basePattern(&mut state,b"Cmp",b"EQ",0)
+  run basePattern(&mut state,b"Cmp",b"GT",0)
   run basePattern(&mut state,b"Nat",b"Zero",0)
   run basePattern(&mut state,b"Nat",b"Succ",1)
   if stateful {run basePattern(&mut state,b"U32",b"U32",1)}
@@ -2484,7 +2514,17 @@ pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabErr
         run structuredPredicate(&mut state,mod,modules.asSlice(),i,last)
         let mut next=last
         while next<mod.tree.nodes.length() && mod.tree.nodes.get(next).form!=Form.Invariant && mod.tree.nodes.get(next).form!=Form.Transition {next=next+1}
-        if next==mod.tree.nodes.length() {run finishStructured(&mut state,mod,modules.asSlice(),i)}
+        if next==mod.tree.nodes.length() {
+          let mut d=state.book.defs.length()
+          run finishStructured(&mut state,mod,modules.asSlice(),i)
+          while d<state.book.defs.length() {
+            if inspect && state.pending.get(d) {
+              let claim=state.book.defs.get(d)
+              run info.record(&state.book,claim)
+            }
+            d=d+1
+          }
+        }
       }
       else if mod.tree.nodes.get(i).form==Form.Contract || mod.tree.nodes.get(i).form==Form.Ensures {
         let prefix=run qualified(&state,mod.name.asSlice(),b"")
@@ -2498,7 +2538,7 @@ pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabErr
           Result<(),ContractError | OutOfMemoryError>.Success{..} => {}
           Result<(),ContractError | OutOfMemoryError>.Failure{error} => match move error {
             ContractError why => {
-              issue.*=Issue{module:run Bytes.copy(mod.name.asSlice()),start:span.start,end:span.end,why:why}
+              issue.*=Issue{ordinary:false,module:run Bytes.copy(mod.name.asSlice()),start:span.start,end:span.end,why:why}
               fail ElabError.Invalid}
             OutOfMemoryError oom => {fail move oom}
           }
@@ -2530,19 +2570,67 @@ pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabErr
         }
         run state.pending.appendRepeated(false,origins.length())
         if mod.tree.nodes.get(i).form==Form.Ensures {
+          if inspect {run info.record(&state.book,state.book.defs.get(state.book.defs.length()-1))}
           let mut following=last
           while following<mod.tree.nodes.length() && mod.tree.nodes.get(following).form!=Form.Ensures {following=following+1}
           if following==mod.tree.nodes.length() {run finishEntries(&mut state,mod,modules.asSlice(),i,&mut span)}
         }
       }
-      else if mod.tree.nodes.get(i).form!=Form.Import && mod.tree.nodes.get(i).form!=Form.Abi && mod.tree.nodes.get(i).form!=Form.Error && mod.tree.nodes.get(i).form!=Form.Event {run declaration(&mut state,mod,i,last)}
+      else if mod.tree.nodes.get(i).form!=Form.Import && mod.tree.nodes.get(i).form!=Form.Abi && mod.tree.nodes.get(i).form!=Form.Error && mod.tree.nodes.get(i).form!=Form.Event {
+        let ordinary=run Effect.result(declaration(&mut state,mod,i,last))
+        if let Result<(),ElabError | OutOfMemoryError>.Failure{error}=move ordinary {
+          match move error {
+            ElabError why => {
+              let node=mod.tree.nodes.get(i)
+              issue.*=Issue{ordinary:true,module:run Bytes.copy(mod.name.asSlice()),start:node.start,end:mod.tree.nodes.get(last-1).end,why:ContractError.Unsupported}
+              fail why}
+            OutOfMemoryError oom => {fail move oom}
+          }
+        }
+        if inspect && mod.tree.nodes.get(i).form==Form.Law {
+          let declared=state.book.defs.get(state.book.defs.length()-1)
+          run info.record(&state.book,declared)
+        }
+      }
+      if ctx.build {
+        let form=mod.tree.nodes.get(i).form
+        let comparison=equal(root,b"comparison") && equal(mod.name.asSlice(),root)
+        if form==Form.Law || (comparison && (form==Form.Definition || form==Form.Type)) {
+          let mut header=Cursor{text:line(mod,i),at:0}
+          run keyword(&mut header,if form==Form.Law {b"law"} else if form==Form.Type {b"type"} else {b"def"})
+          let first=run symbolName(&mut header)
+          if owner(mod,first.asSlice()).length==0 {
+            let path=run dotted(&mut header,first.asSlice())
+            run Trust.mark(&mut ctx.*,root,mod.name.asSlice(),path.asSlice(),if form==Form.Law {Mark.Law} else {Mark.Root})
+          }
+        }
+      }
       i=last
     }
     m=m+1
   }
   let mut d:usize=0
-  while d<state.pending.length() {if state.pending.get(d) {fail ElabError.Invalid}
-    d=d+1}
+  while d<state.pending.length() {
+    if state.pending.get(d) {
+      if !inspect {
+        if !ctx.build {fail ElabError.Invalid}
+        run ctx.unfilled.append(state.book.defs.get(d).name)
+        d=d+1
+        continue
+      }
+      let claim=state.book.defs.get(d)
+      let universe=run label(&mut state.book,b"Q1")
+      let kind=run add(&mut state.book,Term.Kind{quantity:universe})
+      // A reference to the missing proof must remain unbound. Giving the
+      // printed type its own name prevents it being used as that proof.
+      let mut carrier=run Bytes.copy(state.book.names.asSlice()[u32.toUsize(claim.name.index)].asSlice())
+      run carrier.append(b"_7e_statement")
+      if lookupName(&state.book,carrier.asSlice())!=usize.MAX {fail ElabError.Invalid}
+      let display=run intern(&mut state.book,carrier.asSlice())
+      state.book.defs.set(d,Def{name:display,annotation:kind,body:claim.annotation,opaque:false,emission:claim.emission})
+    }
+    d=d+1
+  }
   // Each raw template is available only to the elaborator. Export its original
   // signature as a type, so the kernel checks every dependent domain, and
   // export the generic and concrete bodies created above.
@@ -2552,6 +2640,9 @@ pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabErr
     let mut j:usize=0
     while j<state.instances.length() && state.instances.asSlice()[j].template.index!=template.name.index {j=j+1}
     let d=definition(&state.book,template.name)
+    if inspect && d==usize.MAX {k=k+1
+      continue}
+    if ctx.build {run ctx.bodies.append(Trust.Body{name:template.name,term:state.book.defs.asSlice()[d].body})}
     if j==state.instances.length() {drop run makeInstance(&mut state,d,template,&[],true)}
     let typeLevel=run label(&mut state.book,b"Q1")
     let ty=run add(&mut state.book,Term.Kind{quantity:typeLevel})
@@ -2559,6 +2650,14 @@ pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabErr
     signature.body=signature.annotation
     signature.annotation=ty
     k=k+1
+  }
+  if ctx.build {
+    k=0
+    while k<state.instances.length() {
+      let instance=&state.instances.asSlice()[k]
+      run ctx.links.append(Trust.Link{template:instance.template,instance:instance.name})
+      k=k+1
+    }
   }
   run KernelSlice.orderBodies(&mut state.book,state.baseCount)
   if advanced {run KernelSlice.dependencies(&mut state.book,state.baseCount)}
