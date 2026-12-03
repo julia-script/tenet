@@ -1,10 +1,11 @@
 //! Elaborate a contract into the same kernel term arena as ordinary source.
 //! An ABI call has one constructor per method; the decoder constructs that
 //! value and the uniform library interprets the selected method's payability.
-import contract_syntax as CS { ContractError, Cursor, Member, Parameter, Span }
+import contract_syntax as CS { ContractError, Member, Parameter, Span }
+import contract_actions as Actions { Lens }
 import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_terms { add, apply, arrow, call, constructor, intern, label, lam, nat, reference, variable }
-import syntax { Form, Syntax, equal }
+import syntax { Form, Syntax }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -121,53 +122,92 @@ effect fn arguments(b:&mut Book,callType:TermId,tag:&[u8],count:usize) -> TermId
   }
   return body
 }
-effect fn expression(b:&mut Book,c:&mut Cursor<'_>,args:&[Parameter],extra:usize,depth:usize) -> TermId
-  ! ContractError | OutOfMemoryError ? &mut Allocator {
-  if depth>=64 {fail ContractError.Unsupported}
-  let token=run CS.ident(&mut c.*)
-  let key=CS.bytes(c.source,token)
-  if equal(key,b"U256") {
-    run CS.need(&mut c.*,b".")
-    let name=run CS.ident(&mut c.*)
-    let op=CS.bytes(c.source,name)
-    run CS.need(&mut c.*,b"(")
-    if equal(op,b"zero") || equal(op,b"one") {
-      run CS.need(&mut c.*,b")")
-      if equal(op,b"one") {return run reference(&mut b.*,b"numbers_3a_U256.one")}
-      let width=run nat(&mut b.*,256)
-      return run call(&mut b.*,b"Word.zero",&[width],0)
-    }
-    if !equal(op,b"add_wrap") && !equal(op,b"sub_wrap") && !equal(op,b"mul_wrap") {fail ContractError.Unsupported}
-    let left=run expression(&mut b.*,&mut c.*,args,extra,depth+1)
-    run CS.need(&mut c.*,b",")
-    let right=run expression(&mut b.*,&mut c.*,args,extra,depth+1)
-    run CS.need(&mut c.*,b")")
-    let width=run nat(&mut b.*,256)
-    return run call(&mut b.*,if equal(op,b"add_wrap") {b"Word.add"} else if equal(op,b"sub_wrap") {b"Word.sub"} else {b"Word.mul"},&[width,left,right],0)
-  }
-  let mut i:usize=0
-  while i<args.length {
-    if equal(key,CS.bytes(c.source,args[i].name)) {return run variable(&mut b.*,args.length-i-1+extra)}
-    i=i+1
-  }
-  fail ContractError.Unknown
-}
-effect fn method(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,bytes:TermId,at:&mut Span) -> TermId
-  ! ContractError | OutOfMemoryError ? &mut Allocator {
-  if m.form!=Form.View || m.limit!=m.node+2 || tree.nodes.get(m.node+1).parent!=m.node {fail ContractError.Unsupported}
-  let mut c=CS.row(source,tree,m.node+1)
-  at.*=Span{start:c.at,end:c.end}
-  let value=run expression(&mut b.*,&mut c,m.args.asSlice(),0,0)
-  run CS.done(&mut c)
-  let nil=run constructor(&mut b.*,b"Nil",&[])
-  let output=run call(&mut b.*,b"runtime_3a_bytes",&[value,nil],0)
-  let action=run call(&mut b.*,b"chain_3a_Tx.pure",&[state,bytes,output],2)
-  return run constructor(&mut b.*,if m.payable {b"uniform_3a_Payable"} else {b"uniform_3a_Nonpayable"},&[action])
-}
 effect fn expose(b:&mut Book,prefix:&[u8],suffix:&[u8],ty:TermId,body:TermId,span:Span,origins:&mut List<Origin>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let name=run symbol(prefix,suffix)
   return run define(&mut b.*,name.asSlice(),ty,body,span,&mut origins.*)
+}
+effect fn actionArm(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&Member,state:TermId,word:TermId,contract:Span,
+                    lenses:&[Lens],at:&mut Span,origins:&mut List<Origin>) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let raw=run Actions.body(&mut b.*,source,tree,m,state,contract,lenses,&mut at.*)
+  let returned=run call(&mut b.*,b"uniform_3a_Method",&[state],1)
+  let mut signature=returned
+  let mut function=raw
+  let mut j=m.args.length()
+  while j>0 {
+    j=j-1
+    let q=m.args.get(j).quantity
+    function=run lam(&mut b.*,q,function)
+    signature=run arrow(&mut b.*,q,word,signature)
+  }
+  let actionPrefix=run symbol(prefix,b"action.")
+  let name=run symbol(actionPrefix.asSlice(),CS.bytes(source,m.name))
+  let mut applied=run define(&mut b.*,name.asSlice(),signature,function,at.*,&mut origins.*)
+  j=0
+  while j<m.args.length() {
+    let arg=run variable(&mut b.*,m.args.length()-j-1)
+    applied=run add(&mut b.*,Term.App{quantity:m.args.get(j).quantity,function:applied,argument:arg})
+    j=j+1
+  }
+  return run destruct(&mut b.*,m.args.asSlice(),applied)
+}
+
+effect fn recordCases(b:&mut Book,tag:NameId,fields:&[Parameter],result:TermId) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let body=run destruct(&mut b.*,fields,result)
+  let efq=run add(&mut b.*,Term.Efq)
+  let arm=run add(&mut b.*,Term.Mat{label:tag,handler:body,otherwise:efq})
+  return run add(&mut b.*,Term.Prj{handler:arm})
+}
+effect fn lenses(b:&mut Book,source:&[u8],name:&[u8],fields:&[Parameter],state:TermId,word:TermId,origins:&mut List<Origin>) -> List<Lens>
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let tag=run intern(&mut b.*,name)
+  let get=run symbol(name,b".read.")
+  let set=run symbol(name,b".write.")
+  let getterType=run arrow(&mut b.*,Quantity.Affine,state,word)
+  let setterTail=run arrow(&mut b.*,Quantity.Affine,state,state)
+  let setterType=run arrow(&mut b.*,Quantity.Affine,word,setterTail)
+  let mut result=List<Lens>.make()
+  let mut i:usize=0
+  while i<fields.length {
+    let span=fields[i].name
+    let getter=run symbol(get.asSlice(),CS.bytes(source,span))
+    let setter=run symbol(set.asSlice(),CS.bytes(source,span))
+    let old=run variable(&mut b.*,fields.length-i-1)
+    let body=run recordCases(&mut b.*,tag,fields,old)
+    let read=run define(&mut b.*,getter.asSlice(),getterType,body,span,&mut origins.*)
+    let mut updated=List<TermId>.make()
+    let mut j:usize=0
+    while j<fields.length {
+      let at=if i==j {fields.length} else {fields.length-j-1}
+      run updated.append(run variable(&mut b.*,at))
+      j=j+1
+    }
+    let record=run constructor(&mut b.*,name,updated.asSlice())
+    let handler=run recordCases(&mut b.*,tag,fields,record)
+    let update=run lam(&mut b.*,Quantity.Affine,handler)
+    let write=run define(&mut b.*,setter.asSlice(),setterType,update,span,&mut origins.*)
+    run result.append(Lens{name:span,read:read,write:write})
+    i=i+1
+  }
+  return move result
+}
+effect fn initialization(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&Member,state:TermId,word:TermId,contract:Span,
+                         lenses:&[Lens],at:&mut Span,origins:&mut List<Origin>) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let name=run symbol(prefix,b"InitArgs")
+  let tag=run symbol(name.asSlice(),b".Build")
+  let mut variants=List<Variant>.make()
+  run variants.append(run variant(&mut b.*,tag.asSlice(),m.args.length(),word))
+  let ty=run datatype(&mut b.*,name.asSlice(),&variants,m.name,&mut origins.*)
+  let parsed=run arguments(&mut b.*,ty,tag.asSlice(),m.args.length())
+  let decode=run lam(&mut b.*,Quantity.Affine,parsed)
+  let arm=run actionArm(&mut b.*,source,tree,prefix,m,state,word,contract,lenses,&mut at.*,&mut origins.*)
+  let efq=run add(&mut b.*,Term.Efq)
+  let dispatch=run add(&mut b.*,Term.Mat{label:variants.asSlice()[0].tag,handler:arm,otherwise:efq})
+  let selected=run add(&mut b.*,Term.Prj{handler:dispatch})
+  let data=run variable(&mut b.*,0)
+  let action=run call(&mut b.*,b"uniform_3a_entry",&[state,ty,decode,selected,data],2)
+  return run lam(&mut b.*,Quantity.Affine,action)
 }
 pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:&[u8],at:&mut Span,origins:&mut List<Origin>) -> ()
   ! ContractError | OutOfMemoryError ? &mut Allocator {
@@ -178,6 +218,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let mut records=List<Variant>.make()
   run records.append(run variant(&mut b.*,stateName.asSlice(),c.fields.length(),word))
   let state=run datatype(&mut b.*,stateName.asSlice(),&records,c.name,&mut origins.*)
+  let access=run lenses(&mut b.*,source,stateName.asSlice(),c.fields.asSlice(),state,word,&mut origins.*)
   let mut initial=List<TermId>.make()
   let width=run nat(&mut b.*,256)
   let zero=run call(&mut b.*,b"Word.zero",&[width],0)
@@ -185,12 +226,19 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let fresh=run constructor(&mut b.*,stateName.asSlice(),initial.asSlice())
   drop run expose(&mut b.*,prefix,b"empty__state",state,fresh,c.name,&mut origins.*)
   let mut variants=List<Variant>.make()
+  let mut methods=List<usize>.make()
+  let mut initIndex=usize.MAX
   let tags=run symbol(prefix,b"Call.")
   let mut i:usize=0
   while i<c.members.length() {
     let m=&c.members.asSlice()[i]
     at.*=m.name
-    if m.form==Form.Init {fail ContractError.Unsupported}
+    if m.form==Form.Init {
+      initIndex=i
+      i=i+1
+      continue
+    }
+    run methods.append(i)
     let tag=run symbol(tags.asSlice(),CS.bytes(source,m.name))
     run variants.append(run variant(&mut b.*,tag.asSlice(),m.args.length(),word))
     i=i+1
@@ -201,31 +249,12 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let mut choices=run constructor(&mut b.*,b"None",&[])
   let sel=run variable(&mut b.*,1)
   let input=run variable(&mut b.*,0)
+  i=methods.length()
   while i>0 {
     i=i-1
-    let m=&c.members.asSlice()[i]
+    let m=&c.members.asSlice()[methods.get(i)]
     at.*=m.name
-    let raw=run method(&mut b.*,source,tree,m,state,bytes,&mut at.*)
-    let returned=run call(&mut b.*,b"uniform_3a_Method",&[state],1)
-    let mut signature=returned
-    let mut function=raw
-    let mut j=m.args.length()
-    while j>0 {
-      j=j-1
-      let q=m.args.get(j).quantity
-      function=run lam(&mut b.*,q,function)
-      signature=run arrow(&mut b.*,q,word,signature)
-    }
-    let actionPrefix=run symbol(prefix,b"action.")
-    let name=run symbol(actionPrefix.asSlice(),CS.bytes(source,m.name))
-    let mut applied=run define(&mut b.*,name.asSlice(),signature,function,at.*,&mut origins.*)
-    j=0
-    while j<m.args.length() {
-      let arg=run variable(&mut b.*,m.args.length()-j-1)
-      applied=run add(&mut b.*,Term.App{quantity:m.args.get(j).quantity,function:applied,argument:arg})
-      j=j+1
-    }
-    let body=run destruct(&mut b.*,m.args.asSlice(),applied)
+    let body=run actionArm(&mut b.*,source,tree,prefix,m,state,word,c.name,access.asSlice(),&mut at.*,&mut origins.*)
     let id=variants.asSlice()[i].tag
     cases=run add(&mut b.*,Term.Mat{label:id,handler:body,otherwise:cases})
     let tag=run symbol(tags.asSlice(),CS.bytes(source,m.name))
@@ -254,7 +283,8 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let entered=run call(&mut b.*,b"uniform_3a_entry",&[state,callType,decode,selected,input],2)
   let entryBody=run lam(&mut b.*,Quantity.Affine,entered)
   let entry=run expose(&mut b.*,prefix,b"entry",entryType,entryBody,c.name,&mut origins.*)
-  let init=run call(&mut b.*,b"runtime_3a_init",&[state],1)
+  let init=if initIndex==usize.MAX {run call(&mut b.*,b"runtime_3a_init",&[state],1)}
+    else {run initialization(&mut b.*,source,tree,prefix,&c.members.asSlice()[initIndex],state,word,c.name,access.asSlice(),&mut at.*,&mut origins.*)}
   let initAction=run expose(&mut b.*,prefix,b"init",entryType,init,c.name,&mut origins.*)
   let initialState=run variable(&mut b.*,3)
   let balance=run variable(&mut b.*,2)

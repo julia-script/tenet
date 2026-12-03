@@ -65,8 +65,10 @@ def source_state(name, fields, account):
 
 
 def proposition(corpus, idx, case, state_name, field_count):
-    if case["children"] or case["logs"] or case["status"] not in ("success", "Revert"):
-        raise ValueError("expected one leaf frame terminating normally or with REVERT")
+    if case["children"] or case["logs"] or case["status"] not in ("success", "Revert", "WriteProtection"):
+        raise ValueError("unsupported leaf frame termination")
+    if case["status"] == "WriteProtection" and (not case["static"] or blob(corpus, case["output"])):
+        raise ValueError("malformed static write-protection receipt")
     create = case["kind"] == "create"
     address = case["address"]
     env = case["environment"]
@@ -74,7 +76,10 @@ def proposition(corpus, idx, case, state_name, field_count):
     after = state(corpus, case["after"], address)
     entered = state(corpus, case["at_entry"], address)
     funded = integer(entered, "balance")
-    reverted = case["status"] == "Revert"
+    # U.write represents an attempted static modification by Stop{Nil}.
+    # The source carries the failure and return data; the Cancun receipt
+    # separately records the exceptional halt and its gas consequence.
+    reverted = case["status"] != "success"
     expected_balance = integer(before, "balance") if reverted else funded
     if integer(after, "balance") != expected_balance:
         raise ValueError("unexpected receipt balance for a call-free action")
@@ -122,10 +127,12 @@ def main():
                 out.write(proposition(corpus, i, case, config.state, config.fields))
         subprocess.run([tenet, "kernel", book], check=True)
         if config.check_negative:
-            changed = next(c.copy() for c in corpus["cases"] if c["kind"] != "create"
-                           and c["status"] == "success" and blob(corpus, c["output"]))
+            changed = next(c.copy() for c in corpus["cases"] if c["kind"] != "create" and c["status"] == "success")
             raw = bytearray(blob(corpus, changed["output"]))
-            raw[-1] ^= 1
+            if raw:
+                raw[-1] ^= 1
+            else:
+                raw.append(1)
             changed["output"] = hashlib.sha256(raw).hexdigest()
             corpus["blobs"][changed["output"]] = raw.hex()
             with book.open("a") as out:
