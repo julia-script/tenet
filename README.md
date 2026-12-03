@@ -68,7 +68,7 @@ The ten standalone projects are `allowances`, `deposits`, `frame-context`, `reco
 | Law inspection | What it prints |
 | --- | --- |
 | `tenet laws CONTRACT.tenet` | Original declarations reachable through the contract and sibling law file’s imports, including helper bodies, records, interfaces, errors, events and annotations. Contract methods appear by signature. |
-| `tenet laws --core CONTRACT.tenet` | Each obligation’s kernel statement and the transitive types and bodies it reaches outside the SHA-256-pinned Base book. The source map identifies the original files. Inspection works before a proof is written. Projects outside the native frontend use Bun and the pinned Bend checkout. |
+| `tenet laws --core CONTRACT.tenet` | Each obligation’s kernel statement and the transitive types and bodies it reaches outside the SHA-256-pinned Base book. The source map identifies the original files. Inspection works before a proof is written. Add `-o claims.bendtt` to export the checked book. Each open claim has a separate type definition ending in `_7e_statement` and receives no proof. Projects outside the native frontend use Bun and the pinned Bend checkout. |
 
 A structured invariant binds one state parameter and the contract’s ETH balance, spelled `balance: U256`. Transition `from` and `to` bind their own state parameters, and `for` introduces a universal with its stated quantity. A state projection such as `s.owed` uses the type of `s`. Imported declarations retain their qualified names.
 
