@@ -8,6 +8,7 @@ import ../../base/runtime.bend as R
 import ../../base/abi.bend as ABI
 import ../../base/reply_bounds.bend as B
 import ./stretch.bend as L
+import ./premises.bend as P
 
 # Gas forwarding is outside F.Request. The separate Cancun test checks the
 # recipient's 2300 gas and revert bytes against DappHub WETH9. This book
@@ -17,6 +18,7 @@ type Account is Data:
 type Method is Data:
   Withdraw{amount: N.U256}
   Supply{}
+  Deposit{}
 def zero() -> N.U256: Word.zero(256n)
 def hold(s: Account,who: F.Address) -> N.U256:
   match s:
@@ -47,18 +49,30 @@ def withdraw(ok: Bool,+who: F.Address,+v: N.U256,s: Account,k: F.Bytes -> Accoun
         back => funds => r => B.deliver(Account,B.limit(),r,ack => received(who,v,back,funds,ack,k))}
 def action(+v: N.U256) -> C.Tx(Account,F.Bytes):
   +e => +s => +b => k => withdraw(eligible(e,s,b,v),U.caller(e),v,s,k)
+# The deposit arm is used by the concrete nested-frame witness below.
+def deposit_note(who: F.Address,v: N.U256) -> F.Log:
+  +sig = R.word_or(ABI.Abi.word(R.prefix(3791649988,R.prefix(2453472437,R.prefix(1509216922,R.prefix(2348575962,R.prefix(82533133,R.prefix(1011222353,R.prefix(3258985564,R.prefix(1556680860,Nil{}))))))))),zero())
+  F.Log{Con{sig,Con{R.wide(who),Nil{}}},R.bytes(v,Nil{})}
+def credit(s: Account,+who: F.Address,v: N.U256) -> Account:
+  match s:
+    case Ledger{+m,a}: Ledger{M.put(m,who,Word.add(256n,M.get(m,who),v)),a}
+def deposit(static: Bool,+who: F.Address,+v: N.U256,s: Account,b: N.U256,k: F.Bytes -> Account -> N.U256 -> F.Run<Account>) -> F.Run<Account>:
+  match static:
+    case True{}: F.Stop{Nil{}}
+    case False{}: F.Logged{deposit_note(who,v),k(Nil{},credit(s,who,v),b)}
 def method(call: Method) -> U.Method<Account>:
   match call:
     case Supply{}:
       U.Nonpayable{C.Tx.bind(Account,N.U256,F.Bytes,U.balance(Account),b => C.Tx.pure(Account,F.Bytes,R.bytes(b,Nil{})))}
     case Withdraw{v}: U.Nonpayable{action(v)}
+    case Deposit{}: U.Payable{+e => s => b => k => deposit(U.static(e),U.caller(e),C.pay(e),s,b,k)}
 def amount(w: Maybe<&2,N.U256>) -> Maybe<&2,Method>:
   match w:
     case Some{x}: Some{Withdraw{x}}
     case None{}: None{}
 def select(+id: Word(32n),+xs: F.Bytes) -> Maybe<&2,Method>:
   Bool.pick(Maybe<&2,Method>,Cmp.is_eq(Word.cmp(32n,id,R.bits(404098525))),Some{Supply{}},
-    Bool.pick(Maybe<&2,Method>,Cmp.is_eq(Word.cmp(32n,id,R.bits(773487949))),amount(ABI.Abi.word(xs)),None{}))
+    Bool.pick(Maybe<&2,Method>,Cmp.is_eq(Word.cmp(32n,id,R.bits(773487949))),amount(ABI.Abi.word(xs)),Bool.pick(Maybe<&2,Method>,Cmp.is_eq(Word.cmp(32n,id,R.bits(3504541104))),Some{Deposit{}},None{})))
 def decode(data: F.Bytes) -> Maybe<&2,Method>:
   R.selector(Maybe<&2,Method>,ABI.Abi.take(4n,data),select,None{})
 def entry(s: Account,b: N.U256,e: C.Env,d: F.Bytes) -> F.Run<Account>:
@@ -152,3 +166,38 @@ def proved_view(+e: C.Env,+d: F.Bytes,+s: Account,+b: N.U256,h: {Some{Supply{}} 
     checked(supply_law(paid(e)),entry(s,b,e,d),opening(e,d,s,b),b):
   shift(Maybe<&2,Method>,m => checked(supply_law(paid(e)),U.run(Account,U.decoded(Account,Method,m,method),e,s,b),opening(e,d,s,b),b),
     Some{Supply{}},decode(d),h,view_local(paid(e),e,d,s,b))
+
+def one() -> N.U256: Word.inc(256n,zero())
+def account() -> F.Address: Word.inc(160n,Word.zero(160n))
+def empty() -> Account: Ledger{M.empty(),None{}}
+def start() -> Account: credit(empty(),account(),one())
+def env(v: N.U256) -> C.Env: C.Env{account(),v,zero(),zero(),Word.zero(160n),zero(),False{}}
+def supply_data() -> F.Bytes: R.prefix(404098525,Nil{})
+def deposit_data() -> F.Bytes: R.prefix(3504541104,Nil{})
+def withdraw_data() -> F.Bytes: R.prefix(773487949,R.bytes(one(),Nil{}))
+
+# Forced ETH changes this view without minting any credit.
+def gift_commits() -> C.Valid(Account,entry,C.Forced{one(),C.EndBatch{}},empty(),zero(),C.Batch{},empty(),one()):
+  ({==},{==},{==})
+def gift_view() -> checked(supply_law(True{}),entry(empty(),one(),env(zero()),supply_data()),opening(env(zero()),supply_data(),empty(),one()),one()):
+  proved_view(env(zero()),supply_data(),empty(),one(),{==})
+
+# S1 omits the stipend and consequently overapproximates the permitted callbacks.
+# In this model the receiver deposits one during the withdrawal of one.
+def deposit_batch() -> C.Script<Account>:
+  C.Invoke{env(one()),deposit_data(),start(),one(),C.SkipLog{C.ReturnFrame{}},C.EndBatch{}}
+def withdrawal_frame() -> C.Script<Account>:
+  C.PaidBack{start(),one(),zero(),Nil{},deposit_batch(),C.SkipLog{C.ReturnFrame{}}}
+def nested_exec() -> C.Valid(Account,entry,withdrawal_frame(),start(),one(),C.Frame{entry(start(),one(),env(zero()),withdraw_data())},start(),one()):
+  ({==},({==},({==},{==}),({==},{==})),{==},({==},{==}))
+def schedule() -> F.Schedule<Account>:
+  F.Succeed{start(),one(),Nil{},F.Tick{F.EndSchedule{}}}
+def wrong(result: Maybe<&2,F.Account<Account>>) -> Type:
+  match result:
+    case Some{F.Acct{s,b}}: {hold(s,account()) == zero() : N.U256}
+    case None{}: Unit
+def low(w: N.U256) -> Bool:
+  match w:
+    case WCon{bit,rest}: bit
+def whole_call_refuted(h: wrong(F.finish(Account,schedule(),one(),entry(start(),one(),env(zero()),withdraw_data())))) -> Empty:
+  P.incompatible(Equal.cong(N.U256,Bool,low,one(),zero(),h))
