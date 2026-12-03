@@ -69,6 +69,7 @@ The ten standalone projects are `allowances`, `deposits`, `frame-context`, `reco
 
 | Implementation | Checked behavior |
 | --- | --- |
+| Base source elaboration | Silk reads the original definitions of Empty, Unit, Bool, Cmp, Nat, Boolean and natural arithmetic, List, Maybe, Sigma, Pair and Exists. Both kernels compare 30 elaborated definitions to the pinned source frontend. [Source declarations](base/foundation.tenet) · [Equivalence check](tools/check-base-source.py) |
 | [Binary arithmetic](base/numbers.bend) and [algebra](base/algebra.bend) | Canonical binary naturals, checked U256 addition with live fit evidence, a word-to-number bridge, binary addition commutativity and associativity, and concrete max-word boundaries |
 | [Storage trie](base/storage.bend) and [sum theorem](base/sums.bend) | Sparse depth-indexed lookup, replacement and deletion. For any update, the new sum plus the old value equals the old sum plus the new value |
 | [Binary subtraction and order](base/debits.bend), [cancellation](base/cancel.bend), and [vault accounting](base/accounts.bend) | Live subtraction evidence relates the EVM word result to unbounded binary arithmetic. Exact deposit and withdrawal totals and unchanged balances for other keys follow from the trie update theorem |
