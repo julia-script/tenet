@@ -61,10 +61,8 @@ def main():
             if "\n" not in body:
                 symbols.append(symbol + ".efq")
         else:
-            header = body.split(":\n", 1)[0]
-            params = re.search(r"\((.*)\) ->", header)[1]
-            args = ",".join(arg.split(":")[0].strip().lstrip("+-") for arg in params.split(","))
-            probes.append(header.replace("def " + name + "(", f"def probe{i}(") + f": {name}({args})")
+            header, arguments = library_source_parity.function_signature(body[len("def " + name):])
+            probes.append(f"def probe{i}" + header + f": {name}({','.join(arguments)})")
             wrapper_probes[symbol] = f"probe{i}"
     probes.extend([
         "def sub() -> {Nat.sub(4n,2n) == 2n : Nat}: {==}",
