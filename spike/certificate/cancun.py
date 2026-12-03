@@ -1,4 +1,8 @@
 """Run the independently lowered sample terms as actual Cancun creation and runtime code."""
+import json
+from pathlib import Path
+
+from generate import compile_term
 from eth.constants import BLANK_ROOT_HASH
 from eth.db.atomic import AtomicDB
 from eth.vm.execution_context import ExecutionContext
@@ -136,7 +140,25 @@ def vault_checks():
             assert state.get_storage(lender, token_slot) == (2 if x.is_error else 1)
 
 
+def generated_writes():
+    for terms in ("writes.json", "holdout.json"):
+        for name, writes in json.loads((Path(__file__).parent / terms).read_text()).items():
+            _, code = compile_term(name, writes)
+            state = world()
+            sender, target = account(41), account(42)
+            state.set_balance(sender, 100)
+            ctx = BaseTransactionContext(0, sender)
+            for value in (1, 17):
+                result = state.computation_class.apply_message(
+                    state, Message(500_000, target, sender, value, b"", code), ctx)
+                assert not result.is_error and result.output == b""
+                expected = {write["slot"]: value if write["value"] == "payment" else write["value"]
+                            for write in writes}
+                assert all(state.get_storage(target,k) == v for k,v in expected.items())
+
+
 if __name__ == "__main__":
+    generated_writes()
     constructor_checks()
     bytes_checks()
     vault_checks()
