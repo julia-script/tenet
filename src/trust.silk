@@ -1,0 +1,255 @@
+//! Reachability over resolved declarations, before erasure. A declaration's
+//! signature and its implementation are both edges; proofs share their law's
+//! node. The bootstrap adapter supplies the same facts as the native frontend.
+import decimal { number }
+import json_text { quoted }
+import syntax { equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u64
+import silk.num.usize
+import silk.text.string { String }
+
+pub struct Node {
+  pub key:Bytes, pub name:Bytes, pub module:usize, pub owner:Bytes,
+  pub kind:Bytes, pub root:bool, pub deployed:bool, pub law:bool, pub spec:bool,
+  pub base:bool, pub impure:bool, pub concrete:bool, pub refs:List<usize>,
+}
+
+pub fn node() -> Node {
+  return Node{key:Bytes.make(),name:Bytes.make(),module:usize.MAX,owner:Bytes.make(),kind:Bytes.make(),
+    root:false,deployed:false,law:false,spec:false,base:false,impure:false,concrete:false,refs:List<usize>.make()}
+}
+
+pub struct Decision {pub report:Bytes,pub actions:Bytes,pub error:Bytes}
+pub enum GraphError { Invalid }
+
+effect fn boolean(record:&Value,name:string) -> bool ! GraphError {
+  if let Option<&Value>.Some{value:v}=Json.field(record,name) {
+    if let Value.Bool{value:flag}=&v.* {return flag}
+  }
+  fail GraphError.Invalid
+}
+effect fn stringField(record:&Value,name:string) -> Bytes ! GraphError | OutOfMemoryError ? &mut Allocator {
+  if let Option<string>.Some{value:v}=Json.asString(Json.field(record,name)) {return run Bytes.copy(String.utf8Bytes(v))}
+  fail GraphError.Invalid
+}
+
+/// Decode the bootstrap adapter's resolved graph, rejecting missing facts and
+/// out-of-range edges. Node IDs are internal to this one frontend run.
+pub effect fn fromFrontend(value:&Value) -> List<Node> ! GraphError | OutOfMemoryError ? &mut Allocator {
+  let mut nodes=List<Node>.make()
+  if let Value.Array{values:rows}=&value.* {
+    let mut i:usize=0
+    while i<rows.length() {
+      let row=&rows.asSlice()[i]
+      let mut item=node()
+      item.key=run stringField(row,"key")
+      item.name=run stringField(row,"name")
+      item.kind=run stringField(row,"kind")
+      if let Option<u64>.Some{value:index}=Json.asU64(Json.field(row,"module")) {item.module=u64.toUsize(index)}
+      else {item.owner=run stringField(row,"module")}
+      item.root=run boolean(row,"root")
+      item.deployed=run boolean(row,"deployed")
+      item.law=run boolean(row,"law")
+      item.spec=run boolean(row,"spec")
+      item.base=run boolean(row,"base")
+      item.impure=run boolean(row,"impure")
+      item.concrete=run boolean(row,"concrete")
+      let refs=Json.field(row,"refs")
+      if let Option<&Value>.Some{value:list}=refs {
+        if let Value.Array{values:ids}=&list.* {
+          let mut j:usize=0
+          while j<ids.length() {
+            let id=Json.asU64(Option<&Value>.some(&ids.asSlice()[j])).unwrapOr(u64.MAX)
+            if id>=usize.toU64(rows.length()) {fail GraphError.Invalid}
+            run item.refs.append(u64.toUsize(id))
+            j=j+1
+          }
+        } else {fail GraphError.Invalid}
+      } else {fail GraphError.Invalid}
+      run nodes.append(move item)
+      i=i+1
+    }
+  } else {fail GraphError.Invalid}
+  return move nodes
+}
+
+effect fn visit(seed:&[usize],nodes:&[Node],users:&[List<usize>],back:bool) -> List<bool> ! OutOfMemoryError ? &mut Allocator {
+  let mut reached=List<bool>.make()
+  run reached.appendRepeated(false,nodes.length)
+  let mut pending=List<usize>.make()
+  run pending.appendSlice(seed)
+  while pending.length()!=0 {
+    let current=pending.get(pending.length()-1)
+    drop pending.pop()
+    if !reached.get(current) {
+      reached.set(current,true)
+      let edges=if back {users[current].asSlice()} else {nodes[current].refs.asSlice()}
+      run pending.appendSlice(edges)
+    }
+  }
+  return move reached
+}
+
+fn less(a:&[u8],b:&[u8]) -> bool {
+  let mut i:usize=0
+  while i<a.length && i<b.length {
+    if a[i]!=b[i] {return a[i]<b[i]}
+    i=i+1
+  }
+  return a.length<b.length
+}
+
+effect fn ordered(ids:&mut List<usize>,id:usize,nodes:&[Node],laws:bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i=ids.length()
+  run ids.append(id)
+  while i>0 {
+    let prev=ids.get(i-1)
+    let a=&nodes[id]
+    let b=&nodes[prev]
+    let before=if !laws {less(a.key.asSlice(),b.key.asSlice())}
+      else if a.module!=b.module {a.module<b.module} else {less(a.name.asSlice(),b.name.asSlice())}
+    if !before {break}
+    ids.set(i,prev)
+    i=i-1
+  }
+  ids.set(i,id)
+}
+
+effect fn identity(item:&Node,out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"{\"kind\":")
+  run quoted(&mut out.*,item.kind.asSlice())
+  run out.append(b",\"module\":")
+  if item.module==usize.MAX {run quoted(&mut out.*,item.owner.asSlice())}
+  else {run number(&mut out.*,item.module)}
+  run out.append(b",\"name\":")
+  run quoted(&mut out.*,item.name.asSlice())
+}
+
+effect fn listKey(out:&mut Bytes,key:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  if out.length()>1 {run out.append(b",")}
+  run quoted(&mut out.*,key)
+}
+
+/// Each comparison obligation is an additional root. Its trusted declarations
+/// must already be present in the original build's ceiling.
+pub effect fn decide(nodes:&[Node],allow:bool,comparison:bool,ceiling:&mut List<Bytes>) -> Decision ! OutOfMemoryError ? &mut Allocator {
+  let mut decision=Decision{report:run Bytes.copy(b"["),actions:Bytes.make(),error:Bytes.make()}
+  let mut roots=List<usize>.make()
+  let mut deployed=List<usize>.make()
+  let mut laws=List<usize>.make()
+  let mut promises=List<usize>.make()
+  let mut impure=List<usize>.make()
+  let mut users=List<List<usize>>.make()
+  let mut i:usize=0
+  while i<nodes.length {
+    run users.append(List<usize>.make())
+    let n=&nodes[i]
+    if n.root {run roots.append(i)}
+    if n.deployed {run deployed.append(i)}
+    if n.law {run ordered(&mut laws,i,nodes,true)}
+    if n.kind.length()!=0 {run ordered(&mut promises,i,nodes,false)}
+    if n.impure {run impure.append(i)}
+    i=i+1
+  }
+  i=0
+  while i<nodes.length {
+    let mut j:usize=0
+    while j<nodes[i].refs.length() {
+      let id=nodes[i].refs.get(j)
+      run users.asMutSlice()[id].append(i)
+      j=j+1
+    }
+    i=i+1
+  }
+  let live=run visit(deployed.asSlice(),nodes,users.asSlice(),false)
+  i=0
+  while i<nodes.length {
+    if nodes[i].spec && live.get(i) {
+      let callers=run visit(&[i],nodes,users.asSlice(),true)
+      run decision.error.append(b"deployed definition ")
+      let mut d:usize=0
+      while d<deployed.length() {
+        let id=deployed.get(d)
+        if callers.get(id) {run decision.error.append(nodes[id].key.asSlice())
+          run decision.error.append(b" ")}
+        d=d+1
+      }
+      run decision.error.append(b"reaches @spec ")
+      run decision.error.append(nodes[i].key.asSlice())
+      return move decision
+    }
+    i=i+1
+  }
+  let reached=run visit(roots.asSlice(),nodes,users.asSlice(),false)
+  let affected=run visit(promises.asSlice(),nodes,users.asSlice(),true)
+  let impureCallers=run visit(impure.asSlice(),nodes,users.asSlice(),true)
+  let mut ordinary=run Bytes.copy(b"[")
+  let mut prune=run Bytes.copy(b"[")
+  i=0
+  while i<nodes.length {
+    let item=&nodes[i]
+    if !item.base && affected.get(i) && !reached.get(i) {run listKey(&mut prune,item.key.asSlice())}
+    if allow && item.concrete && reached.get(i) && !impureCallers.get(i) {run listKey(&mut ordinary,item.key.asSlice())}
+    i=i+1
+  }
+  run decision.actions.append(b"{\"ordinary\":")
+  run decision.actions.append(ordinary.asSlice())
+  run decision.actions.append(b"],\"prune\":")
+  run decision.actions.append(prune.asSlice())
+  run decision.actions.append(b"]}")
+  let mut missing=false
+  i=0
+  while i<promises.length() {
+    let id=promises.get(i)
+    i=i+1
+    if !reached.get(id) {continue}
+    let item=&nodes[id]
+    if equal(item.kind.asSlice(),b"unfilled law") {missing=true}
+    let mut key=Bytes.make()
+    run identity(item,&mut key)
+    if comparison {
+      let mut k:usize=0
+      while k<ceiling.length() && !equal(key.asSlice(),ceiling.asSlice()[k].asSlice()) {k=k+1}
+      if k==ceiling.length() {
+        run decision.error.append(b"comparison book introduced an unrecorded trust dependency: ")
+        run decision.error.append(item.key.asSlice())
+        return move decision
+      }
+    }
+    if decision.report.length()>1 {run decision.report.append(b",")}
+    run decision.report.append(key.asSlice())
+    if !comparison {run ceiling.append(move key)}
+    run decision.report.append(b",\"laws\":[")
+    let dependents=run visit(&[id],nodes,users.asSlice(),true)
+    let mut first=true
+    let mut j:usize=0
+    while j<laws.length() {
+      let law=laws.get(j)
+      if dependents.get(law) {
+        if !first {run decision.report.append(b",")}
+        run decision.report.append(b"{\"module\":")
+        run number(&mut decision.report,nodes[law].module)
+        run decision.report.append(b",\"name\":")
+        run quoted(&mut decision.report,nodes[law].name.asSlice())
+        run decision.report.append(b"}")
+        first=false
+      }
+      j=j+1
+    }
+    run decision.report.append(b"]}")
+  }
+  run decision.report.append(b"]")
+  if missing {
+    run decision.error.append(b"unfilled proof in the source book: ")
+    run decision.error.append(decision.report.asSlice())
+  } else if decision.report.length()>2 && !allow {
+    run decision.error.append(b"build reaches declarations requiring --allow-unsafe: ")
+    run decision.error.append(decision.report.asSlice())
+  }
+  return move decision
+}
