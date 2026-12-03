@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Check unmodified dependent proof spikes and each reference declaration in both kernels."""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(command, cwd, env=None, rejected=None):
+    out = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, timeout=180)
+    report = out.stdout + out.stderr
+    if rejected is None:
+        assert out.returncode == 0, (command, report)
+    else:
+        assert out.returncode == 1 and rejected in report, (command, report)
+    return report
+
+
+def definitions(path):
+    return {key: rest.rsplit(" =\n", 1) for key, rest in
+            (row.split(" : ", 1) for row in path.read_text().strip().split("\n\n"))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tenet", type=Path, required=True)
+    parser.add_argument("--bend", type=Path, required=True)
+    args = parser.parse_args()
+    tenet = args.tenet.resolve()
+    frontend = ["bun", args.bend.resolve() / "bend2/main.ts"]
+    pinned = ["bun", ROOT / "runtime/verifier.mjs"]
+    offline = {**os.environ, "PATH": "/nonexistent", "TENET_BENDTT": "/nonexistent/bendtt"}
+    offline.pop("TENET_BEND", None)
+    with tempfile.TemporaryDirectory() as work:
+        d = Path(work)
+        source = ROOT / "spike/transition.bend"
+        run([tenet, "prove", "--check-only", source], d, offline)
+        native = d / "native.bendtt"
+        reference = d / "reference.bendtt"
+        run([tenet, "prove", "--verdict", source, "-o", native], d)
+        run([*frontend, source, "-o", reference], d)
+        run([*pinned, reference], d)
+        got, expected = definitions(native), definitions(reference)
+        roots = {name.replace("_", "__") for name in re.findall(
+            r"^(?:def|type|law) ([\w.]+)", source.read_text(), re.M)}
+        assert roots <= expected.keys() <= got.keys()
+        # Comparing bodies under binders covers each arithmetic lemma and the
+        # full original theorem. Both kernels must check every added equality.
+        equalities = []
+        for i, (key, (ty, body)) in enumerate(expected.items()):
+            equalities.append(f"same{i} : {{{got[key][1].strip()} == {body.strip()} : {ty}}} =\n  {{==}}")
+        equivalent = d / "equivalent.bendtt"
+        equivalent.write_text(native.read_text() + "\n\n".join(equalities) + "\n")
+        run([tenet, "kernel", equivalent], d)
+        run([*pinned, equivalent], d)
+        negative = d / "negative.bend"
+        bad = source.read_text().replace("LE.succ(a1, b1, h)", "match h:")
+        assert bad != source.read_text()
+        negative.write_text(bad)
+        run([tenet, "prove", "--check-only", negative], d, offline, "rejected LE.succ")
+        run([*frontend, negative, "--check-only"], d, rejected="LE.succ")
+        print(f"{source.name}: {len(roots)} named roots and {len(equalities)} checked definition equalities")
+
+
+if __name__ == "__main__":
+    main()
