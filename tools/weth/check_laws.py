@@ -24,6 +24,7 @@ def main():
         root = Path(folder)
         source = root / "weth.tenet"
         source.write_bytes(original)
+        shutil.copyfile(HERE / "solvency.tenet", root / "solvency.tenet")
         positive = root / "withdraw.tenet"
         shutil.copyfile(HERE / positive.name, positive)
         subprocess.run([tenet, "prove", "--verdict", positive], check=True)
