@@ -43,8 +43,8 @@ def install(runtime):
     return code.image()
 
 
-def move_temporary_across_call(runtime):
-    """Restore an unrelated storage slot immediately after the child returns."""
+def altered_boundary(runtime, extra_failure_log=False):
+    """Change one callback or reverted event prefix while preserving the receipt."""
     code = Code()
     ops = list(scalar["instructions"](runtime))
     for i, (pc, op, imm) in enumerate(ops):
@@ -53,11 +53,15 @@ def move_temporary_across_call(runtime):
         elif imm and i+1 < len(ops) and ops[i+1][1] in (0x56, 0x57):
             code.emit(("address", int.from_bytes(imm, "big")))
         else:
-            if op == 0x5a:
+            if op == 0x5a and not extra_failure_log:
                 code.emit(("MSTORE", 0x900, ("SLOAD", 17)))
                 code.emit(("SSTORE", 17, 88))
+            if op == 0x3e and extra_failure_log:
+                code.emit(0)
+                code.emit(0)
+                code.raw.append(0xa0)
             code.raw.extend(bytes([op]) + imm)
-            if op == 0xf1:
+            if op == 0xf1 and not extra_failure_log:
                 code.emit(("SSTORE", 17, ("MLOAD", 0x900)))
     return code.image()
 
@@ -80,7 +84,13 @@ def withdraw(runtime, status, length, *, amount=9, funded=23, handoff_extra=5):
     child.emit(("RETURN" if status else "REVERT", 31, length))
     state.set_code(sender, child.image())
     at_child = []
+    attempted_logs = []
     class Observed(state.computation_class):
+        def add_log_entry(self, account, topics, data):
+            if account == vault:
+                attempted_logs.append((account, topics, data))
+            return super().add_log_entry(account, topics, data)
+
         @classmethod
         def apply_computation(cls, state, msg, tx, parent_computation=None):
             if parent_computation is not None:
@@ -116,6 +126,7 @@ def withdraw(runtime, status, length, *, amount=9, funded=23, handoff_extra=5):
         assert res.is_error and type(res.error).__name__ == "Revert"
         assert res.output == (result_bytes if affordable and not status and length <= 4096 else b"")
         assert not res.get_log_entries()
+    assert tuple(attempted_logs) == res.get_log_entries()
     spent = amount if good else 0
     assert (state.get_storage(vault, key), state.get_storage(vault, 0), state.get_storage(vault,17),
             state.get_balance(vault), state.get_balance(sender)) == (14-spent, 23-spent, 5, funded-spent, 11+spent)
@@ -134,6 +145,8 @@ def main():
         out = d / "image.json"
         process(tool, ["lower-book", book, "-o", out], True)
         doc = json.loads(out.read_bytes())
+        assert any("same gas-forwarding policy" in assumption
+                   for assumption in doc["manifest"]["assumptions"])
         c, r = (bytes.fromhex(doc[k][2:]) for k in ("bytecode", "deployedBytecode"))
         assert r.count(LIMIT) == 1
         alternate = r.replace(LIMIT, ALTERNATE)
@@ -150,7 +163,7 @@ def main():
         (call,) = [pc for pc, op, _ in scalar["instructions"](r) if op == 0xf1]
         (copy,) = [pc for pc, op, _ in scalar["instructions"](r) if op == 0x3e]
         assert r[call-1] == 0x5a
-        temporary = move_temporary_across_call(r)
+        temporary = altered_boundary(r)
         # The entire final state, output and receipt still agree. Only an
         # observer suspended at the call can distinguish this extra slot.
         withdraw(temporary, True, 0, handoff_extra=88)
@@ -161,6 +174,7 @@ def main():
             (r.replace(LIMIT, bytes.fromhex("6110013d1115")), False, 4097),
             (r[:copy]+b"\x37"+r[copy+1:], False, 31),
             (temporary, True, 0),
+            (altered_boundary(r, extra_failure_log=True), False, 17),
         ]
         for changed, status, length in mutants:
             try:
@@ -181,7 +195,7 @@ def main():
         process(tool, ["kernel", changed], True)
         process(tool, ["lower-book", changed, "-o", out], False, "unauthenticated")
         print("Two Vault layouts matched all 95 frozen roots and their children; "
-              "28 direct reply/gas/balance cases, six altered calls and one changed primitive checked.")
+              "28 direct reply/gas/balance cases, seven altered calls or reverted event prefixes and one changed primitive checked.")
 
 
 if __name__ == "__main__":
