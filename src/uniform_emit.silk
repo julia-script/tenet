@@ -5,6 +5,7 @@ import flat { Flat, Fact, Operator }
 import uniform_semantics { Contract, Method, EMPTY_RESULT, isAddress }
 import word { Word }
 import silk.collections.list { List }
+import silk.collections.slice { Slice }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
 import silk.num.usize
@@ -75,7 +76,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
     match p.nodes.get(i) {
       Flat.Parameter{index} => {if u32.toUsize(index)>=p.parameters {fail AssemblyError.InvalidProgram}}
       Flat.Constant{..} => {}
-      Flat.Environment{fact} => {if fact!=Fact.Value && fact!=Fact.Caller {fail AssemblyError.InvalidProgram}}
+      Flat.Environment{fact} => {if fact!=Fact.Value && fact!=Fact.Caller && fact!=Fact.Balance {fail AssemblyError.InvalidProgram}}
       Flat.MappingSlot{key,base} => {if used {
         run mark(&mut live,key,i)
         run mark(&mut live,base,i)
@@ -144,7 +145,7 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           run readArgument(&mut code.*,u32.toUsize(index),creating,runtimeSize,i*32)
         }
         Flat.Constant{value} => {run code.append(Instruction.Push{value:value})}
-        Flat.Environment{fact} => {run op(&mut code.*,if fact==Fact.Value {Opcode.Callvalue} else {Opcode.Caller})}
+        Flat.Environment{fact} => {run op(&mut code.*,if fact==Fact.Value {Opcode.Callvalue} else if fact==Fact.Balance {Opcode.Selfbalance} else {Opcode.Caller})}
         Flat.MappingSlot{key,base} => {
           run readLocal(&mut code.*,key)
           run push(&mut code.*,n*32)
@@ -265,8 +266,26 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
     }
     i=i+1
   }
-  if creating {if m.result!=EMPTY_RESULT {fail AssemblyError.InvalidProgram}
+  if creating {if m.result!=EMPTY_RESULT || m.literalResult.length()!=0 {fail AssemblyError.InvalidProgram}
     return}
+  if m.literalResult.length()!=0 {
+    if m.result!=EMPTY_RESULT {fail AssemblyError.InvalidProgram}
+    let bytes=m.literalResult.asSlice()
+    let mut offset:usize=0
+    while offset<bytes.length {
+      let mut word:[u8;32]=[0;32]
+      let left=bytes.length-offset
+      Slice.copyInto(&mut word,0,Slice.view(bytes,offset,if left<32 {left} else {32}))
+      run code.append(Instruction.Push{value:Word.fromBytes(&word)})
+      run push(&mut code.*,offset)
+      run op(&mut code.*,Opcode.Mstore)
+      offset=offset+32
+    }
+    run push(&mut code.*,bytes.length)
+    run push(&mut code.*,0)
+    run op(&mut code.*,Opcode.Return)
+    return
+  }
   if m.result==EMPTY_RESULT {run op(&mut code.*,Opcode.Stop)}
   else {
     run push(&mut code.*,32)

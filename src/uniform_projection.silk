@@ -193,6 +193,7 @@ effect fn arithmetic(c:&mut Core,b:&Book,t:usize,symbols:&[Symbol],cells:&[u32],
   if depth>=256 {fail ProjectionError.Unsupported}
   let term=run whnf(&mut c.*,t,&mut fuel.*)
   let node=c.nodes.get(term)
+  if node.op==K.VAR && node.a==symbols.length+7 {return run p.add(Flat.Environment{fact:Fact.Balance})}
   if node.op==K.VAR && node.a<symbols.length {
     if symbols[node.a].mapping {fail ProjectionError.Unsupported}
     return symbols[node.a].id
@@ -240,6 +241,29 @@ effect fn arithmetic(c:&mut Core,b:&Book,t:usize,symbols:&[Symbol],cells:&[u32],
   let x=run arithmetic(&mut c.*,b,a.args[1],symbols,cells,width,depth+1,&mut fuel.*,&mut p.*)
   let y=run arithmetic(&mut c.*,b,a.args[2],symbols,cells,width,depth+1,&mut fuel.*,&mut p.*)
   return run p.apply(op,&[x,y])
+}
+
+// A closed byte sequence may use any kernel-checked arithmetic. Evaluate it
+// directly, independently of the symbolic word primitives kept opaque elsewhere.
+effect fn literalResult(c:&mut Core,b:&Book,output:usize,unit:usize,fuel:&mut usize) -> Bytes ! Error ? &mut Allocator {
+  if c.free.get(output)!=0 {fail ProjectionError.Unsupported}
+  let mode=Eval.Mode{rigid:false,closed:false,transparent:true}
+  let mut bytes=Bytes.make()
+  let mut next=output
+  while true {
+    let head=run Eval.head(&mut c.*,mode,&mut fuel.*,next)
+    if empty(&c.*,b,head,b"Nil") {return move bytes}
+    let n=run asNode(&c.*,head,K.TUP)
+    if bytes.length()>=4096 || !named(&c.*,b,n.a,K.LAB,b"Con") {fail ProjectionError.Unsupported}
+    let firstHead=run Eval.head(&mut c.*,mode,&mut fuel.*,n.b)
+    let first=run asNode(&c.*,firstHead,K.TUP)
+    let restHead=run Eval.head(&mut c.*,mode,&mut fuel.*,first.b)
+    let rest=run asNode(&c.*,restHead,K.TUP)
+    if rest.b!=unit {fail ProjectionError.Unsupported}
+    let byte=run W.readWidth(&mut c.*,b,first.a,8,&mut fuel.*)
+    run bytes.append(&[byte.lowByte(0)])
+    next=rest.a
+  }
 }
 
 // Read the actual checked F.Log constructor, including the ordering of both
@@ -488,13 +512,19 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
          !(run same(&mut c.*,done.args[2],bal,&mut fuel.*)) {fail ProjectionError.Unsupported}
       let output=run whnf(&mut c.*,done.args[0],&mut fuel.*)
       let mut result=EMPTY_RESULT
+      let mut literal=Bytes.make()
       if !empty(&c.*,b,output,b"Nil") {
-        let encoded=run application(&c.*,b,output,b"runtime_3a_bytes",2)
-        let rest=run whnf(&mut c.*,encoded.args[1],&mut fuel.*)
-        if !empty(&c.*,b,rest,b"Nil") {fail ProjectionError.Unsupported}
-        result=run arithmetic(&mut c.*,b,encoded.args[0],symbols.asSlice(),cells.asSlice(),r.width,0,&mut fuel.*,&mut program)
+        let node=c.nodes.get(output)
+        if node.op==K.APP && c.nodes.get(node.a).op==K.APP && named(&c.*,b,c.nodes.get(node.a).a,K.REF,b"runtime_3a_bytes") {
+          let encoded=run spine(&c.*,output,2)
+          let rest=run whnf(&mut c.*,encoded.args[1],&mut fuel.*)
+          if empty(&c.*,b,rest,b"Nil") {
+            result=run arithmetic(&mut c.*,b,encoded.args[0],symbols.asSlice(),cells.asSlice(),r.width,0,&mut fuel.*,&mut program)
+          }
+        }
+        if result==EMPTY_RESULT {literal=run literalResult(&mut c.*,b,output,r.unit,&mut fuel.*)}
       }
-      return Method{selector:selector,payable:payable,addresses:addresses,padded:padded,value:move program,result:result}
+      return Method{selector:selector,payable:payable,addresses:addresses,padded:padded,value:move program,result:result,literalResult:move literal}
     }
     let step=run spine(&c.*,term,6)
     if step.args[0]!=r.state || !(run same(&mut c.*,step.args[2],env,&mut fuel.*)) ||
@@ -571,6 +601,7 @@ effect fn argumentSpine(c:&Core,book:&Book,call:usize,first:usize) -> Decoded ! 
     clause=(run asNode(c,(run asNode(c,decoder.args[2],K.LAM)).a,K.LAM)).a
     arity=arity+1
   }
+  if arity==0 && c.nodes.get(clause).op==K.TUP {padded=true}
   let selected=if padded {
     let some=run asNode(c,clause,K.TUP)
     if !named(c,book,some.a,K.LAB,b"Some") {fail ProjectionError.Unsupported}
@@ -661,6 +692,8 @@ pub effect fn projectAt(book:&Book,prefix:&[u8],site:&mut Site) -> Contract ! Er
   if distinctGasPolicies && W.nameId(book,b"uniform_3a_guard")!=K.NONE {run stop(&mut c,book,b"uniform_3a_guard")}
   if distinctGasPolicies && W.nameId(book,b"Cmp.is__le")!=K.NONE {run stop(&mut c,book,b"Cmp.is__le")}
   if distinctGasPolicies && W.nameId(book,b"Word.cmp")!=K.NONE {run stop(&mut c,book,b"Word.cmp")}
+  // All opaque protocol boundaries are in place before caching reductions.
+  c.memoizeClosedHeads=true
   let mut initial=emptyInitializer()
   let initializer=run body(&c,book,key_init.asSlice())
   if c.nodes.get(initializer).op==K.LAM {
@@ -674,7 +707,7 @@ pub effect fn projectAt(book:&Book,prefix:&[u8],site:&mut Site) -> Contract ! Er
     let arguments=run argumentSpine(&c,book,ctor.args[1],decoder.a)
     if arguments.padded {fail ProjectionError.Unsupported}
     initial=run specialize(&mut c,book,&record,ctor.args[3],arguments.tag,arguments.arity,arguments.addresses,0,false,false,&mut fuel)
-    if initial.result!=EMPTY_RESULT {fail ProjectionError.Unsupported}
+    if initial.result!=EMPTY_RESULT || initial.literalResult.length()!=0 {fail ProjectionError.Unsupported}
   } else if (run application(&c,book,initializer,b"runtime_3a_init",1)).args[0]!=state {fail ProjectionError.Unsupported}
   run observation(&c,book,key_observed_entry.asSlice(),key_entry.asSlice(),state)
   run observation(&c,book,key_observed_init.asSlice(),key_init.asSlice(),state)
