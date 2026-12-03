@@ -1,3 +1,5 @@
+import uniform_validator as UniformValidator
+import uniform_semantics as US
 import scalar { ScalarKind }
 import map_keys { Shape, Key, Name }
 import silk.num.u8
@@ -1064,4 +1066,40 @@ effect fn observedInvariant() -> () ! FormatError | CheckError | PropertyError |
 test effect fn rejectedObservedInvariant() -> () ! FormatError | CheckError | PropertyError | VmError | AssertionError<'static> | OutOfMemoryError {
   let mut allocator=Allocator.systemAllocatorProvider()
   run observedInvariant() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn scalarTranslation() -> () ! AssertionError<'static> | OutOfMemoryError ? &mut Allocator {
+  let mut p=Program.make()
+  p.parameters=2
+  let x=run p.add(Flat.Parameter{index:0})
+  let y=run p.add(Flat.Parameter{index:1})
+  let difference=run p.apply(Operator.Sub,&[x,y])
+  let mut contract=US.Contract{methods:List<US.Method>.make()}
+  run contract.methods.append(US.Method{selector:2841425911,payable:false,value:move p,result:difference})
+  // Hand-assembled with a shared reject block and an unaligned output store.
+  let code=b"\x34\x61\x00\x1c\x57\x60\x04\x36\x10\x61\x00\x1c\x57\x63\xa9\x5c\xb7\xf7\x5f\x35\x60\xe0\x1c\x14\x61\x00\x20\x57\x5b\x5f\x5f\xfd\x5b\x60\x44\x36\x14\x15\x61\x00\x1c\x57\x60\x24\x35\x60\x04\x35\x03\x60\x07\x52\x60\x20\x60\x07\xf3"
+  let prefix=b"\x34\x61\x00\x1c\x57\x61\x00\x59\x38\x14\x15\x61\x00\x1c\x57\x60\x39\x61\x00\x20\x60\x07\x39\x60\x39\x60\x07\xf3\x5b\x5f\x5f\xfd"
+  let mut image=run Bytes.copy(prefix)
+  run image.append(code)
+  run Testing.expect(run UniformValidator.verify(&contract,image.asSlice(),code),"all scalar calldata, value and constructor-tail partitions")
+  // Selector, ABI length, argument load, arithmetic, payability and revert.
+  let offsets:[usize;6]=[14,34,43,48,0,31]
+  let values:[u8;6]=[0xa8,67,4,1,0x36,0xf3]
+  let mut i:usize=0
+  while i<offsets.length {
+    let mut changed=run Bytes.copy(code)
+    let bytes=changed.asMutSlice()
+    bytes[offsets[i]]=values[i]
+    let mut altered=run Bytes.copy(prefix)
+    run altered.append(changed.asSlice())
+    run Testing.expect(!(run UniformValidator.verify(&contract,altered.asSlice(),changed.asSlice())),"reject changed runtime semantics")
+    i=i+1
+  }
+  let mutated=image.asMutSlice()
+  mutated[8]=0x36
+  run Testing.expect(!(run UniformValidator.verify(&contract,image.asSlice(),code)),"constructor compares image size including appended arguments")
+}
+test effect fn generalScalarTranslation() -> () ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator=Allocator.systemAllocatorProvider()
+  run scalarTranslation() |> Effect.provideMut<Allocator>(&mut allocator)
 }
