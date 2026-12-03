@@ -108,7 +108,8 @@ def main():
                 pool.flush(out)
                 out.write(f"QueryCase{i} : {{{left} == {receipt} : (AnchorReceipt -Queries)}} = {{==}}\n")
         subprocess.run([tenet, "kernel", book], check=True)
-        subprocess.run(["bun", HERE.parent / "runtime/verifier.mjs", book], check=True)
+        official = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
+        subprocess.run([official, book], check=True)
         for old, new in [("Asset.balanceOf(Tx.address())","Asset.transfer(Tx.address(),1)"),
                          ("Factory.feeTo()", "Factory.missing()"), ("b0: U256 <-", "b0: Address <-"),
                          ("Asset.balanceOf(Tx.address())", "Asset.balanceOf(True{})")]:
