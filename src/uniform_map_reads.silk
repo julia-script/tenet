@@ -7,7 +7,7 @@ import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
 import silk.num.usize
 
-pub struct Snapshot {pub term:usize,pub depth:usize,pub base:u32,pub available:usize}
+pub struct Snapshot {pub term:usize,pub depth:usize,pub base:u32,pub available:usize,pub path:u64}
 impl Copy for Snapshot {}
 pub struct MapKey {pub outer:usize,pub inner:usize}
 impl Copy for MapKey {}
@@ -15,7 +15,7 @@ impl MapKey {
   pub fn equal(self:&Self,other:MapKey) -> bool {return self.outer==other.outer && self.inner==other.inner}
   pub fn available(self:&Self,count:usize) -> bool {return self.outer<count && (self.inner==usize.MAX || self.inner<count)}
 }
-pub struct Read {pub version:usize,pub key:MapKey,pub value:u32}
+pub struct Read {pub path:u64,pub version:usize,pub key:MapKey,pub value:u32}
 impl Copy for Read {}
 
 pub struct MapReads {
@@ -23,15 +23,17 @@ pub struct MapReads {
   pub snapshots:List<Snapshot>,
   pub reads:List<Read>,
   pub collecting:bool,
+  pub path:u64,
 }
 
 impl MapReads {
   pub fn make() -> Self {
-    return Self{addresses:List<u32>.make(),snapshots:List<Snapshot>.make(),reads:List<Read>.make(),collecting:true}
+    return Self{addresses:List<u32>.make(),snapshots:List<Snapshot>.make(),reads:List<Read>.make(),collecting:true,path:1}
   }
 
-  pub fn replay(self:&mut Self) -> () {
-    self.collecting=false
+  pub fn reset(self:&mut Self,collecting:bool) -> () {
+    self.collecting=collecting
+    self.path=1
     self.addresses.clear()
     self.snapshots.clear()
     let mut i:usize=0
@@ -53,12 +55,12 @@ impl MapReads {
 
   pub effect fn capture(self:&mut Self,program:&mut Program,term:usize,base:u32,depth:usize) -> () ! OutOfMemoryError ? &mut Allocator {
     let version=self.snapshots.length()
-    run self.snapshots.append(Snapshot{term:term,depth:depth,base:base,available:self.addresses.length()})
+    run self.snapshots.append(Snapshot{term:term,depth:depth,base:base,available:self.addresses.length(),path:self.path})
     if !self.collecting {
       let mut i:usize=0
       while i<self.reads.length() {
         let mut read=self.reads.get(i)
-        if read.version==version {
+        if read.version==version && read.path==self.path {
           let position=run self.slot(&mut program.*,base,depth,read.key)
           if position!=u32.MAX {read.value=run program.add(Flat.Load{slot:position})}
           self.reads.set(i,read)
@@ -70,18 +72,20 @@ impl MapReads {
 
   pub effect fn read(self:&mut Self,program:&mut Program,version:usize,key:MapKey) -> u32 ! OutOfMemoryError ? &mut Allocator {
     if version>=self.snapshots.length() || !key.available(self.snapshots.get(version).available) {return u32.MAX}
+    let snapshot=self.snapshots.get(version)
     let mut i:usize=0
     while i<self.reads.length() {
       let read=self.reads.get(i)
-      if read.version==version && read.key.equal(key) {return read.value}
+      if read.version==version && read.path==snapshot.path && read.key.equal(key) {break}
       i=i+1
     }
+    if i<self.reads.length() && self.reads.get(i).value!=u32.MAX {return self.reads.get(i).value}
     if !self.collecting {return u32.MAX}
-    let snapshot=self.snapshots.get(version)
     let position=run self.slot(&mut program.*,snapshot.base,snapshot.depth,key)
     if position==u32.MAX {return u32.MAX}
     let value=run program.add(Flat.Load{slot:position})
-    run self.reads.append(Read{version:version,key:key,value:value})
+    let read=Read{path:snapshot.path,version:version,key:key,value:value}
+    if i==self.reads.length() {run self.reads.append(read)} else {self.reads.set(i,read)}
     return value
   }
 }
