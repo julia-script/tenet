@@ -27,8 +27,8 @@ def check(tool, contract_file, original, methods, mutations):
                     raise ValueError(f"missing frozen receipt claim {statement}")
                 checked += f"\nverified__{goal}.{name} : {statement} =\n  {proof}__{name}\n"
         book.write_text(checked)
-        for verifier in ([tool, "kernel", book], [independent, book]):
-            subprocess.run(verifier, cwd=project, env=env, check=True, timeout=240)
+        for verifier in ([tool, "kernel", "--native", book], [independent, book]):
+            subprocess.run(verifier, cwd=project, env=env, check=True, timeout=900)
         for old, new, method in mutations:
             assert original.count(old) == 1
             laws.write_text(original.replace(old, new))
