@@ -54,7 +54,8 @@ def main():
     if revision != BEND_REVISION:
         raise SystemExit("unexpected Bend revision")
     subprocess.run(["git", "-C", bend, "diff", "--quiet", "HEAD", "--", "bend2"], check=True)
-    kernel = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
+    installer = args.tenet.resolve() if args.tenet else "tenet"
+    kernel = subprocess.check_output([installer, "verifier", "--install"], text=True).strip()
     with tempfile.TemporaryDirectory(prefix="tenet-certificate-") as temp:
         work = Path(temp)
         stage(work)
