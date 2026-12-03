@@ -13,7 +13,10 @@ type Reply is Data:
   Bad{data: Bytes}
 
 type Request is Data:
+  # The ordinary CALL forwards available gas. Stipend is a fixed recipient
+  # budget of 2300 for both zero and positive value.
   Request{target: Address, pay: N.U256, input: Bytes}
+  Stipend{target: Address, pay: N.U256, input: Bytes}
 
 type Query is Data:
   Query{target: Address, input: Bytes}
@@ -24,6 +27,7 @@ type Log is Data:
 def Request.pay(r: Request) -> N.U256:
   match r:
     case Request{to, pay, data}: pay
+    case Stipend{to, pay, data}: pay
 
 def CanPay(r: Request, bal: N.U256) -> Data:
   D.WordLE(Request.pay(r), bal)

@@ -90,6 +90,7 @@ def withdraw_inv(+o: W,+m: Ledger,+who: F.Address,+pay: W,+rest: W,+b: W,h: Inv(
 def Caller(r: F.Request) -> F.Address:
   match r:
     case F.Request{to,pay,data}: to
+    case F.Stipend{to,pay,data}: to
 
 def Covered(+who: F.Address,+a: Vault,+b: Vault,out: F.Out) -> Type:
   match out:
