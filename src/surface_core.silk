@@ -2,6 +2,7 @@
 //! A project leaves this path as a whole if it needs another surface construct.
 import uniform_contract as Uniform
 import contract_syntax as CS { Span, ContractError }
+import contract_replies as Reply
 import kernel_terms { lookupName, intern, add, label, pair, constructor }
 import kernel_instance as InstanceCore
 import kernel { SourceOrigin, Book, Def, Emission, NameId, Quantity, Term, TermId }
@@ -160,6 +161,11 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
     if module.length!=0 {
       let key=run qualified(st,module,path.asSlice())
       let index=lookupName(&st.book,key.asSlice())
+      if index==usize.MAX {
+        let pathName=run Reply.path(path.asSlice())
+        let helper=run qualified(st,module,pathName.asSlice())
+        if lookupName(&st.book,helper.asSlice())!=usize.MAX {return move helper}
+      }
       if index<st.publicNames.length() && !st.publicNames.get(index) {fail ElabError.Invalid}
       return move key
     }
@@ -183,6 +189,9 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
     if decl>=st.baseCount && decl!=usize.MAX {return move local}
   }
   if baseName(name) {return run Bytes.copy(name)}
+  let pathName=run Reply.path(name)
+  let helper=run qualified(st,m.name.asSlice(),pathName.asSlice())
+  if lookupName(&st.book,helper.asSlice())!=usize.MAX {return move helper}
   fail ElabError.Unsupported
 }
 fn baseCtor(name:&[u8]) -> usize {
@@ -3559,11 +3568,19 @@ effect fn contractScope(st:&State,modules:&[Module],index:usize,contract:usize) 
           run keyword(&mut c,b"def")
           let first=run symbolName(&mut c)
           if take(&mut c,b"(") && !take(&mut c,b"~") {
-            let key=run qualified(st,m.name.asSlice(),first.asSlice())
+            let spelling=if CS.replyHelper(m.source.asSlice(),&m.tree,i) {run Reply.path(first.asSlice())}
+              else {run Bytes.copy(first.asSlice())}
+            let key=run qualified(st,m.name.asSlice(),spelling.asSlice())
             let id=lookupName(&st.book,key.asSlice())
             if id!=usize.MAX && (local || id>=st.publicNames.length() || st.publicNames.get(id)) {
               let name=NameId{index:usize.toU32(id)}
               if definition(&st.book,name)!=usize.MAX {
+                let mut same:usize=0
+                while same<functions.length() {
+                  let prior=&functions.asSlice()[same]
+                  if equal(ns.asSlice(),prior.namespace.asSlice()) && equal(first.asSlice(),prior.name.asSlice()) {fail ElabError.Invalid}
+                  same=same+1
+                }
                 run functions.append(CS.Pure{namespace:run Bytes.copy(ns.asSlice()),name:move first,target:name})
               }
             }
@@ -3642,6 +3659,29 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context,issue
       let mut last=i+1
       while last<mod.tree.nodes.length() && mod.tree.nodes.get(last).parent!=S.ROOT {last=last+1}
       if mod.tree.nodes.get(i).form==Form.Type {run dataType(&mut state,mod,i,last)}
+      else if CS.replyHelper(mod.source.asSlice(),&mod.tree,i) {
+        let scope=run contractScope(&state,modules.asSlice(),m,i)
+        let mut head=Cursor{text:line(mod,i),at:0}
+        run keyword(&mut head,b"def")
+        let first=run symbolName(&mut head)
+        let hidden=run Reply.path(first.asSlice())
+        let name=run qualified(&state,mod.name.asSlice(),hidden.asSlice())
+        let mut span=Span{start:mod.tree.nodes.get(i).start,end:mod.tree.nodes.get(last-1).end}
+        match move run Effect.result(Reply.compile(&mut state.book,mod.source.asSlice(),&mod.tree,i,&scope,&mut span)) {
+          Result<Reply.Definition,ContractError | OutOfMemoryError>.Success{value} => {
+            run register(&mut state,name.asSlice(),value.signature,value.body,false)
+            let id=run intern(&mut state.book,name.asSlice())
+            let module=run intern(&mut state.book,mod.name.asSlice())
+            run state.book.origins.append(SourceOrigin{name:id,module:module,start:mod.tree.nodes.get(i).start,end:mod.tree.nodes.get(last-1).end})
+          }
+          Result<Reply.Definition,ContractError | OutOfMemoryError>.Failure{error} => match move error {
+            ContractError why => {
+              issue.*=Issue{module:run Bytes.copy(mod.name.asSlice()),start:span.start,end:span.end,why:why}
+              fail ElabError.Invalid}
+            OutOfMemoryError oom => {fail move oom}
+          }
+        }
+      }
       else if mod.tree.nodes.get(i).form==Form.Contract {
         let prefix=run qualified(&state,mod.name.asSlice(),b"")
         let scope=run contractScope(&state,modules.asSlice(),m,i)
