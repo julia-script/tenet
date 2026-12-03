@@ -83,6 +83,7 @@ def check(tenet, solc, anchors, work):
                        env={"PATH": "/nonexistent", "HOME": str(directory)}, timeout=120)
         artifact = json.loads((directory / "artifact.json").read_bytes())
         assert artifact["manifest"]["backend"] == "checked-book"
+        assert artifact["manifest"]["executionTheorems"] == []
         assert ("physical EVM" in " ".join(artifact["manifest"]["assumptions"])) == (name == "Ledger")
         standard = oracle[name + ".sol"][name]
         assert abi(artifact["abi"]) == abi(standard["abi"]), (name, artifact["abi"], standard["abi"])

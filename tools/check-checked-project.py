@@ -87,6 +87,18 @@ def check(tool, directory):
         (directory / name).write_bytes(data)
     cli("validate-image", "PROOF.tenet", "creation.bin", "runtime.bin", env=native, ok=False)
 
+    # Only authored receipts select a method. A same-named auxiliary
+    # definition in the law module does not claim the other public entry.
+    law_file = directory / "LAWS.tenet"
+    full = law_file.read_text()
+    law_file.write_text(full.split("ensures T.Math.difference", 1)[0] +
+                        "def answer.difference() -> Unit: Unit{}\n")
+    cli("build", "-o", "partial.json", env=native)
+    partial = json.loads((directory / "partial.json").read_bytes())["manifest"]
+    receipt = next(item for item in partial["executionTheorems"] if item["family"] == "receipts")
+    assert [law["name"] for law in receipt["laws"]] == ["module1_3a_ensures.double"]
+    law_file.write_text(full)
+
     # A source edit that contradicts the authored receipt must preserve the
     # last published image, even when the caller explicitly permits unsafe code.
     previous = (directory / "native.json").read_bytes()
