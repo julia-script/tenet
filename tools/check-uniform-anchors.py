@@ -1,8 +1,10 @@
 """Check closed uniform outcomes against independent Cancun receipts."""
 import argparse
+from collections import Counter
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -290,7 +292,8 @@ def owned_logs(corpus, case, pool):
     return result
 
 
-def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False, constants=None, source_book=None):
+def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool,
+                stipend=False, constants=None, *, source_book=None, flip_termination=False):
     if case["status"] not in ("success", "Revert", "WriteProtection"):
         raise ValueError("unsupported frame termination")
     if case["status"] == "WriteProtection" and (not case["static"] or blob(corpus, case["output"])):
@@ -335,7 +338,7 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     execution = applications("observed__init" if create else "observed__entry", *frame)
     # U.write maps write protection to an empty failure. The independent JSON
     # preserves its exceptional-halt status, which includes a gas consequence.
-    done = data("AnchorReverted", pool.bytes(output)) if reverted else data("AnchorComplete",expected_state,pool.bytes(output))
+    done = data("AnchorReverted", pool.bytes(output)) if reverted != flip_termination else data("AnchorComplete",expected_state,pool.bytes(output))
     answers, requests = [], []
     liquid = funded
     for child in case["children"]:
@@ -456,7 +459,14 @@ def export_observer(tenet, original_file, source, book):
     observation = observer.read_text().replace("F.", "AnchorFrame.").replace("N.", "AnchorNumbers.")
     source.write_text("import Tenet.Frame as AnchorFrame\nimport Tenet.Numbers as AnchorNumbers\n" +
                       original + "\n" + observation)
-    subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
+    env = os.environ.copy()
+    if env.get("TENET_FRAME_REPORTS"):
+        # Every completed inventory book must come from the native source
+        # frontend, including when an upstream checkout exists for other tests.
+        env.pop("TENET_BEND", None)
+        env["TENET_BENDTT"] = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
+        env["PATH"] = ""
+    subprocess.run([tenet, "prove", "--verdict", source, "-o", book], env=env, check=True)
 
 
 def main():
@@ -467,6 +477,8 @@ def main():
     args.add_argument("--source", type=Path, required=True)
     args.add_argument("--check-negative", action="store_true",
                       help="check that a changed successful byte result fails its proposition")
+    args.add_argument("--check-terminations", action="store_true",
+                      help="refute a swapped source success/failure for each frozen Cancun termination")
     args.add_argument("--batch-size", type=int,
                       help="check at most this many independent receipt equations per kernel book")
     args.add_argument("--state", required=True)
@@ -490,8 +502,10 @@ def main():
     if config.batch_size is not None and config.batch_size < 1:
         args.error("--batch-size must be positive")
     tenet = config.tenet.resolve()
-    with gzip.open(config.corpus) as f:
-        corpus = json.load(f)
+    content = gzip.decompress(config.corpus.read_bytes())
+    corpus_digest = hashlib.sha256(content).hexdigest()
+    corpus = json.loads(content)
+    del content
     if corpus["format"] != 1 or not corpus["cases"]:
         raise ValueError("expected nonempty v1 frozen Cancun corpus")
     expected_source = corpus.get("tenet_source_sha256")
@@ -558,26 +572,65 @@ def main():
         source = Path(d) / "anchored.tenet"
         export_observer(tenet, config.source, source, book)
         source_book = book.read_bytes()
-        batch_size = config.batch_size or len(cases)
-        for start in range(0, len(cases), batch_size):
+        # Large SHA witnesses introduce named compression lemmas in their own book.
+        # Keep the ordinary frames batched and each large certificate independent.
+        limit = config.batch_size or len(cases)
+        def needs_certificate(case):
+            if corpus["project"] != "precompiles" or len(case["children"]) != 1:
+                return False
+            child = case["children"][0]
+            return (child["kind"] == "staticcall" and int(child["address"], 16) == 2
+                    and len(blob(corpus, child["data"])) >= 1024)
+        def intervals():
+            start = 0
+            for i, case in enumerate(cases):
+                if needs_certificate(case):
+                    if start < i:
+                        yield start, i
+                    yield i, i + 1
+                    start = i + 1
+                elif i + 1 - start == limit:
+                    yield start, i + 1
+                    start = i + 1
+            if start < len(cases):
+                yield start, len(cases)
+        batches = []
+        report_dir = os.environ.get("TENET_FRAME_REPORTS")
+        for start, end in intervals():
             book.write_bytes(source_book)
             pool = BytePool()
             with book.open("a") as out:
-                for i in range(start, min(start + batch_size, len(cases))):
-                    goal = proposition(corpus,i,cases[i],config.state,config.fields,mapping,paths,pool,config.stipend,constants,source_book)
+                for i in range(start, end):
+                    goal = proposition(corpus,i,cases[i],config.state,config.fields,mapping,paths,pool,config.stipend,constants,source_book=source_book)
                     pool.flush(out)
                     out.write(goal)
             subprocess.run([tenet, "kernel", book], check=True)
-        def reject_receipt(case, label):
+            if report_dir:
+                batches.append({"start": start, "count": end - start,
+                                "book_sha256": hashlib.sha256(book.read_bytes()).hexdigest()})
+
+        def reject_receipt(case, label, flip_termination=False):
             book.write_bytes(source_book)
             pool = BytePool()
             with book.open("a") as out:
-                goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
+                goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,config.stipend,constants,flip_termination=flip_termination)
                 pool.flush(out)
                 out.write(goal)
             rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
             if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError(f"{label} did not fail the expected theorem: {rejected.stderr}")
+
+        if config.check_terminations:
+            official = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
+            for status in ("success", "Revert", "WriteProtection"):
+                case = next((frame for frame in cases if frame["status"] == status), None)
+                if case is None:
+                    raise ValueError(f"missing frozen termination control for {status}")
+                reject_receipt(case, f"changed {status} termination", flip_termination=True)
+                independent = subprocess.run([official, book], capture_output=True, text=True)
+                diagnostic = (independent.stdout + independent.stderr).splitlines()
+                if not independent.returncode or f"In Anchor{len(cases)}:" not in diagnostic:
+                    raise ValueError(f"released verifier did not reject the changed {status} receipt: {diagnostic}")
 
         if config.check_negative and corpus["project"] == "precompiles":
             # Change the child and caller results together. Simply forwarding a
@@ -619,6 +672,17 @@ def main():
                 raw.append(1)
             changed["output"] = save_blob(corpus, raw)
             reject_receipt(changed, "changed oracle result")
+    if report_dir:
+        report = {"project": corpus["project"], "corpus_sha256": corpus_digest,
+                  "source_sha256": hashlib.sha256(config.source.read_bytes()).hexdigest(),
+                  "roots": len(corpus["cases"]), "subject": dict(Counter(frame["status"] for frame in cases)),
+                  "foreign": foreign, "negative_output": config.check_negative,
+                  "termination_controls": config.check_terminations, "batches": batches}
+        directory = Path(report_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as f:
+            json.dump(report, f, sort_keys=True)
+        Path(f.name).replace(directory / (corpus_digest + ".json"))
     print(f"Both kernels checked {len(cases)} frozen {corpus['project']} frame outcomes; "
           f"{foreign} frames executed other images")
 
