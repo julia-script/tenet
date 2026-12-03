@@ -3,6 +3,8 @@ import state_test_frame as Frame
 import cancun_spec as Cancun
 import syntax as Syntax { Form, Diagnostic }
 import silk.collections.list { List }
+import prelude
+import silk.collections.bytes { Bytes }
 import silk.collections.slice { Slice }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
@@ -57,10 +59,76 @@ effect fn inspected(path: &Path, source: &[u8], ds: &mut List<Diagnostic>) -> Sy
   return move tree
 }
 
+effect fn sourceInventory(contract:&Path,laws:&Path) -> i32 ! FileError | WriterError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let mut files=List<Path>.make()
+  run files.append(run Path.fromBytes(contract.rawBytes()))
+  run files.append(run Path.fromBytes(laws.rawBytes()))
+  let mut lawText=Bytes.make()
+  let mut f:usize=0
+  let mut declarations=Bytes.make()
+  while f<files.length() {
+    let path=run Path.fromBytes(files.asSlice()[f].rawBytes())
+    let source=run FileSystem.readFile(&path)
+    let mut ds=List<Diagnostic>.make()
+    let tree=run inspected(&path,source.asSlice(),&mut ds)
+    if ds.length()!=0 {return 1}
+    let parent=match move run path.parent() {
+      Option<Path>.Some{value} => move value
+      Option<Path>.None => {return 1}
+    }
+    if f!=1 {
+      let uri=run prover.sourceUri(contract.rawBytes(),path.rawBytes())
+      run declarations.append(b"# ")
+      run declarations.append(uri.asSlice())
+      run declarations.append(b"\n")
+    }
+    let mut contracts:usize=0
+    let mut i:usize=0
+    while i<tree.nodes.length() {
+      let n=tree.nodes.get(i)
+      if n.form==Form.Import && n.parent==Syntax.ROOT {
+        let text=Slice.view(source.asSlice(),n.start,n.end-n.start)
+        let mut a:usize=6
+        while a<text.length && (text[a]==32 || text[a]==9) {a=a+1}
+        let mut b=a
+        while b<text.length && text[b]!=32 && text[b]!=9 && text[b]!=35 {b=b+1}
+        let target=Slice.view(text,a,b-a)
+        if target.length!=0 && target[0]!=34 && target[0]!=39 && !Syntax.equal(target,b"Base") && prelude.builtin(target).length==0 {
+          let next=run Path.resolveBytes(&parent,target)
+          let mut j:usize=0
+          while j<files.length() && !Syntax.equal(files.asSlice()[j].rawBytes(),next.rawBytes()) {j=j+1}
+          if j==files.length() {run files.append(move next)}
+        }
+      }
+      if n.form==Form.Contract && n.parent==Syntax.ROOT {contracts=contracts+1}
+      let mut owner=i
+      let mut method=false
+      while tree.nodes.get(owner).parent!=Syntax.ROOT {
+        owner=tree.nodes.get(owner).parent
+        let form=tree.nodes.get(owner).form
+        if form==Form.View || form==Form.Entry || form==Form.Init || form==Form.Receive {method=true}
+      }
+      if f!=1 && !method {
+        run declarations.append(Slice.view(source.asSlice(),n.start-n.indent,n.end-n.start+n.indent))
+        run declarations.append(b"\n")
+      }
+      i=i+1
+    }
+    if f==0 && contracts==0 {run write(b"source contains no contract\n",true)
+      return 1}
+    if f==1 {lawText=move source} else {run declarations.append(b"\n")}
+    f=f+1
+  }
+  run write(declarations.asSlice(),false)
+  run write(b"# LAWS.tenet\n",false)
+  run write(lawText.asSlice(),false)
+  return 0
+}
+
 effect fn command() -> i32 ! FileError | HostInputError | WriterError | OutOfMemoryError ? &mut HostInput | &mut Allocator {
   let args = run HostInput.arguments()
   let argv = args.asSlice()
-  let usage = b"Usage: tenet laws CONTRACT.tenet\n       tenet prove [--check-only | --verdict] FILE [-o FILE.bendtt]\n       tenet build [--release] [--allow-unsafe] [PROOF.tenet] [-o FILE.json]\n       tenet kernel FILE.bendtt\n       tenet frame CODE.bin INPUT.bin [--output | --gas N]\n       tenet frame --world FRAME.json\n       tenet replay STATE_TEST.json\n       tenet execute [--native] TRANSITION.json\n       tenet lsp\n"
+  let usage = b"Usage: tenet laws [--core] CONTRACT.tenet [-o FILE.bendtt]\n       tenet prove [--check-only | --verdict] FILE [-o FILE.bendtt]\n       tenet build [--release] [--allow-unsafe] [PROOF.tenet] [-o FILE.json]\n       tenet validate-image PROOF.tenet CREATION.bin RUNTIME.bin\n       tenet kernel [--native] FILE.bendtt\n       tenet frame CODE.bin INPUT.bin [--output | --gas N]\n       tenet frame --world FRAME.json\n       tenet replay STATE_TEST.json\n       tenet execute [--native] TRANSITION.json\n       tenet lsp\n"
   if argv.length == 2 && Syntax.equal(argv[1].asSlice(), b"lsp") { return run lsp.serve() }
   if argv.length == 2 && Syntax.equal(argv[1].asSlice(), b"--help") { run write(usage, false)
     return 0 }
@@ -73,11 +141,18 @@ effect fn command() -> i32 ! FileError | HostInputError | WriterError | OutOfMem
     let path=run Path.fromBytes(argv[2].asSlice())
     return run Cancun.transition(if Syntax.equal(argv[1].asSlice(),b"execute") {"execute"} else {"replay"},&path)
   }
-  if argv.length == 3 && Syntax.equal(argv[1].asSlice(), b"kernel") {
+  if argv.length>=2 && Syntax.equal(argv[1].asSlice(),b"validate-image") {
+    let cwd=run HostInput.workingDirectory()
+    let dir=run Path.fromBytes(cwd.asSlice())
+    let mut fs=run MachineFileSystem.make()
+    return run prover.validateImage(&dir,Slice.view(argv,2,argv.length-2)) |> Effect.provideMut<FileSystem>(&mut fs)
+  }
+  let nativeKernel=argv.length==4 && Syntax.equal(argv[2].asSlice(),b"--native")
+  if (argv.length==3 || nativeKernel) && Syntax.equal(argv[1].asSlice(),b"kernel") {
     let cwd = run HostInput.workingDirectory()
     let dir = run Path.fromBytes(cwd.asSlice())
     let mut fs = run MachineFileSystem.make()
-    return run prover.kernelFile(&dir,argv[2].asSlice()) |> Effect.provideMut<FileSystem>(&mut fs)
+    return run prover.kernelFile(&dir,argv[argv.length-1].asSlice(),nativeKernel) |> Effect.provideMut<FileSystem>(&mut fs)
   }
   if argv.length >= 2 && (Syntax.equal(argv[1].asSlice(), b"prove") || Syntax.equal(argv[1].asSlice(), b"build")) {
     let cwd = run HostInput.workingDirectory()
@@ -85,11 +160,13 @@ effect fn command() -> i32 ! FileError | HostInputError | WriterError | OutOfMem
     let mut fs = run MachineFileSystem.make()
     return run prover.prove(&dir, Slice.view(argv, 2, argv.length - 2), Syntax.equal(argv[1].asSlice(), b"build")) |> Effect.provideMut<FileSystem>(&mut fs)
   }
-  if argv.length != 3 || !Syntax.equal(argv[1].asSlice(), b"laws") { run write(usage, true)
+  let exportBook=argv.length==6 && Syntax.equal(argv[4].asSlice(),b"-o")
+  let core=(argv.length==4 || exportBook) && Syntax.equal(argv[2].asSlice(),b"--core")
+  if (argv.length!=3 && !core) || !Syntax.equal(argv[1].asSlice(), b"laws") { run write(usage, true)
     return 2 }
   let cwd = run HostInput.workingDirectory()
   let dir = run Path.fromBytes(cwd.asSlice())
-  let arg = argv[2].asSlice()
+  let arg = argv[if core {3} else {2}].asSlice()
   let contract = if arg.length > 0 && arg[0] == 47 { run Path.fromBytes(arg) } else { run Path.resolveBytes(&dir, arg) }
   let parent = match move run contract.parent() {
     Option<Path>.None => { run write(b"expected contract source path\n", true)
@@ -98,34 +175,15 @@ effect fn command() -> i32 ! FileError | HostInputError | WriterError | OutOfMem
   }
   let laws = run Path.join(&parent, "LAWS.tenet")
   let mut fs = run MachineFileSystem.make()
-  let source = run FileSystem.readFile(&contract) |> Effect.provideMut<FileSystem>(&mut fs)
-  let lawText = run FileSystem.readFile(&laws) |> Effect.provideMut<FileSystem>(&mut fs)
-  let mut ds = List<Diagnostic>.make()
-  let tree = run inspected(&contract, source.asSlice(), &mut ds)
-  if ds.length() > 0 { return 1 }
-  drop run inspected(&laws, lawText.asSlice(), &mut ds)
-  if ds.length() > 0 { return 1 }
-  let mut contracts: usize = 0
-  let mut i: usize = 0
-  while i < tree.nodes.length() {
-    let n = tree.nodes.get(i)
-    let mut visible = n.form == Form.Contract && n.parent == Syntax.ROOT
-    if visible { contracts = contracts + 1 }
-    if n.parent != Syntax.ROOT {
-      let parentForm = tree.nodes.get(n.parent).form
-      visible = parentForm == Form.Contract || parentForm == Form.State || parentForm == Form.Transient
+  if core {
+    let mut output=Option<Path>.none()
+    if exportBook {
+      let raw=argv[5].asSlice()
+      output=Option<Path>.some(if raw.length>0 && raw[0]==47 {run Path.fromBytes(raw)} else {run Path.resolveBytes(&dir,raw)})
     }
-    if visible {
-      run write(Slice.view(source.asSlice(), n.start - n.indent, n.end - n.start + n.indent), false)
-      run write(b"\n", false)
-    }
-    i = i + 1
+    return run prover.lawsCore(&dir,&laws,&contract,&output) |> Effect.provideMut<FileSystem>(&mut fs)
   }
-  if contracts == 0 { run write(b"source contains no contract\n", true)
-    return 1 }
-  run write(b"\n", false)
-  run write(lawText.asSlice(), false)
-  return 0
+  return run sourceInventory(&contract,&laws) |> Effect.provideMut<FileSystem>(&mut fs)
 }
 
 pub effect fn main() -> i32 ? &mut HostInput {

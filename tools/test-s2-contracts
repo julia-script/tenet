@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Run frozen upstream behavior tests against a release artifact or a Solidity control."""
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+FIXTURES = Path(__file__).resolve().parents[1] / "spike/s2/suites"
+PINS = json.loads((FIXTURES / "pins.json").read_text())
+
+
+def run(args, cwd, *, env=None, stdout=None):
+    subprocess.run(args, cwd=cwd, env=env, stdout=stdout, check=True)
+
+
+def checkout(name, work):
+    directory = work / name
+    pin = PINS[name]
+    run(["git", "init", "-q", directory], work)
+    run(["git", "fetch", "-q", "--depth=1", pin["repository"], pin["commit"]], directory)
+    run(["git", "checkout", "-q", "--detach", pin["commit"]], directory)
+    actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory, text=True).strip()
+    if actual != pin["commit"]:
+        raise ValueError(f"{name}: wrong repository revision {actual}")
+    patch = FIXTURES / name / "suite.patch"
+    run(["git", "apply", "--check", patch], directory)
+    run(["git", "apply", patch], directory)
+    return directory
+
+
+def report_mocha(directory, executable, args, env, passed, pending):
+    result = subprocess.run([executable, *args], cwd=directory, env=env, stdout=subprocess.PIPE, text=True)
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    # Fail closed if a case quietly disappears, is marked pending, or is focused.
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    if not any(line.split(" (")[0] == f"{passed} passing" for line in lines):
+        raise AssertionError(f"expected {passed} passing tests")
+    found = [line for line in lines if line.endswith(" pending")]
+    if found != ([f"{pending} pending"] if pending else []):
+        raise AssertionError(f"unexpected pending tests: {found}")
+
+
+@contextlib.contextmanager
+def cancun_node(oz, env):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    with (oz / "node.log").open("w") as log, subprocess.Popen(
+        [oz / "node_modules/.bin/hardhat", "--config", "tenet.config.cjs", "node",
+         "--hostname", "127.0.0.1", "--port", str(port)], cwd=oz, env=env, stdout=log, stderr=log
+    ) as proc:
+        try:
+            request = urllib.request.Request(url, b'{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}',
+                                             headers={"Content-Type":"application/json"})
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and proc.poll() is None:
+                try:
+                    with urllib.request.urlopen(request, timeout=1) as response:
+                        if "result" in json.load(response):
+                            break
+                except (urllib.error.URLError, OSError):
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError((oz / "node.log").read_text())
+            yield url
+        finally:
+            proc.terminate()
+            proc.wait(timeout=15)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=["all", *PINS], default="all")
+    subject = parser.add_mutually_exclusive_group(required=True)
+    subject.add_argument("--reference", action="store_true", help="run pinned Solidity controls")
+    subject.add_argument("--artifact", type=Path, help="run the specified suite against a Tenet release artifact")
+    args = parser.parse_args()
+    artifact = args.artifact.resolve() if args.artifact else None
+    if artifact:
+        if args.suite == "all":
+            parser.error("select the suite matching --artifact")
+        if json.loads(artifact.read_text())["manifest"]["kernels"] != ["silk", "lean-bendtt"]:
+            parser.error("--artifact requires a dual-kernel release artifact")
+
+    suites = list(PINS) if args.suite == "all" else [args.suite]
+    env = {**os.environ, "NO_COLOR":"1", "FORCE_COLOR":"0"}
+    with tempfile.TemporaryDirectory(prefix="tenet-s2-") as temporary:
+        work = Path(temporary)
+        # solc 0.5.16 and all Waffle packages are already in v2-core's yarn.lock.
+        packages = []
+        if "pair" in suites:
+            packages.append("yarn@1.22.22")
+        if "weth" in suites:
+            packages.append("solc-weth@npm:solc@0.4.26")
+        if "erc20" in suites and args.reference:
+            packages.append("solc-modern@npm:solc@0.8.30")
+        if packages:
+            run(["npm","install","--prefix",work/"tools","--no-save","--ignore-scripts","--no-fund","--no-audit",*packages], work)
+        modules = work/"tools/node_modules"
+        if "pair" in suites or "erc20" in suites:
+            # Use precisely the Hardhat Cancun network pinned by the OZ lock for both JS suites.
+            oz = checkout("erc20", work)
+            run(["npm","ci","--ignore-scripts","--no-audit","--no-fund"], oz)
+            shutil.copyfile(FIXTURES/"erc20/hardhat.cjs", oz/"tenet.config.cjs")
+        if "erc20" in suites:
+            target = artifact or oz/"reference.json"
+            if args.reference:
+                with target.open("w") as output:
+                    run(["node",FIXTURES/"erc20/reference.cjs",FIXTURES/"erc20/reference.sol"], oz,
+                        env={**env,"SOLC_JS":str(modules/"solc-modern")}, stdout=output)
+            report_mocha(oz, oz/"node_modules/.bin/hardhat",
+                         ["--config","tenet.config.cjs","test","--no-compile","test/token/ERC20/ERC20.tenet.test.js"],
+                         {**env,"TENET_ARTIFACT":str(target)}, 30, 0)
+        if "weth" in suites:
+            weth = checkout("weth", work)
+            run(["git","submodule","update","--init","--depth","1"], weth)
+            run(["node",FIXTURES/"weth/compile.cjs"], weth, env={**env,"SOLC_JS":str(modules/"solc-weth")})
+            run([sys.executable,FIXTURES/"weth/run.py",artifact or weth/"WETH9_.json",weth/"WETH9Test.json"], weth)
+        if "pair" in suites:
+            pair = checkout("pair", work)
+            run([modules/".bin/yarn","install","--frozen-lockfile","--ignore-scripts"], pair, env=env)
+            run(["node",FIXTURES/"pair/reference.cjs",FIXTURES/"pair/FeeStub.sol",FIXTURES/"pair/Probe.sol"], pair)
+            shutil.copyfile(FIXTURES/"pair/observations.ts", pair/"test/tenet.observations.ts")
+            target = artifact or pair/"build/UniswapV2Pair.json"
+            with cancun_node(oz, env) as rpc:
+                report_mocha(pair, pair/"node_modules/.bin/mocha",
+                             ["--no-config","--require","ts-node/register","--timeout","20000",
+                              "test/UniswapV2Pair.spec.ts","test/UniswapV2ERC20.spec.ts","test/tenet.observations.ts"],
+                             {**env,"TENET_ARTIFACT":str(target),"TENET_RPC":rpc,"TS_NODE_TRANSPILE_ONLY":"true"}, 25, 2)
+
+
+if __name__ == "__main__":
+    main()
