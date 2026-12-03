@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 
 from eth.constants import BLANK_ROOT_HASH
@@ -126,6 +127,7 @@ def main():
     frozen = args.source.read_text()
     body = frozen[frozen.index("  action sendToken("):frozen.index("  action update(")]
     assert body in (TOOLS/"fixtures/checked-pair-transfer.tenet").read_text()
+    sys.path.insert(0, str((args.frontend_tools / "pair").resolve()))
     original = runpy.run_path(str(args.frontend_tools/"pair/check-transfer.py"))
     with gzip.open(args.frontend_tools/"pair/uniswap-lp.json.gz") as f:
         corpus = json.load(f)

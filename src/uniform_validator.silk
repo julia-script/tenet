@@ -2,7 +2,7 @@
 //! possible input. Successful exits must match a checked scalar expression or
 //! install exactly the validated runtime. No emitter offsets are trusted.
 import uniform_semantics { Contract, EMPTY_RESULT }
-import validation_words as W { Arena, Bounds, Inputs, Refusal, Store, Reply, ReplySize }
+import validation_words as W { Arena, Bounds, Inputs, Refusal, Store, Reply, ReplySize, Handoff, CallKind }
 import word { Word }
 import flat { Flat }
 import silk.collections.list { List }
@@ -80,22 +80,24 @@ pub fn copiedAt(copied:Option<usize>,offset:usize) -> bool {
 }
 
 effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
-               method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,reply:Reply,failure:usize,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
+               method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,replies:&[Reply],failure:usize,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
   let mut arena=Arena.make()
   let zero=run arena.natural(0)
   let mut desired=Store.empty()
   let mut actual=Store.empty()
-  let mut handoff=Store.empty()
+  let mut handoffs=List<Handoff>.make()
   desired.fresh=creating
   actual.fresh=creating
   let mut expected=zero
   if accepts {
     let m=if creating {&contract.initializer} else {&contract.methods.asSlice()[method]}
-    expected=run arena.expected(&m.value,m.result,inputs,&mut desired,&mut handoff,readOnly,reply,failure)
+    expected=run arena.expected(&m.value,m.result,inputs,&mut desired,&mut handoffs,readOnly,replies,failure)
     if desired.impossible {return true}
   }
   let staticFailure=desired.staticFault
-  let mut called=false
+  let mut calls:usize=0
+  let mut reply=W.replyClass(0)
+  let mut lastKind=CallKind.Available
   let mut replyLength=zero
   let mut copied=Option<usize>.none()
   let mut memory=List<Byte>.make()
@@ -183,7 +185,13 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       run stack.append(run arena.atom(W.AVAILABLE_GAS,pc))
     } else if op==0xf1 || op==0xfa {
       let query=op==0xfa
-      if (readOnly && !query && !desired.optionalResult) || creating || called || desired.target==W.OTHER || query!=desired.query {return false}
+      if creating || calls>=handoffs.length() {return false}
+      let handoff=&handoffs.asSlice()[calls]
+      let req=handoff.request
+      let optional=req.kind==CallKind.Optional
+      if (readOnly && !query && !optional) || query!=(req.kind==CallKind.Query) {return false}
+      reply=replies[calls]
+      lastKind=req.kind
       let gas=run pop(&mut stack)
       let to=run pop(&mut stack)
       let payment=if query {zero} else {run pop(&mut stack)}
@@ -191,41 +199,41 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let inputSize=run pop(&mut stack)
       drop run pop(&mut stack)
       let outputSize=run pop(&mut stack)
-      let requestGas=if desired.stipend {
+      let requestGas=if req.kind==CallKind.Stipend {
         // Cancun adds 2,300 to nonzero-value CALL. At zero the bytecode
         // must explicitly request the entire fixed recipient budget.
-        let noPayment=run arena.op(0x14,desired.amount,zero,inputs)
+        let noPayment=run arena.op(0x14,req.amount,zero,inputs)
         let limit=run arena.natural(2300)
         run arena.op(0x02,noPayment,limit,inputs)
       } else {run arena.atom(W.AVAILABLE_GAS,pc-1)}
-      if gas!=requestGas || to!=desired.target || outputSize!=zero || !(run arena.sameStore(&handoff,&actual)) {return false}
-      if query || desired.optionalResult {
+      if gas!=requestGas || to!=req.target || outputSize!=zero || !(run arena.sameStore(&handoff.account,&actual)) {return false}
+      if query || optional {
         if payment!=zero {return false}
-        let n:usize=if desired.optionalResult {68} else if desired.selfArgument {36} else {4}
+        let n:usize=if optional {68} else if req.selfArgument {36} else {4}
         if inputSize!=(run arena.natural(n)) {return false}
         let offset=run arena.literal(input)
         run space(&mut memory,offset,n,zero)
-        let selector=Word.fromU64(usize.toU64(u32.toUsize(desired.querySelector)))
+        let selector=Word.fromU64(usize.toU64(u32.toUsize(req.selector)))
         let mut j:usize=0
         while j<4 {
           if (run octet(&arena,memory.get(offset+j)))!=selector.lowByte(3-j) {return false}
           j=j+1
         }
-        if desired.optionalResult {
-          if (run memoryWord(&mut arena,&memory,offset+4))!=desired.argument || (run memoryWord(&mut arena,&memory,offset+36))!=desired.quantity {return false}
-        } else if desired.selfArgument {
+        if optional {
+          if (run memoryWord(&mut arena,&memory,offset+4))!=req.argument || (run memoryWord(&mut arena,&memory,offset+36))!=req.quantity {return false}
+        } else if req.selfArgument {
           let argument=run memoryWord(&mut arena,&memory,offset+4)
           if argument!=(run arena.atom(W.SELF_ADDRESS,0)) {return false}
         }
-      } else if payment!=desired.amount || inputSize!=zero {return false}
-      called=true
+      } else if payment!=req.amount || inputSize!=zero {return false}
+      calls=calls+1
       replyLength=match reply.size {
         ReplySize.Empty => zero
-        ReplySize.Bounded => run arena.atom(W.REPLY_SIZE,1)
-        ReplySize.Short => run arena.atom(W.REPLY_SIZE,3)
+        ReplySize.Bounded => run arena.node(W.REPLY_SIZE,Word.zero(),1,calls-1)
+        ReplySize.Short => run arena.node(W.REPLY_SIZE,Word.zero(),3,calls-1)
         ReplySize.Word => run arena.natural(32)
-        ReplySize.Long => run arena.atom(W.REPLY_SIZE,4)
-        ReplySize.Oversize => run arena.atom(W.REPLY_SIZE,2)
+        ReplySize.Long => run arena.node(W.REPLY_SIZE,Word.zero(),4,calls-1)
+        ReplySize.Oversize => run arena.node(W.REPLY_SIZE,Word.zero(),2,calls-1)
       }
       run stack.append(run arena.natural(if reply.success {1} else {0}))
       actual.logs.clear()
@@ -233,20 +241,20 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       if !query && !readOnly && reply.success {
         // Mutable callback storage is independent of every pre-call cell.
         actual.writes.clear()
-        actual.generation=1
+        actual.generation=actual.generation+1
       }
     } else if op==0x3d {run stack.append(replyLength)
     } else if op==0x3e {
       let destination=run arena.literal(run pop(&mut stack))
       let source=run pop(&mut stack)
       let count=run pop(&mut stack)
-      if source!=zero || !called || reply.size==ReplySize.Oversize {fail Refusal.Unsupported}
-      let prefix=desired.optionalResult && reply.success && (reply.size==ReplySize.Word || reply.size==ReplySize.Long) && count==(run arena.natural(32))
+      if source!=zero || calls==0 || reply.size==ReplySize.Oversize {fail Refusal.Unsupported}
+      let prefix=lastKind==CallKind.Optional && reply.success && (reply.size==ReplySize.Word || reply.size==ReplySize.Long) && count==(run arena.natural(32))
       if !prefix && count!=replyLength {fail Refusal.Unsupported}
-      if prefix || (desired.query && reply.success && reply.size==ReplySize.Word) {
+      if prefix || (lastKind==CallKind.Query && reply.success && reply.size==ReplySize.Word) {
         run space(&mut memory,destination,32,zero)
-        let value=if prefix {if reply.nonzero {run arena.atom(W.NONZERO_WORD,0)} else {zero}}
-          else {run arena.atom(W.REPLY_WORD,if reply.dirty {1} else {0})}
+        let value=if prefix {if reply.nonzero {run arena.atom(W.NONZERO_WORD,calls-1)} else {zero}}
+          else {run arena.node(W.REPLY_WORD,Word.zero(),if reply.dirty {1} else {0},calls-1)}
         let mut j:usize=0
         while j<32 {
           memory.set(destination+j,Byte{id:value,part:j})
@@ -276,7 +284,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       if op==0x54 || op==0x5c {run stack.append(run arena.read(&actual,temporary,slot))}
       else {
         let word=run pop(&mut stack)
-        if readOnly {return accepts && staticFailure && (run arena.sameEmissions(&desired,&actual))}
+        if readOnly {return calls==handoffs.length() && accepts && staticFailure && (run arena.sameEmissions(&desired,&actual))}
         run actual.write(temporary,slot,word)
       }
     } else if op>=0xa0 && op<=0xa4 {
@@ -284,7 +292,7 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       let count=run arena.literal(run pop(&mut stack))
       let topics=u8.toUsize(op)-0xa0
       if stack.length()<topics {fail Refusal.Unsupported}
-      if readOnly {return accepts && staticFailure && (run arena.sameEmissions(&desired,&actual))}
+      if readOnly {return calls==handoffs.length() && accepts && staticFailure && (run arena.sameEmissions(&desired,&actual))}
       if count%32!=0 {fail Refusal.Unsupported}
       run actual.beginLog(topics,count/32)
       if count!=0 {run space(&mut memory,offset,count,zero)}
@@ -303,15 +311,15 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
       }
     } else if op==0x5b {}
     else if op==0 {
-      return called==(desired.target!=W.OTHER) && !creating && accepts && !desired.rejected && !staticFailure && expected==W.OTHER && (run arena.sameStore(&desired,&actual))
+      return calls==handoffs.length() && !creating && accepts && !desired.rejected && !staticFailure && expected==W.OTHER && (run arena.sameStore(&desired,&actual))
     } else if op==0xf3 || op==0xfd {
       let offset=run arena.literal(run pop(&mut stack))
       let size=run pop(&mut stack)
-      if called!=(desired.target!=W.OTHER) {return false}
+      if calls!=handoffs.length() {return false}
       // Reverting clears receipt logs but cannot erase a previously observed
       // event, its payload or the full account at that execution prefix.
       if op==0xfd && !(run arena.sameEmissions(&desired,&actual)) {return false}
-      if op==0xfd && desired.target!=W.OTHER && desired.callRejected {
+      if op==0xfd && calls!=0 && desired.callRejected {
         if desired.failureBytes.length()!=0 {
           let count=desired.failureBytes.length()
           if size!=(run arena.natural(count)) {return false}
@@ -363,34 +371,65 @@ effect fn outcome(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],crea
 // partition. Later guards impose no conditions on an earlier failure.
 effect fn path(contract:&Contract,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool,
                method:usize,accepts:bool,readOnly:bool,inputs:&Inputs<'_>,work:&mut usize) -> bool ! Refusal | OutOfMemoryError ? &mut Allocator {
-  let mut replies:usize=1
+  let mut classes:[u8;8]=[0;8]
+  let mut count:usize=0
   if accepts && !creating {
     let program=&contract.methods.asSlice()[method].value
     let mut i:usize=0
     while i<program.nodes.length() {
-      if let Flat.Send{..}=program.nodes.get(i) {if !readOnly {replies=6}}
-      if let Flat.StaticQuery{..}=program.nodes.get(i) {replies=12}
-      if let Flat.OptionalWordCall{..}=program.nodes.get(i) {replies=14}
+      let kind:u8=match program.nodes.get(i) {
+        Flat.Send{..} => 1
+        Flat.StaticQuery{addressResult,..} => if addressResult {3} else {2}
+        Flat.OptionalWordCall{..} => 4
+        _ => 0
+      }
+      if kind!=0 {
+        if count>=8 {fail Refusal.Unsupported}
+        classes[count]=kind
+        count=count+1
+      }
       i=i+1
     }
   }
-  let mut reply:usize=0
-  while reply<replies {
-    let response=if replies==14 {W.optionalReply(reply)} else if replies==12 {W.queryReply(reply)} else {W.replyClass(reply)}
+  // Enumerate every successful prefix and each first failing foreign reply.
+  // Remaining requests are unreachable once their predecessor reverts.
+  let mut counters:[usize;8]=[0;8]
+  let mut replies:[Reply;8]=[W.replyClass(0);8]
+  while true {
+    let mut n:usize=0
+    while n<count {
+      let index=counters[n]
+      let kind=classes[n]
+      let reply=if kind==4 {W.optionalReply(index)} else if kind==1 {W.replyClass(index)} else {W.queryReply(index)}
+      replies[n]=reply
+      n=n+1
+      if !reply.success || reply.size==ReplySize.Oversize {break}
+      if (kind==2 || kind==3) && (reply.size!=ReplySize.Word || (kind==3 && reply.dirty)) {break}
+      if kind==4 && reply.size!=ReplySize.Empty && (reply.size==ReplySize.Short || !reply.nonzero) {break}
+    }
+    let selected=Slice.view(&replies,0,n)
     if accepts {
       let m=if creating {&contract.initializer} else {&contract.methods.asSlice()[method]}
       let mut i:usize=0
       while i<m.value.nodes.length() {
         if let Flat.Guard{..}=m.value.nodes.get(i) {
-          if !(run outcome(contract,code,jumps,runtime,creating,method,accepts,readOnly,inputs,response,i,&mut work.*)) {return false}
+          if !(run outcome(contract,code,jumps,runtime,creating,method,accepts,readOnly,inputs,selected,i,&mut work.*)) {return false}
         }
         i=i+1
       }
     }
-    if !(run outcome(contract,code,jumps,runtime,creating,method,accepts,readOnly,inputs,response,W.OTHER,&mut work.*)) {return false}
-    reply=reply+1
+    if !(run outcome(contract,code,jumps,runtime,creating,method,accepts,readOnly,inputs,selected,W.OTHER,&mut work.*)) {return false}
+    let mut more=false
+    while n>0 {n=n-1
+      counters[n]=counters[n]+1
+      let choices:usize=if classes[n]==4 {14} else if classes[n]==1 {6} else {12}
+      if counters[n]<choices {more=true
+        break}
+      counters[n]=0
+    }
+    if !more {return true}
   }
-  return true
+  fail Refusal.Unsupported
 }
 
 effect fn insert(cuts:&mut List<usize>,n:usize) -> () ! OutOfMemoryError ? &mut Allocator {
