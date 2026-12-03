@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from execution_manifest import verify_executions
+from refinement_anchors import read, replay
 
 ROOT = Path(__file__).resolve().parents[1]
 SCALAR = runpy.run_path(str(ROOT / "tools/check-scalar-refinement.py"))
@@ -32,7 +33,7 @@ def check(tool, directory):
     source = directory / "math.tenet"
     original = ROOT / "examples/word-views"
     shutil.copyfile(original / "math.tenet", source)
-    shutil.copyfile(original / "RECEIPTS.tenet", directory / "LAWS.tenet")
+    shutil.copyfile(original / "LAWS.tenet", directory / "LAWS.tenet")
     proof = directory / "PROOF.tenet"
     # A user can use a similar spelling in a different module. It cannot
     # register a compiler-generated theorem.
@@ -78,6 +79,11 @@ def check(tool, directory):
         assert digest(data) == manifest[name + "Sha256"]
         (directory / (name + ".bin")).write_bytes(data)
         images.append(data)
+    anchors = ROOT / "tools/fixtures/anchors"
+    for cohort in (anchors, anchors / "generated"):
+        frozen = read("word-views", cohort / "word-views.json.gz")
+        differences = replay("word-views", frozen, *images)
+        assert not differences, (cohort, differences)
     for actual, expected in SCALAR["executions"](*images):
         assert actual == ("Revert" if expected is None else "success", expected or b"", (), 0, 0)
     cli("validate-image", "--book", "checked.bendtt", "creation.bin", "runtime.bin", env=native)
@@ -125,4 +131,4 @@ if __name__ == "__main__":
     tool = parser.parse_args().tenet.resolve()
     with tempfile.TemporaryDirectory() as tmp:
         check(tool, Path(tmp))
-    print("Source and release manifests, checked-book images, 23 Cancun executions and rejection controls passed")
+    print("Source and release manifests, checked-book images, 23 Cancun controls, 31 frozen frames and rejection controls passed")
