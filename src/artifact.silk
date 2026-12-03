@@ -16,7 +16,7 @@ import decimal { number }
 import silk.core.effect { Effect }
 import silk.core.result { Result }
 import validator
-import syntax as Syntax
+import syntax as Syntax { Diagnostic, Form }
 import helper_proofs as HelperProofs
 import scalar { Scalar, ScalarKind }
 import views as Views { Contract, EventField, Method, runtime }
@@ -24,7 +24,6 @@ import machine as VM { Context, MapHash, Slot, VmError }
 import pipeline as Pipeline { Outcome }
 import evm { AssemblyError }
 import word { Word }
-import laws as Laws
 import word_text { wordLiteral }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
@@ -85,31 +84,36 @@ pub effect fn hex(out: &mut Bytes, bytes: &[u8]) -> () ! OutOfMemoryError ? &mut
 /// line. CRLF, indentation, and inline comments are preserved verbatim.
 pub effect fn lawSpans(source:&[u8]) -> List<Span> ! OutOfMemoryError ? &mut Allocator {
   let mut spans=List<Span>.make()
-  let mut line: usize = 0
-  while line < source.length {
-    let mut end = line
-    while end < source.length && source[end] != 10 && source[end] != 13 { end = end + 1 }
-    let mut next = end
-    if next < source.length && source[next] == 13 { next = next + 1 }
-    if next < source.length && source[next] == 10 { next = next + 1 }
-    let width = end - line
-    let law = width > 3 && Syntax.equal(Slice.view(source, line, 3), b"law") && (source[line+3] == 32 || source[line+3] == 9)
-    let ensures=width>8 && Syntax.equal(Slice.view(source,line,8),b"ensures ")
-    if !ensures && !law && !Laws.structured(Slice.view(source,line,width)) { line = next
-      continue }
-    let mut bound = next
-    let mut scan = next
-    while scan < source.length {
-      let start = scan
-      while scan < source.length && source[scan] != 10 && source[scan] != 13 { scan = scan + 1 }
-      let stop = scan
-      if scan < source.length && source[scan] == 13 { scan = scan + 1 }
-      if scan < source.length && source[scan] == 10 { scan = scan + 1 }
-      if start != stop && source[start] != 32 && source[start] != 9 && source[start] != 35 { break }
-      if start != stop && (source[start] == 32 || source[start] == 9) { bound = scan }
+  let mut diagnostics=List<Diagnostic>.make()
+  let tree=run Syntax.parse(source,&mut diagnostics)
+  let mut i:usize=0
+  while i<tree.nodes.length() {
+    let header=tree.nodes.get(i)
+    i=i+1
+    if header.parent!=Syntax.ROOT || !(header.form==Form.Law || header.form==Form.Ensures ||
+       header.form==Form.Invariant || header.form==Form.Transition) {continue}
+    let mut last=header.end
+    while i<tree.nodes.length() && tree.nodes.get(i).parent!=Syntax.ROOT {
+      last=tree.nodes.get(i).end
+      i=i+1
     }
-    run spans.append(Span{start:line,end:bound})
-    line=bound
+    // The syntax tree groups balanced multiline headers and bodies. Include
+    // the final physical line and trailing indented comments as in prior hashes.
+    let stop=if i<tree.nodes.length() {tree.nodes.get(i).start} else {source.length}
+    let mut scan=last
+    while scan<stop && source[scan]!=10 && source[scan]!=13 {scan=scan+1}
+    if scan<stop && source[scan]==13 {scan=scan+1}
+    if scan<stop && source[scan]==10 {scan=scan+1}
+    let mut bound=scan
+    while scan<stop {
+      let start=scan
+      while scan<stop && source[scan]!=10 && source[scan]!=13 {scan=scan+1}
+      let end=scan
+      if scan<stop && source[scan]==13 {scan=scan+1}
+      if scan<stop && source[scan]==10 {scan=scan+1}
+      if start<end && (source[start]==32 || source[start]==9) {bound=scan}
+    }
+    run spans.append(Span{start:header.start,end:bound})
   }
   return move spans
 }
