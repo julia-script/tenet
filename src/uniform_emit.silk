@@ -22,6 +22,25 @@ effect fn branch(code:&mut List<Instruction>,label:Label) -> () ! OutOfMemoryErr
   run op(&mut code.*,Opcode.Jumpi)
 }
 
+effect fn boundReply(code:&mut List<Instruction>,bounded:Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  run push(&mut code.*,4096)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run op(&mut code.*,Opcode.Gt)
+  run op(&mut code.*,Opcode.Iszero)
+  run branch(&mut code.*,bounded)
+}
+effect fn bubbleFailure(code:&mut List<Instruction>,bounded:Label,success:Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Mark{label:bounded})
+  run branch(&mut code.*,success)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run push(&mut code.*,0)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Returndatacopy)
+  run op(&mut code.*,Opcode.Returndatasize)
+  run push(&mut code.*,0)
+  run op(&mut code.*,Opcode.Revert)
+  run code.append(Instruction.Mark{label:success})
+}
 effect fn mark(live:&mut List<bool>,id:u32,limit:usize) -> () ! AssemblyError {
   let i=u32.toUsize(id)
   if i>=limit {fail AssemblyError.InvalidProgram}
@@ -80,6 +99,11 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
         run mark(&mut live,key,i)
         run mark(&mut live,base,i)
       }}
+      Flat.StaticQuery{target,..} => {
+        if creating {fail AssemblyError.InvalidProgram}
+        live.set(i,true)
+        run mark(&mut live,target,i)
+      }
       Flat.Send{target,amount,..} => {
         if creating {fail AssemblyError.InvalidProgram}
         live.set(i,true)
@@ -156,6 +180,55 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           run push(&mut code.*,n*32)
           run op(&mut code.*,Opcode.Keccak256)
         }
+        Flat.StaticQuery{target,selector,selfArgument,addressResult} => {
+          let bounded=Label{index:labels.*}
+          let success=Label{index:labels.*+1}
+          let bad=Label{index:labels.*+2}
+          let decoded=Label{index:labels.*+3}
+          labels.*=labels.*+4
+          let scratch=32*n
+          run push(&mut code.*,u32.toUsize(selector))
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Mstore)
+          if selfArgument {
+            run op(&mut code.*,Opcode.Address)
+            run push(&mut code.*,scratch+32)
+            run op(&mut code.*,Opcode.Mstore)
+          }
+          // The output is copied only once the decoder has accepted its size.
+          run push(&mut code.*,0)
+          run push(&mut code.*,0)
+          run push(&mut code.*,if selfArgument {36} else {4})
+          run push(&mut code.*,scratch+28)
+          run readLocal(&mut code.*,target)
+          run op(&mut code.*,Opcode.Gas)
+          run op(&mut code.*,Opcode.Staticcall)
+          run boundReply(&mut code.*,bounded)
+          run code.append(Instruction.Mark{label:bad})
+          run push(&mut code.*,0)
+          run push(&mut code.*,0)
+          run op(&mut code.*,Opcode.Revert)
+          run bubbleFailure(&mut code.*,bounded,success)
+          run push(&mut code.*,32)
+          run op(&mut code.*,Opcode.Returndatasize)
+          run op(&mut code.*,Opcode.Eq)
+          run branch(&mut code.*,decoded)
+          run code.append(Instruction.PushLabel{label:bad})
+          run op(&mut code.*,Opcode.Jump)
+          run code.append(Instruction.Mark{label:decoded})
+          run push(&mut code.*,32)
+          run push(&mut code.*,0)
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Returndatacopy)
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Mload)
+          if addressResult {
+            run code.append(Instruction.Dup{depth:1})
+            run push(&mut code.*,160)
+            run op(&mut code.*,Opcode.Shr)
+            run branch(&mut code.*,bad)
+          }
+        }
         Flat.Send{target,amount,stipend} => {
           let bounded=Label{index:labels.*}
           let success=Label{index:labels.*+1}
@@ -172,24 +245,11 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
             run op(&mut code.*,Opcode.Mul)
           } else {run op(&mut code.*,Opcode.Gas)}
           run op(&mut code.*,Opcode.Call)
-          run push(&mut code.*,4096)
-          run op(&mut code.*,Opcode.Returndatasize)
-          run op(&mut code.*,Opcode.Gt)
-          run op(&mut code.*,Opcode.Iszero)
-          run branch(&mut code.*,bounded)
+          run boundReply(&mut code.*,bounded)
           run push(&mut code.*,0)
           run push(&mut code.*,0)
           run op(&mut code.*,Opcode.Revert)
-          run code.append(Instruction.Mark{label:bounded})
-          run branch(&mut code.*,success)
-          run op(&mut code.*,Opcode.Returndatasize)
-          run push(&mut code.*,0)
-          run push(&mut code.*,0)
-          run op(&mut code.*,Opcode.Returndatacopy)
-          run op(&mut code.*,Opcode.Returndatasize)
-          run push(&mut code.*,0)
-          run op(&mut code.*,Opcode.Revert)
-          run code.append(Instruction.Mark{label:success})
+          run bubbleFailure(&mut code.*,bounded,success)
           returns=false
         }
         Flat.Guard{failure,prefixed,selector,words,count} => {

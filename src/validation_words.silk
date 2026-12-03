@@ -13,6 +13,8 @@ import uniform_semantics { EMPTY_RESULT, isAddress }
 
 pub enum Refusal { Unsupported }
 pub const AVAILABLE_GAS:u8=0xec
+pub const REPLY_WORD:u8=0xea
+pub const SELF_ADDRESS:u8=0xeb
 pub const REPLY_SIZE:u8=0xed
 pub const CONSTANT:u8=0xf0
 pub const DATA:u8=0xf1
@@ -35,12 +37,18 @@ impl Copy for Bounds {}
 pub struct Inputs<'a> {
   pub size:Bounds,pub imageSize:Bounds,pub funded:bool,pub addresses:u64,pub dirty:u64,pub creating:bool,pub selector:usize,pub selectors:&'a [u32],
 }
-pub enum ReplySize { Empty, Bounded, Oversize }
-pub struct Reply {pub success:bool,pub size:ReplySize}
+pub enum ReplySize { Empty, Bounded, Short, Word, Long, Oversize }
+pub struct Reply {pub success:bool,pub dirty:bool,pub size:ReplySize}
 impl Copy for Reply {}
 pub fn replyClass(index:usize) -> Reply {
   let k=index%3
-  return Reply{success:index<3,size:if k==0 {ReplySize.Empty} else if k==1 {ReplySize.Bounded} else {ReplySize.Oversize}}
+  return Reply{success:index<3,dirty:false,size:if k==0 {ReplySize.Empty} else if k==1 {ReplySize.Bounded} else {ReplySize.Oversize}}
+}
+// Each size/status partition of a typed reply, including both halves of the
+// address-canonicality test for a complete 32-byte response.
+pub fn queryReply(index:usize) -> Reply {
+  let k=index%6
+  return Reply{success:index<6,dirty:k==3,size:if k==0 {ReplySize.Empty} else if k==1 {ReplySize.Short} else if k<4 {ReplySize.Word} else if k==4 {ReplySize.Long} else {ReplySize.Oversize}}
 }
 pub struct Assignment {pub temporary:bool,pub slot:usize,pub value:usize}
 impl Copy for Assignment {}
@@ -51,6 +59,9 @@ pub struct Store {
   pub target:usize,
   pub amount:usize,
   pub stipend:bool,
+  pub query:bool,
+  pub querySelector:u32,
+  pub selfArgument:bool,
   pub prefixed:bool,
   pub bubble:bool,
   pub callRejected:bool,
@@ -68,7 +79,14 @@ pub struct Store {
   pub logPrefixes:List<usize>,
 }
 impl Store {
-  pub fn empty() -> Store {return Store{generation:0,target:OTHER,amount:OTHER,stipend:false,prefixed:false,bubble:false,callRejected:false,conditions:List<Condition>.make(),impossible:false,rejected:false,staticFault:false,selector:0,reason:List<usize>.make(),writes:List<Assignment>.make(),fresh:false,logs:List<usize>.make(),logPrefixes:List<usize>.make()}}
+  pub fn empty() -> Store {return Store{generation:0,target:OTHER,amount:OTHER,stipend:false,query:false,querySelector:0,selfArgument:false,prefixed:false,bubble:false,callRejected:false,conditions:List<Condition>.make(),impossible:false,rejected:false,staticFault:false,selector:0,reason:List<usize>.make(),writes:List<Assignment>.make(),fresh:false,logs:List<usize>.make(),logPrefixes:List<usize>.make()}}
+  pub effect fn suspend(self:&mut Self,handoff:&mut Store) -> () ! OutOfMemoryError ? &mut Allocator {
+    run handoff.writes.appendSlice(self.writes.asSlice())
+    run handoff.logs.appendSlice(self.logs.asSlice())
+    run handoff.logPrefixes.appendSlice(self.logPrefixes.asSlice())
+    self.logs.clear()
+    self.logPrefixes.clear()
+  }
   pub effect fn write(self:&mut Self,temporary:bool,slot:usize,value:usize) -> () ! Refusal | OutOfMemoryError ? &mut Allocator {
     if self.writes.length()>=256 {fail Refusal.Unsupported}
     run self.writes.append(Assignment{temporary:temporary,slot:slot,value:value})
@@ -195,15 +213,21 @@ impl Arena {
       if isAddress(inputs.dirty,(n.a-4)/32) {return Bounds{low:limit,high:Word.zero().bitNot()}}
       return Bounds{low:Word.zero(),high:limit.wrappingSub(Word.fromU64(1))}
     }
-    if n.op==CALLER {
+    if n.op==REPLY_WORD {
+      let limit=Word.fromU64(1).shiftLeft(Word.fromU64(160))
+      return if n.a==0 {Bounds{low:Word.zero(),high:limit.wrappingSub(Word.fromU64(1))}} else {Bounds{low:limit,high:Word.zero().bitNot()}}
+    }
+    if n.op==CALLER || n.op==SELF_ADDRESS {
       return Bounds{low:Word.zero(),high:Word.fromU64(1).shiftLeft(Word.fromU64(160)).wrappingSub(Word.fromU64(1))}
     }
-    if n.op==0x1c && (self.nodes.get(n.a).op==DATA || self.nodes.get(n.a).op==INIT_ARGUMENT) && self.nodes.get(n.b).op==CONSTANT {
+    if n.op==0x1c && (self.nodes.get(n.a).op==DATA || self.nodes.get(n.a).op==INIT_ARGUMENT || self.nodes.get(n.a).op==REPLY_WORD) && self.nodes.get(n.b).op==CONSTANT {
       let input=self.bounds(n.a,inputs)
       let shift=self.nodes.get(n.b).value
       return Bounds{low:input.low.shiftRight(shift),high:input.high.shiftRight(shift)}
     }
     if n.op==REPLY_SIZE {
+      if n.a==3 {return Bounds{low:Word.fromU64(1),high:Word.fromU64(31)}}
+      if n.a==4 {return Bounds{low:Word.fromU64(33),high:Word.fromU64(4096)}}
       return if n.a==1 {Bounds{low:Word.fromU64(1),high:Word.fromU64(4096)}} else {Bounds{low:Word.fromU64(4097),high:Word.zero().bitNot()}}
     }
     if n.op==SIZE {return inputs.size}
@@ -311,16 +335,27 @@ impl Arena {
           if fact!=Fact.Value && fact!=Fact.Caller {fail Refusal.Unsupported}
           run self.input(if fact==Fact.Value {VALUE} else {CALLER},inputs)
         }
+        Flat.StaticQuery{target,selector,selfArgument,addressResult} => {
+          if store.target!=OTHER || inputs.creating || reply.size==ReplySize.Bounded {fail Refusal.Unsupported}
+          store.query=true
+          store.querySelector=selector
+          store.selfArgument=selfArgument
+          store.target=run previous(&ids,target)
+          run store.suspend(&mut handoff.*)
+          if !reply.success || reply.size!=ReplySize.Word || (addressResult && reply.dirty) {
+            store.rejected=true
+            store.callRejected=true
+            store.bubble=!reply.success && reply.size!=ReplySize.Empty && reply.size!=ReplySize.Oversize
+            return OTHER
+          }
+          run self.atom(REPLY_WORD,if reply.dirty {1} else {0})
+        }
         Flat.Send{target,amount,stipend} => {
           store.stipend=stipend
           if store.target!=OTHER || readOnly || inputs.creating {fail Refusal.Unsupported}
           store.target=run previous(&ids,target)
           store.amount=run previous(&ids,amount)
-          run handoff.writes.appendSlice(store.writes.asSlice())
-          run handoff.logs.appendSlice(store.logs.asSlice())
-          run handoff.logPrefixes.appendSlice(store.logPrefixes.asSlice())
-          store.logs.clear()
-          store.logPrefixes.clear()
+          run store.suspend(&mut handoff.*)
           // All bounded failures bubble their bytes. Both statuses above the
           // cap revert empty. An unaffordable CALL returns the empty failure.
           if !reply.success || reply.size==ReplySize.Oversize {
