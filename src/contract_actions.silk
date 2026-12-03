@@ -9,6 +9,7 @@ import kernel { Book, Quantity, TermId }
 import kernel_terms { apply, call, constructor, lam, literalWord, nat, reference, variable }
 import syntax { Form, Syntax, equal }
 import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
 import silk.num.u8
 import silk.num.u32
 import silk.collections.list { List }
@@ -52,7 +53,7 @@ effect fn hex(b:&mut Book,c:&mut Cursor<'_>) -> TermId ! ContractError | OutOfMe
   }
   return value
 }
-effect fn decimalWord(b:&mut Book,c:&mut Cursor<'_>) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+effect fn decimalWord(b:&mut Book,c:&mut Cursor<'_>,width:usize) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut bytes:[u8;32]=[0;32]
   while c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {
     let mut carry=u8.toU32(c.source[c.at]-48)
@@ -66,7 +67,13 @@ effect fn decimalWord(b:&mut Book,c:&mut Cursor<'_>) -> TermId ! ContractError |
     }
     if carry!=0 {fail ContractError.Syntax}
   }
-  return run literalWord(&mut b.*,&bytes)
+  let start=32-width/8
+  let mut i:usize=0
+  while i<start {
+    if bytes[i]!=0 {fail ContractError.Syntax}
+    i=i+1
+  }
+  return run literalWord(&mut b.*,Slice.view(&bytes,start,width/8))
 }
 effect fn mapKeys(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>,f:Lens,depth:usize) -> List<TermId>
   ! ContractError | OutOfMemoryError ? &mut Allocator {
@@ -95,7 +102,7 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   if depth>=64 {fail ContractError.Unsupported}
   if CS.take(&mut c.*,b"0x") {return run hex(&mut b.*,&mut c.*)}
-  if c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {return run decimalWord(&mut b.*,&mut c.*)}
+  if c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {return run decimalWord(&mut b.*,&mut c.*,256)}
   let token=run CS.ident(&mut c.*)
   let key=CS.bytes(c.source,token)
   if equal(key,b"True") || equal(key,b"False") {
@@ -216,12 +223,19 @@ effect fn result(b:&mut Book,ctx:&Context<'_>,c:&mut Cursor<'_>,locals:&List<Spa
       output=run ABI.output(&mut b.*,CS.bytes(ctx.source,names.get(i)),values.get(i),output)
     }
   } else {
-    let value=if ABI.dynamic(ty) {
+    CS.skip(&mut c.*)
+    let width=ABI.unsignedBits(ty)
+    let value=if equal(ty,b"String") && c.at<c.end && c.source[c.at]==34 {
+      let raw=run quoted(&mut c.*)
+      run ABI.literalBytes(&mut b.*,raw.asSlice())
+    } else if ABI.dynamic(ty) {
       let name=run CS.ident(&mut c.*)
       let mut j:usize=0
       while j<m.args.length() && !equal(CS.bytes(ctx.source,name),CS.bytes(ctx.source,m.args.get(j).name)) {j=j+1}
       if j==m.args.length() || !equal(ty,CS.bytes(ctx.source,m.args.get(j).typeName)) {fail ContractError.Unsupported}
       run variable(&mut b.*,locals.length()-j-1+2)
+    } else if width!=0 && width<256 && c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {
+      run decimalWord(&mut b.*,&mut c.*,width)
     } else {run expression(&mut b.*,&mut c.*,ctx,locals,2,0)}
     output=run ABI.output(&mut b.*,ty,value,nil)
   }
