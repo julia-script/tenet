@@ -55,3 +55,13 @@ python tools/pair/sync.py check --tenet build/x86_64-unknown-linux-gnu/dev/tenet
 python tools/pair/sync.py record --anchor-tools ../pair-sync-input/tools --output /tmp/uniswap-sync.json.gz
 cmp /tmp/uniswap-sync.json.gz tools/pair/uniswap-sync.json.gz
 ```
+
+## Solidity v1 external returns
+
+The reviewed Asset and Factory interfaces use the Solidity 0.5.x ABI v1 rule for `balanceOf` and `feeTo` replies. A complete first word is required. The decoder ignores trailing bytes and masks addresses to 160 bits. Nine bounded-reply comparisons exercise the original Pair's sync and protocol fee mint. The address oracle reads the fee recipient from the LP Transfer emitted during mint. An additional complete sync case compares both handoffs, state, and its log when a balance response has trailing bytes. Removing the interface annotation makes the canonical decoder fail that original query receipt.
+
+```sh
+git worktree add --detach ../pair-v1-input 087a645a02dd06a482da3538a9f62b8f69132231
+python tools/pair/check-v1-queries.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-v1-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-v1-input/tools
+```

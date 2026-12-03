@@ -50,6 +50,7 @@ def record(tools, output):
         ("second reserve overflow", prior, (0, maxi + 1), None, False, 2),
         ("first query reverts", prior, (b"first", 0), 0, False, 1),
         ("second query reverts", prior, (1, b"second"), 1, False, 2),
+        ("trailing balance bytes", prior, ((17).to_bytes(32, "big") + b"tail", 210), None, True, 2),
         ("short balance", prior, (b"\x01", 0), None, False, 1),
         ("locked", prior, (0, 0), None, False, 0),
         ("static", prior, (0, 0), None, False, 0),

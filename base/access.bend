@@ -74,3 +74,19 @@ def prefix_word(n: Nat,bs: F.Bytes) -> Word(Abi.Abi.width(n)):
       match bs:
         case Nil{}: Word.zero(Abi.Abi.width(1n+p))
         case Con{h,t}: Abi.Abi.join(Abi.Abi.width(p),prefix_word(p,t),h)
+
+# Solidity 0.5.x's ABI decoder v1 reads the first word and permits trailing bytes.
+def v1_prefix(decoded: Maybe<&2,Abi.Decoded<32n>>) -> Maybe<&2,N.U256>:
+  match decoded:
+    case None{}: None{}
+    case Some{Abi.ReadBytes{w,rest}}: Some{w}
+def v1_word(bs: F.Bytes) -> Maybe<&2,N.U256>:
+  v1_prefix(Abi.Abi.take(32n,bs))
+
+# An address returned through the v1 decoder uses the low 160 bits of that word.
+def v1_low(value: Maybe<&2,N.U256>) -> Maybe<&2,F.Address>:
+  match value:
+    case None{}: None{}
+    case Some{w}: Some{N.Word.low(160n,N.U256.num(w))}
+def v1_address(bs: F.Bytes) -> Maybe<&2,F.Address>:
+  v1_low(v1_word(bs))

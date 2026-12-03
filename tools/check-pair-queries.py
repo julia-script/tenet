@@ -1,4 +1,4 @@
-"""Check the frozen pair's two typed query expressions against real Cancun STATICCALLs."""
+"""Check the canonical default for typed queries against Cancun STATICCALLs."""
 import argparse
 import json
 import os
@@ -68,6 +68,8 @@ def main():
     tenet = args.tenet.resolve()
     original = args.source.read_text()
     interfaces = original[original.index("interface Asset:"):original.index("event Transfer{")]
+    # This gate exercises canonical replies. The versioned Pair interfaces have their own original-bytecode gate.
+    interfaces = interfaces.replace("@abi(solidity_v1)\n", "")
     balance = next(line.strip() for line in original.splitlines() if "b0: U256 <- Tx.ask(Asset.balanceOf(Tx.address())" in line)
     fee = next(line.strip() for line in original.splitlines() if "recipient: Address <- Tx.ask(Factory.feeTo()" in line)
     src = ("import Base\n" + interfaces + "contract Queries:\n  state:\n    asset0: Address\n    source: Address\n"
