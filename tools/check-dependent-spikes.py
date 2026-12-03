@@ -78,9 +78,10 @@ def main():
         run([tenet, "prove", "--verdict", source, "-o", native], d)
         run([*frontend, source, "-o", reference], d)
         run([*pinned, reference], d)
-        roots = {"swap__one", "swap__two", "kept__constant", "used__nested", "evidence"}
+        roots = {"swap__one", "swap__two", "kept__constant", "used__nested", "evidence", "selected__unit"}
         assert all(roots <= definitions(path).keys() for path in (native, reference))
-        for before, after in [("first(b,a,k)", "first(a,b,k)"),
+        for before, after in [("keep_selected(True{},Unit{})", "keep_selected(False{},Unit{})"),
+                              ("first(b,a,k)", "first(a,b,k)"),
                               ("first(n,4n,k)", "first(4n,n,k)"),
                               ("preserve(7n,7n,{==})", "preserve(7n,6n,{==})")]:
             negative.write_text(source.read_text().replace(before, after))
