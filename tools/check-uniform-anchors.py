@@ -476,7 +476,14 @@ def export_observer(tenet, original_file, source, book):
     observation = observer.read_text().replace("F.", "AnchorFrame.").replace("N.", "AnchorNumbers.")
     source.write_text("import Tenet.Frame as AnchorFrame\nimport Tenet.Numbers as AnchorNumbers\n" +
                       original + "\n" + observation)
-    subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
+    env = os.environ.copy()
+    if env.get("TENET_FRAME_REPORTS"):
+        # Every completed inventory book must come from the native source
+        # frontend, including when an upstream checkout exists for other tests.
+        env.pop("TENET_BEND", None)
+        env["TENET_BENDTT"] = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
+        env["PATH"] = ""
+    subprocess.run([tenet, "prove", "--verdict", source, "-o", book], env=env, check=True)
 
 
 def main():
