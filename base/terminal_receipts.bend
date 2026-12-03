@@ -8,18 +8,26 @@ import ./trace.bend as F
 import ./numbers.bend as N
 
 # A terminal receipt determines the surviving storage and return or revert data.
-# This table is for methods that finish without logs or foreign handoffs.
+# Event receipts preserve the order in which the frame emitted its logs.
 type Receipt<-S: Data> is Data:
   Returned{state: S,data: F.Bytes}
   Reverted{data: F.Bytes}
+  Emitted{event: F.Log,rest: Receipt<S>}
 def tree(-S: Data,r: Receipt<S>) -> F.Run<S>:
   match r:
     case Returned{s,d}: F.Over{s,d}
     case Reverted{d}: F.Stop{d}
+    case Emitted{l,rest}: F.Logged{l,tree(S,rest)}
 def end(-S: Data,r: Receipt<S>) -> L.End<S>:
   match r:
     case Returned{s,d}: L.Returned{s,d}
     case Reverted{d}: L.Reverted{d}
+    case Emitted{l,rest}: end(S,rest)
+def events(-S: Data,r: Receipt<S>,prefix: List<&2,F.Log>) -> List<&2,F.Log>:
+  match r:
+    case Returned{s,d}: prefix
+    case Reverted{d}: prefix
+    case Emitted{l,rest}: events(S,rest,L.append_log(prefix,l))
 def Answers(-S: Data,-Call: Data) -> Type:
   Call -> C.Env -> S -> N.U256 -> Receipt<S>
 def checked(-S: Data,-Call: Data,-method: Call -> U.Method<S>,-answers: Answers(S,Call)) -> Type:
@@ -32,7 +40,8 @@ def classify(-S: Data,-Call: Data,answers: Answers(S,Call),chosen: Maybe<&2,Call
 def predicate(-S: Data,-Call: Data,decode: F.Bytes -> Maybe<&2,Call>,answers: Answers(S,Call),c: L.Span<S>,result: L.End<S>) -> Type:
   match c:
     case L.Span{e,d,s,b,st,bal,history,logs}:
-      ({end(S,classify(S,Call,answers,decode(d),e,s,b)) == result : L.End<S>} & {logs == Nil{} : List<&2,F.Log>})
+      +r = classify(S,Call,answers,decode(d),e,s,b)
+      ({end(S,r) == result : L.End<S>} & {logs == events(S,r,Nil{}) : List<&2,F.Log>})
 def raw(~S: Data,~Call: Data,~method: Call -> U.Method<S>,~answers: Answers(S,Call),
         table: checked(S,Call,method,answers),+chosen: Maybe<&2,Call>,+e: C.Env,+s: S,+b: N.U256) ->
   {U.run(S,U.decoded(S,Call,chosen,method),e,s,b) == tree(S,classify(S,Call,answers,chosen,e,s,b)) : F.Run<S>}:
@@ -43,6 +52,7 @@ def keeps(-S: Data,r: Receipt<S>,b: N.U256) -> F.Keeps(S,Unit,V.invariant(S),V.p
   match r:
     case Reverted{d}: Unit{}
     case Returned{s,d}: (Unit{},{==})
+    case Emitted{l,rest}: keeps(S,rest,b)
 def observed(~S: Data,~Call: Data,~decode: F.Bytes -> Maybe<&2,Call>,~method: Call -> U.Method<S>,~answers: Answers(S,Call),
              table: checked(S,Call,method,answers)) -> C.StepRule(S,Unit,V.invariant(S),V.projection(S),V.entry(S,Call,decode,method)):
   +s => +b => +e => +d => fit => h =>
@@ -51,15 +61,23 @@ def observed(~S: Data,~Call: Data,~decode: F.Bytes -> Maybe<&2,Call>,~method: Ca
     p = raw(S,Call,method,answers,table,decode(d),e,s,bal)
     %Equal.sym(F.Run<S>,V.entry(S,Call,decode,method,s,bal,e,d),tree(S,r),p) : F.Keeps(S,Unit,V.invariant(S),V.projection(S),Unit{},bal,_)
     keeps(S,r,bal)
+def recorded(~S: Data,~Call: Data,~decode: F.Bytes -> Maybe<&2,Call>,~answers: Answers(S,Call),
+    r: Receipt<S>,+prefix: List<&2,F.Log>,+s: S,+b: N.U256,+e: C.Env,+d: F.Bytes,
+    final: {end(S,classify(S,Call,answers,decode(d),e,s,b)) == end(S,r) : L.End<S>},
+    order: {events(S,r,prefix) == events(S,classify(S,Call,answers,decode(d),e,s,b),Nil{}) : List<&2,F.Log>}) ->
+  L.Local(S,Unit,V.invariant(S),V.projection(S),predicate(S,Call,decode,answers),tree(S,r),L.Span{e,d,s,b,s,b,L.First{},prefix},b):
+  match r:
+    case Returned{st,x}: (final,order)
+    case Reverted{x}: (final,order)
+    case Emitted{l,rest}: recorded(S,Call,decode,answers,rest,L.append_log(prefix,l),s,b,e,d,final,order)
 def terminal(~S: Data,~Call: Data,~decode: F.Bytes -> Maybe<&2,Call>,~answers: Answers(S,Call),
              +r: Receipt<S>,+s: S,+b: N.U256,+e: C.Env,+d: F.Bytes,
-             eq: {classify(S,Call,answers,decode(d),e,s,b) == r : Receipt<S>}) ->
+             +eq: {classify(S,Call,answers,decode(d),e,s,b) == r : Receipt<S>}) ->
   L.Local(S,Unit,V.invariant(S),V.projection(S),predicate(S,Call,decode,answers),tree(S,r),L.open(S,e,d,s,b),b):
-  match r:
-    case Reverted{+reason}:
-      (Equal.cong(Receipt<S>,L.End<S>,end(S),classify(S,Call,answers,decode(d),e,s,b),Reverted{reason},eq),{==})
-    case Returned{+next,+result}:
-      (Equal.cong(Receipt<S>,L.End<S>,end(S),classify(S,Call,answers,decode(d),e,s,b),Returned{next,result},eq),{==})
+  recorded(S,Call,decode,answers,r,Nil{},s,b,e,d,
+    Equal.cong(Receipt<S>,L.End<S>,end(S),classify(S,Call,answers,decode(d),e,s,b),r,eq),
+    Equal.cong(Receipt<S>,List<&2,F.Log>,ans => events(S,ans,Nil{}),r,classify(S,Call,answers,decode(d),e,s,b),
+      Equal.sym(Receipt<S>,classify(S,Call,answers,decode(d),e,s,b),r,eq)))
 def closed(~S: Data,~Call: Data,~decode: F.Bytes -> Maybe<&2,Call>,~method: Call -> U.Method<S>,~answers: Answers(S,Call),
            table: checked(S,Call,method,answers)) -> L.Rule(S,Unit,V.invariant(S),V.projection(S),predicate(S,Call,decode,answers),V.entry(S,Call,decode,method)):
   +s => +b => +e => +d => fit => h =>
