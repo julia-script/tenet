@@ -152,6 +152,33 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
         source.write_text(trace.replace(original, bad))
         run(["bun", frontend / "main.ts", source, "--check-only"], directory, success=False)
         print(f"{len(roots)} original frame declarations and the Frame.sound negative checked")
+        modules = {"trace": "Frame", "numbers": "Numbers", "chain": "Chain"}
+        for module, templates, old, new in [
+            ("chain", ("sound", "deployed"), "move_good(S, T, I, tr, t0, s, b, t, v, h, ok)",
+             "Unit{}"),
+            ("observations", ("every", "deployed"), "move_inv(S,I,st,b,t,v,seen,ok)",
+             "Unit{}"),
+        ]:
+            original = (ROOT / f"base/{module}.bend").read_text()
+            native_source = re.sub(r"\./(trace|numbers|chain)\.bend",
+                                   lambda m: "Tenet." + modules[m[1]], original)
+            source.write_text(native_source)
+            run([tenet, "prove", "--check-only", source], directory, native_env)
+            run([tenet, "prove", "--verdict", source, "-o", "whole-module.bendtt"], directory)
+            checked = definitions((directory / "whole-module.bendtt").read_text())
+            roots = {name.replace("_", "__") for _, name, _ in foundation_source.declarations(original)}
+            assert roots <= checked.keys()
+            for template in templates:
+                assert any(re.fullmatch(re.escape(template) + r"_7e_\d+\.generic0", key)
+                           for key in checked), template
+            assert old in native_source
+            source.write_text(native_source.replace(old, new, 1))
+            diagnostic = run([tenet, "prove", "--check-only", source], directory, native_env, False)
+            assert "native type check rejected" in diagnostic, diagnostic
+            reference = directory / "wrong-obligation.bend"
+            reference.write_text(original.replace(old, new, 1))
+            run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
+            print(f"{module}: both kernels checked every original declaration and closed generic")
     print(f"{len(declarations)} upstream source declarations, {len(symbols)} kernel definitions, both kernels agree")
     for path in sorted((ROOT / "base/kernel").glob("*.bendtt")):
         residual = definitions(path.read_text())
