@@ -1,5 +1,6 @@
 //! Native elaboration of word modules, tagged data, functions and dependent equality laws.
 //! A project leaves this path as a whole if it needs another surface construct.
+import payment_laws as PaymentLaws
 import predicate_names as PredicateNames
 import kernel_terms as Terms
 import terminal_laws as TerminalLaws
@@ -4226,6 +4227,71 @@ effect fn frameTheorems(st:&mut State,v:EntryLaws.ViewTable,prefix:&[u8],module:
   if includeObservations {run observeTheorem(&mut st.*,facts,List<NameId>.make(),prefix,module,span)}
   run stretchTheorem(&mut st.*,facts,ExecutionFamily.Receipt,move v.laws,b"stretch_3a_deployed",law,local,prefix,b"execution.stretches",module,span)
 }
+effect fn finishPayment(st:&mut State,m:&Module,contract:&CS.Contract,source:&[u8],prefix:&[u8],law:&[u8],node:usize,span:Span,ctx:&mut Trust.Context) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut origins=List<Uniform.Origin>.make()
+  let result=run Effect.result(PaymentLaws.table(&mut st.book,source,contract,prefix,law,span,&mut origins))
+  let compiled=match move result {
+    Result<PaymentLaws.Policies,ContractError | OutOfMemoryError>.Success{value} => move value
+    Result<PaymentLaws.Policies,ContractError | OutOfMemoryError>.Failure{error} => match move error {
+      ContractError e => {drop e
+        fail ElabError.Invalid}
+      OutOfMemoryError e => {fail move e}
+    }
+  }
+  let module=run intern(&mut st.book,m.name.asSlice())
+  let derived=&origins.asSlice()[0]
+  run st.book.origins.append(SourceOrigin{name:derived.name,module:module,start:derived.span.start,end:derived.span.end})
+  run st.pending.append(false)
+  let stateName=CS.bytes(source,contract.name)
+  let state=run EntryLaws.named(&mut st.book,prefix,stateName)
+  let callType=run EntryLaws.named(&mut st.book,prefix,b"Call")
+  let entry=run EntryLaws.named(&mut st.book,prefix,b"observed__entry")
+  let decode=run EntryLaws.named(&mut st.book,prefix,b"decode")
+  let unit=run Terms.reference(&mut st.book,b"Unit")
+  let clear=run Terms.constructor(&mut st.book,b"Unit",&[])
+  let empty=run EntryLaws.named(&mut st.book,prefix,b"empty__state")
+  let init=run EntryLaws.named(&mut st.book,prefix,b"init")
+  let mut scope=run Uniform.symbol(law,stateName)
+  run scope.append(b".")
+  let mut inv=run Terms.call(&mut st.book,b"view__traces_3a_invariant",&[state],1)
+  let mut projection=run Terms.call(&mut st.book,b"view__traces_3a_projection",&[state],1)
+  let mut rulePrefix=run Uniform.symbol(law,b"receipts.")
+  if m.structured {
+    let stArg=run Terms.variable(&mut st.book,1)
+    let bal=run Terms.variable(&mut st.book,0)
+    let key=run Uniform.symbol(scope.asSlice(),b"Inv")
+    let invBody=run Terms.call(&mut st.book,key.asSlice(),&[stArg,bal],0)
+    let boundBal=run Terms.lam(&mut st.book,Quantity.Affine,invBody)
+    inv=run Terms.lam(&mut st.book,Quantity.Affine,boundBal)
+    projection=run EntryLaws.named(&mut st.book,law,b"tenetTr")
+    rulePrefix=move scope
+  } else {
+    let created=run Terms.call(&mut st.book,b"chain_3a_InitRule",&[state,unit,inv,projection,clear,empty,init],0)
+    let gives=run Terms.call(&mut st.book,b"chain_3a_GiftRule",&[state,inv],0)
+    let keeps=run Terms.call(&mut st.book,b"chain_3a_StepRule",&[state,unit,inv,projection,entry],0)
+    run structuredRule(&mut st.*,&mut ctx.*,m,b"receipts.init",created,node)
+    run structuredRule(&mut st.*,&mut ctx.*,m,b"receipts.gift",gives,node)
+    run structuredRule(&mut st.*,&mut ctx.*,m,b"receipts.step",keeps,node)
+  }
+  let gifts=run EntryLaws.named(&mut st.book,rulePrefix.asSlice(),b"gift")
+  let steps=run EntryLaws.named(&mut st.book,rulePrefix.asSlice(),b"step")
+  let initialized=run EntryLaws.named(&mut st.book,rulePrefix.asSlice(),b"init")
+  let x=run Terms.variable(&mut st.book,0)
+  let readBody=run Terms.apply(&mut st.book,decode,&[x],0)
+  let reader=run Terms.lam(&mut st.book,Quantity.Affine,readBody)
+  let selected=run Terms.apply(&mut st.book,compiled.table,&[x],0)
+  let policies=run Terms.lam(&mut st.book,Quantity.Affine,selected)
+  let context=run Terms.variable(&mut st.book,1)
+  let applied=run Terms.call(&mut st.book,b"payment__receipts_3a_predicate",&[state,callType,reader,policies,context,x],2)
+  let endpoint=run Terms.lam(&mut st.book,Quantity.Affine,applied)
+  let closed=run Terms.lam(&mut st.book,Quantity.Affine,endpoint)
+  let localRule=run Terms.call(&mut st.book,b"stretch_3a_Rule",&[state,unit,inv,projection,closed,entry],6)
+  run structuredRule(&mut st.*,&mut ctx.*,m,b"receipts.local",localRule,node)
+  let local=run EntryLaws.named(&mut st.book,law,b"receipts.local")
+  let facts=Execution{state:state,protected:unit,invariant:inv,projection:projection,entry:entry,gifts:gifts,steps:steps,clear:clear,empty:empty,init:init,initialized:initialized}
+  if !m.structured {run observeTheorem(&mut st.*,facts,List<NameId>.make(),law,module,span)}
+  run stretchTheorem(&mut st.*,facts,ExecutionFamily.Receipt,move compiled.laws,b"stretch_3a_deployed",closed,local,law,b"execution.stretches",module,span)
+}
 effect fn finishEntries(st:&mut State,m:&Module,modules:&[Module],node:usize,at:&mut Span,ctx:&mut Trust.Context) -> ()
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut c=CS.row(m.source.asSlice(),&m.tree,node)
@@ -4253,6 +4319,17 @@ effect fn finishEntries(st:&mut State,m:&Module,modules:&[Module],node:usize,at:
   let contractKey=run qualified(&st.*,dependency,b"")
   let laws=run qualified(&st.*,m.name.asSlice(),b"")
   let mut origins=List<Uniform.Origin>.make()
+  let mut clause:usize=0
+  let mut hasPayment=false
+  while clause<m.tree.nodes.length() && !hasPayment {
+    let mut row=CS.row(m.source.asSlice(),&m.tree,clause)
+    hasPayment=CS.take(&mut row,b"begins Resume{")
+    clause=clause+1
+  }
+  if hasPayment {
+    run finishPayment(&mut st.*,m,&contract,imported.source.asSlice(),contractKey.asSlice(),laws.asSlice(),node,at.*,&mut ctx.*)
+    return
+  }
   let terminal=TerminalLaws.applies(&contract,m.source.asSlice(),&m.tree)
   let generated=if terminal {run Effect.result(TerminalLaws.table(&mut st.book,imported.source.asSlice(),&contract,contractKey.asSlice(),laws.asSlice(),at.*,&mut origins))} else {run Effect.result(EntryLaws.table(&mut st.book,imported.source.asSlice(),&contract,contractKey.asSlice(),laws.asSlice(),at.*,&mut origins))}
   let table=match move generated {

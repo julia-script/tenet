@@ -39,3 +39,12 @@ cmp tools/weth/ds-weth9.json.gz /tmp/ds-weth9.json.gz
 
 
 The complete frozen receipt check reads the original WETH law file byte for byte, adds the source witnesses, and checks all 28 generated typed or raw propositions in both kernels. Withdrawal binds the actual initial CALL and its exact request. The resumption proof checks the captured continuation on success and failure, including every return-data length, the retained failed-call state and every solvent successful callback state. Fifteen changed law clauses exercise storage, events, returns, gas and reply handling. Run `python tools/weth/check-receipts.py --tenet /absolute/path/to/tenet` after building.
+
+The deployed WETH9 project uses the original `weth.tenet` and `LAWS.tenet` together with its authored `PROOF.tenet`. The `execution.stretches` theorem covers every selected frame in a valid execution from creation, including entries reached while withdrawal is suspended. Its opening observation records the debited state and exact request. After a matching payment the same predicate records the actual child reply, state, balance, ordered logs and terminal result. The `execution.observations` theorem proves the authored sum-of-balances bound at the reachable observations. The constructor, gift and step rules cover gifts, wraparound credits, self-transfers, reentry and failure.
+
+```sh
+python tools/weth/check-receipts.py --deployed /absolute/path/to/tenet
+python tools/weth/check-receipts.py --project /tmp/weth-project
+```
+
+The first command runs the native and pinned kernels, removes the global witness, and changes the authored historical payment amount and Withdrawal log in separate copies. Each mutation must fail and leave the prior checked book intact. The second command writes the project so it can be built or inspected directly.
