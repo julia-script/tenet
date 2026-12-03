@@ -471,7 +471,9 @@ def check_spare_bits(corpus, cases, config, mapping, paths):
                                  "changed unused bits in a typed mapping slot")
 
 
-def export_observer(tenet, original_file, original, source, book, env):
+def export_observer(tenet, original_file, source, book, *, original=None, env=None):
+    if original is None:
+        original = original_file.read_text()
     observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
     local = re.compile(r"(?m)^(import\s+)(\.{1,2}/[^\s]+)")
     original = local.sub(lambda m: m[1] + str((original_file.parent / m[2]).resolve()), original)
@@ -620,7 +622,7 @@ def main():
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
         env = kernel_environment(tenet, Path(d))
-        export_observer(tenet, config.source, original.decode(), source, book, env)
+        export_observer(tenet, config.source, source, book, original=original.decode(), env=env)
         source_book = book.read_bytes()
         # Large SHA witnesses introduce named compression lemmas in their own book.
         # Keep the ordinary frames batched and each large certificate independent.
