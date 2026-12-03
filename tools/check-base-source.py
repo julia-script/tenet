@@ -95,7 +95,7 @@ def main():
         same = directory / "comparison.bendtt"
         same.write_text(native + "\n\n".join(comparisons) + "\n")
         run([tenet, "kernel", same], directory)
-        run(["bun", ROOT / "runtime/verifier.mjs", same], directory)
+        run([subprocess.check_output([tenet, "verifier", "--install"], text=True).strip(), same], directory)
         mutual = """import Base
 law descend:
   for n: Nat

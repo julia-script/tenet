@@ -32,7 +32,7 @@ def main():
     args = parser.parse_args()
     tenet = args.tenet.resolve()
     frontend = ["bun", args.bend.resolve() / "bend2/main.ts"]
-    pinned = ["bun", ROOT / "runtime/verifier.mjs"]
+    pinned = [subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()]
     offline = {**os.environ, "PATH": "/nonexistent", "TENET_BENDTT": "/nonexistent/bendtt"}
     offline.pop("TENET_BEND", None)
     with tempfile.TemporaryDirectory() as work:
