@@ -1,6 +1,7 @@
 //! Resolve terminal receipt cases against the public entries and storage record.
 import contract_syntax as CS { Contract, ContractError, Cursor, Span }
 import contract_events as Events { Decl }
+import contract_errors as Errors { CustomError }
 import contract_actions as Actions
 import contract_abi as ABI
 import law_case_groups as CaseGroups
@@ -134,6 +135,42 @@ effect fn after(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,tag:&[u8]) -> Ter
   }
   return run constructor(&mut b.*,tag,values.asSlice())
 }
+effect fn typedArgument(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,address:bool) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  CS.skip(&mut c.*)
+  if c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {
+    return run Actions.decimalWord(&mut b.*,&mut c.*,if address {160} else {256})
+  }
+  return run word(&mut b.*,&mut c.*,scope,0)
+}
+effect fn revertBytes(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,alias:&[u8],prefix:&[u8],errors:&[CustomError]) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if CS.take(&mut c.*,b"0x") {return run constructor(&mut b.*,b"Nil",&[])}
+  if CS.take(&mut c.*,b"Abi.panic(") {
+    run CS.need(&mut c.*,b"0x11")
+    run CS.need(&mut c.*,b")")
+    return run reference(&mut b.*,b"runtime_3a_panic")
+  }
+  run CS.need(&mut c.*,b"Abi.error(")
+  run Entry.expectName(&mut c.*,alias)
+  run CS.need(&mut c.*,b".")
+  let name=CS.bytes(c.source,run CS.ident(&mut c.*))
+  let mut i:usize=0
+  while i<errors.length && !equal(CS.bytes(scope.source,errors[i].name),name) {i=i+1}
+  if i==errors.length {fail ContractError.Unknown}
+  let declaration=&errors[i]
+  run CS.need(&mut c.*,b"{")
+  let mut args=List<TermId>.make()
+  let mut f:usize=0
+  while f<declaration.fields.length() {
+    if f!=0 {run CS.need(&mut c.*,b",")}
+    run args.append(run typedArgument(&mut b.*,&mut c.*,scope,declaration.addresses.get(f)))
+    f=f+1
+  }
+  run CS.need(&mut c.*,b"}")
+  run CS.need(&mut c.*,b")")
+  let encoder=run Errors.encoderName(prefix,name)
+  return run call(&mut b.*,encoder.asSlice(),args.asSlice(),0)
+}
 effect fn eventList(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,alias:&[u8],prefix:&[u8],events:&[Decl]) -> List<TermId>
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut emitted=List<TermId>.make()
@@ -152,11 +189,7 @@ effect fn eventList(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,alias:&[u8],p
     let mut f:usize=0
     while f<event.fields.length() {
       if f!=0 {run CS.need(&mut c.*,b",")}
-      CS.skip(&mut c.*)
-      let v=if c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {
-        run Actions.decimalWord(&mut b.*,&mut c.*,if event.fields.get(f).address {160} else {256})
-      } else {run word(&mut b.*,&mut c.*,scope,0)}
-      run args.append(v)
+      run args.append(run typedArgument(&mut b.*,&mut c.*,scope,event.fields.get(f).address))
       f=f+1
     }
     run CS.need(&mut c.*,b"}")
@@ -169,13 +202,14 @@ effect fn eventList(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,alias:&[u8],p
 }
 pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],contract:&Contract,contractTree:&Syntax,prefix:&[u8],law:&[u8],at:&mut Span,origins:&mut List<Origin>,needed:&mut List<usize>,inspect:bool) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
   let events=run Events.declarations(source,contractTree,&mut at.*)
+  let errors=run Errors.declarations(source,contractTree,&mut at.*)
   let mut ownerHead=CS.row(src,tree,node)
   let owner=CS.bytes(src,run Entry.owner(&mut ownerHead))
   let mut header=CS.row(src,tree,node)
   let unused=Span{start:0,end:0}
   if !CS.take(&mut header,b"for ") {
     drop run Entry.owner(&mut header)
-    run entryRow(&mut b.*,src,tree,node,source,contract,prefix,law,owner,events.asSlice(),&mut header,Entry.TableBinders{view:unused,answer:unused},&mut at.*,&mut origins.*,&mut needed.*,inspect)
+    run entryRow(&mut b.*,src,tree,node,source,contract,prefix,law,owner,events.asSlice(),errors.asSlice(),&mut header,Entry.TableBinders{view:unused,answer:unused},&mut at.*,&mut origins.*,&mut needed.*,inspect)
     return
   }
   let binders=run Entry.tableBinders(&mut header)
@@ -192,7 +226,7 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
     at.*=Span{start:header.at,end:header.end}
     run Entry.expectName(&mut header,CS.bytes(src,firstOwner))
     run CS.need(&mut header,b".")
-    run entryRow(&mut b.*,src,tree,body,source,contract,prefix,law,owner,events.asSlice(),&mut header,binders,&mut at.*,&mut origins.*,&mut needed.*,inspect)
+    run entryRow(&mut b.*,src,tree,body,source,contract,prefix,law,owner,events.asSlice(),errors.asSlice(),&mut header,binders,&mut at.*,&mut origins.*,&mut needed.*,inspect)
     if binders.paired() {run CS.need(&mut header,b")")}
     if CS.take(&mut header,b"]") {break}
     run CS.need(&mut header,b",")
@@ -228,7 +262,7 @@ effect fn answerBytes(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,nil:TermId)
   run CS.need(&mut c.*,b")")
   return run ABI.output(&mut b.*,abi,value,nil)
 }
-effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],contract:&Contract,prefix:&[u8],law:&[u8],owner:&[u8],events:&[Decl],head:&mut Cursor<'_>,binders:Entry.TableBinders,at:&mut Span,origins:&mut List<Origin>,needed:&mut List<usize>,inspect:bool) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
+effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],contract:&Contract,prefix:&[u8],law:&[u8],owner:&[u8],events:&[Decl],errors:&[CustomError],head:&mut Cursor<'_>,binders:Entry.TableBinders,at:&mut Span,origins:&mut List<Origin>,needed:&mut List<usize>,inspect:bool) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
   let tabular=binders.view.start!=binders.view.end
   let contractName=CS.bytes(source,contract.name)
   run Entry.expectName(&mut head.*,contractName)
@@ -338,14 +372,16 @@ effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],co
       run conditions.append(condition)
       if !CS.take(&mut guard,b"||") {break}
     }
-    // Every disjunct has the same return bytes. Preserve the author's order.
+    run CS.need(&mut guard,b"=>")
+    run CS.need(&mut guard,b"Reverted{")
+    let reason=run revertBytes(&mut b.*,&mut guard,&scope,owner,prefix,errors)
+    run CS.need(&mut guard,b"}")
+    // Each failed arm contributes its own ABI payload in the author's order.
     let mut idx=conditions.length()
     while idx>0 {
       idx=idx-1
-      predicted=run call(&mut b.*,b"terminal__receipts_3a_reject__if",&[st,conditions.get(idx),predicted],1)
+      predicted=run call(&mut b.*,b"terminal__receipts_3a_reject", &[st,conditions.get(idx),reason,predicted],1)
     }
-    run CS.need(&mut guard,b"=>")
-    run CS.need(&mut guard,b"Reverted{0x}")
     run CS.done(&mut guard)
   }
   let u=run reference(&mut b.*,b"numbers_3a_U256")
