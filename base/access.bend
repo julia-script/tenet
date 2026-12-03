@@ -4,6 +4,7 @@ import ./chain.bend as C
 import ./uniform.bend as U
 import ./trace.bend as F
 import ./checked_words.bend as W
+import ./shifts.bend as Shifts
 import ./numbers.bend as N
 import ./runtime.bend as R
 

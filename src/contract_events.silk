@@ -1,5 +1,6 @@
 //! Event declarations determine Keccak topic zero and the order and ABI width
 //! of each remaining topic or data word in the uniform Log.
+import contract_abi as ABI
 import contract_syntax as CS { ContractError, Span }
 import kernel { Book, TermId }
 import kernel_terms { call, constructor }
@@ -10,7 +11,7 @@ import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 
-struct EventField {name:Span,indexed:bool,address:bool}
+struct EventField {name:Span,indexed:bool,address:bool,unsignedWidth:usize}
 impl Copy for EventField {}
 pub struct Decl {pub name:Span,fields:List<EventField>,hash:[u8;32]}
 pub effect fn declarations(source:&[u8],tree:&Syntax,at:&mut Span) -> List<Decl> ! ContractError | OutOfMemoryError ? &mut Allocator {
@@ -47,9 +48,10 @@ pub effect fn declarations(source:&[u8],tree:&Syntax,at:&mut Span) -> List<Decl>
           if indexed>3 {fail ContractError.Unsupported}
           let ty=run CS.ident(&mut c)
           let addr=equal(CS.bytes(source,ty),b"Address")
-          if !addr && !equal(CS.bytes(source,ty),b"U256") {fail ContractError.Unsupported}
-          run signature.append(if addr {b"address"} else {b"uint256"})
-          run fields.append(EventField{name:field,indexed:topic,address:addr})
+          let width=ABI.unsignedBits(CS.bytes(source,ty))
+          if !addr && width==0 {fail ContractError.Unsupported}
+          run ABI.signature(&mut signature,CS.bytes(source,ty))
+          run fields.append(EventField{name:field,indexed:topic,address:addr,unsignedWidth:width})
           if CS.take(&mut c,b"}") {break}
           run CS.need(&mut c,b",")
           run signature.append(b",")
@@ -63,6 +65,10 @@ pub effect fn declarations(source:&[u8],tree:&Syntax,at:&mut Span) -> List<Decl>
   }
   return move out
 }
+pub fn unsignedWidth(event:&Decl,index:usize) -> usize {
+  return if index<event.fields.length() {event.fields.get(index).unsignedWidth} else {0}
+}
+
 pub effect fn log(b:&mut Book,event:&Decl,values:&[TermId]) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
   if values.length!=event.fields.length() {fail ContractError.Syntax}
   let mut topics=run constructor(&mut b.*,b"Nil",&[])
@@ -71,7 +77,7 @@ pub effect fn log(b:&mut Book,event:&Decl,values:&[TermId]) -> TermId ! Contract
   while i>0 {
     i=i-1
     let field=event.fields.get(i)
-    let value=if field.address {run call(&mut b.*,b"runtime_3a_wide",&[values[i]],0)} else {values[i]}
+    let value=if field.address {run call(&mut b.*,b"runtime_3a_wide",&[values[i]],0)} else {run ABI.unsignedWord(&mut b.*,field.unsignedWidth,values[i])}
     if field.indexed {topics=run constructor(&mut b.*,b"Con",&[value,topics])}
     else {bytes=run call(&mut b.*,b"runtime_3a_bytes",&[value,bytes],0)}
   }
