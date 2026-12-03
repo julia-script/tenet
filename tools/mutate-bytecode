@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Exercise the production refinement checker on observable, one-instruction changes."""
+import argparse
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from eth.constants import BLANK_ROOT_HASH
+from eth.db.atomic import AtomicDB
+from eth.vm.execution_context import ExecutionContext
+from eth.vm.forks.cancun import CancunVM
+from eth.vm.message import Message
+from eth.vm.transaction_context import BaseTransactionContext
+from eth_hash.auto import keccak
+
+ROOT = Path(__file__).resolve().parents[1]
+SENDER = (1234).to_bytes(20, "big")
+ACCOUNT = (5678).to_bytes(20, "big")
+
+
+def instructions(code):
+    pc = 0
+    while pc < len(code):
+        opcode = code[pc]
+        size = opcode - 0x5f if 0x60 <= opcode <= 0x7f else 0
+        yield pc, opcode, code[pc + 1:pc + 1 + size]
+        pc += 1 + size
+
+
+def word(value):
+    return value.to_bytes(32, "big")
+
+
+def calldata(signature, *args):
+    return keccak(signature.encode())[:4] + b"".join(map(word, args))
+
+
+@dataclass(frozen=True)
+class Mutation:
+    family: str
+    section: str
+    pc: int
+    replacement: bytes
+
+
+def candidates(project, prefix, runtime):
+    if project == "constructor":
+        for pc, op, imm in instructions(prefix):
+            if op == 0x55:
+                yield Mutation("constructor-store", "creation", pc, b"\x50")
+            if op == 0x7f:
+                yield Mutation("constructor-value", "creation", pc + 1,
+                               word(int.from_bytes(imm, "big") ^ 1))
+        return
+    ops = list(instructions(runtime))
+    # A conditional branch to any other existing conditional target fits the same
+    # operand. The oracle separately recognizes an actual redirected ABI call.
+    branches = [(pc, imm) for (pc, _, imm), (_, following, _) in zip(ops, ops[1:])
+                if imm and following == 0x57]
+    for pc, imm in branches:
+        for other in sorted({target for _, target in branches if len(target) == len(imm)} - {imm}):
+            yield Mutation("conditional-target", "runtime", pc + 1, other)
+    for pc, op, _ in ops:
+        if op == 0x01:
+            yield Mutation("arithmetic", "runtime", pc, b"\x03")
+        if op == 0xf3:
+            yield Mutation("return", "runtime", pc, b"\xfd")
+
+
+def observe(project, prefix, runtime):
+    ctx = ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0)
+    state = CancunVM.get_state_class()(AtomicDB(), ctx, BLANK_ROOT_HASH)
+    tx = BaseTransactionContext(0, SENDER)
+    vm = state.computation_class
+    state.set_balance(SENDER, 10**12)
+    value, args = (7, word(11) + word(23)) if project == "constructor" else (0, b"")
+    deploy = Message(500_000, b"", SENDER, value, b"", prefix + runtime + args,
+                     create_address=ACCOUNT)
+    result = vm.apply_create_message(state, deploy, tx)
+
+    def output(result):
+        slots = tuple(state.get_storage(ACCOUNT, i) for i in range(4))
+        return (result.is_error, result.output.hex() if result.is_error else "",
+                slots, state.get_balance(ACCOUNT), result.get_log_entries())
+
+    trace = {"creation": (output(result), state.get_code(ACCOUNT) == runtime)}
+    if result.is_error:
+        return trace
+    calls = ([("read()", (), 0)] if project == "constructor" else
+             [("advance(uint256)", (13,), 0), ("credit()", (), 7),
+              ("current()", (), 0), ("last()", (), 0), ("unknown()", (), 0)])
+    for sig, args, value in calls:
+        message = Message(500_000, ACCOUNT, SENDER, value, calldata(sig, *args),
+                          state.get_code(ACCOUNT))
+        result = vm.apply_message(state, message, tx)
+        trace[sig] = (result.output.hex(), output(result))
+    return trace
+
+
+def changed(code, item):
+    end = item.pc + len(item.replacement)
+    assert end <= len(code) and code[item.pc:end] != item.replacement
+    return code[:item.pc] + item.replacement + code[end:]
+
+
+def validate(tool, proof, temp, creation, runtime):
+    create_file, runtime_file = temp / "creation.bin", temp / "runtime.bin"
+    create_file.write_bytes(creation)
+    runtime_file.write_bytes(runtime)
+    proc = subprocess.run([tool, "validate-image", proof, create_file, runtime_file],
+                          capture_output=True, text=True, timeout=180)
+    if proc.returncode == 0 and "candidate refinement checked" in proc.stdout:
+        return True
+    rejected = ("validator rejected candidate instructions", "native type check rejected",
+                "native live check rejected")
+    frontend_refutation = ("candidate.bend:" in proc.stderr and "Error: expected " in proc.stderr
+                           and "\nobserved " in proc.stderr)
+    if proc.returncode == 1 and (frontend_refutation or any(message in proc.stderr for message in rejected)):
+        return False
+    raise RuntimeError(f"candidate checker failed ({proc.returncode})\n{proc.stderr}\n{proc.stdout}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tenet", type=Path, default=Path(os.environ.get("TENET", "build/x86_64-unknown-linux-gnu/dev/tenet")))
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    tool = args.tenet.resolve()
+    counts = defaultdict(Counter)
+    results = []
+    redirected = False
+    with tempfile.TemporaryDirectory(prefix="tenet-bytecode-") as directory:
+        temp = Path(directory)
+        for project in ("constructor", "register"):
+            proof = ROOT / "examples" / project / "PROOF.tenet"
+            artifact = temp / (project + ".json")
+            subprocess.run([tool, "build", proof, "-o", artifact], check=True)
+            obj = json.loads(artifact.read_text())
+            runtime = bytes.fromhex(obj["deployedBytecode"][2:])
+            creation = bytes.fromhex(obj["bytecode"][2:])
+            assert runtime and creation.endswith(runtime)
+            prefix = creation[:-len(runtime)]
+            if not validate(tool, proof, temp, creation, runtime):
+                raise RuntimeError(f"unmodified {project} failed refinement")
+            expected = observe(project, prefix, runtime)
+            assert expected["creation"][1] and not expected["creation"][0][0]
+            for item in candidates(project, prefix, runtime):
+                code = changed(runtime, item) if item.section == "runtime" else runtime
+                init = changed(prefix, item) if item.section == "creation" else prefix
+                actual = observe(project, init, code)
+                diffs = [key for key in expected if actual.get(key) != expected[key]]
+                # Distinguish a view dispatched to the other view from an unrelated
+                # branch that also changes output, without consulting the validator.
+                if project == "register" and item.family == "conditional-target":
+                    for a, b in [("current()", "last()"), ("last()", "current()")]:
+                        if (diffs == [a] and actual[a] == expected[b] and
+                                actual["advance(uint256)"] == expected["advance(uint256)"]):
+                            redirected = True
+                stats = counts[item.family]
+                if not diffs:
+                    status = "indistinguishable"
+                else:
+                    stats["kept"] += 1
+                    status = "survived" if validate(tool, proof, temp, init + code, code) else "rejected"
+                stats[status] += 1
+                results.append(dict(project=project, section=item.section, pc=item.pc,
+                                    replacement=item.replacement.hex(), family=item.family,
+                                    status=status, observations=diffs,
+                                    witness=({"operation": diffs[0], "expected": expected[diffs[0]],
+                                              "actual": actual.get(diffs[0])} if diffs else None)))
+    families = ("constructor-store", "constructor-value", "conditional-target", "arithmetic", "return")
+    report = {"families": {f: {k: counts[f][k] for k in ("kept", "rejected", "indistinguishable", "survived")}
+                           for f in families}, "observed_selector_redirect": redirected, "cases": results}
+    if args.report:
+        args.report.write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report["families"], indent=2))
+    if not redirected or any(not counts[f]["kept"] or counts[f]["survived"] for f in families):
+        raise SystemExit("bytecode mutation gate failed")
+
+
+if __name__ == "__main__":
+    main()
