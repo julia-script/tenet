@@ -268,6 +268,7 @@ def subject_frames(corpus):
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--tenet", type=Path, required=True)
+    args.add_argument("--bendtt", type=Path, help="independent pinned verifier for the completed receipt book")
     args.add_argument("--corpus", type=Path, required=True)
     args.add_argument("--source", type=Path, required=True)
     args.add_argument("--check-negative", action="store_true",
@@ -308,6 +309,8 @@ def main():
                 pool.flush(out)
                 out.write(goal)
         subprocess.run([tenet, "kernel", book], check=True)
+        if config.bendtt:
+            subprocess.run([config.bendtt.resolve(), book], check=True)
         if config.check_negative:
             changed = next(c.copy() for c in cases if c["kind"] != "create" and c["status"] == "success")
             raw = bytearray(blob(corpus, changed["output"]))
@@ -324,6 +327,11 @@ def main():
             rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
             if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError(f"changed oracle result did not fail the expected theorem: {rejected.stderr}")
+            if config.bendtt:
+                pinned = subprocess.run([config.bendtt.resolve(), book], capture_output=True, text=True)
+                diagnostic = pinned.stdout + pinned.stderr
+                if pinned.returncode == 0 or f"In Anchor{len(cases)}:" not in diagnostic:
+                    raise ValueError(f"wrong independent kernel verdict for changed receipt: {diagnostic}")
     print(f"Both kernels checked {len(cases)} frozen {corpus['project']} frame outcomes; "
           f"{foreign} frames executed other images")
 
