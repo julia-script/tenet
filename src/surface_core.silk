@@ -1258,7 +1258,24 @@ effect fn underBinders(b:&mut Book,value:BoundValue,depth:usize) -> TermId ! Ela
   return run rewriteVariables(&mut b.*,value.term,VariableChange.Lift{by:usize.toU32(depth-value.depth)},0,0)
 }
 
-effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,inputType:TermId,scrutinee:Quantity,scope:&mut List<Binding>,inputs:&[Binding],steps:&mut List<PatternStep>,depth:usize) -> ParsedPattern
+// Keep the older binder's index and type for dependent domains while allowing
+// the most recent source pattern to own its spelling inside this one arm.
+fn shadowPattern(scope:&mut List<Binding>,name:&[u8]) -> () {
+  if name.length==0 {return}
+  let mut k:usize=0
+  while k<scope.length() {
+    if equal(scope.asSlice()[k].name.asSlice(),name) {let prior=&mut scope.asMutSlice()[k]
+      prior.name=Bytes.make()}
+    k=k+1
+  }
+}
+effect fn outerInPattern(scope:&mut List<Binding>,binding:&Binding,ty:TermId) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut k:usize=0
+  while k<scope.length() && !equal(scope.asSlice()[k].name.asSlice(),binding.name.asSlice()) {k=k+1}
+  let name=if k<scope.length() {Bytes.make()} else {run Bytes.copy(binding.name.asSlice())}
+  run scope.append(Binding{name:move name,q:binding.q,typeId:ty})
+}
+effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,inputType:TermId,scrutinee:Quantity,scope:&mut List<Binding>,steps:&mut List<PatternStep>,depth:usize) -> ParsedPattern
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>64 {fail ElabError.Unsupported}
   let zero=take(&mut arm.*,b"0n")
@@ -1326,18 +1343,13 @@ effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,inpu
       if mark!=Quantity.Affine || quantity==Quantity.Erased || fieldTy.index==u32.MAX {fail ElabError.Unsupported}
       arm.at=saved
       let owner=run datatypeHead(&mut st.*,fieldTy)
-      let child=run pattern(&mut st.*,m,&mut arm.*,owner,fieldTy,quantity,&mut scope.*,inputs,&mut steps.*,depth+1)
+      let child=run pattern(&mut st.*,m,&mut arm.*,owner,fieldTy,quantity,&mut scope.*,&mut steps.*,depth+1)
       run fields.append(child.value)
       j=j+1
       continue
     }
     let binding=run patternBinding(&st.*,m,move name)
-    let mut k:usize=0
-    while k<inputs.length {
-      if equal(inputs[k].name.asSlice(),binding.asSlice()) {fail ElabError.Unsupported}
-      k=k+1
-    }
-    if binding.length()!=0 {run fresh(&scope.*,binding.asSlice())}
+    shadowPattern(&mut scope.*,binding.asSlice())
     run scope.append(Binding{name:move binding,q:quantity,typeId:fieldTy})
     run fields.append(BoundValue{term:run add(&mut st.book,Term.Var{index:0}),depth:scope.length()})
     run steps.append(PatternStep{action:PatternAction.Bind,quantity:quantity,tag:unit})
@@ -1667,15 +1679,17 @@ effect fn emptyMatch(st:&mut State,m:&Module,scope:&List<Binding>,start:usize,bo
 // A nested match may scrutinize a later parameter whose family depends on
 // that argument, e.g. w:Word(n) under the n = Succ(p) constructor.
 effect fn branchArgument(st:&mut State,scope:&List<Binding>,locals:&List<Binding>,positions:&List<usize>,patterns:&List<Pattern>,index:usize) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
-  let mut column:usize=0
-  while column<positions.length() && positions.get(column)!=index {column=column+1}
-  if column==positions.length() {
-    let mut i:usize=0
-    while i<locals.length() && !equal(scope.asSlice()[index].name.asSlice(),locals.asSlice()[i].name.asSlice()) {i=i+1}
-    if i==locals.length() {fail ElabError.Unsupported}
-    return run add(&mut st.book,Term.Var{index:usize.toU32(locals.length()-1-i)})
+  let mut local=index
+  let mut col:usize=0
+  while col<patterns.length() {
+    let pos=positions.get(col)
+    if pos==index {return run underBinders(&mut st.book,patterns.asSlice()[col].value,locals.length())}
+    if pos>index {break}
+    local=patterns.asSlice()[col].value.depth+index-pos-1
+    col=col+1
   }
-  return run underBinders(&mut st.book,patterns.asSlice()[column].value,locals.length())
+  if local>=locals.length() {fail ElabError.Unsupported}
+  return run add(&mut st.book,Term.Var{index:usize.toU32(locals.length()-1-local)})
 }
 
 effect fn branchDomain(st:&mut State,scope:&List<Binding>,locals:&List<Binding>,positions:&List<usize>,patterns:&List<Pattern>,binding:usize) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
@@ -1784,7 +1798,7 @@ effect fn assignedCase(st:&mut State,m:&Module,scope:&List<Binding>,start:usize,
     let mut fuel:usize=4096
     let shape=run typeShape(&mut st.book,ty,parent,&mut fuel)
     row.at=0
-    let parsed=run pattern(&mut st.*,m,&mut row,parent,shape,scope.asSlice()[pos].q,&mut locals,&[],&mut steps,1)
+    let parsed=run pattern(&mut st.*,m,&mut row,parent,shape,scope.asSlice()[pos].q,&mut locals,&mut steps,1)
     parsed.value
   }
   run end(&mut row)
@@ -1852,7 +1866,6 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
   run end(&mut header)
   let first=positions.get(0)
   if first<bound {fail ElabError.Unsupported}
-  let inputs=Slice.view(scope.asSlice(),first,at-first)
   let mut rows=List<CaseRow>.make()
   let mut selected=List<usize>.make()
   let mut i=start+1
@@ -1880,7 +1893,7 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       let aliasAt=locals.length()
       let parsed=if variable {
         let name=run patternBinding(&st.*,m,run symbolName(&mut arm))
-        if name.length()!=0 {run fresh(&locals,name.asSlice())}
+        shadowPattern(&mut locals,name.asSlice())
         let input=&scope.asSlice()[positions.get(j)]
         run locals.append(Binding{name:move name,q:input.q,typeId:input.typeId})
         let unit=run intern(&mut st.book,b"()")
@@ -1890,14 +1903,13 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       } else {
         let pos=positions.get(j)
         let ty=run branchDomain(&mut st.*,&scope.*,&locals,&positions,&patterns,pos)
-        run pattern(&mut st.*,m,&mut arm,parents.get(j),ty,scope.asSlice()[pos].q,&mut locals,inputs,&mut steps,0)
+        run pattern(&mut st.*,m,&mut arm,parents.get(j),ty,scope.asSlice()[pos].q,&mut locals,&mut steps,0)
       }
       if j+1<positions.length() {
         let mut between=positions.get(j)+1
         while between<positions.get(j+1) {
           let binder=&scope.asSlice()[between]
-          run fresh(&locals,binder.name.asSlice())
-          run pushBinding(&mut locals,binder)
+          run outerInPattern(&mut locals,binder,binder.typeId)
           run steps.append(PatternStep{action:PatternAction.Bind,quantity:binder.q,tag:NameId{index:0}})
           between=between+1
         }
@@ -1920,11 +1932,10 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
     j=suffix
     while j<scope.length() {
       let binding=&scope.asSlice()[j]
-      run fresh(&locals,binding.name.asSlice())
       if (nested && armEnd>i+2) || assignment!=usize.MAX {
         let ty=run branchDomain(&mut st.*,&scope.*,&locals,&positions,&patterns,j)
-        run locals.append(Binding{name:run Bytes.copy(binding.name.asSlice()),q:binding.q,typeId:ty})
-      } else {run pushBinding(&mut locals,binding)}
+        run outerInPattern(&mut locals,binding,ty)
+      } else {run outerInPattern(&mut locals,binding,binding.typeId)}
       j=j+1
     }
     let mut value=if assignment!=usize.MAX {run assignedCase(&mut st.*,m,&locals,i+1,armEnd,bindings,assignment)}
