@@ -12,6 +12,7 @@ import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u8
 import silk.num.u32
+import silk.num.u64
 import silk.num.usize
 
 struct Byte {id:usize,part:usize}
@@ -244,7 +245,7 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
   let mut i:usize=0
   while i<contract.methods.length() {
     let m=&contract.methods.asSlice()[i]
-    if m.value.parameters>1024 {return false}
+    if m.value.parameters>1024 || (m.value.parameters<64 && u64.shiftRight(m.addresses,usize.toU64(m.value.parameters))!=0) {return false}
     let mut j:usize=0
     while j<selectors.length() {
       if selectors.get(j)==m.selector {return false}
@@ -262,7 +263,7 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
     let mut extra:usize=0
     while extra<2 {
       let size=creation.length+extra
-      let inputs=Inputs{selector:W.OTHER,selectors:selectors.asSlice(),size:bounds(0,0),funded:paid!=0,
+      let inputs=Inputs{addresses:0,dirty:0,selector:W.OTHER,selectors:selectors.asSlice(),size:bounds(0,0),funded:paid!=0,
         imageSize:bounds(size,if extra==0 {size} else {usize.MAX})}
       if !(run path(contract,creation,initJumps.asSlice(),runtime,true,0,extra==0 && paid==0,false,&inputs,&mut work)) {return false}
       extra=extra+1
@@ -274,10 +275,20 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
       while cut<cuts.length() {
         let low=cuts.get(cut)
         let high=if cut+1<cuts.length() {cuts.get(cut+1)-1} else {usize.MAX}
-        let inputs=Inputs{selector:selector,selectors:selectors.asSlice(),size:bounds(low,high),funded:paid!=0,imageSize:bounds(runtime.length,runtime.length)}
-        let accept=method<selectors.length() && low==4+32*contract.methods.asSlice()[method].value.parameters && low==high && (paid==0 || contract.methods.asSlice()[method].payable)
-        if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,false,&inputs,&mut work)) {return false}
-        if paid==0 && !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,true,&inputs,&mut work)) {return false}
+        let sizeOK=method<selectors.length() && low==4+32*contract.methods.asSlice()[method].value.parameters && low==high
+        let eligible=sizeOK && (paid==0 || contract.methods.asSlice()[method].payable)
+        let addresses=if sizeOK {contract.methods.asSlice()[method].addresses} else {0}
+        let mut dirty:u64=0
+        while true {
+          let inputs=Inputs{addresses:addresses,dirty:dirty,selector:selector,selectors:selectors.asSlice(),size:bounds(low,high),funded:paid!=0,imageSize:bounds(runtime.length,runtime.length)}
+          let accept=eligible && dirty==0
+          if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,false,&inputs,&mut work)) {return false}
+          if paid==0 && !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,method,accept,true,&inputs,&mut work)) {return false}
+          if dirty==addresses {break}
+          // Visit each subset of the address argument positions. Each word is
+          // either in [0,2^160) or [2^160,2^256); the sets exhaust all inputs.
+          dirty=u64.bitAnd(u64.wrappingSubtract(dirty,addresses),addresses)
+        }
         cut=cut+1
       }
       method=method+1

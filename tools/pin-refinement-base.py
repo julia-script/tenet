@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 roots = """uniform_3a_entry uniform_3a_run uniform_3a_step runtime_3a_init
-dispatch_3a_selected dispatch_3a_arm dispatch_3a_word dispatch_3a_finish
+dispatch_3a_selected dispatch_3a_arm dispatch_3a_word dispatch_3a_account dispatch_3a_finish
 runtime_3a_bytes Word.add Word.sub uniform_3a_write uniform_3a_emit runtime_3a_wide map__words_3a_get map__words_3a_put map__words_3a_Table""".split()
 records = {}
 variants = {}
