@@ -1,0 +1,55 @@
+import Base
+import ./solvency.tenet as S
+import Tenet.Numbers as N
+import Tenet.Debits as D
+import Tenet.Frame as F
+import Tenet.Surface as T
+import Tenet.Maps as M
+import Tenet.WordMap as WM
+import Tenet.WordExact as X
+
+def plus(a: N.Num,b: N.Num) -> N.Num: N.Num.add(a,b)
+def credit(+m: M.Table,+a: F.Address,v: N.U256) -> M.Table: M.put(m,a,Word.add(256n,M.get(m,a),v))
+def debit(+m: M.Table,+a: F.Address,v: N.U256) -> M.Table: M.put(m,a,Word.sub(256n,M.get(m,a),v))
+
+# If a word addition wraps, its new value is smaller than the old one.
+# The sum of the entire map then falls by precisely the same difference.
+def lowered(+m: M.Table,+a: F.Address,+next: N.U256,h: D.LE<N.U256.num(next),N.U256.num(M.get(m,a))>) ->
+    D.LE<T.sum(M.put(m,a,next)),T.sum(m)>:
+  match h:
+    case D.Gap{+gap,eq}: D.Gap{gap,WM.debited(m,a,next,gap,eq)}
+def ordinary(+m: M.Table,+a: F.Address,+v: N.U256,fit: {Bool.not(Cmp.is_lt(Word.cmp(256n,Word.add(256n,M.get(m,a),v),M.get(m,a)))) == True{} : Bool}) ->
+    D.LE<T.sum(credit(m,a,v)),plus(T.sum(m),N.U256.num(v))>:
+  +after = T.sum(credit(m,a,v))
+  +target = plus(T.sum(m),N.U256.num(v))
+  D.of_equal(after,target,WM.credited(m,a,Word.add(256n,M.get(m,a),v),N.U256.num(v),X.add_exact(256n,M.get(m,a),v,fit)),D.refl(after))
+def smaller(+m: M.Table,+a: F.Address,+v: N.U256,h: {True{} == Cmp.is_le(Word.cmp(256n,Word.add(256n,M.get(m,a),v),M.get(m,a))) : Bool}) ->
+    D.LE<T.sum(credit(m,a,v)),plus(T.sum(m),N.U256.num(v))>:
+  +next = Word.add(256n,M.get(m,a),v)
+  S.chain(T.sum(credit(m,a,v)),T.sum(m),plus(T.sum(m),N.U256.num(v)),
+    lowered(m,a,next,S.source_order(next,M.get(m,a),h)),D.survives_credit(T.sum(m),T.sum(m),N.U256.num(v),D.refl(T.sum(m))))
+def cases(+m: M.Table,+a: F.Address,+v: N.U256,c: Cmp,eq: {c == Word.cmp(256n,Word.add(256n,M.get(m,a),v),M.get(m,a)) : Cmp}) ->
+    D.LE<T.sum(credit(m,a,v)),plus(T.sum(m),N.U256.num(v))>:
+  match c:
+    case LT{}: smaller(m,a,v,Equal.cong(Cmp,Bool,Cmp.is_le,LT{},Word.cmp(256n,Word.add(256n,M.get(m,a),v),M.get(m,a)),eq))
+    case EQ{}: ordinary(m,a,v,Equal.sym(Bool,True{},Bool.not(Cmp.is_lt(Word.cmp(256n,Word.add(256n,M.get(m,a),v),M.get(m,a)))),
+      Equal.cong(Cmp,Bool,c => Bool.not(Cmp.is_lt(c)),EQ{},Word.cmp(256n,Word.add(256n,M.get(m,a),v),M.get(m,a)),eq)))
+    case GT{}: ordinary(m,a,v,Equal.sym(Bool,True{},Bool.not(Cmp.is_lt(Word.cmp(256n,Word.add(256n,M.get(m,a),v),M.get(m,a)))),
+      Equal.cong(Cmp,Bool,c => Bool.not(Cmp.is_lt(c)),GT{},Word.cmp(256n,Word.add(256n,M.get(m,a),v),M.get(m,a)),eq)))
+def credit_bound(+m: M.Table,+a: F.Address,+v: N.U256) -> D.LE<T.sum(credit(m,a,v)),plus(T.sum(m),N.U256.num(v))>:
+  cases(m,a,v,Word.cmp(256n,Word.add(256n,M.get(m,a),v),M.get(m,a)),{==})
+def deposit(+m: M.Table,+a: F.Address,+b: N.U256,+v: N.U256,fit: N.U256.Fits(b,v),h: S.solvent(m,b)) ->
+    S.solvent(credit(m,a,v),N.U256.add_wrap(b,v)):
+  %Equal.sym(N.Num,N.U256.num(N.U256.add_wrap(b,v)),plus(N.U256.num(b),N.U256.num(v)),N.U256.add_num(b,v,fit)) : D.LE<T.sum(credit(m,a,v)),_>
+  S.chain(T.sum(credit(m,a,v)),plus(T.sum(m),N.U256.num(v)),plus(N.U256.num(b),N.U256.num(v)),credit_bound(m,a,v),
+    D.both_credit(T.sum(m),N.U256.num(b),N.U256.num(v),h))
+# Read the destination after debiting the source. This proof also covers
+# transfers between the same account, without an address-distinctness premise.
+def move(+m: M.Table,+src: F.Address,+dst: F.Address,+wad: N.U256,+b: N.U256,cover: {True{} == Cmp.is_le(Word.cmp(256n,wad,M.get(m,src))) : Bool},h: S.solvent(m,b)) ->
+    S.solvent(credit(debit(m,src,wad),dst,wad),b):
+  +left = debit(m,src,wad)
+  +after = T.sum(credit(left,dst,wad))
+  +delta = plus(T.sum(left),N.U256.num(wad))
+  +removed = WM.debited(m,src,Word.sub(256n,M.get(m,src),wad),N.U256.num(wad),S.exact_debit(wad,M.get(m,src),cover))
+  S.chain(after,delta,N.U256.num(b),credit_bound(left,dst,wad),
+    S.chain(delta,T.sum(m),N.U256.num(b),D.of_equal(delta,T.sum(m),removed,D.refl(delta)),h))
