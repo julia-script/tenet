@@ -18,6 +18,9 @@ if "--available-send" in sys.argv:
     sys.argv.remove("--available-send")
     roots += """uniform_3a_send uniform_3a_try__send__stipend uniform_3a_guard Cmp.is__le Word.cmp
                 map__words_3a_NestedTable dispatch_3a_load__word dispatch_3a_load__account dispatch_3a_selected__or dispatch_3a_receive""".split()
+if "--nested-maps" in sys.argv:
+    sys.argv.remove("--nested-maps")
+    roots = ["map__words_3a_nested__get", "map__words_3a_nested__put"]
 records = {}
 variants = {}
 declarations = [
