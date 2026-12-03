@@ -107,20 +107,46 @@ def changed(code, item):
     return code[:item.pc] + item.replacement + code[end:]
 
 
+def candidate_verdict(proc):
+    if proc.returncode == 0 and proc.stdout.splitlines() == ["candidate refinement checked"]:
+        return True
+    if proc.returncode != 1:
+        return None
+    if proc.stderr.strip() == "validator rejected candidate instructions":
+        return False
+    marker = "checking candidate refinement obligations\n"
+    if not proc.stderr.startswith(marker):
+        return None
+    diag = proc.stderr[len(marker):]
+    if any(text in diag for text in ("budget exceeded", "exhausted memory", "out of fuel")):
+        return None
+    native = any(line.startswith(("native type check rejected ", "native live check rejected "))
+                 for line in diag.splitlines())
+    source = "candidate.bend:" in diag and "Error: expected " in diag and "\nobserved " in diag
+    return False if native or source else None
+
+
+def check_protocol():
+    marker = "checking candidate refinement obligations\n"
+    reject = "native type check rejected comparison"
+    for diag, expected in [(reject, None), (marker + reject, False),
+                           (marker + "native reduction budget exceeded\n" + reject, None),
+                           (marker + "native kernel exhausted memory", None),
+                           (marker + "native live traversal budget exceeded", None),
+                           (marker + "invalid native BendTT syntax", None)]:
+        outcome = subprocess.CompletedProcess([], 1, "", diag)
+        assert candidate_verdict(outcome) is expected, diag
+
+
 def validate(tool, proof, temp, creation, runtime):
     create_file, runtime_file = temp / "creation.bin", temp / "runtime.bin"
     create_file.write_bytes(creation)
     runtime_file.write_bytes(runtime)
     proc = subprocess.run([tool, "validate-image", proof, create_file, runtime_file],
                           capture_output=True, text=True, timeout=180)
-    if proc.returncode == 0 and "candidate refinement checked" in proc.stdout:
-        return True
-    rejected = ("validator rejected candidate instructions", "native type check rejected",
-                "native live check rejected")
-    frontend_refutation = ("candidate.bend:" in proc.stderr and "Error: expected " in proc.stderr
-                           and "\nobserved " in proc.stderr)
-    if proc.returncode == 1 and (frontend_refutation or any(message in proc.stderr for message in rejected)):
-        return False
+    verdict = candidate_verdict(proc)
+    if verdict is not None:
+        return verdict
     raise RuntimeError(f"candidate checker failed ({proc.returncode})\n{proc.stderr}\n{proc.stdout}")
 
 
@@ -129,10 +155,12 @@ def main():
     parser.add_argument("--tenet", type=Path, default=Path(os.environ.get("TENET", "build/x86_64-unknown-linux-gnu/dev/tenet")))
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    check_protocol()
     tool = args.tenet.resolve()
     counts = defaultdict(Counter)
     results = []
     redirected = False
+    wrong_constructor_value = False
     with tempfile.TemporaryDirectory(prefix="tenet-bytecode-") as directory:
         temp = Path(directory)
         for project in ("constructor", "register"):
@@ -160,6 +188,10 @@ def main():
                         if (diffs == [a] and actual[a] == expected[b] and
                                 actual["advance(uint256)"] == expected["advance(uint256)"]):
                             redirected = True
+                if item.family == "constructor-value" and not actual["creation"][0][0]:
+                    before, after = expected["creation"], actual["creation"]
+                    if before[1] and after[1] and before[0][2] != after[0][2]:
+                        wrong_constructor_value = True
                 stats = counts[item.family]
                 if not diffs:
                     status = "indistinguishable"
@@ -174,11 +206,12 @@ def main():
                                               "actual": actual.get(diffs[0])} if diffs else None)))
     families = ("constructor-store", "constructor-value", "conditional-target", "arithmetic", "return")
     report = {"families": {f: {k: counts[f][k] for k in ("kept", "rejected", "indistinguishable", "survived")}
-                           for f in families}, "observed_selector_redirect": redirected, "cases": results}
+                           for f in families}, "observed_selector_redirect": redirected,
+              "observed_successful_wrong_initial_state": wrong_constructor_value, "cases": results}
     if args.report:
         args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["families"], indent=2))
-    if not redirected or any(not counts[f]["kept"] or counts[f]["survived"] for f in families):
+    if not redirected or not wrong_constructor_value or any(not counts[f]["kept"] or counts[f]["survived"] for f in families):
         raise SystemExit("bytecode mutation gate failed")
 
 
