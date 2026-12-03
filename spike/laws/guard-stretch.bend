@@ -3,7 +3,7 @@ import ../../base/trace.bend as F
 import ../../base/chain.bend as C
 import ../../base/numbers.bend as N
 import ../../base/reply_bounds.bend as B
-import ../certificate/uniform.bend as U
+import ../../base/uniform.bend as U
 import ../../base/stretch.bend as L
 import ./guarded-pair.bend as G
 import ./premises.bend as P

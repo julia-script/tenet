@@ -38,7 +38,7 @@ def main():
     if revision != upstream["BEND_REVISION"]:
         raise SystemExit("unexpected Bend revision")
     subprocess.run(["git", "-C", bend, "diff", "--quiet", "HEAD", "--", "bend2"], check=True)
-    official = subprocess.check_output(["bun", ROOT / "runtime/verifier.mjs", "--install"], text=True).strip()
+    official = subprocess.check_output([native, "verifier", "--install"], text=True).strip()
     with tempfile.TemporaryDirectory(prefix="tenet-laws-") as directory:
         stage = Path(directory)
         upstream["stage"](stage)
