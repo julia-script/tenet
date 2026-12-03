@@ -393,14 +393,16 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
       let cmp=run call(&mut b.*,b"Word.cmp",&[ctx.width,a,other],0)
       return run call(&mut b.*,if equal(op,b"lt") {b"Cmp.is__lt"} else {b"Cmp.is__eq"},&[cmp],0)
     }
-    if equal(op,b"sub") {
+    if equal(op,b"sub") || equal(op,b"div") || equal(op,b"mul") || equal(op,b"add") {
       let hi=run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1)
       run CS.need(&mut c.*,b",")
       let lo=run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1)
       run CS.need(&mut c.*,b",")
       let proof=run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1)
       run CS.need(&mut c.*,b")")
-      return run call(&mut b.*,b"checked__words_3a_subtract",&[hi,lo,proof],0)
+      let function=if equal(op,b"sub") {b"checked__words_3a_subtract"} else if equal(op,b"div") {b"checked__words_3a_quotient"}
+        else if equal(op,b"mul") {b"checked__words_3a_product"} else {b"checked__words_3a_sum"}
+      return run call(&mut b.*,function,&[hi,lo,proof],0)
     }
     if !equal(op,b"add_wrap") && !equal(op,b"sub_wrap") && !equal(op,b"mul_wrap") && !equal(op,b"shl") {fail ContractError.Unsupported}
     let left=run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1)
@@ -533,12 +535,12 @@ effect fn payment(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<
 effect fn fit(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Local>) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let a=run expression(&mut b.*,&mut row.*,ctx,locals,2,0)
-  let plus=CS.take(&mut row.*,b"+?")
-  if !plus {run CS.need(&mut row.*,b"-?")}
+  let name=if CS.take(&mut row.*,b"+?") {b"checked__words_3a_add"} else if CS.take(&mut row.*,b"-?") {b"checked__words_3a_sub"}
+    else if CS.take(&mut row.*,b"*?") {b"checked__words_3a_multiply"} else {run CS.need(&mut row.*,b"/?")
+      b"checked__words_3a_div"}
   let c=run expression(&mut b.*,&mut row.*,ctx,locals,2,0)
   run CS.need(&mut row.*,b")")
   run CS.done(&mut row.*)
-  let name=if plus {b"checked__words_3a_add"} else {b"checked__words_3a_sub"}
   let checked=run call(&mut b.*,name,&[a,c],0)
   let guarded=run reference(&mut b.*,b"checked__words_3a_GuardedWord")
   let computed=run inspect(&mut b.*,ctx,checked,guarded)
@@ -708,19 +710,29 @@ effect fn reason(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<L
   }
   return run Errors.encode(&mut b.*,&ctx.errors[index],args.asSlice())
 }
-effect fn proofStep(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Local>,q:Quantity) -> Step
+enum BoundKind { Order, Addition, Product }
+effect fn boundLimit(b:&mut Book,ctx:&Context<'_>,kind:BoundKind,args:[TermId;2]) -> TermId
+  ! OutOfMemoryError ? &mut Allocator {
+  if kind==BoundKind.Addition {return run call(&mut b.*,b"Word.add",&[ctx.width,args[0],args[1]],0)}
+  if kind==BoundKind.Product {return run call(&mut b.*,b"checked__words_3a_product__limit",&[args[1]],0)}
+  return args[1]
+}
+
+effect fn proofStep(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Local>,q:Quantity,kind:BoundKind) -> Step
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let expected=run boundArguments(&mut b.*,&mut row.*,ctx,locals)
-  let ty=run call(&mut b.*,b"checked__words_3a_Bound",&expected,0)
+  let limit=run boundLimit(&mut b.*,ctx,kind,expected)
+  let ty=run call(&mut b.*,b"checked__words_3a_Bound",&[expected[0],limit],0)
   run CS.need(&mut row.*,b"<-")
   run CS.need(&mut row.*,b"Tx.need(")
-  run CS.need(&mut row.*,b"U256.check_le")
+  run CS.need(&mut row.*,if kind==BoundKind.Order {b"U256.check_le"} else if kind==BoundKind.Addition {b"U256.check_fits"} else {b"U256.check_mul_fits"})
   let actual=run boundArguments(&mut b.*,&mut row.*,ctx,locals)
   run CS.need(&mut row.*,b",")
   let error=run reason(&mut b.*,&mut row.*,ctx,locals,0)
   run CS.need(&mut row.*,b")")
   run CS.done(&mut row.*)
-  let action=run call(&mut b.*,b"access_3a_require__le",&[ctx.state,actual[0],actual[1],error],1)
+  let checkedLimit=run boundLimit(&mut b.*,ctx,kind,actual)
+  let action=run call(&mut b.*,b"access_3a_require__le",&[ctx.state,actual[0],checkedLimit,error],1)
   return Step{action:action,result:ty,binder:q}
 }
 effect fn pureBranch(b:&mut Book,ctx:&Context<'_>,tree:&Syntax,m:&Member,locals:&List<Local>,node:usize,limit:usize,at:&mut Span,depth:usize) -> TermId
@@ -1051,8 +1063,11 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
         run CS.need(&mut row,b":")
         let typeName=run CS.ident(&mut row)
         let typeBytes=CS.bytes(source,typeName)
-        if equal(typeBytes,b"U256") && CS.take(&mut row,b".LE") {
-          run steps.append(run proofStep(&mut b.*,&mut row,&ctx,&locals,q))
+        if equal(typeBytes,b"U256") && CS.take(&mut row,b".") {
+          let kind=if CS.take(&mut row,b"LE") {BoundKind.Order} else if CS.take(&mut row,b"Fits") {BoundKind.Addition}
+            else {run CS.need(&mut row,b"MulFits")
+              BoundKind.Product}
+          run steps.append(run proofStep(&mut b.*,&mut row,&ctx,&locals,q,kind))
           run locals.append(Local{name:name,ty:steps.get(steps.length()-1).result})
             i=i+1
           continue
