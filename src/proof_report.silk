@@ -1,0 +1,260 @@
+//! Machine-readable proof obligations derived from checked kernel annotations.
+import kernel { Book, Quantity }
+import proof_telescope as Telescope
+import kernel_core as K { CheckError }
+import kernel_export { binderName, openStatement, statement }
+import kernel_text { FormatError }
+import surface_core { LawInspection }
+import syntax as Syntax { Diagnostic, Form }
+import decimal { number }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+
+pub enum Status { Checked, Incomplete, Rejected, Limit, Unchecked }
+pub fn spelling(s:Status) -> &'static [u8] {
+  return match s {
+    Status.Checked => b"checked"
+    Status.Incomplete => b"incomplete"
+    Status.Rejected => b"rejected"
+    Status.Limit => b"limit"
+    Status.Unchecked => b"not_checked"
+  }
+}
+effect fn quoted(out:&mut Bytes,t:&[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let digits=b"0123456789abcdef"
+  run out.append(b"\"")
+  let mut i:usize=0
+  while i<t.length {
+    let c=t[i]
+    if c==34 || c==92 {run out.append(&[92,c])}
+    else if c<32 {run out.append(&[92,117,48,48,digits[u8.toUsize(c/16)],digits[u8.toUsize(c%16)]])}
+    else {run out.append(&[c])}
+    i=i+1
+  }
+  run out.append(b"\"")
+}
+pub struct Finding {pub state:Status,pub kernelName:Bytes}
+impl Finding {
+  pub fn make() -> Finding {return Finding{state:Status.Unchecked,kernelName:Bytes.make()}}
+}
+pub struct Source { pub uri:Bytes,pub raw:Bytes,pub staged:Bytes }
+struct Origin {file:usize,start:usize,end:usize,first:usize,last:usize}
+impl Copy for Origin {}
+struct Declaration {form:Form,origin:Origin,name:Bytes}
+struct Alias {from:usize,to:usize,name:Bytes}
+fn whitespace(c:u8) -> bool {return c==32 || c==9}
+fn finish(text:&[u8],at:usize) -> usize {
+  let mut i=at
+  while i<text.length && !whitespace(text[i]) && text[i]!=40 && text[i]!=58 && text[i]!=35 {i=i+1}
+  return i
+}
+fn firstSpace(text:&[u8]) -> usize {
+  let mut i:usize=0
+  while i<text.length && !whitespace(text[i]) {i=i+1}
+  while i<text.length && whitespace(text[i]) {i=i+1}
+  return i
+}
+fn starts(text:&[u8],prefix:&[u8]) -> bool {
+  return text.length>=prefix.length && Syntax.equal(Slice.view(text,0,prefix.length),prefix)
+}
+effect fn catalog(sources:&List<Source>,decls:&mut List<Declaration>,aliases:&mut List<Alias>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut f:usize=0
+  while f<sources.length() {
+    let src=&sources.asSlice()[f]
+    let mut issues=List<Diagnostic>.make()
+    let tree=run Syntax.parse(src.raw.asSlice(),&mut issues)
+    let mut i:usize=0
+    while i<tree.nodes.length() {
+      let n=tree.nodes.get(i)
+      let mut next=i+1
+      while next<tree.nodes.length() && tree.nodes.get(next).parent!=Syntax.ROOT {next=next+1}
+      if n.form==Form.Law || n.form==Form.Definition || n.form==Form.Invariant || n.form==Form.Transition {
+        let row=Slice.view(src.raw.asSlice(),n.start,n.end-n.start)
+        let start=firstSpace(row)
+        let stop=finish(row,start)
+        let tail=tree.nodes.get(next-1)
+        let mut last=tail.line
+        let mut off=tail.start
+        while off<tail.end {
+          if src.raw.asSlice()[off]==10 || (src.raw.asSlice()[off]==13 && (off+1==tail.end || src.raw.asSlice()[off+1]!=10)) {last=last+1}
+          off=off+1
+        }
+        run decls.append(Declaration{form:n.form,name:run Bytes.copy(Slice.view(row,start,stop-start)),origin:Origin{file:f,start:n.start,end:tail.end,first:n.line,last:last}})
+      }
+      i=next
+    }
+    // Each import in the staged source already names its resolved moduleN.
+    let data=src.staged.asSlice()
+    let mut start:usize=0
+    while start<data.length {
+      let mut end=start
+      while end<data.length && data[end]!=10 && data[end]!=13 {end=end+1}
+      let row=Slice.view(data,start,end-start)
+      if starts(row,b"import ./module") {
+        let mut j:usize=15
+        let mut target:usize=0
+        while j<row.length && row[j]>=48 && row[j]<=57 && target<sources.length() {
+          target=target*10+u8.toUsize(row[j]-48)
+          j=j+1
+        }
+        if j>15 && target<sources.length() && starts(Slice.view(row,j,row.length-j),b".bend as ") {
+          j=j+9
+          let stop=finish(row,j)
+          if stop>j {run aliases.append(Alias{from:f,to:target,name:run Bytes.copy(Slice.view(row,j,stop-j))})}
+        }
+      }
+      start=end
+      while start<data.length && (data[start]==10 || data[start]==13) {start=start+1}
+    }
+    f=f+1
+  }
+}
+struct Named {file:usize,spelling:Bytes}
+effect fn identity(raw:&[u8],root:usize,count:usize) -> Named ! OutOfMemoryError ? &mut Allocator {
+  let mut file=root
+  let mut offset:usize=0
+  if starts(raw,b"module") {
+    let mut j:usize=6
+    let mut n:usize=0
+    while j<raw.length && raw[j]>=48 && raw[j]<=57 && n<count {n=n*10+u8.toUsize(raw[j]-48)
+      j=j+1}
+    if j>6 && n<count && starts(Slice.view(raw,j,raw.length-j),b"_3a_") {file=n
+      offset=j+4}
+  }
+  let mut name=Bytes.make()
+  while offset<raw.length {
+    let c=raw[offset]
+    run name.append(&[c])
+    offset=offset+1
+    if c==95 && offset<raw.length && raw[offset]==95 {offset=offset+1}
+  }
+  return Named{file:file,spelling:move name}
+}
+fn owner(d:&Declaration,claim:&Named,aliases:&List<Alias>) -> bool {
+  if d.form!=Form.Definition {return false}
+  let n=d.name.asSlice()
+  if d.origin.file==claim.file && Syntax.equal(n,claim.spelling.asSlice()) {return true}
+  let mut i:usize=0
+  while i<aliases.length() {
+    let a=&aliases.asSlice()[i]
+    let k=a.name.length()
+    if a.from==d.origin.file && a.to==claim.file && n.length>k && n[k]==46 && starts(n,a.name.asSlice()) &&
+       Syntax.equal(Slice.view(n,k+1,n.length-k-1),claim.spelling.asSlice()) {return true}
+    i=i+1
+  }
+  return false
+}
+fn law(d:&Declaration,claim:&Named) -> bool {
+  if d.origin.file!=claim.file {return false}
+  let key=claim.spelling.asSlice()
+  if d.form==Form.Law {return Syntax.equal(d.name.asSlice(),key)}
+  let mut dot:usize=0
+  while dot<key.length && key[dot]!=46 {dot=dot+1}
+  if dot==key.length {return false}
+  let suffix=Slice.view(key,dot+1,key.length-dot-1)
+  if d.form==Form.Invariant {return Syntax.equal(suffix,b"gift") || Syntax.equal(suffix,b"step") || Syntax.equal(suffix,b"init")}
+  return d.form==Form.Transition && starts(suffix,b"moves.") && Syntax.equal(Slice.view(suffix,6,suffix.length-6),d.name.asSlice())
+}
+effect fn location(out:&mut Bytes,o:Origin,src:&List<Source>) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(b"{\"path\":")
+  run quoted(&mut out.*,src.asSlice()[o.file].uri.asSlice())
+  run out.append(b",\"start_byte\":")
+  run number(&mut out.*,o.start)
+  run out.append(b",\"end_byte\":")
+  run number(&mut out.*,o.end)
+  run out.append(b",\"start_line\":")
+  run number(&mut out.*,o.first)
+  run out.append(b",\"end_line\":")
+  run number(&mut out.*,o.last)
+  run out.append(b"}")
+}
+pub effect fn render(book:&mut Book,info:&LawInspection,src:&List<Source>,root:usize,finding:&Finding,bend:Status) -> Bytes
+  ! FormatError | CheckError | OutOfMemoryError ? &mut Allocator {
+  let mut telescope=run Telescope.make(&book.*)
+  let silk=finding.state
+  let rejected=run identity(finding.kernelName.asSlice(),0,src.length())
+  let mut defs=List<Declaration>.make()
+  let mut aliases=List<Alias>.make()
+  run catalog(src,&mut defs,&mut aliases)
+  let mut allFilled=true
+  let mut items=Bytes.make()
+  let mut i:usize=0
+  while i<info.obligations.length() {
+    let claim=&info.obligations.asSlice()[i]
+    let title=run identity(claim.title.asSlice(),root,src.length())
+    if i!=0 {run items.append(b",")}
+    run items.append(b"{\"name\":")
+    run quoted(&mut items,title.spelling.asSlice())
+    run items.append(b",\"kernel_name\":")
+    run quoted(&mut items,claim.title.asSlice())
+    run items.append(b",\"law_sources\":[")
+    let mut written=false
+    let mut proof=usize.MAX
+    let mut j:usize=0
+    while j<defs.length() {
+      let d=&defs.asSlice()[j]
+      if law(d,&title) {
+        if written {run items.append(b",")}
+        written=true
+        run location(&mut items,d.origin,src)
+      }
+      if owner(d,&title,&aliases) {proof=j}
+      j=j+1
+    }
+    run items.append(b"],\"proof_source\":")
+    if proof==usize.MAX {run items.append(b"null")} else {run location(&mut items,defs.asSlice()[proof].origin,src)}
+    run items.append(b",\"statement\":")
+    let original=run statement(&book.*,claim.statement)
+    run quoted(&mut items,original.asSlice())
+    run items.append(b",\"hypotheses\":[")
+    let mut cursor=telescope.original.get(u32.toUsize(claim.statement.index))
+    let mut fuel:usize=100000
+    let mut depth:usize=0
+    while true {
+      let exposed=run Telescope.head(&mut telescope,cursor,&mut fuel)
+      let head=telescope.core.nodes.get(exposed)
+      if head.op!=K.ALL {break}
+      let q=Telescope.quantity(head.q)
+      let domain=run Telescope.term(&mut telescope,&mut book.*,head.a)
+      if depth!=0 {run items.append(b",")}
+      let name=run binderName(&book.*,depth)
+      let ty=run openStatement(&book.*,domain,depth)
+      run items.append(b"{\"name\":")
+      run quoted(&mut items,name.asSlice())
+      run items.append(b",\"type\":")
+      run quoted(&mut items,ty.asSlice())
+      run items.append(b",\"quantity\":")
+      run quoted(&mut items,match q {Quantity.Erased => b"erased" Quantity.Copyable => b"copyable" Quantity.Affine => b"affine"})
+      run items.append(b"}")
+      cursor=head.b
+      depth=depth+1
+    }
+    let remaining=run Telescope.term(&mut telescope,&mut book.*,cursor)
+    let goal=run openStatement(&book.*,remaining,depth)
+    run items.append(b"],\"goal\":")
+    run quoted(&mut items,goal.asSlice())
+    let missing=proof==usize.MAX && silk==Status.Incomplete
+    allFilled=allFilled && !missing
+    run items.append(b",\"status\":")
+    run quoted(&mut items,spelling(if silk==Status.Checked {if bend==Status.Unchecked {silk} else {bend}} else if missing {Status.Incomplete} else if title.file==rejected.file && Syntax.equal(title.spelling.asSlice(),rejected.spelling.asSlice()) {silk} else {Status.Unchecked}))
+    run items.append(b"}")
+    i=i+1
+  }
+  let mut out=run Bytes.copy(b"{\"schema_version\":1,\"status\":")
+  let state=if silk==Status.Incomplete && allFilled {Status.Rejected} else if silk==Status.Checked && bend!=Status.Unchecked {bend} else {silk}
+  run quoted(&mut out,spelling(state))
+  run out.append(b",\"kernels\":{\"silk\":")
+  run quoted(&mut out,spelling(if silk==Status.Incomplete {Status.Unchecked} else {silk}))
+  run out.append(b",\"bendtt\":")
+  run quoted(&mut out,spelling(bend))
+  run out.append(b"},\"obligations\":[")
+  run out.append(items.asSlice())
+  run out.append(b"]}\n")
+  return move out
+}

@@ -70,6 +70,8 @@ The ten standalone projects are `allowances`, `deposits`, `frame-context`, `reco
 | `tenet laws CONTRACT.tenet` | Original declarations reachable through the contract and sibling law file’s imports, including helper bodies, records, interfaces, errors, events and annotations. Contract methods appear by signature. |
 | `tenet laws --core CONTRACT.tenet` | Each obligation’s kernel statement and the transitive types and bodies it reaches outside the SHA-256-pinned Base book. The source map identifies the original files. Inspection works before a proof is written. Projects outside the native frontend use Bun and the pinned Bend checkout. |
 
+`tenet prove --json PROOF.tenet` writes a single JSON report to standard output. It includes each law's kernel statement, explicit quantified hypotheses, remaining goal, declaration spans and proof span where the author supplied a filling definition. Paths are relative to the input file. Byte spans are half-open and lines are one-based. The top-level `kernels` object records the actual checks. Use `--check-only` to select the native kernel. A missing proof is `incomplete`. Resource and frontend limits are reported as `limit`. Failed commands return a nonzero exit code and retain the prior proof export.
+
 A structured invariant binds one state parameter and the contract’s ETH balance, spelled `balance: U256`. Transition `from` and `to` bind their own state parameters, and `for` introduces a universal with its stated quantity. A state projection such as `s.owed` uses the type of `s`. Imported declarations retain their qualified names.
 
 ## Proofs and EVM coverage
