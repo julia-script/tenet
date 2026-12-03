@@ -17,10 +17,26 @@ access_3a_require__le access_3a_fit checked__words_3a_add checked__words_3a_sub 
 if "--available-send" in sys.argv:
     sys.argv.remove("--available-send")
     roots += """uniform_3a_send uniform_3a_try__send__stipend uniform_3a_guard Cmp.is__le Word.cmp
-                map__words_3a_NestedTable dispatch_3a_load__word dispatch_3a_load__account dispatch_3a_selected__or dispatch_3a_receive""".split()
+                map__words_3a_NestedTable dispatch_3a_load__word""".split()
+    if "--typed-query" not in sys.argv:
+        roots += ["dispatch_3a_load__account", "dispatch_3a_selected__or", "dispatch_3a_receive"]
 if "--nested-maps" in sys.argv:
     sys.argv.remove("--nested-maps")
     roots = ["map__words_3a_nested__get", "map__words_3a_nested__put"]
+if "--typed-query" in sys.argv:
+    sys.argv.remove("--typed-query")
+    roots += """uniform_3a_ask abi_3a_Abi.word runtime_3a_address__result access_3a_v1__word access_3a_v1__address
+                numbers_3a_Word.low numbers_3a_Word.num trace_3a_Address""".split()
+if "--optional-result" in sys.argv:
+    sys.argv.remove("--optional-result")
+    roots += """Bool.and checked__words_3a_div shifts_3a_left Word.mul uniform_3a_try__call Cmp.is__eq Cmp.is__ge Bool.not
+                runtime_3a_byte__length access_3a_prefix__word dispatch_3a_encode__blob access_3a_reply__case access_3a_fit__or""".split()
+wrapper = "--transient-wrapper" in sys.argv
+if wrapper:
+    sys.argv.remove("--transient-wrapper")
+transient = "--transient-source" in sys.argv
+if transient:
+    sys.argv.remove("--transient-source")
 records = {}
 variants = {}
 declarations = [
@@ -35,6 +51,11 @@ for declaration in declarations:
     declaration = (("1" if opaque else "0") + syntax).encode()
     records.setdefault(name, declaration)
     variants.setdefault(name, set()).add(declaration)
+if transient:
+    reviewed = {row.split()[1] for row in (Path(__file__).resolve().parents[1] / "base/refinement/typed-query.sha256").read_text().splitlines()}
+    roots = sorted(reviewed & records.keys()) + ["access_3a_TransientSlot"]
+if wrapper:
+    roots = ["access_3a_TransientSlot"]
 pending = list(roots)
 seen = set()
 while pending:

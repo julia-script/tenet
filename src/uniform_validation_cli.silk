@@ -13,6 +13,8 @@ import kernel_core { CheckError }
 import kernel_stack as Stack
 import syntax { equal }
 import console { write }
+import silk.num.u32
+import silk.num.usize
 import silk.collections.bytes { Bytes }
 import silk.core.result { Result }
 import silk.core.effect { Effect }
@@ -23,23 +25,31 @@ import silk.system.filesystem_machine { MachineFileSystem }
 
 pub type InputError = FormatError | LiveError | CheckError | ProjectionError | OutOfMemoryError
 
-effect fn readChecked(text:&[u8]) -> Contract ! InputError ? &mut Allocator {
+effect fn readChecked(text:&[u8],site:&mut Projection.Site) -> Contract ! InputError ? &mut Allocator {
   let mut offset:usize=0
   let book=run Text.parse(text,&mut offset)
   let mut definition:usize=0
   run Live.check(&book,&mut definition)
   run Check.book(&book,&mut definition)
-  return run Projection.project(&book)
+  return run Projection.projectBookAt(&book,&mut site.*)
 }
 
-pub effect fn checked(text:&[u8]) -> Contract ! InputError ? &mut Allocator {
+effect fn checked(text:&[u8],site:&mut Projection.Site) -> Contract ! InputError ? &mut Allocator {
   let budget=Stack.acquire()
-  let result=run Effect.result(readChecked(text))
+  let result=run Effect.result(readChecked(text,&mut site.*))
   Stack.restore(&budget)
   return match move result {
     Result<Contract,InputError>.Success{value} => move value
     Result<Contract,InputError>.Failure{error} => {fail move error}
   }
+}
+effect fn writeSite(site:&Projection.Site) -> () ! WriterError | OutOfMemoryError ? &mut Allocator {
+  let mut msg=run Bytes.copy(b"selector 0x")
+  let n=u32.toUsize(site.selector)
+  let arg=[usize.toU8(n/16777216),usize.toU8((n/65536)%256),usize.toU8((n/256)%256),usize.toU8(n%256)]
+  run hex(&mut msg,&arg)
+  run msg.append(b" ")
+  run write(msg.asSlice(),true)
 }
 effect fn read(dir:&Path,name:&[u8]) -> Bytes ! FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let path=if name.length>0 && name[0]==47 {run Path.fromBytes(name)} else {run Path.resolveBytes(dir,name)}
@@ -53,7 +63,8 @@ pub effect fn validate(dir:&Path,args:&[Bytes]) -> i32
   }
   let mut fs=run MachineFileSystem.make()
   let text=run read(dir,args[1].asSlice()) |> Effect.provideMut<FileSystem>(&mut fs)
-  let contract=match move run Effect.result(checked(text.asSlice())) {
+  let mut site=Projection.Site{method:false,selector:0}
+  let contract=match move run Effect.result(checked(text.asSlice(),&mut site)) {
     Result<Contract,InputError>.Success{value} => move value
     Result<Contract,InputError>.Failure{error} => {
       let reason=match move error {
@@ -63,6 +74,7 @@ pub effect fn validate(dir:&Path,args:&[Bytes]) -> i32
         ProjectionError why => if why==ProjectionError.Unauthenticated {b"unauthenticated library semantics\n"} else {b"unsupported checked entry or initializer\n"}
         OutOfMemoryError oom => {fail move oom}
       }
+      if site.method {run writeSite(&site)}
       run write(reason,true)
       return 1
     }
@@ -95,9 +107,11 @@ pub effect fn lowerBook(dir:&Path,args:&[Bytes]) -> i32
   }
   let mut fs=run MachineFileSystem.make()
   let text=run read(dir,args[0].asSlice()) |> Effect.provideMut<FileSystem>(&mut fs)
-  let contract=match move run Effect.result(checked(text.asSlice())) {
+  let mut site=Projection.Site{method:false,selector:0}
+  let contract=match move run Effect.result(checked(text.asSlice(),&mut site)) {
     Result<Contract,InputError>.Success{value} => move value
     Result<Contract,InputError>.Failure{error} => {
+      if site.method {run writeSite(&site)}
       match move error {
         OutOfMemoryError oom => {fail move oom}
         ProjectionError why => {run write(if why==ProjectionError.Unauthenticated {b"unauthenticated library semantics\n"} else {b"unsupported entry or initializer\n"},true)}
