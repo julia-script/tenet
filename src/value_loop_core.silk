@@ -1,0 +1,194 @@
+//! Interpret the two constructors of a checked Nat eliminator with fresh words.
+//! A recursive call must be the entire continuation on the fresh predecessor.
+import value_loop { Loop, Op }
+import kernel { Book }
+import kernel_core as K { Core, CheckError }
+import kernel_eval as Eval { Relation }
+import kernel_words as W
+import syntax { equal }
+import word { Word }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+type Error = CheckError | OutOfMemoryError
+pub struct App { pub root:usize,pub count:usize,pub args:[usize;8] }
+impl Copy for App {}
+pub fn unpack(c:&Core,source:usize) -> App {
+  let mut app=App{root:source,count:0,args:[0;8]}
+  while c.nodes.get(app.root).op==K.APP && app.count<8 {
+    let n=c.nodes.get(app.root)
+    app.args[app.count]=n.b
+    app.root=n.a
+    app.count=app.count+1
+  }
+  let mut i:usize=0
+  while i<app.count/2 {
+    let at=app.count-1-i
+    let saved=app.args[i]
+    app.args[i]=app.args[at]
+    app.args[at]=saved
+    i=i+1
+  }
+  return move app
+}
+fn named(c:&Core,b:&Book,t:usize,name:&[u8]) -> bool {
+  let n=c.nodes.get(t)
+  return n.op==K.REF && equal(b.names.asSlice()[n.a].asSlice(),name)
+}
+effect fn head(c:&mut Core,t:usize,fuel:&mut usize) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run Eval.head(&mut c.*,Eval.Mode{rigid:false,closed:false,transparent:false},&mut fuel.*,t)
+}
+effect fn same(c:&mut Core,left:usize,right:usize,fuel:&mut usize) -> bool ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run Eval.compare(&mut c.*,Eval.Mode{rigid:false,closed:false,transparent:false},&mut fuel.*,left,right,Relation.Equal)
+}
+effect fn apply(c:&mut Core,fnId:usize,arg:usize) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  return run c.put(K.APP,1,fnId,arg,0)
+}
+effect fn tag(c:&mut Core,b:&Book,name:&[u8],payload:usize) -> usize ! CheckError | OutOfMemoryError ? &mut Allocator {
+  let id=W.nameId(b,name)
+  if id==K.NONE {fail CheckError.Mismatch}
+  let lab=run c.put(K.LAB,1,id,0,0)
+  return run c.put(K.TUP,1,lab,payload,0)
+}
+fn wordType(c:&Core,b:&Book,t:usize) -> bool {
+  if named(c,b,t,b"numbers_3a_U256") {return true}
+  let a=c.nodes.get(t)
+  return a.op==K.APP && c.free.get(t)==0 && named(c,b,a.a,b"Word")
+}
+pub fn candidate(c:&Core,b:&Book,index:usize) -> bool {
+  let def=c.defs.get(index)
+  let ty=c.nodes.get(def.ty)
+  if b.defs.get(index).opaque || ty.op!=K.ALL || !named(c,b,ty.a,b"Nat") || c.nodes.get(def.body).op!=K.PRJ {return false}
+  let mut t=ty.b
+  let mut n:usize=0
+  while c.nodes.get(t).op==K.ALL {
+    let arg=c.nodes.get(t)
+    if n>=7 || !wordType(c,b,arg.a) {return false}
+    n=n+1
+    t=arg.b
+  }
+  return n!=0 && wordType(c,b,t)
+}
+// All entries in this list are independently authenticated by the caller
+// before their applications are given a target arithmetic interpretation.
+pub fn primitive(key:&[u8]) -> bool {
+  let names=[b"Word.add",b"Word.sub",b"Word.mul",b"shifts_3a_right",b"access_3a_div__or",
+    b"Word.cmp",b"Cmp.is__ge",b"Cmp.is__le",b"Cmp.is__lt",b"Cmp.is__gt",b"Cmp.is__eq",b"Bool.pick"]
+  let mut i:usize=0
+  while i<names.length {
+    if equal(key,names[i]) {return true}
+    i=i+1
+  }
+  return false
+}
+effect fn binary(loop:&mut Loop,op:Op,left:usize,right:usize) -> usize ! OutOfMemoryError ? &mut Allocator {
+  return run loop.add(op,left,right,Word.zero())
+}
+effect fn expr(c:&mut Core,b:&Book,source:usize,width:usize,loop:&mut Loop,depth:usize,fuel:&mut usize) -> usize
+  ! Error ? &mut Allocator {
+  if depth>64 || loop.nodes.length()>4096 {fail CheckError.Mismatch}
+  let t=run head(&mut c.*,source,&mut fuel.*)
+  let n=c.nodes.get(t)
+  if n.op==K.VAR && n.a<loop.registers {return run binary(&mut loop.*,Op.Register,n.a,0)}
+  if n.op==K.TUP && c.free.get(t)==0 {
+    let value=run W.readWord(&mut c.*,b,t,&mut fuel.*)
+    return run loop.add(Op.Constant,0,0,value)
+  }
+  let f=unpack(&c.*,t)
+  if f.count==1 {
+    let compared=run head(&mut c.*,f.args[0],&mut fuel.*)
+    let cmp=unpack(&c.*,compared)
+    if cmp.count!=3 || !named(&c.*,b,cmp.root,b"Word.cmp") || !(run same(&mut c.*,width,cmp.args[0],&mut fuel.*)) {fail CheckError.Mismatch}
+    let l=run expr(&mut c.*,b,cmp.args[1],width,&mut loop.*,depth+1,&mut fuel.*)
+    let r=run expr(&mut c.*,b,cmp.args[2],width,&mut loop.*,depth+1,&mut fuel.*)
+    if named(&c.*,b,f.root,b"Cmp.is__eq") {return run binary(&mut loop.*,Op.Eq,l,r)}
+    let ge=named(&c.*,b,f.root,b"Cmp.is__ge")
+    let le=named(&c.*,b,f.root,b"Cmp.is__le")
+    let gt=named(&c.*,b,f.root,b"Cmp.is__gt")
+    if !ge && !le && !gt && !named(&c.*,b,f.root,b"Cmp.is__lt") {fail CheckError.Mismatch}
+    let strict=run binary(&mut loop.*,if le || gt {Op.Gt} else {Op.Lt},l,r)
+    return if le || ge {run binary(&mut loop.*,Op.IsZero,strict,0)} else {strict}
+  }
+  let mut at:usize=0
+  let op=if f.count==3 && named(&c.*,b,f.root,b"access_3a_div__or") {
+    let fallback=run W.readWord(&mut c.*,b,f.args[2],&mut fuel.*)
+    if fallback.compare(Word.zero())!=0 {fail CheckError.Mismatch}
+    Op.Div
+  } else if f.count==2 && named(&c.*,b,f.root,b"shifts_3a_right") {Op.Shr}
+  else {
+    if f.count!=3 || !(run same(&mut c.*,width,f.args[0],&mut fuel.*)) {fail CheckError.Mismatch}
+    at=1
+    if named(&c.*,b,f.root,b"Word.add") {Op.Add}
+    else if named(&c.*,b,f.root,b"Word.sub") {Op.Sub}
+    else if named(&c.*,b,f.root,b"Word.mul") {Op.Mul}
+    else {fail CheckError.Mismatch}
+  }
+  let l=run expr(&mut c.*,b,f.args[at],width,&mut loop.*,depth+1,&mut fuel.*)
+  let r=run expr(&mut c.*,b,f.args[at+1],width,&mut loop.*,depth+1,&mut fuel.*)
+  return run binary(&mut loop.*,op,l,r)
+}
+pub effect fn extract(c:&mut Core,b:&Book,name:usize,fuel:&mut usize) -> Loop ! Error ? &mut Allocator {
+  if name>=c.indices.length() || c.indices.get(name)==K.NONE {fail CheckError.Mismatch}
+  let id=c.indices.get(name)
+  if b.defs.get(id).opaque {fail CheckError.Mismatch}
+  let d=c.defs.get(id)
+  let ty=c.nodes.get(d.ty)
+  if ty.op!=K.ALL || !named(&c.*,b,ty.a,b"Nat") || c.nodes.get(d.body).op!=K.PRJ {fail CheckError.Mismatch}
+  let w=run W.natural(&mut c.*,b,256,&mut fuel.*)
+  let word=run c.put(K.REF,1,W.nameId(b,b"Word"),0,0)
+  let wt=run apply(&mut c.*,word,w)
+  let mut rest=ty.b
+  let mut registers:usize=0
+  while c.nodes.get(rest).op==K.ALL {
+    let arg=c.nodes.get(rest)
+    if registers>=7 || !(run same(&mut c.*,wt,arg.a,&mut fuel.*)) {fail CheckError.Mismatch}
+    rest=arg.b
+    registers=registers+1
+  }
+  if registers==0 || !(run same(&mut c.*,wt,rest,&mut fuel.*)) {fail CheckError.Mismatch}
+  let unit=run c.put(K.LAB,1,W.nameId(b,b"()"),0,0)
+  let zero=run tag(&mut c.*,b,b"Zero",unit)
+  let pred=run c.put(K.VAR,1,registers,0,0)
+  let cons=run c.put(K.TUP,1,pred,unit,0)
+  let succ=run tag(&mut c.*,b,b"Succ",cons)
+  let mut empty=run apply(&mut c.*,d.body,zero)
+  let mut next=run apply(&mut c.*,d.body,succ)
+  let mut i:usize=0
+  while i<registers {
+    let arg=run c.put(K.VAR,1,i,0,0)
+    empty=run apply(&mut c.*,empty,arg)
+    next=run apply(&mut c.*,next,arg)
+    i=i+1
+  }
+  let mut loop=Loop.make(registers)
+  loop.exhausted=run expr(&mut c.*,b,empty,w,&mut loop,0,&mut fuel.*)
+  let toStep=run head(&mut c.*,next,&mut fuel.*)
+  let step=c.nodes.get(toStep)
+  if step.op!=K.APP {fail CheckError.Mismatch}
+  let fun=run head(&mut c.*,step.a,&mut fuel.*)
+  if c.nodes.get(fun).op!=K.PRJ {fail CheckError.Mismatch}
+  let yes=run tag(&mut c.*,b,b"True",unit)
+  let no=run tag(&mut c.*,b,b"False",unit)
+  let whenYes=run apply(&mut c.*,fun,yes)
+  let yesBranch=run head(&mut c.*,whenYes,&mut fuel.*)
+  let whenNo=run apply(&mut c.*,fun,no)
+  let noBranch=run head(&mut c.*,whenNo,&mut fuel.*)
+  let recur=run c.put(K.REF,1,name,0,0)
+  let positive=unpack(&c.*,yesBranch)
+  let negative=unpack(&c.*,noBranch)
+  let onYes=positive.root==recur
+  if onYes==(negative.root==recur) {fail CheckError.Mismatch}
+  let call=if onYes {positive} else {negative}
+  if call.count!=registers+1 || (run head(&mut c.*,call.args[0],&mut fuel.*))!=pred {fail CheckError.Mismatch}
+  let cond=run expr(&mut c.*,b,step.b,w,&mut loop,0,&mut fuel.*)
+  loop.stop=if onYes {run binary(&mut loop,Op.IsZero,cond,0)} else {cond}
+  loop.result=run expr(&mut c.*,b,if onYes {noBranch} else {yesBranch},w,&mut loop,0,&mut fuel.*)
+  i=0
+  while i<registers {
+    let update=run expr(&mut c.*,b,call.args[1+i],w,&mut loop,0,&mut fuel.*)
+    run loop.updates.append(update)
+    i=i+1
+  }
+  return move loop
+}

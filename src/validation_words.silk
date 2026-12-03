@@ -32,6 +32,9 @@ const DIGEST:u8=0xf9
 const ALTERNATIVES:u8=0xfa
 const CONDITIONAL:u8=0xfb
 pub const INIT_ARGUMENT:u8=0xfc
+pub const LOOP_REGISTER:u8=0xd1
+const LOOP_ARGUMENT:u8=0xd2
+const LOOP_FOLD:u8=0xd3
 pub const OTHER:usize=usize.MAX
 pub struct Node {pub op:u8,pub value:Word,pub a:usize,pub b:usize}
 impl Copy for Node {}
@@ -348,6 +351,15 @@ impl Arena {
     let swap=(opcode==0x01 || opcode==0x02 || opcode==0x14 || opcode==0x16 || opcode==0x17 || opcode==0x18) && right<left
     return run self.node(opcode,Word.zero(),if swap {right} else {left},if swap {left} else {right})
   }
+  pub effect fn fold(self:&mut Self,index:usize,fuel:usize,registers:&[usize]) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
+    let mut args=run self.natural(0)
+    let mut i:usize=0
+    while i<registers.length {
+      args=run self.node(LOOP_ARGUMENT,Word.zero(),args,registers[i])
+      i=i+1
+    }
+    return run self.node(LOOP_FOLD,Word.fromU64(usize.toU64(index)),fuel,args)
+  }
   pub effect fn expected(self:&mut Self,p:&Program,results:&[u32],output:&mut List<usize>,inputs:&Inputs<'_>,store:&mut Store,handoffs:&mut List<Handoff>,readOnly:bool,replies:&[Reply],failure:usize) -> ()
     ! Refusal | OutOfMemoryError ? &mut Allocator {
     if p.nodes.length()>8192 || results.length>128 {fail Refusal.Unsupported}
@@ -504,6 +516,19 @@ impl Arena {
             return}
           run store.write(true,run previous(&ids,slot),run previous(&ids,value))
           OTHER
+        }
+        Flat.ValueLoop{descriptor,bound,arguments} => {
+          let index=u32.toUsize(descriptor)
+          if index>=p.loops.length() {fail Refusal.Unsupported}
+          let count=p.loops.asSlice()[index].registers
+          let at=u32.toUsize(arguments)
+          if at>p.operands.length() || count>p.operands.length()-at {fail Refusal.Unsupported}
+          let mut args=List<usize>.make()
+          let mut k:usize=0
+          while k<count {run args.append(run previous(&ids,p.operands.get(at+k)))
+            k=k+1}
+          let fuel=run self.natural(u32.toUsize(bound))
+          run self.fold(index,fuel,args.asSlice())
         }
         Flat.Primitive{operator,arguments,count} => {
           let at=u32.toUsize(arguments)

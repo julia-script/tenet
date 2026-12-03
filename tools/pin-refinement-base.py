@@ -31,6 +31,10 @@ if "--optional-result" in sys.argv:
     sys.argv.remove("--optional-result")
     roots += """Bool.and checked__words_3a_div shifts_3a_left Word.mul uniform_3a_try__call Cmp.is__eq Cmp.is__ge Bool.not
                 runtime_3a_byte__length access_3a_prefix__word dispatch_3a_encode__blob access_3a_reply__case access_3a_fit__or""".split()
+if "--value-loop" in sys.argv:
+    sys.argv.remove("--value-loop")
+    roots = """Word.add Word.sub Word.mul Word.cmp Bool.pick Cmp.is__eq Cmp.is__le Cmp.is__ge
+               Cmp.is__lt Cmp.is__gt shifts_3a_right access_3a_div__or""".split()
 wrapper = "--transient-wrapper" in sys.argv
 if wrapper:
     sys.argv.remove("--transient-wrapper")
@@ -40,6 +44,9 @@ if transient:
 if "--v1-account" in sys.argv:
     sys.argv.remove("--v1-account")
     roots = ["dispatch_3a_v1__account"]
+if "--word-order" in sys.argv:
+    sys.argv.remove("--word-order")
+    roots = ["Bool.and", "Bool.or", "Bool.not", "Cmp.is__eq", "Cmp.is__lt", "Cmp.is__le", "Cmp.is__gt", "Cmp.is__ge", "Word.cmp"]
 if "--checked-multiply" in sys.argv:
     sys.argv.remove("--checked-multiply")
     roots = ["checked__words_3a_multiply"]

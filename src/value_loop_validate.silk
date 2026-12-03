@@ -1,0 +1,171 @@
+//! Verify a counted pure bytecode loop on fresh, arbitrary word registers.
+//! Only stack arithmetic may occur between the header, its backedge and exits.
+import value_loop { Loop, Op }
+import flat { Program }
+import validation_words as W { Arena, Inputs, Refusal }
+import word { Word }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+
+type Error = Refusal | OutOfMemoryError
+struct Edge {conditional:bool,dest:usize,fallthrough:usize,condition:usize}
+effect fn pop(stack:&mut List<usize>) -> usize ! Refusal {
+  if stack.length()==0 {fail Refusal.Unsupported}
+  return stack.pop().unwrapOr(usize.MAX)
+}
+effect fn clone(stack:&[usize]) -> List<usize> ! OutOfMemoryError ? &mut Allocator {
+  let mut copy=List<usize>.make()
+  run copy.appendSlice(stack)
+  return move copy
+}
+// Each invocation decodes one straight-line path up to a real jump or join.
+// Raw instructions cannot read below the saved loop inputs, access memory,
+// modify a storage bank, or call out while the induction is being applied.
+effect fn edge(a:&mut Arena,inputs:&Inputs<'_>,code:&[u8],destinations:&[bool],start:usize,join:usize,
+               stack:&mut List<usize>,limit:usize,work:&mut usize) -> Edge ! Error ? &mut Allocator {
+  let mut pc=start
+  let zero=run a.natural(0)
+  while pc<code.length {
+    if stack.length()>limit {fail Refusal.Unsupported}
+    if pc==join {return Edge{conditional:false,dest:pc,fallthrough:pc,condition:zero}}
+    if work.*==0 {fail Refusal.Unsupported}
+    work.*=work.*-1
+    let op=code[pc]
+    pc=pc+1
+    if op>=0x5f && op<=0x7f {
+      let count=u8.toUsize(op)-0x5f
+      if count>code.length-pc {fail Refusal.Unsupported}
+      let mut word:[u8;32]=[0;32]
+      Slice.copyInto(&mut word,32-count,Slice.view(code,pc,count))
+      pc=pc+count
+      run stack.append(run a.value(Word.fromBytes(&word)))
+    } else if op>=0x80 && op<=0x8f {
+      let depth=u8.toUsize(op)-0x7f
+      if depth>stack.length() {fail Refusal.Unsupported}
+      let v=stack.get(stack.length()-depth)
+      run stack.append(v)
+    } else if op>=0x90 && op<=0x9f {
+      let depth=u8.toUsize(op)-0x8f
+      let top=stack.length()
+      if depth>=top {fail Refusal.Unsupported}
+      let value=stack.get(top-1)
+      let other=stack.get(top-1-depth)
+      stack.set(top-1,other)
+      stack.set(top-1-depth,value)
+    } else if op==0x50 {drop run pop(&mut stack.*)}
+    else if op==0x15 {
+      let x=run pop(&mut stack.*)
+      run stack.append(run a.op(0x14,x,zero,inputs))
+    } else if op==1 || op==2 || op==3 || op==4 || op==0x1c || op==0x10 || op==0x11 || op==0x14 {
+      let x=run pop(&mut stack.*)
+      let y=run pop(&mut stack.*)
+      run stack.append(run a.op(op,if op==0x1c {y} else {x},if op==0x1c {x} else {y},inputs))
+    } else if op==0x56 || op==0x57 {
+      let dest=run a.literal(run pop(&mut stack.*))
+      if dest>=destinations.length || !destinations[dest] {fail Refusal.Unsupported}
+      let condition=if op==0x57 {run pop(&mut stack.*)} else {zero}
+      return Edge{conditional:op==0x57,dest:dest,fallthrough:pc,condition:condition}
+    } else if op!=0x5b {fail Refusal.Unsupported}
+  }
+  fail Refusal.Unsupported
+}
+effect fn expressions(a:&mut Arena,loop:&Loop,registers:&[usize],inputs:&Inputs<'_>) -> List<usize> ! Error ? &mut Allocator {
+  let mut values=List<usize>.make()
+  let zero=run a.natural(0)
+  let mut i:usize=0
+  while i<loop.nodes.length() {
+    let e=loop.nodes.get(i)
+    let value=if e.op==Op.Register {
+      if e.a>=registers.length {fail Refusal.Unsupported}
+      registers[e.a]
+    } else if e.op==Op.Constant {run a.value(e.value)}
+    else {
+      if e.a>=i || (e.op!=Op.IsZero && e.b>=i) {fail Refusal.Unsupported}
+      let op:u8=match e.op {
+        Op.Add=>1 Op.Sub=>3 Op.Mul=>2 Op.Div=>4 Op.Shr=>0x1c
+        Op.Eq=>0x14 Op.Lt=>0x10 Op.Gt=>0x11 Op.IsZero=>0x14
+        _=>{fail Refusal.Unsupported}
+      }
+      run a.op(op,values.get(e.a),if e.op==Op.IsZero {zero} else {values.get(e.b)},inputs)
+    }
+    run values.append(value)
+    i=i+1
+  }
+  return move values
+}
+effect fn check(loop:&Loop,inputs:&Inputs<'_>,code:&[u8],destinations:&[bool],head:usize,prefix:usize,work:&mut usize) -> usize ! Error ? &mut Allocator {
+  if prefix>1024 {fail Refusal.Unsupported}
+  let limit=1024-prefix
+  let n=loop.registers
+  if n==0 || n>7 || loop.updates.length()!=n || loop.exhausted>=loop.nodes.length() ||
+     loop.stop>=loop.nodes.length() || loop.result>=loop.nodes.length() {fail Refusal.Unsupported}
+  let mut a=Arena.make()
+  let mut stack=List<usize>.make()
+  let mut i:usize=0
+  while i<=n {run stack.append(run a.node(W.LOOP_REGISTER,Word.fromU64(usize.toU64(i)),0,0))
+    i=i+1}
+  let fuel=stack.get(n)
+  let values=run expressions(&mut a,loop,Slice.view(stack.asSlice(),0,n),inputs)
+  let z=run a.natural(0)
+  let one=run a.natural(1)
+  let exhausted=run a.op(0x14,fuel,z,inputs)
+  let less=run a.op(0x03,fuel,one,inputs)
+  let initial=run edge(&mut a,inputs,code,destinations,head+1,usize.MAX,&mut stack,limit,&mut work.*)
+  if !initial.conditional || initial.condition!=exhausted {fail Refusal.Unsupported}
+  let mut empty=run clone(stack.asSlice())
+  let exit=run edge(&mut a,inputs,code,destinations,initial.dest,usize.MAX,&mut empty,limit,&mut work.*)
+  if exit.conditional || exit.dest<=head || empty.length()!=1 || empty.get(0)!=values.get(loop.exhausted) {fail Refusal.Unsupported}
+  let gate=run edge(&mut a,inputs,code,destinations,initial.fallthrough,usize.MAX,&mut stack,limit,&mut work.*)
+  if !gate.conditional || gate.condition!=values.get(loop.stop) {fail Refusal.Unsupported}
+  let mut stopped=run clone(stack.asSlice())
+  let finish=run edge(&mut a,inputs,code,destinations,gate.dest,exit.dest,&mut stopped,limit,&mut work.*)
+  if finish.conditional || finish.dest!=exit.dest || stopped.length()!=1 || stopped.get(0)!=values.get(loop.result) {fail Refusal.Unsupported}
+  let back=run edge(&mut a,inputs,code,destinations,gate.fallthrough,usize.MAX,&mut stack,limit,&mut work.*)
+  if back.conditional || back.dest!=head || stack.length()!=n+1 || stack.get(n)!=less {fail Refusal.Unsupported}
+  i=0
+  while i<n {
+    let update=loop.updates.get(i)
+    if update>=values.length() || stack.get(i)!=values.get(update) {fail Refusal.Unsupported}
+    i=i+1
+  }
+  return exit.dest
+}
+pub effect fn summarize(a:&mut Arena,p:&Program,inputs:&Inputs<'_>,code:&[u8],destinations:&[bool],head:usize,
+                        stack:&mut List<usize>,work:&mut usize) -> usize ! Error ? &mut Allocator {
+  if head+2>=code.length || code[head+1]!=0x80 || code[head+2]!=0x15 {return usize.MAX}
+  let originalCount=a.nodes.length()
+  let mut i:usize=0
+  while i<p.loops.length() {
+    let desc=&p.loops.asSlice()[i]
+    let consumed=desc.registers+1
+    if consumed<=stack.length() {
+      let prefix=stack.length()-consumed
+      let result=run Effect.result(check(desc,inputs,code,destinations,head,prefix,&mut work.*))
+      match move result {
+        Result<usize,Error>.Success{value:join} => {
+          let regs=Slice.view(stack.asSlice(),prefix,desc.registers)
+          let fuel=stack.get(stack.length()-1)
+          let folded=run a.fold(i,fuel,regs)
+          // An identical transition can occur at several source expressions.
+          // Bind the summary to a checked invocation on these exact arguments.
+          if folded>=originalCount {i=i+1
+            continue}
+          while stack.length()>prefix {drop stack.pop()}
+          run stack.append(folded)
+          return join
+        }
+        Result<usize,Error>.Failure{error} => match move error {
+          OutOfMemoryError e=>{fail move e}
+          Refusal _=>{}
+        }
+      }
+    }
+    i=i+1
+  }
+  return usize.MAX
+}
