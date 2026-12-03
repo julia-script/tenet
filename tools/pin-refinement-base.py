@@ -12,7 +12,11 @@ from pathlib import Path
 
 roots = """uniform_3a_entry uniform_3a_run uniform_3a_step runtime_3a_init
 dispatch_3a_selected dispatch_3a_arm dispatch_3a_word dispatch_3a_account dispatch_3a_finish
-runtime_3a_bytes Word.add Word.sub uniform_3a_write uniform_3a_emit runtime_3a_wide map__words_3a_get map__words_3a_put map__words_3a_Table""".split()
+runtime_3a_bytes Word.add Word.sub uniform_3a_write uniform_3a_emit runtime_3a_wide map__words_3a_get map__words_3a_put map__words_3a_Table
+access_3a_require__le access_3a_fit checked__words_3a_add checked__words_3a_sub runtime_3a_prefix runtime_3a_panic""".split()
+if "--available-send" in sys.argv:
+    sys.argv.remove("--available-send")
+    roots.append("uniform_3a_send")
 records = {}
 variants = {}
 declarations = [

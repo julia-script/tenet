@@ -12,6 +12,8 @@ import flat { Flat, Program, Operator, Fact }
 import uniform_semantics { EMPTY_RESULT, isAddress }
 
 pub enum Refusal { Unsupported }
+pub const AVAILABLE_GAS:u8=0xec
+pub const REPLY_SIZE:u8=0xed
 pub const CONSTANT:u8=0xf0
 pub const DATA:u8=0xf1
 pub const SIZE:u8=0xf2
@@ -24,23 +26,44 @@ pub const CALLER:u8=0xf8
 const DIGEST:u8=0xf9
 const ALTERNATIVES:u8=0xfa
 const CONDITIONAL:u8=0xfb
+pub const INIT_ARGUMENT:u8=0xfc
 pub const OTHER:usize=usize.MAX
 pub struct Node {pub op:u8,pub value:Word,pub a:usize,pub b:usize}
 impl Copy for Node {}
 pub struct Bounds {pub low:Word,pub high:Word}
 impl Copy for Bounds {}
 pub struct Inputs<'a> {
-  pub size:Bounds,pub imageSize:Bounds,pub funded:bool,pub addresses:u64,pub dirty:u64,pub selector:usize,pub selectors:&'a [u32],
+  pub size:Bounds,pub imageSize:Bounds,pub funded:bool,pub addresses:u64,pub dirty:u64,pub creating:bool,pub selector:usize,pub selectors:&'a [u32],
+}
+pub enum ReplySize { Empty, Bounded, Oversize }
+pub struct Reply {pub success:bool,pub size:ReplySize}
+impl Copy for Reply {}
+pub fn replyClass(index:usize) -> Reply {
+  let k=index%3
+  return Reply{success:index<3,size:if k==0 {ReplySize.Empty} else if k==1 {ReplySize.Bounded} else {ReplySize.Oversize}}
 }
 pub struct Assignment {pub temporary:bool,pub slot:usize,pub value:usize}
 impl Copy for Assignment {}
+pub struct Condition {pub id:usize,pub nonzero:bool}
+impl Copy for Condition {}
 pub struct Store {
+  pub generation:usize,
+  pub target:usize,
+  pub amount:usize,
+  pub bubble:bool,
+  pub callRejected:bool,
+  pub conditions:List<Condition>,
+  pub impossible:bool,
+  pub rejected:bool,
+  pub selector:u32,
+  pub reason:List<usize>,
   pub writes:List<Assignment>,
+  pub fresh:bool,
   // An event encodes topic count, data word count, then both ordered ranges.
   pub logs:List<usize>,
 }
 impl Store {
-  pub fn empty() -> Store {return Store{writes:List<Assignment>.make(),logs:List<usize>.make()}}
+  pub fn empty() -> Store {return Store{generation:0,target:OTHER,amount:OTHER,bubble:false,callRejected:false,conditions:List<Condition>.make(),impossible:false,rejected:false,selector:0,reason:List<usize>.make(),writes:List<Assignment>.make(),fresh:false,logs:List<usize>.make()}}
   pub effect fn write(self:&mut Self,temporary:bool,slot:usize,value:usize) -> () ! Refusal | OutOfMemoryError ? &mut Allocator {
     if self.writes.length()>=256 {fail Refusal.Unsupported}
     run self.writes.append(Assignment{temporary:temporary,slot:slot,value:value})
@@ -93,7 +116,7 @@ impl Arena {
     return run self.node(DIGEST,Word.zero(),key,base)
   }
   pub effect fn read(self:&mut Self,store:&Store,temporary:bool,key:usize) -> usize ! Refusal | OutOfMemoryError ? &mut Allocator {
-    let mut result=run self.atom(if temporary {INITIAL_TRANSIENT} else {INITIAL_STORAGE},key)
+    let mut result=if store.fresh {run self.natural(0)} else {run self.node(if temporary {INITIAL_TRANSIENT} else {INITIAL_STORAGE},Word.zero(),key,store.generation)}
     let a=self.nodes.get(key)
     let mut i:usize=0
     while i<store.writes.length() {
@@ -146,7 +169,7 @@ impl Arena {
   fn bounds(self:&Self,id:usize,inputs:&Inputs<'_>) -> Bounds {
     let n=self.nodes.get(id)
     if n.op==CONSTANT {return Bounds{low:n.value,high:n.value}}
-    if n.op==DATA && n.a>=4 && (n.a-4)%32==0 && isAddress(inputs.addresses,(n.a-4)/32) {
+    if (n.op==DATA || n.op==INIT_ARGUMENT) && n.a>=4 && (n.a-4)%32==0 && isAddress(inputs.addresses,(n.a-4)/32) {
       let limit=Word.fromU64(1).shiftLeft(Word.fromU64(160))
       if isAddress(inputs.dirty,(n.a-4)/32) {return Bounds{low:limit,high:Word.zero().bitNot()}}
       return Bounds{low:Word.zero(),high:limit.wrappingSub(Word.fromU64(1))}
@@ -154,10 +177,13 @@ impl Arena {
     if n.op==CALLER {
       return Bounds{low:Word.zero(),high:Word.fromU64(1).shiftLeft(Word.fromU64(160)).wrappingSub(Word.fromU64(1))}
     }
-    if n.op==0x1c && self.nodes.get(n.a).op==DATA && self.nodes.get(n.b).op==CONSTANT {
+    if n.op==0x1c && (self.nodes.get(n.a).op==DATA || self.nodes.get(n.a).op==INIT_ARGUMENT) && self.nodes.get(n.b).op==CONSTANT {
       let input=self.bounds(n.a,inputs)
       let shift=self.nodes.get(n.b).value
       return Bounds{low:input.low.shiftRight(shift),high:input.high.shiftRight(shift)}
+    }
+    if n.op==REPLY_SIZE {
+      return if n.a==1 {Bounds{low:Word.fromU64(1),high:Word.fromU64(4096)}} else {Bounds{low:Word.fromU64(4097),high:Word.zero().bitNot()}}
     }
     if n.op==SIZE {return inputs.size}
     if n.op==IMAGE_SIZE {return inputs.imageSize}
@@ -170,11 +196,36 @@ impl Arena {
     let high=if n.op==SELECTOR {Word.fromU64(4294967295)} else {Word.zero().bitNot()}
     return Bounds{low:low,high:high}
   }
-  pub effect fn truth(self:&Self,id:usize,inputs:&Inputs<'_>) -> bool ! Refusal {
-    let bounds=self.bounds(id,inputs)
-    if bounds.high.byteLength()==0 {return false}
-    if bounds.low.byteLength()!=0 {return true}
-    fail Refusal.Unsupported
+  // Exact path conditions are Boolean observations of whole symbolic words.
+  // Paired ISZERO/equality-to-zero tests can reverse the same observation.
+  // Return 0 or 1 on a decision and 2 when no premise decides it.
+  pub fn decision(self:&Self,id:usize,inputs:&Inputs<'_>,facts:&[Condition]) -> usize {
+    let mut current=id
+    let mut inverted=false
+    while true {
+      let interval=self.bounds(current,inputs)
+      if interval.high.byteLength()==0 {return if inverted {1} else {0}}
+      if interval.low.byteLength()!=0 {return if inverted {0} else {1}}
+      let mut i:usize=0
+      while i<facts.length {
+        if current==facts[i].id {return if facts[i].nonzero!=inverted {1} else {0}}
+        i=i+1
+      }
+      let n=self.nodes.get(current)
+      if n.op!=0x14 {return 2}
+      let a=self.nodes.get(n.a)
+      let b=self.nodes.get(n.b)
+      if a.op==CONSTANT && a.value.byteLength()==0 {current=n.b}
+      else if b.op==CONSTANT && b.value.byteLength()==0 {current=n.a}
+      else {return 2}
+      inverted=!inverted
+    }
+    return 2
+  }
+  pub effect fn truth(self:&Self,id:usize,inputs:&Inputs<'_>,facts:&[Condition]) -> bool ! Refusal {
+    let value=self.decision(id,inputs,facts)
+    if value==2 {fail Refusal.Unsupported}
+    return value==1
   }
   fn excludes(self:&Self,s:usize,k:usize,inputs:&Inputs<'_>) -> bool {
     if inputs.selector!=OTHER || self.nodes.get(s).op!=SELECTOR || self.nodes.get(k).op!=CONSTANT {return false}
@@ -216,10 +267,11 @@ impl Arena {
     if opcode==0x1c && self.nodes.get(left).op==DATA && self.nodes.get(left).a==0 && self.nodes.get(right).op==CONSTANT && b.low.compare(Word.fromU64(224))==0 {
       return run self.atom(SELECTOR,0)
     }
+    if opcode==0x11 {return run self.node(0x10,Word.zero(),right,left)}
     let swap=(opcode==0x01 || opcode==0x02 || opcode==0x14 || opcode==0x16 || opcode==0x17 || opcode==0x18) && right<left
     return run self.node(opcode,Word.zero(),if swap {right} else {left},if swap {left} else {right})
   }
-  pub effect fn expected(self:&mut Self,p:&Program,result:u32,inputs:&Inputs<'_>,store:&mut Store) -> usize
+  pub effect fn expected(self:&mut Self,p:&Program,result:u32,inputs:&Inputs<'_>,store:&mut Store,handoff:&mut Store,readOnly:bool,reply:Reply,failure:usize) -> usize
     ! Refusal | OutOfMemoryError ? &mut Allocator {
     if p.nodes.length()>8192 || (result!=EMPTY_RESULT && u32.toUsize(result)>=p.nodes.length()) {fail Refusal.Unsupported}
     let mut ids=List<usize>.make()
@@ -230,11 +282,52 @@ impl Arena {
         Flat.Parameter{index} => {
           let k=u32.toUsize(index)
           if k>=p.parameters {fail Refusal.Unsupported}
-          run self.atom(DATA,4+32*k)
+          run self.atom(if inputs.creating {INIT_ARGUMENT} else {DATA},4+32*k)
         }
         Flat.Environment{fact} => {
           if fact!=Fact.Value && fact!=Fact.Caller {fail Refusal.Unsupported}
           run self.input(if fact==Fact.Value {VALUE} else {CALLER},inputs)
+        }
+        Flat.Send{target,amount} => {
+          if store.target!=OTHER || readOnly || inputs.creating {fail Refusal.Unsupported}
+          store.target=run previous(&ids,target)
+          store.amount=run previous(&ids,amount)
+          run handoff.writes.appendSlice(store.writes.asSlice())
+          run handoff.logs.appendSlice(store.logs.asSlice())
+          // All bounded failures bubble their bytes. Both statuses above the
+          // cap revert empty. An unaffordable CALL returns the empty failure.
+          if !reply.success || reply.size==ReplySize.Oversize {
+            store.rejected=true
+            store.callRejected=true
+            store.bubble=reply.size==ReplySize.Bounded
+            return OTHER
+          }
+          store.writes.clear()
+          store.logs.clear()
+          store.generation=1
+          OTHER
+        }
+        Flat.Guard{failure:predicate,selector,words,count} => {
+          let cond=run previous(&ids,predicate)
+          let fails=i==failure
+          let decided=self.decision(cond,inputs,store.conditions.asSlice())
+          if decided!=2 && (decided==1)!=fails {
+            store.impossible=true
+            return OTHER
+          }
+          run store.conditions.append(Condition{id:cond,nonzero:fails})
+          if fails {
+            store.rejected=true
+            store.selector=selector
+            let k=u32.toUsize(count)
+            let start=u32.toUsize(words)
+            if k>256 || start>p.operands.length() || k>p.operands.length()-start {fail Refusal.Unsupported}
+            let mut j:usize=0
+            while j<k {run store.reason.append(run previous(&ids,p.operands.get(start+j)))
+              j=j+1}
+            return OTHER
+          }
+          OTHER
         }
         Flat.MappingSlot{key,base} => run self.digest(run previous(&ids,key),run previous(&ids,base))
         Flat.Log{topics,count,data,words} => {
@@ -244,6 +337,7 @@ impl Arena {
           let d=u32.toUsize(data)
           if t>p.operands.length() || n>p.operands.length()-t || d>p.operands.length() || m>p.operands.length()-d {fail Refusal.Unsupported}
           run store.beginLog(n,m)
+          if readOnly {return OTHER}
           let mut j:usize=0
           while j<n+m {
             let at=if j<n {t+j} else {d+(j-n)}
@@ -262,10 +356,12 @@ impl Arena {
         }
         Flat.Store{slot,value} => {
           run store.write(false,run previous(&ids,slot),run previous(&ids,value))
+          if readOnly {return OTHER}
           OTHER
         }
         Flat.TransientStore{slot,value} => {
           run store.write(true,run previous(&ids,slot),run previous(&ids,value))
+          if readOnly {return OTHER}
           OTHER
         }
         Flat.Primitive{operator,arguments,count} => {

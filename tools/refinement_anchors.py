@@ -7,7 +7,7 @@ from eth.vm.message import Message
 from eth.vm.transaction_context import BaseTransactionContext
 
 
-def replay(project, frozen, creation, runtime, references=()):
+def replay(project, frozen, creation, runtime, references=(), nested=False):
     from anchor_observations import Corpus, restore
 
     oracle = Corpus(
@@ -25,6 +25,26 @@ def replay(project, frozen, creation, runtime, references=()):
             if account.get("code") in runtimes:
                 account["code"] = oracle.data["runtime"]
         return allocation
+
+    def children_match(wanted, actual):
+        if len(wanted) != len(actual):
+            return False
+        for old, new in zip(wanted, actual):
+            # Forwarded gas under Available depends on the caller's own code
+            # cost. The symbolic CALL check separately verifies the GAS policy.
+            for key in ("kind", "address", "code_address", "sender", "value", "static",
+                        "transfer_value", "data", "status", "output", "logs"):
+                if old[key] != new[key]:
+                    return False
+            code_id = oracle.data["runtime"] if old["code"] in runtimes else old["code"]
+            if new["code"] != code_id:
+                return False
+            for key in ("before", "at_entry", "after"):
+                if adjusted(old[key]) != oracle.data["states"][new[key]]:
+                    return False
+            if not children_match(old["children"], new["children"]):
+                return False
+        return True
 
     different = []
     for i, expected in enumerate(frozen["cases"]):
@@ -64,13 +84,13 @@ def replay(project, frozen, creation, runtime, references=()):
         if create and expected["status"] == "success":
             assert wanted_output in runtimes
             wanted_output = oracle.data["runtime"]
-        if expected["children"]:
+        if expected["children"] and not nested:
             raise ValueError("unexpected outbound call in local contract cohort")
         if (
             actual["status"] != expected["status"]
             or actual["output"] != wanted_output
             or actual["logs"] != expected["logs"]
-            or actual["children"]
+            or not children_match(expected["children"], actual["children"])
             or oracle.data["states"][actual["at_entry"]] != adjusted(expected["at_entry"])
             or oracle.data["states"][actual["after"]] != adjusted(expected["after"])
         ):
