@@ -69,6 +69,26 @@ def main():
             raise ValueError("vault deposit writes changed")
         contract.write_text(original.replace(writes, swapped))
         check(binary, case / vault.name, "--check-only", False, rejected="deposited")
+    examples = vault.parents[1]
+    for subject, contract, filename, original, wrong in [
+        ("indicator", "indicator", "indicator", "self.light := U256.zero()", "self.light := 1"),
+        ("guarded-init", "cap", "LAWS", "RT.prefix(3136718078,", "RT.prefix(3136718079,"),
+    ]:
+        source = examples / subject
+        root = source / "UNIFORM_PROOF.tenet"
+        check(binary, root, "--check-only", True)
+        check(binary, root, "--verdict", True)
+        with tempfile.TemporaryDirectory(prefix=f"tenet-{subject}-") as temp:
+            case = Path(temp)
+            for basename in (root.name, "LAWS.tenet", f"{contract}.tenet"):
+                shutil.copyfile(source / basename, case / basename)
+            path = case / f"{filename}.tenet"
+            text = path.read_text()
+            if text.count(original) != 1:
+                raise ValueError(f"mutation changed in {path.name}")
+            path.write_text(text.replace(original, wrong))
+            check(binary, case / root.name, "--check-only", False)
+    print("Both kernels accepted Indicator and Guarded-init. A changed storage write and a wrong error selector failed.")
     print("Both kernels accepted the original vault proofs. Swapping its deposit writes failed at deposited.")
     print("Both kernels accepted the structured laws; four invalid variants were rejected.")
 
