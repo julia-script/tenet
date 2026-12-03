@@ -51,3 +51,11 @@ def reply_case(-S: Data,reply: F.Reply,good: F.Bytes -> C.Tx(S,F.Bytes),bad: F.B
   match reply:
     case F.Good{data}: good(data)
     case F.Bad{reason}: bad(reason)
+
+# A checked arithmetic failure returns the bytes from its source helper.
+def fit_or(-S: Data,checked: W.GuardedWord,reason: F.Bytes) -> C.Tx(S,N.U256):
+  match checked:
+    case W.GuardedWord{result,ok}: U.guard(S,N.U256,ok,reason,C.Tx.pure(S,N.U256,result))
+
+def binary(-S: Data,f: N.U256 -> N.U256 -> C.Tx(S,N.U256),left: C.Tx(S,N.U256),right: C.Tx(S,N.U256)) -> C.Tx(S,N.U256):
+  C.Tx.bind(S,N.U256,N.U256,left,x => C.Tx.bind(S,N.U256,N.U256,right,y => f(x,y)))
