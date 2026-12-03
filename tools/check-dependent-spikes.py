@@ -41,6 +41,7 @@ def main():
             (ROOT / "spike/transition.bend", "LE.succ(a1, b1, h)", "match h:", "LE.succ"),
             (ROOT / "spike/chain.bend", "Both{LE.gift(g, owed, bal, inv), same}", "Both{same, inv}", "gift__good"),
             (ROOT / "tools/fixtures/pattern-shadow.bend", "Box{x} Box{x}: x", "Box{x} Box{y}: x", "is__inner"),
+            (ROOT / "tools/fixtures/pattern-default.bend", "Nat.add(value(fallback),v)", "v", "fallback__case"),
         ]:
             filename = source.name
             run([tenet, "prove", "--check-only", source], d, offline)

@@ -1462,19 +1462,97 @@ effect fn fieldBinder(st:&State,rows:&List<CaseRow>,group:&[usize],column:usize,
   return Quantity.Copyable
 }
 
+// A final catch-all in a two-column matrix must also participate in the
+// second decision below each explicit first-column constructor. Rebind its
+// first alias to that constructor, including all fields and intervening args.
+effect fn specializeDefault(st:&mut State,row:&CaseRow,exemplar:&Pattern) -> CaseRow ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let first=&row.patterns.asSlice()[0]
+  let second=&row.patterns.asSlice()[1]
+  if exemplar.aliasAt!=first.aliasAt || exemplar.value.depth<exemplar.aliasAt {fail ElabError.Unsupported}
+  let count=exemplar.value.depth-exemplar.aliasAt
+  let bindings=row.bindings-1+count
+  let mut values=List<TermId>.make()
+  let mut i=row.bindings
+  while i>0 {
+    i=i-1
+    let value=if i==first.aliasAt {run underBinders(&mut st.book,exemplar.value,bindings)}
+      else {run add(&mut st.book,Term.Var{index:usize.toU32(if i<first.aliasAt {bindings-1-i} else {row.bindings-1-i})})}
+    run values.append(value)
+  }
+  let term=run rewriteVariables(&mut st.book,row.term,VariableChange.Context{values:values.asSlice()},0,0)
+  let mut patterns=List<Pattern>.make()
+  let mut steps=List<PatternStep>.make()
+  run steps.appendSlice(exemplar.steps.asSlice())
+  run patterns.append(Pattern{ctor:exemplar.ctor,value:exemplar.value,aliasAt:exemplar.aliasAt,original:exemplar.original,steps:move steps})
+  let mut suffix=List<PatternStep>.make()
+  run suffix.appendSlice(second.steps.asSlice())
+  run patterns.append(Pattern{ctor:usize.MAX,value:BoundValue{term:second.value.term,depth:second.value.depth-1+count},
+    aliasAt:second.aliasAt-1+count,original:second.original,steps:move suffix})
+  return CaseRow{patterns:move patterns,term:term,bindings:bindings}
+}
+
+effect fn expandDefault(st:&mut State,rows:&mut List<CaseRow>,selected:&mut List<usize>) -> () ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let total=rows.length()
+  if total<2 {return}
+  let last=&rows.asSlice()[total-1]
+  if last.patterns.length()!=2 || last.patterns.asSlice()[0].ctor!=usize.MAX || last.patterns.asSlice()[1].ctor!=usize.MAX {return}
+  let mut seen=List<usize>.make()
+  let mut additions=List<CaseRow>.make()
+  let mut i:usize=0
+  while i+1<total {
+    let current=&rows.asSlice()[i].patterns.asSlice()[0]
+    if current.ctor==usize.MAX {return}
+    // A nested field test needs its own specialized fallback subtree.
+    // Until then a first-column exemplar must match its whole constructor.
+    let mut n:usize=0
+    while n<current.steps.length() {
+      let step=current.steps.get(n)
+      if step.action==PatternAction.Match && !equal(st.book.names.asSlice()[u32.toUsize(step.tag.index)].asSlice(),b"()") {fail ElabError.Unsupported}
+      n=n+1
+    }
+    let mut k:usize=0
+    while k<seen.length() && seen.get(k)!=current.ctor {k=k+1}
+    if k==seen.length() {
+      run seen.append(current.ctor)
+      run additions.append(run specializeDefault(&mut st.*,last,current))
+    }
+    i=i+1
+  }
+  drop selected.pop()
+  while additions.length()>0 {
+    run selected.append(rows.length())
+    let lastAddition=additions.length()-1
+    run rows.append(move additions.remove(lastAddition))
+  }
+  run selected.append(total-1)
+}
+
 // The catch-all receives the unmatched constructor's tag and payload.
 // Reconstruct the whole source scrutinee under these two binders.
 effect fn defaultCase(st:&mut State,row:&CaseRow,path:&mut List<usize>) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
-  run path.append(usize.MAX)
-  let term=run selectedBody(&mut st.*,row,&path.*)
-  drop path.pop()
+  let column=path.length()
+  let mut n=column
+  while n<row.patterns.length() {run path.append(usize.MAX)
+    n=n+1}
+  let mut term=run selectedBody(&mut st.*,row,&path.*)
+  while path.length()>column {drop path.pop()}
+  n=row.patterns.length()
+  while n>column {
+    n=n-1
+    let pattern=&row.patterns.asSlice()[n]
+    if pattern.ctor!=usize.MAX {fail ElabError.Unsupported}
+    let mut j=pattern.steps.length()
+    while j>1 {j=j-1
+      term=run add(&mut st.book,Term.Lam{quantity:pattern.steps.get(j).quantity,body:term})}
+    if n>column {term=run add(&mut st.book,Term.Lam{quantity:pattern.original,body:term})}
+  }
   let tag=run add(&mut st.book,Term.Var{index:1})
   let payload=run add(&mut st.book,Term.Var{index:0})
   let whole=run pair(&mut st.book,tag,payload)
   let mut values=List<TermId>.make()
   run values.append(whole)
   let mut i:usize=1
-  while i<row.bindings {
+  while i<=row.patterns.asSlice()[column].aliasAt {
     run values.append(run add(&mut st.book,Term.Var{index:usize.toU32(i+1)}))
     i=i+1
   }
@@ -1603,9 +1681,9 @@ effect fn caseTree(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents:&
   let impossible=run add(&mut st.book,Term.Efq)
   let mut dispatch=impossible
   let mut fallback=false
-  if variableColumn && column+1==parents.length {
+  if variableColumn && (column+1==parents.length || (column==0 && parents.length==2)) {
     let last=&rows.asSlice()[selected[selected.length-1]]
-    let final=last.patterns.asSlice()[column].ctor==usize.MAX
+    let final=last.patterns.asSlice()[column].ctor==usize.MAX && (column+1==parents.length || last.patterns.asSlice()[1].ctor==usize.MAX)
     let mut i:usize=0
     while final && i+1<selected.length && rows.asSlice()[selected[i]].patterns.asSlice()[column].ctor!=usize.MAX {i=i+1}
     fallback=final && i+1==selected.length
@@ -1948,6 +2026,7 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
     run rows.append(CaseRow{patterns:move patterns,term:value,bindings:bindings})
     i=armEnd
   }
+  run expandDefault(&mut st.*,&mut rows,&mut selected)
   let mut path=List<usize>.make()
   let mut budget:usize=65536
   let split=run caseTree(&mut st.*,&rows,selected.asSlice(),parents.asSlice(),&mut path,&mut budget)
