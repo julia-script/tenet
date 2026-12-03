@@ -40,18 +40,34 @@ def main():
             ("LAWS", "to last: V.Box", "to first: V.Box"),
             ("PROOF", "def L.Box.gift(): s => b => g => fit => h => h", ""),
         ]
-        for filename, old, new in mutations:
-            path = case / f"{filename}.tenet"
-            original = path.read_text()
-            if original.count(old) != 1:
-                raise ValueError(f"mutation site changed in {filename}")
-            path.write_text(original.replace(old, new))
-            try:
-                check("--check-only", False)
-            except RuntimeError as failure:
-                raise RuntimeError(f"{filename} mutation {old!r}: {failure}") from failure
-            path.write_text(original)
-    print("Both kernels accepted the structured laws; four invalid variants were rejected.")
+
+        def reject_mutations(mutations):
+            for filename, old, new in mutations:
+                path = case / f"{filename}.tenet"
+                original = path.read_text()
+                if original.count(old) != 1:
+                    raise ValueError(f"mutation site changed in {filename}")
+                path.write_text(original.replace(old, new))
+                try:
+                    check("--check-only", False)
+                except RuntimeError as failure:
+                    raise RuntimeError(f"{filename} mutation {old!r}: {failure}") from failure
+                path.write_text(original)
+
+        reject_mutations(mutations)
+        seed = fixture.parent / "uniform-seed-law"
+        shutil.copyfile(fixture.parents[2] / "examples/constructor/main.tenet", case / "contract.tenet")
+        for name in ("LAWS.tenet", "PROOF.tenet"):
+            shutil.copyfile(seed / name, case / name)
+        check("--check-only", True)
+        check("--verdict", True)
+        reject_mutations([
+            ("contract", "      self.mask := 0x" + "f" * 64 + "\n", ""),
+            ("contract", "self.second := end", "self.second := start"),
+            ("contract", "self.paid := Tx.value()", "self.paid := start"),
+            ("PROOF", "V.empty_state(),RT.init(V.Seed))) -> Empty", "V.empty_state(),V.init)) -> Empty"),
+        ])
+    print("Both kernels accepted Box and Seed proofs. Eight invalid variants were rejected.")
 
 
 if __name__ == "__main__":
