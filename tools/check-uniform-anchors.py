@@ -144,6 +144,9 @@ def main():
         corpus = json.load(f)
     if corpus["format"] != 1 or not corpus["cases"]:
         raise ValueError("expected nonempty v1 frozen Cancun corpus")
+    expected_source = corpus.get("tenet_source_sha256")
+    if expected_source and hashlib.sha256(config.source.read_bytes()).hexdigest() != expected_source:
+        raise ValueError("candidate Tenet source differs from the frozen Solidity control")
     cases, foreign = subject_frames(corpus)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
