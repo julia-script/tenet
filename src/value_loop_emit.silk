@@ -1,0 +1,91 @@
+//! Compile simultaneous word-register updates without external calls or memory.
+//! At each loop head the stack holds registers in order, followed by fuel.
+import value_loop { Loop, Op }
+import evm { AssemblyError, Instruction, Label, Opcode }
+import word { Word }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+
+effect fn plain(code:&mut List<Instruction>,op:Opcode) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Plain{opcode:op})
+}
+effect fn dup(code:&mut List<Instruction>,depth:usize) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  if depth==0 || depth>16 {fail AssemblyError.InvalidDepth}
+  run code.append(Instruction.Dup{depth:usize.toU8(depth)})
+}
+effect fn emitExpr(loop:&Loop,id:usize,height:usize,depth:usize,code:&mut List<Instruction>) -> ()
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  if id>=loop.nodes.length() || depth>64 || code.length()>=65536 {fail AssemblyError.InvalidProgram}
+  let e=loop.nodes.get(id)
+  if e.op==Op.Constant {run code.append(Instruction.Push{value:e.value})
+    return}
+  if e.op==Op.Register {
+    if e.a>=loop.registers || e.a>=height {fail AssemblyError.InvalidProgram}
+    run dup(&mut code.*,height-e.a)
+    return
+  }
+  if e.a>=id || (e.op!=Op.IsZero && e.b>=id) {fail AssemblyError.InvalidProgram}
+  if e.op==Op.IsZero {
+    run emitExpr(loop,e.a,height,depth+1,&mut code.*)
+    run plain(&mut code.*,Opcode.Iszero)
+    return
+  }
+  let shift=e.op==Op.Shr
+  run emitExpr(loop,if shift {e.a} else {e.b},height,depth+1,&mut code.*)
+  run emitExpr(loop,if shift {e.b} else {e.a},height+1,depth+1,&mut code.*)
+  let op=match e.op {
+    Op.Add=>Opcode.Add Op.Sub=>Opcode.Sub Op.Mul=>Opcode.Mul Op.Div=>Opcode.Div Op.Shr=>Opcode.Shr
+    Op.Eq=>Opcode.Eq Op.Lt=>Opcode.Lt Op.Gt=>Opcode.Gt
+    _=>{fail AssemblyError.InvalidProgram}
+  }
+  run plain(&mut code.*,op)
+}
+effect fn branch(code:&mut List<Instruction>,target:Label,instruction:Opcode) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.PushLabel{label:target})
+  run plain(&mut code.*,instruction)
+}
+effect fn output(loop:&Loop,result:usize,code:&mut List<Instruction>) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  run emitExpr(loop,result,loop.registers+1,0,&mut code.*)
+  let mut i:usize=0
+  while i<=loop.registers {
+    run code.append(Instruction.Swap{depth:1})
+    run plain(&mut code.*,Opcode.Pop)
+    i=i+1
+  }
+}
+
+pub effect fn emit(loop:&Loop,bound:usize,head:Label,exhausted:Label,stopped:Label,done:Label,code:&mut List<Instruction>) -> ()
+  ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let n=loop.registers
+  if n==0 || n>7 || n!=loop.updates.length() {fail AssemblyError.InvalidProgram}
+  // Input registers are supplied by the surrounding expression.
+  run code.append(Instruction.Push{value:Word.fromU64(usize.toU64(bound))})
+  run code.append(Instruction.Mark{label:head})
+  run dup(&mut code.*,1)
+  run plain(&mut code.*,Opcode.Iszero)
+  run branch(&mut code.*,exhausted,Opcode.Jumpi)
+  run emitExpr(loop,loop.stop,n+1,0,&mut code.*)
+  run branch(&mut code.*,stopped,Opcode.Jumpi)
+  let mut i:usize=0
+  while i<n {
+    run emitExpr(loop,loop.updates.get(i),n+1+i,0,&mut code.*)
+    i=i+1
+  }
+  run code.append(Instruction.Push{value:Word.fromU64(1)})
+  run dup(&mut code.*,n+2)
+  run plain(&mut code.*,Opcode.Sub)
+  i=0
+  while i<=n {
+    run code.append(Instruction.Swap{depth:usize.toU8(n+1)})
+    run plain(&mut code.*,Opcode.Pop)
+    i=i+1
+  }
+  run branch(&mut code.*,head,Opcode.Jump)
+  run code.append(Instruction.Mark{label:exhausted})
+  run output(loop,loop.exhausted,&mut code.*)
+  run branch(&mut code.*,done,Opcode.Jump)
+  run code.append(Instruction.Mark{label:stopped})
+  run output(loop,loop.result,&mut code.*)
+  run code.append(Instruction.Mark{label:done})
+}
