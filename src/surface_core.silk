@@ -1482,11 +1482,19 @@ effect fn caseOrder(st:&State,rows:&List<CaseRow>,group:&[usize],column:usize,po
 // then consume the remaining enclosing unit tails. Rebuilding a scrutinized
 // outer value whose interior belongs to this fallback needs its own pattern.
 effect fn nestedDefault(st:&mut State,row:&CaseRow,path:&mut List<usize>,steps:&List<PatternStep>,pos:usize) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
-  let at=path.length()-1
-  let selected=path.get(at)
-  path.set(at,usize.MAX)
-  let original=run selectedBody(&mut st.*,row,&path.*)
-  path.set(at,selected)
+  let mut original=row.term
+  if path.length()==row.patterns.length() {
+    let at=path.length()-1
+    let selected=path.get(at)
+    path.set(at,usize.MAX)
+    original=run selectedBody(&mut st.*,row,&path.*)
+    path.set(at,selected)
+  } else {
+    // A default propagated from an earlier column was checked for closure.
+    let mut j=row.patterns.length()
+    while j>path.length() {j=j-1
+      original=run add(&mut st.book,Term.Lam{quantity:row.patterns.asSlice()[j].original,body:original})}
+  }
   let mut before:usize=0
   let mut i:usize=0
   while i<pos {if steps.get(i).action==PatternAction.Bind {before=before+1}
@@ -1528,7 +1536,12 @@ effect fn patternSteps(st:&mut State,rows:&List<CaseRow>,group:&[usize],parents:
     i=i+1
   }
   if done {
-    let mut value=run caseTree(&mut st.*,rows,group,parents,&mut path.*,&mut budget.*)
+    let mut next=List<usize>.make()
+    if fallback!=usize.MAX && column+1<parents.length {
+      run next.appendSlice(group)
+      run next.append(fallback)
+    }
+    let mut value=run caseTree(&mut st.*,rows,if next.length()==0 {group} else {next.asSlice()},parents,&mut path.*,&mut budget.*)
     if captures.length!=0 {
       let mut fields:usize=0
       i=0
@@ -1697,13 +1710,30 @@ effect fn caseSwitch(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents
   let impossible=run add(&mut st.book,Term.Efq)
   let mut dispatch=impossible
   let mut fallback=false
-  if variableColumn && column+1==parents.length {
+  if variableColumn {
     let last=&rows.asSlice()[selected[selected.length-1]]
     let final=last.patterns.asSlice()[column].ctor==usize.MAX
     let mut i:usize=0
     while final && i+1<selected.length && rows.asSlice()[selected[i]].patterns.asSlice()[column].ctor!=usize.MAX {i=i+1}
     fallback=final && i+1==selected.length
-    if fallback {dispatch=run defaultCase(&mut st.*,last,&mut path.*)}
+    if fallback && column+1==parents.length {dispatch=run defaultCase(&mut st.*,last,&mut path.*)}
+    else if fallback {
+      // A closed final row with only variables consumes every remaining
+      // column. It can be carried into the explicit alternatives verbatim.
+      i=column
+      while i<parents.length && last.patterns.asSlice()[i].ctor==usize.MAX && last.patterns.asSlice()[i].steps.length()==1 {i=i+1}
+      fallback=i==parents.length
+      if fallback {
+        match move run Effect.result(Export.closedKey(&st.book,last.term)) {
+          Result<Bytes,FormatError | OutOfMemoryError>.Success{value} => {drop value}
+          Result<Bytes,FormatError | OutOfMemoryError>.Failure{error} => match move error {
+            FormatError _error => {drop _error
+              fallback=false}
+            OutOfMemoryError oom => {fail move oom}
+          }
+        }
+      }
+    }
   }
   let mut found=false
   let order=run caseOrder(&st.*,rows,selected,column,usize.MAX,parents[column])
@@ -1724,8 +1754,19 @@ effect fn caseSwitch(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents
       if marker==k || (marker==usize.MAX && !fallback) {run group.append(row)}
       i=i+1
     }
-    if group.length()==0 {if fallback {continue}
-      fail ElabError.Invalid}
+    if group.length()==0 {
+      if !fallback {fail ElabError.Invalid}
+      if column+1<parents.length && dispatch.index==impossible.index {
+        let last=&rows.asSlice()[selected[selected.length-1]]
+        let mut arm=last.term
+        let mut j=parents.length
+        while j>column+1 {j=j-1
+          arm=run add(&mut st.book,Term.Lam{quantity:last.patterns.asSlice()[j].original,body:arm})}
+        arm=run add(&mut st.book,Term.Lam{quantity:Quantity.Affine,body:arm})
+        dispatch=run add(&mut st.book,Term.Lam{quantity:Quantity.Affine,body:arm})
+      }
+      continue
+    }
     // A catch-all alone cannot introduce a constructor refinement. The
     // original match must scrutinize this tag before specializing the alias.
     if !explicit {fail ElabError.Unsupported}
@@ -3224,9 +3265,13 @@ effect fn foundation(st:&mut State,stateful:bool,advanced:bool) -> () ! ElabErro
     run sourceModule(&mut st.*,b"boolean_abi",Source.read("base/boolean_abi.tenet"))
     run sourceModule(&mut st.*,b"numbers",Source.read("base/numbers.bend"))
     run sourceModule(&mut st.*,b"abi",Source.read("base/abi.bend"))
+    run sourceModule(&mut st.*,b"storage",Source.read("base/storage.bend"))
+    run sourceModule(&mut st.*,b"algebra",Source.read("base/algebra.bend"))
+    run sourceModule(&mut st.*,b"cancel",Source.read("base/cancel.bend"))
+    run sourceModule(&mut st.*,b"sums",Source.read("base/sums.bend"))
+    run sourceModule(&mut st.*,b"debits",Source.read("base/debits.bend"))
   }
   if advanced {
-    run sourceModule(&mut st.*,b"storage",Source.read("base/storage.bend"))
     run sourceModule(&mut st.*,b"map_words",Source.read("base/map_words.tenet"))
   }
   if st.forwards.length()!=0 {fail ElabError.Invalid}

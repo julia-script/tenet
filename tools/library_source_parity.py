@@ -9,11 +9,19 @@ MODULES = [
     ("map_words.tenet", "Maps", "M"),
     ("storage.bend", "Storage", "S"),
     ("abi.bend", "ABI", "A"),
+    ("algebra.bend", "Algebra", "Alg"),
+    ("cancel.bend", "Cancel", "Can"),
+    ("sums.bend", "Sums", "Su"),
+    ("debits.bend", "Debits", "D"),
 ]
 
 
 def probes(module, alias):
-    source_declarations = list(declarations(module.read_text()))
+    text = module.read_text()
+    source_declarations = list(declarations(text))
+    aliases = {filename.split(".")[0]: probe for filename, _, probe in MODULES}
+    imports = {local: aliases.get(name, local) for name, local in
+               re.findall(r"^import \./(\w+)\.(?:bend|tenet) as (\w+)", text, flags=re.M)}
     names = {name for _, name, _ in source_declarations}
     for kind, _, body in source_declarations:
         if kind == "type":
@@ -21,7 +29,10 @@ def probes(module, alias):
 
     def qualify(match):
         value = match[0]
-        return alias + "." + value if value in names else value
+        if value in names:
+            return alias + "." + value
+        head, dot, tail = value.partition(".")
+        return imports[head] + dot + tail if dot and head in imports else value
 
     for kind, name, body in source_declarations:
         if kind == "type":
@@ -45,7 +56,7 @@ def probes(module, alias):
             if ch in "({<":
                 depth += 1
             elif ch in ")}>":
-                if ch == ">" and j and text[j-1] == "-":
+                if ch == ">" and j and text[j-1] in "-=":
                     continue
                 depth -= 1
                 if parameters and depth == 0:
@@ -82,6 +93,13 @@ def check(root, directory, tenet, frontend, native_env, run, definitions):
             (directory / module.with_suffix(".bend").name).write_text(
                 module.read_text().replace(".tenet as", ".bend as"))
     wrappers.extend([
+        """def sparse(a: Maybe<&2,Unit>, b: Maybe<&2,Unit>) -> Bool:
+  match a b:
+    case Some{x} Some{y}: True{}
+    case x y: False{}
+def left_missing() -> {sparse(None{},Some{Unit{}}) == False{} : Bool}: {==}
+def right_missing() -> {sparse(Some{Unit{}},None{}) == False{} : Bool}: {==}
+def both_present() -> {sparse(Some{Unit{}},Some{Unit{}}) == True{} : Bool}: {==}""",
         "def amount() -> {N.Num.low(N.U256.num(N.U256.one())) == True{} : Bool}: {==}",
         "def flag() -> {B.decode(B.word(False{})) == Some{False{}} : Maybe<&2,Bool>}: {==}",
         "def missing() -> {S.child(Unit,False{},Some{S.OnlyRight{Unit{}}}) == None{} : Maybe<&2,Unit>}: {==}",
