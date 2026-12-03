@@ -1,11 +1,12 @@
 //! Elaborate a contract into the same kernel term arena as ordinary source.
 //! An ABI call has one constructor per method; the decoder constructs that
 //! value and the uniform library interprets the selected method's payability.
+import decimal { number }
 import contract_abi as ABI
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Member, Parameter, Span }
-import contract_actions as Actions { Lens }
+import contract_actions as Actions { Lens, Continuation }
 import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_terms { add, apply, arrow, call, constructor, intern, label, lam, literalSelector, literalWord, nat, reference, variable }
 import syntax { Form, Syntax, equal }
@@ -202,7 +203,18 @@ effect fn expose(b:&mut Book,prefix:&[u8],suffix:&[u8],ty:TermId,body:TermId,spa
 }
 effect fn actionArm(b:&mut Book,source:&[u8],tree:&Syntax,prefix:&[u8],m:&Member,state:TermId,contract:Span,
                     lenses:&[Lens],errors:&[CustomError],events:&[Decl],at:&mut Span,origins:&mut List<Origin>) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
-  let raw=run Actions.body(&mut b.*,source,tree,m,state,contract,lenses,errors,events,&mut at.*)
+  let mut suffixes=List<Continuation>.make()
+  let raw=run Actions.body(&mut b.*,source,tree,m,state,contract,lenses,errors,events,&mut at.*,&mut suffixes)
+  let suffixBase=run symbol(prefix,b"continuation.")
+  let method=run symbol(suffixBase.asSlice(),CS.bytes(source,m.name))
+  let mut suffix=suffixes.length()
+  while suffix>0 {
+    suffix=suffix-1
+    let item=suffixes.get(suffix)
+    let mut name=run symbol(method.asSlice(),b".s")
+    run number(&mut name,item.statement)
+    drop run define(&mut b.*,name.asSlice(),item.typeId,item.body,item.source,&mut origins.*)
+  }
   let returned=run call(&mut b.*,b"uniform_3a_Method",&[state],1)
   let mut signature=returned
   let mut function=raw
@@ -293,6 +305,29 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
   let events=run Events.declarations(source,tree,&mut at.*)
   let errors=run Errors.declarations(source,tree,&mut at.*)
   let c=run CS.parse(source,tree,node,&mut at.*)
+  let errorPrefix=run symbol(prefix,b"error.")
+  let wordType=run reference(&mut b.*,b"numbers_3a_U256")
+  let errorBytes=run reference(&mut b.*,b"trace_3a_Bytes")
+  let mut errorIndex:usize=0
+  while errorIndex<errors.length() {
+    let declaration=&errors.asSlice()[errorIndex]
+    let mut args=List<TermId>.make()
+    let mut index:usize=0
+    while index<declaration.count {
+      run args.append(run variable(&mut b.*,declaration.count-1-index))
+      index=index+1
+    }
+    let mut encoder=run Errors.encode(&mut b.*,declaration,args.asSlice())
+    let mut signature=errorBytes
+    while index>0 {
+      index=index-1
+      encoder=run lam(&mut b.*,Quantity.Affine,encoder)
+      signature=run arrow(&mut b.*,Quantity.Affine,wordType,signature)
+    }
+    let name=run symbol(errorPrefix.asSlice(),CS.bytes(source,declaration.name))
+    drop run define(&mut b.*,name.asSlice(),signature,encoder,declaration.name,&mut origins.*)
+    errorIndex=errorIndex+1
+  }
   let bytes=run reference(&mut b.*,b"trace_3a_Bytes")
   let stateName=run symbol(prefix,CS.bytes(source,c.name))
   let mut records=List<Variant>.make()
