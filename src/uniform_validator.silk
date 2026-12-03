@@ -168,9 +168,11 @@ effect fn outcome(m:&Method,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool
         if at<code.length {
           let value=run arena.natural(u8.toUsize(code[at]))
           memory.set(destination+i,Byte{id:value,part:31})
-        } else if !creating || inputs.imageSize.high.compare(Word.fromU64(usize.toU64(at)))<=0 {
+        } else if !creating || (!inputs.paddedInit && inputs.imageSize.high.compare(Word.fromU64(usize.toU64(at)))<=0) {
           memory.set(destination+i,Byte{id:zero,part:31})
         } else {
+          // Each legacy constructor word denotes its 32-byte, right-zero-padded
+          // suffix. Unknown absent bytes overapproximate this concrete word.
           let tail=at-code.length
           let value=run arena.atom(W.INIT_ARGUMENT,4+32*(tail/32))
           memory.set(destination+i,Byte{id:value,part:tail%32})
@@ -419,11 +421,12 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
     let mut part:usize=if ctor.value.parameters==0 {1} else {0}
     while part<3 {
       let range=if part==0 {bounds(creation.length,size-1)} else if part==1 {bounds(size,size)} else {bounds(size+1,usize.MAX)}
-      let addresses=if part==1 {ctor.addresses} else {0}
+      let sizeOK=ctor.size==CalldataSize.Padded || part==1 || (ctor.size==CalldataSize.AtLeast && part==2)
+      let addresses=if sizeOK && ctor.size!=CalldataSize.Padded {ctor.addresses} else {0}
       let mut dirty:u64=0
       while true {
-        let inputs=Inputs{creating:true,addresses:addresses,dirty:dirty,selector:W.OTHER,selectors:selectors.asSlice(),size:bounds(0,0),funded:paid!=0,imageSize:range}
-        let accept=part==1 && (ctor.payable || paid==0) && dirty==0
+        let inputs=Inputs{paddedInit:ctor.size==CalldataSize.Padded,creating:true,addresses:addresses,dirty:dirty,selector:W.OTHER,selectors:selectors.asSlice(),size:bounds(0,0),funded:paid!=0,imageSize:range}
+        let accept=sizeOK && (ctor.payable || paid==0) && dirty==0
         if !(run path(contract,creation,initJumps.asSlice(),runtime,true,0,accept,false,&inputs,&mut work)) {return false}
         if dirty==addresses {break}
         dirty=u64.bitAnd(u64.wrappingSubtract(dirty,addresses),addresses)
@@ -449,7 +452,7 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
         let addresses=if sizeOK && contract.methods.asSlice()[routed].size!=CalldataSize.Padded {contract.methods.asSlice()[routed].addresses} else {0}
         let mut dirty:u64=0
         while true {
-          let inputs=Inputs{creating:false,addresses:addresses,dirty:dirty,selector:selector,selectors:selectors.asSlice(),size:bounds(low,high),funded:paid!=0,imageSize:bounds(runtime.length,runtime.length)}
+          let inputs=Inputs{paddedInit:false,creating:false,addresses:addresses,dirty:dirty,selector:selector,selectors:selectors.asSlice(),size:bounds(low,high),funded:paid!=0,imageSize:bounds(runtime.length,runtime.length)}
           let accept=eligible && dirty==0
           if !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,routed,accept,false,&inputs,&mut work)) {return false}
           if paid==0 && !(run path(contract,runtime,runtimeJumps.asSlice(),runtime,false,routed,accept,true,&inputs,&mut work)) {return false}
