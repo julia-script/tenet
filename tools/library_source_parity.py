@@ -1,4 +1,5 @@
 """Compare source-backed Tenet library bodies with the independent Bend frontend."""
+import subprocess
 import re
 
 from foundation_source import declarations
@@ -105,7 +106,7 @@ def compare(stem, root, directory, tenet, symbols, definitions, run):
     combined = directory / f"{stem}-equality.bendtt"
     combined.write_text(book + "\n\n".join(comparisons) + "\n")
     run([tenet, "kernel", combined], directory)
-    run(["bun", root / "runtime/verifier.mjs", combined], directory)
+    run([subprocess.check_output([tenet, "verifier", "--install"], text=True).strip(), combined], directory)
 
 
 def check(root, directory, tenet, frontend, native_env, run, definitions):

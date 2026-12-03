@@ -77,7 +77,7 @@ def main():
     args = parser.parse_args()
     tenet = args.tenet.resolve()
     frontend = ["bun", args.bend.resolve() / "bend2/main.ts"]
-    reference = ["bun", ROOT / "runtime/verifier.mjs"]
+    reference = [subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()]
     offline = {**os.environ, "PATH": "/nonexistent", "TENET_BENDTT": "/nonexistent/bendtt"}
     offline.pop("TENET_BEND", None)
     original = ROOT / "spike/monad.bend"
