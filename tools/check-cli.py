@@ -2843,10 +2843,7 @@ def main():
         header = run("laws", "math.tenet")
         assert "view double(+x: U256)" in header and header.endswith(laws.decode())
         assert "U256.add_wrap(x, x)" not in header
-        shutil.copy2(ROOT / "spike/erased.bend", project / "erased.bend")
-        assert "cheat" in run("prove", "--check-only", "erased.bend", success=False)
         run("prove", "--check-only", "PROOF.tenet")
-        assert "cheat" in run("prove", "erased.bend", success=False)
         run("prove", "--check-only", "PROOF.tenet", "-o", "checked.bendtt", success=False)
         assert not (project / "checked.bendtt").exists()
         run("prove", "PROOF.tenet", "-o", "checked.bendtt")

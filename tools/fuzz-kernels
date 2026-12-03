@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Differentially check generated BendTT books against the native and pinned kernels."""
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import random
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FAMILIES = ("affinity-and-quantity", "live-recursion", "dropped-case",
+            "retargeted-reference", "swapped-proof-terms")
+
+
+@dataclass(frozen=True)
+class Sample:
+    family: str
+    name: str
+    original: str
+    mutant: str
+    expected: str
+
+
+def inhabit(rng, depth):
+    """Generate a type together with an inhabitant by introduction rules."""
+    if depth <= 0 or rng.randrange(4) == 0:
+        labels = rng.sample(["Amber", "Birch", "Cedar", "Dune", "Elm"], rng.randint(1, 5))
+        return "<" + ", ".join(labels) + ">", "." + rng.choice(labels)
+    a, u = inhabit(rng, depth - 1)
+    if rng.randrange(3) == 0:
+        return f"∀x{depth}: {a} -> {a}", f"λx{depth} => x{depth}"
+    b, v = inhabit(rng, depth - 1)
+    if rng.randrange(2):
+        return f"Σx{depth}: {a} -> {b}", f"({u}, {v})"
+    return f"∀x{depth}: {a} -> {b}", f"λx{depth} => {v}"
+
+
+def definition(name, ty, body):
+    return f"{name} : {ty} =\n  {body}\n\n"
+
+
+def generate(rng, family, i):
+    # Declarations in different books have disjoint names so batches stay independent.
+    name = f"K{FAMILIES.index(family)}n{i}."
+    ty, value = inhabit(rng, rng.randint(1, 4))
+    # Give each generated expression a checked signature. A reference can then be
+    # synthesized as an application argument even if the value is a lambda.
+    stem = definition(name + "value", ty, value)
+    accepted = i % 2 == 0
+    if family == "affinity-and-quantity":
+        # A tag is copyable. The use of an erased binder in live code is ill-typed.
+        ty = f"∀+x: <On, Off> -> Σy: <On, Off> -> {ty}"
+        original = definition(name + "pair", ty, f"λ+x => (x, {name}value)")
+        qty = "" if accepted else "-"
+        mutant = original.replace("∀+x", "∀" + qty + "x").replace("λ+x", "λ" + qty + "x")
+        if i % 4 == 3:
+            # Both copies live under one affine binder.
+            ty = "∀+x: <On, Off> -> Σy: <On, Off> -> <On, Off>"
+            original = definition(name + "pair", ty, "λ+x => (x, x)")
+            mutant = original.replace("+x", "x")
+    elif family == "live-recursion":
+        nat = name + "Nat"
+        arms = name + "arms"
+        stem += definition(arms, "∀t: <Z, S> -> *(.Q2)",
+                           "λ{.Z: <()>; λ{.S: Σk: " + nat + " -> <()>; λ{}}}")
+        stem += definition(nat, "*(.Q2)", f"Σt: <Z, S> -> ({arms} t)")
+        walk = name + "walk"
+        # The seed calls itself on the predecessor. A changed branch may stop
+        # early; recurring on the reconstructed original is not a descent.
+        call = f"({walk} k)"
+        body = ("λ{(,): λ{.Z: λ{(): " + name + "value; λ{}}; "
+                "λ{.S: λ{(,): λk => λ{(): " + call + "; λ{}}}; λ{}}}}")
+        original = definition(walk, f"∀n: {nat} -> {ty}", body)
+        mutant = original.replace(call, name + "value" if accepted else f"({walk} (.S, (k, ())))")
+    elif family == "dropped-case":
+        tags = rng.sample(["Red", "Green", "Blue", "Black", "White"], rng.randint(2, 5))
+        missing = rng.choice(tags)
+
+        def match(arms):
+            body = "λ{}"
+            for tag in reversed(arms):
+                body = "λ{." + tag + ": " + name + "value; " + body + "}"
+            return definition(name + "match", "∀t: <" + ", ".join(tags) + "> -> " + ty, body)
+
+        original, mutant = match(tags), match([tag for tag in tags if tag != missing])
+        accepted = False
+    elif family == "retargeted-reference":
+        stem += definition(name + "same", ty, value)
+        stem += definition(name + "other", "<Foreign>", ".Foreign")
+        original = definition(name + "pick", ty, name + "value")
+        mutant = definition(name + "pick", ty, name + ("same" if accepted else "other"))
+    else:
+        left, right = rng.sample(["Cyan", "Grey", "Pink", "Teal"], 2)
+        both = f"<{left}, {right}>"
+        def equation(tag):
+            pair = f"(.{tag}, {name}value)"
+            return f"{{{pair} == {pair} : Σy: {both} -> {ty}}}"
+        for suffix, tag in (("left", left), ("same", left), ("right", right)):
+            stem += definition(name + suffix, equation(tag), "{==}")
+        # Swap proof references, keeping both evidence terms independently valid.
+        original = definition(name + "claim", equation(left), name + "left")
+        mutant = definition(name + "claim", equation(left), name + ("same" if accepted else "right"))
+    return Sample(family, name, stem + original, stem + mutant, "accepted" if accepted else "rejected")
+
+
+def check(command, path, timeout):
+    try:
+        p = subprocess.run([*command, path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "limited", "timeout"
+    output = p.stdout.strip()
+    if p.returncode == 0 and output == "ALL PROOFS CHECK":
+        return "accepted", output
+    if p.returncode == 1:
+        limits = {"out of fuel", "native reduction budget exceeded", "native kernel exhausted memory",
+                  "native live traversal budget exceeded"}
+        if limits.intersection(output.splitlines()):
+            return "limited", output
+        if re.search(r"^native (?:live|type) check rejected \S+$|^In \S+:$", output, re.MULTILINE):
+            return "rejected", output
+    # A signal, parser error, missing tool or unexpected protocol is a harness
+    # failure. It must never count as semantic rejection or resource exhaustion.
+    return "error", f"exit {p.returncode}: {output[:500]}"
+
+
+def run_batch(command, directory, entries, timeout):
+    """Attribute each rejection separately, batching all remaining declarations."""
+    results = {}
+    path = directory / "batch.bendtt"
+    def visit(group):
+        if not group:
+            return
+        path.write_text("".join(book for _, book in group), encoding="utf8")
+        verdict, diagnostic = check(command, path, timeout)
+        if verdict in {"accepted", "error"} or len(group) == 1:
+            results.update((name, (verdict, diagnostic)) for name, _ in group)
+        else:
+            split = len(group) // 2
+            visit(group[:split])
+            visit(group[split:])
+    visit(entries)
+    return results
+
+
+def pinned_verifier(path):
+    cpu = {"arm64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine())
+    system = platform.system().lower()
+    pins = json.loads((ROOT / "runtime/verifiers.json").read_text())["sha256"]
+    if hashlib.sha256(path.read_bytes()).hexdigest() != pins.get(f"{cpu}-{system}"):
+        raise ValueError("bendtt hash does not match runtime/verifiers.json for this platform")
+
+
+def erased(bend, commands, directory, timeout):
+    recorded = json.loads((ROOT / "tools/fixtures/erased-verdict.json").read_text())
+    bend = bend.resolve()
+    revision = subprocess.check_output(["git", "-C", bend, "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", bend, "diff", "--exit-code", "HEAD", "--", "bend2"],
+                   check=True, stdout=subprocess.DEVNULL)
+    source = ROOT / "spike/erased.bend"
+    frontend = ["bun", bend / "bend2/main.ts", source]
+    env = dict(os.environ)
+    env.pop("BEND_DIR", None)
+    frontend_timeout = max(30, timeout)
+    checked = subprocess.run([*frontend, "--check-only"], env=env, capture_output=True, text=True,
+                             timeout=frontend_timeout)
+    # A verdict with omitted declarations must stop before trying to start a kernel.
+    verdict = subprocess.run([*frontend, "--verdict"], env={**env, "BENDTT": "/nonexistent/bendtt"},
+                             capture_output=True, text=True, timeout=frontend_timeout)
+    verdict_output = verdict.stdout + verdict.stderr
+    exported = directory / "upstream.bendtt"
+    result = subprocess.run([*frontend, "-o", exported], env=env, capture_output=True, text=True,
+                            timeout=frontend_timeout, check=True)
+    omitted = re.findall(r"^- (\w+):", result.stderr + result.stdout, re.MULTILINE)
+    refused = (verdict.returncode == 1 and "SOME PROOFS FAIL" in verdict_output.splitlines()
+               and "BendTT: out of scope:" in verdict_output.splitlines()
+               and re.findall(r"^- (\w+):", verdict_output, re.MULTILINE) == omitted)
+    data = exported.read_bytes()
+    declarations = set(re.findall(rb"^(?:opaque )?(\S+) : ", data, re.MULTILINE))
+    if not data or any(name.encode() in declarations for name in omitted):
+        raise ValueError("export content conflicts with the pinned exporter's omission report")
+    silk, lean = [check(command, exported, timeout)[0] for command in commands]
+    measured = {
+        "bend_revision": revision, "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "frontend": "accepted" if checked.returncode == 0 and
+                    "ALL PROOFS CHECK" in checked.stdout.splitlines() else "unexpected",
+        "upstream_verdict": "export refused before kernel" if refused else "unexpected",
+        "omitted_declarations": omitted, "export_sha256": hashlib.sha256(data).hexdigest(),
+        "export_silk": silk, "export_bendtt": lean,
+        "whole_program": "no faithful export" if omitted else "exported",
+    }
+    print("spike/erased.bend " + json.dumps(measured, sort_keys=True), flush=True)
+    if measured != recorded:
+        print("recorded result: " + json.dumps(recorded, sort_keys=True), file=sys.stderr)
+    return measured == recorded
+
+
+def run(args, directory):
+    pinned_verifier(args.bendtt)
+    commands = ([str(args.tenet.resolve()), "kernel", "--native"], [str(args.bendtt.resolve())])
+    rng = random.Random(args.seed)
+    print(f"seed={args.seed} cases_per_family={args.cases} batch_size={args.batch_size}", flush=True)
+    ok = erased(args.bend, commands, directory, args.timeout)
+    for family in FAMILIES:
+        samples = [generate(rng, family, i) for i in range(args.cases)]
+        counts = Counter()
+        for i in range(0, len(samples), args.batch_size):
+            batch = samples[i:i + args.batch_size]
+            for original in (True, False):
+                entries = [(s.name, s.original if original else s.mutant) for s in batch]
+                a, b = [run_batch(cmd, directory, entries, args.timeout) for cmd in commands]
+                for s in batch:
+                    native, reference = a[s.name][0], b[s.name][0]
+                    expected = "accepted" if original else s.expected
+                    if "error" in (native, reference):
+                        category = "error"
+                    elif "limited" in (native, reference):
+                        category = "limited"
+                    elif native != reference:
+                        category = "disagreement"
+                    else:
+                        category = native
+                    counts[("seed-" if original else "") + category] += 1
+                    if category != expected and (category != "limited" or original):
+                        print(f"{s.name} {'seed' if original else 'mutant'} expected {expected}, "
+                              f"Silk {a[s.name]}, BendTT {b[s.name]}", file=sys.stderr)
+                        ok = False
+        print(f"{family}: verified-seeds={counts['seed-accepted']} both-accepted={counts['accepted']} both-rejected={counts['rejected']} "
+              f"resource-limited={counts['limited']} disagreement={counts['disagreement']} "
+              f"errors={counts['error']}", flush=True)
+        if not counts["rejected"] or (family != "dropped-case" and not counts["accepted"]):
+            ok = False
+    return ok
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tenet", required=True, type=Path)
+    parser.add_argument("--bendtt", type=Path, default=os.getenv("TENET_BENDTT"),
+                        required="TENET_BENDTT" not in os.environ)
+    parser.add_argument("--bend", type=Path, default=os.getenv("TENET_BEND"),
+                        required="TENET_BEND" not in os.environ)
+    parser.add_argument("--seed", type=int, default=73129)
+    parser.add_argument("--cases", type=int, default=20)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--timeout", type=float, default=30)
+    args = parser.parse_args()
+    if args.cases < 2 or args.batch_size < 1 or args.timeout <= 0:
+        parser.error("use at least two cases, a positive batch size and a positive timeout")
+    with tempfile.TemporaryDirectory(prefix="tenet-fuzz-kernels-") as tmp:
+        return 0 if run(args, Path(tmp)) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

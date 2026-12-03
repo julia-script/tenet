@@ -1,0 +1,114 @@
+import Base
+import ./token.tenet as T
+
+invariant supply_is_sum:
+  for s: T.Token
+  balance: U256
+  Map.sum(s.balances) == U256.num(s.supply)
+
+# Arithmetic in these law expressions is over naturals. Map updates apply left
+# to right, so a transfer to oneself restores the debited account.
+def moved(m,src,dst,n):
+  debited = m.set(src,m[src] - n)
+  return debited.set(dst,debited[dst] + n)
+
+ensures T.Token.init():
+  begins Call{ctx}
+  from empty,balance
+  cases:
+    ctx.value != 0 => Reverted{0x}
+    otherwise => Returned{0x,[],empty.with(admin=ctx.caller)}
+
+# Any nonpayable method with value is rejected before its body. These case
+# groups expand in place. A static guard occurs where the first write occurs.
+cases nonpayable(ctx):
+  ctx.value != 0 => Reverted{0x}
+cases writing(ctx):
+  ctx.readonly => Reverted{0x}
+cases receiver(dst):
+  dst == 0 => Reverted{Abi.error(T.ERC20InvalidReceiver{dst})}
+cases sender(src):
+  src == 0 => Reverted{Abi.error(T.ERC20InvalidSender{src})}
+cases available(s,src,n):
+  n > s.balances[src] => Reverted{Abi.error(T.ERC20InsufficientBalance{src,s.balances[src],n})}
+cases owner_only(s,ctx):
+  ctx.caller != s.admin => Reverted{Abi.error(T.OwnableUnauthorizedAccount{ctx.caller})}
+
+ensures T.Token.transfer(dst,n):
+  begins Call{ctx}
+  from s,balance
+  cases:
+    nonpayable(ctx)
+    sender(ctx.caller)
+    receiver(dst)
+    available(s,ctx.caller,n)
+    writing(ctx)
+    otherwise => Returned{Abi.bool(True{}),[T.Transfer{ctx.caller,dst,n}],
+                          s.with(balances=moved(s.balances,ctx.caller,dst,n))}
+
+ensures T.Token.transferFrom(src,dst,n):
+  begins Call{ctx}
+  from s,balance
+  let limit = s.allowances[src][ctx.caller]
+  let finite = limit != U256.max()
+  cases:
+    nonpayable(ctx)
+    finite && limit < n => Reverted{Abi.error(T.ERC20InsufficientAllowance{ctx.caller,limit,n})}
+    finite && src == 0 => Reverted{Abi.error(T.ERC20InvalidApprover{src})}
+    finite && ctx.caller == 0 => Reverted{Abi.error(T.ERC20InvalidSpender{ctx.caller})}
+    finite && ctx.readonly => Reverted{0x}
+    sender(src)
+    receiver(dst)
+    available(s,src,n)
+    writing(ctx)
+    otherwise => Returned{Abi.bool(True{}),[T.Transfer{src,dst,n}],
+                          s.with(balances=moved(s.balances,src,dst,n),
+                                 allowances=if finite then s.allowances.set2(src,ctx.caller,limit-n) else s.allowances)}
+
+ensures T.Token.approve(spender,n):
+  begins Call{ctx}
+  from s,balance
+  cases:
+    nonpayable(ctx)
+    ctx.caller == 0 => Reverted{Abi.error(T.ERC20InvalidApprover{ctx.caller})}
+    spender == 0 => Reverted{Abi.error(T.ERC20InvalidSpender{spender})}
+    writing(ctx)
+    otherwise => Returned{Abi.bool(True{}),[T.Approval{ctx.caller,spender,n}],
+                          s.with(allowances=s.allowances.set2(ctx.caller,spender,n))}
+
+ensures T.Token.mint(dst,n):
+  begins Call{ctx}
+  from s,balance
+  cases:
+    nonpayable(ctx)
+    owner_only(s,ctx)
+    receiver(dst)
+    U256.num(s.supply) + U256.num(n) > U256.num(U256.max()) => Reverted{Abi.panic(0x11)}
+    writing(ctx)
+    otherwise => Returned{0x,[T.Transfer{0,dst,n}],
+                          s.with(supply=s.supply+n,balances=s.balances.set(dst,s.balances[dst]+n))}
+
+ensures T.Token.burn(src,n):
+  begins Call{ctx}
+  from s,balance
+  cases:
+    nonpayable(ctx)
+    owner_only(s,ctx)
+    sender(src)
+    available(s,src,n)
+    writing(ctx)
+    otherwise => Returned{0x,[T.Transfer{src,0,n}],
+                          s.with(supply=s.supply-n,balances=s.balances.set(src,s.balances[src]-n))}
+
+# Each row expands to a separate closed call law with the named typed arguments.
+for view,answer in [
+  (T.Token.name(),Abi.string("My Token")), (T.Token.symbol(),Abi.string("MTKN")),
+  (T.Token.decimals(),Abi.uint8(18)), (T.Token.owner(),Abi.address(s.admin)),
+  (T.Token.totalSupply(),Abi.word(s.supply)), (T.Token.balanceOf(who),Abi.word(s.balances[who])),
+  (T.Token.allowance(src,spender),Abi.word(s.allowances[src][spender]))]:
+  ensures view:
+    begins Call{ctx}
+    from s,balance
+    cases:
+      nonpayable(ctx)
+      otherwise => Returned{answer,[],s}

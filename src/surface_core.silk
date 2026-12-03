@@ -1,5 +1,6 @@
 //! Native elaboration of word modules, tagged data, functions and dependent equality laws.
 //! A project leaves this path as a whole if it needs another surface construct.
+import trust_native as Trust { Mark }
 import kernel_instance as InstanceCore
 import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_slice as KernelSlice
@@ -119,21 +120,7 @@ fn definition(b:&Book,name:NameId) -> usize {
   return usize.MAX
 }
 effect fn qualified(st:&State,module:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
-  let mut result=Bytes.make()
-  if !equal(module,st.root.asSlice()) {
-    let mut i:usize=0
-    while i<module.length {
-      if module[i]==95 {run result.append(b"__")} else {run result.append(Slice.view(module,i,1))}
-      i=i+1
-    }
-    run result.append(b"_3a_")
-  }
-  let mut i:usize=0
-  while i<name.length {
-    if name[i]==95 {run result.append(b"__")} else {run result.append(Slice.view(name,i,1))}
-    i=i+1
-  }
-  return move result
+  return run Trust.qualified(st.root.asSlice(),module,name)
 }
 fn owner<'a>(m:&'a Module,alias:&[u8]) -> &'a [u8] {
   let mut i:usize=0
@@ -1760,7 +1747,7 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
       }
     }
     // The placeholder is inaccessible outside this stage. Every pending law
-    // must receive exactly one proof before the book is returned.
+    // must receive exactly one proof before kernel checking or export.
     let pending=run add(&mut st.book,Term.Rfl)
     run register(&mut st.*,key.asSlice(),ty,pending,true)
     if count!=0 {
@@ -1911,7 +1898,7 @@ fn libraryFile(versions:&[u8],name:&[u8]) -> bool {
   return false
 }
 
-effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Module>,stateful:&mut bool,advanced:&mut bool,depth:usize) -> () ! ElabError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+effect fn load(dir:&Path,name:&[u8],ctx:&mut Trust.Context,root:&[u8],seen:&mut List<Bytes>,modules:&mut List<Module>,stateful:&mut bool,advanced:&mut bool,depth:usize) -> () ! ElabError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   if depth>=64 {fail ElabError.Unsupported}
   let mut i:usize=0
   while i<modules.length() {if equal(modules.asSlice()[i].name.asSlice(),name) {return}
@@ -1937,7 +1924,13 @@ effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Modu
     drop seen.pop()
     return
   }
-  let source=run FileSystem.readFile(&path)
+  let mut source=run FileSystem.readFile(&path)
+  if ctx.build {
+    let mut ordinary=Bytes.make()
+    if !(run Trust.ordinarySource(&mut ctx.*,root,name,source.asSlice(),&mut ordinary)) {fail ElabError.Unsupported}
+    source=move ordinary
+    run Trust.metadata(&mut ctx.*,dir,root,name)
+  }
   let mut ds=List<Diagnostic>.make()
   let tree=run S.parse(source.asSlice(),&mut ds)
   if ds.length()!=0 {fail ElabError.Unsupported}
@@ -1960,7 +1953,7 @@ effect fn load(dir:&Path,name:&[u8],seen:&mut List<Bytes>,modules:&mut List<Modu
           let alias=run symbolName(&mut c)
           run end(&mut c)
           if baseName(alias.asSlice()) || owner(&module,alias.asSlice()).length!=0 {fail ElabError.Unsupported}
-          run load(dir,file.asSlice(),&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
+          run load(dir,file.asSlice(),&mut ctx.*,root,&mut seen.*,&mut modules.*,&mut stateful.*,&mut advanced.*,depth+1)
           run module.aliases.append(Alias{name:move alias,module:move file})
         }
       } else if node.form!=Form.Definition && node.form!=Form.Law && node.form!=Form.Type {fail ElabError.Unsupported}
@@ -2037,11 +2030,16 @@ effect fn sourceNames(st:&mut State) -> () ! OutOfMemoryError ? &mut Allocator {
 /// The prelude contains checked definitions from Bend Base and, for frame
 /// projects, the source-authenticated Tenet library dependency closure.
 pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let mut ctx=Trust.context(false)
+  return run projectWithTrust(dir,root,&mut ctx)
+}
+
+pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context) -> Book ! ElabError | FormatError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let mut seen=List<Bytes>.make()
   let mut modules=List<Module>.make()
   let mut stateful=false
   let mut advanced=false
-  run load(dir,root,&mut seen,&mut modules,&mut stateful,&mut advanced,0)
+  run load(dir,root,&mut ctx.*,root,&mut seen,&mut modules,&mut stateful,&mut advanced,0)
   let mut offset:usize=0
   let prelude=run Text.parse(if advanced {Source.read("base/kernel/library.bendtt")} else if stateful {Source.read("base/kernel/stateful.bendtt")} else {Source.read("base/kernel/words.bendtt")},&mut offset)
   let baseCount=prelude.defs.length()
@@ -2088,12 +2086,28 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
       while last<mod.tree.nodes.length() && mod.tree.nodes.get(last).parent!=S.ROOT {last=last+1}
       if mod.tree.nodes.get(i).form==Form.Type {run dataType(&mut state,mod,i,last)}
       else if mod.tree.nodes.get(i).form!=Form.Import {run declaration(&mut state,mod,i,last)}
+      if ctx.build {
+        let form=mod.tree.nodes.get(i).form
+        let comparison=equal(root,b"comparison") && equal(mod.name.asSlice(),root)
+        if form==Form.Law || (comparison && (form==Form.Definition || form==Form.Type)) {
+          let mut header=Cursor{text:line(mod,i),at:0}
+          run keyword(&mut header,if form==Form.Law {b"law"} else if form==Form.Type {b"type"} else {b"def"})
+          let first=run symbolName(&mut header)
+          if owner(mod,first.asSlice()).length==0 {
+            let path=run dotted(&mut header,first.asSlice())
+            run Trust.mark(&mut ctx.*,root,mod.name.asSlice(),path.asSlice(),if form==Form.Law {Mark.Law} else {Mark.Root})
+          }
+        }
+      }
       i=last
     }
     m=m+1
   }
   let mut d:usize=0
-  while d<state.pending.length() {if state.pending.get(d) {fail ElabError.Invalid}
+  while d<state.pending.length() {if state.pending.get(d) {
+      if !ctx.build {fail ElabError.Invalid}
+      run ctx.unfilled.append(state.book.defs.asSlice()[d].name)
+    }
     d=d+1}
   // Each raw template is available only to the elaborator. Export its original
   // signature as a type, so the kernel checks every dependent domain, and
@@ -2104,6 +2118,7 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
     let mut j:usize=0
     while j<state.instances.length() && state.instances.asSlice()[j].template.index!=template.name.index {j=j+1}
     let d=definition(&state.book,template.name)
+    if ctx.build {run ctx.bodies.append(Trust.Body{name:template.name,term:state.book.defs.asSlice()[d].body})}
     if j==state.instances.length() {drop run makeInstance(&mut state,d,template,&[],true)}
     let typeLevel=run label(&mut state.book,b"Q1")
     let ty=run add(&mut state.book,Term.Kind{quantity:typeLevel})
@@ -2111,6 +2126,14 @@ pub effect fn project(dir:&Path,root:&[u8]) -> Book ! ElabError | FormatError | 
     signature.body=signature.annotation
     signature.annotation=ty
     k=k+1
+  }
+  if ctx.build {
+    k=0
+    while k<state.instances.length() {
+      let instance=&state.instances.asSlice()[k]
+      run ctx.links.append(Trust.Link{template:instance.template,instance:instance.name})
+      k=k+1
+    }
   }
   run KernelSlice.orderBodies(&mut state.book,state.baseCount)
   if advanced {run KernelSlice.dependencies(&mut state.book,state.baseCount)}
