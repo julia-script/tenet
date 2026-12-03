@@ -1,7 +1,7 @@
 //! Symbolically execute decoded Cancun instructions over a partition of every
 //! possible input. Successful exits must match a checked scalar expression or
 //! install exactly the validated runtime. No emitter offsets are trusted.
-import uniform_semantics { Method, selectorCount, CalldataSize, Contract, EMPTY_RESULT }
+import uniform_semantics { Method, selectorCount, CalldataSize, Contract }
 import validation_words as W { Arena, Bounds, Inputs, Refusal, Store, Reply, ReplySize, Handoff, CallKind }
 import word { Word }
 import flat { Flat }
@@ -88,9 +88,9 @@ effect fn outcome(m:&Method,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool
   let mut handoffs=List<Handoff>.make()
   desired.fresh=creating
   actual.fresh=creating
-  let mut expected=zero
+  let mut expected=List<usize>.make()
   if accepts {
-    expected=run arena.expected(&m.value,m.result,inputs,&mut desired,&mut handoffs,readOnly,replies,failure)
+    run arena.expected(&m.value,m.resultWords.asSlice(),&mut expected,inputs,&mut desired,&mut handoffs,readOnly,replies,failure)
     if desired.impossible {return true}
   }
   let staticFailure=desired.staticFault
@@ -314,7 +314,7 @@ effect fn outcome(m:&Method,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool
       }
     } else if op==0x5b {}
     else if op==0 {
-      return calls==handoffs.length() && !creating && accepts && !desired.rejected && !staticFailure && expected==W.OTHER && m.literalResult.length()==0 && (run arena.sameStore(&desired,&actual))
+      return calls==handoffs.length() && !creating && accepts && !desired.rejected && !staticFailure && expected.length()==0 && m.literalResult.length()==0 && (run arena.sameStore(&desired,&actual))
     } else if op==0xf3 || op==0xfd {
       let offset=run arena.literal(run pop(&mut stack))
       let size=run pop(&mut stack)
@@ -356,7 +356,7 @@ effect fn outcome(m:&Method,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool
       if !accepts || desired.rejected || staticFailure || !(run arena.sameStore(&desired,&actual)) {return false}
       if !creating && m.literalResult.length()!=0 {
         let literal=m.literalResult.asSlice()
-        if expected!=W.OTHER || count!=literal.length {return false}
+        if expected.length()!=0 || count!=literal.length {return false}
         run space(&mut memory,offset,count,zero)
         let mut pos:usize=0
         while pos<count {
@@ -365,11 +365,18 @@ effect fn outcome(m:&Method,code:&[u8],jumps:&[bool],runtime:&[u8],creating:bool
         }
         return true
       }
-      let required:usize=if creating {runtime.length} else if expected==W.OTHER {0} else {32}
+      let required:usize=if creating {runtime.length} else {32*expected.length()}
       if count!=required {return false}
       if !creating && required==0 {return true}
       run space(&mut memory,offset,count,zero)
-      if !creating {return (run memoryWord(&mut arena,&memory,offset))==expected}
+      if !creating {
+        let mut j:usize=0
+        while j<expected.length() {
+          if (run memoryWord(&mut arena,&memory,offset+32*j))!=expected.get(j) {return false}
+          j=j+1
+        }
+        return true
+      }
       let mut i:usize=0
       while i<count {
         if (run octet(&arena,memory.get(offset+i)))!=runtime[i] {return false}
@@ -483,7 +490,7 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
   ! Refusal | OutOfMemoryError ? &mut Allocator {
   if creation.length==0 || creation.length>49152 || runtime.length==0 || runtime.length>24576 || contract.methods.length()>128 {return false}
   let ctor=&contract.initializer
-  if ctor.result!=EMPTY_RESULT || ctor.value.parameters>1024 || creation.length+32*ctor.value.parameters>49152 ||
+  if ctor.resultWords.length()!=0 || ctor.value.parameters>1024 || creation.length+32*ctor.value.parameters>49152 ||
     (ctor.value.parameters<64 && u64.shiftRight(ctor.addresses,usize.toU64(ctor.value.parameters))!=0) {return false}
   let initJumps=run destinations(creation)
   let runtimeJumps=run destinations(runtime)
@@ -515,7 +522,7 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
     while part<3 {
       let range=if part==0 {bounds(creation.length,size-1)} else if part==1 {bounds(size,size)} else {bounds(size+1,usize.MAX)}
       let sizeOK=ctor.size==CalldataSize.Padded || part==1 || (ctor.size==CalldataSize.AtLeast && part==2)
-      let addresses=if sizeOK && ctor.size!=CalldataSize.Padded {ctor.addresses} else {0}
+      let addresses=if sizeOK && ctor.size!=CalldataSize.Padded {u64.bitAnd(ctor.addresses,u64.bitNot(ctor.lowAddresses))} else {0}
       let mut dirty:u64=0
       while true {
         let inputs=Inputs{paddedInit:ctor.size==CalldataSize.Padded,creating:true,addresses:addresses,dirty:dirty,selector:W.OTHER,selectors:selectors.asSlice(),size:bounds(0,0),funded:paid!=0,imageSize:range}
@@ -542,7 +549,8 @@ effect fn validate(contract:&Contract,creation:&[u8],runtime:&[u8]) -> bool
           if m.size==CalldataSize.Padded {low>=4} else if m.size==CalldataSize.AtLeast {low>=head} else {low==head && low==high}
         }
         let eligible=sizeOK && (paid==0 || contract.methods.asSlice()[routed].payable)
-        let addresses=if sizeOK && contract.methods.asSlice()[routed].size!=CalldataSize.Padded {contract.methods.asSlice()[routed].addresses} else {0}
+        let addresses=if sizeOK && contract.methods.asSlice()[routed].size!=CalldataSize.Padded {let m=&contract.methods.asSlice()[routed]
+          u64.bitAnd(m.addresses,u64.bitNot(m.lowAddresses))} else {0}
         let mut dirty:u64=0
         while true {
           let inputs=Inputs{paddedInit:false,creating:false,addresses:addresses,dirty:dirty,selector:selector,selectors:selectors.asSlice(),size:bounds(low,high),funded:paid!=0,imageSize:bounds(runtime.length,runtime.length)}

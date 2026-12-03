@@ -37,6 +37,12 @@ if wrapper:
 transient = "--transient-source" in sys.argv
 if transient:
     sys.argv.remove("--transient-source")
+if "--v1-account" in sys.argv:
+    sys.argv.remove("--v1-account")
+    roots = ["dispatch_3a_v1__account"]
+binary = "--binary-blob" in sys.argv
+if binary:
+    sys.argv.remove("--binary-blob")
 records = {}
 variants = {}
 declarations = [
@@ -56,6 +62,13 @@ if transient:
     roots = sorted(reviewed & records.keys()) + ["access_3a_TransientSlot"]
 if wrapper:
     roots = ["access_3a_TransientSlot"]
+previous = {}
+if binary:
+    # Preserve the reviewed optional-call definitions absent from a tree-shaken
+    # Pair book, and authenticate each newly reachable helper from its export.
+    rows = (Path(__file__).resolve().parents[1] / "base/refinement/optional-result.sha256").read_text().splitlines()
+    previous = {name: digest for digest, name in (r.split() for r in rows)}
+    roots = sorted(previous.keys() & records.keys()) + ["dispatch_3a_v1__account"]
 pending = list(roots)
 seen = set()
 while pending:
@@ -65,7 +78,10 @@ while pending:
     seen.add(name)
     refs = re.findall(rb"(?<![.\w])([A-Za-z_]\w*(?:\.\w+)*)", records[name][1:])
     pending.extend(t.decode() for t in refs if t.decode() in records)
-for name in sorted(seen):
+for name in sorted(seen | previous.keys()):
+    if name not in seen:
+        print(previous[name], name, sep="  ")
+        continue
     if len(variants[name]) != 1:
         raise ValueError(f"authenticated definition {name} differs between reviewed books")
     print(hashlib.sha256(records[name]).hexdigest(), name, sep="  ")

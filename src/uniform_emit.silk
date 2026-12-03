@@ -2,7 +2,7 @@
 import evm as E { AssemblyError, Instruction, Label, Opcode }
 import pipeline { arity, opcode }
 import flat { Flat, Fact, Operator }
-import uniform_semantics { CalldataSize, Contract, Method, EMPTY_RESULT, selectorCount, isAddress }
+import uniform_semantics { CalldataSize, Contract, Method, selectorCount, isAddress }
 import word { Word }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
@@ -69,7 +69,7 @@ effect fn readArgument(code:&mut List<Instruction>,index:usize,creating:bool,run
 effect fn addressChecks(m:&Method,code:&mut List<Instruction>,rejected:Label,creating:bool,runtimeSize:usize) -> () ! OutOfMemoryError ? &mut Allocator {
   let mut arg:usize=0
   while arg<m.value.parameters {
-    if isAddress(m.addresses,arg) {
+    if isAddress(m.addresses,arg) && !isAddress(m.lowAddresses,arg) {
       let maximum=Word.fromU64(1).shiftLeft(Word.fromU64(160)).wrappingSub(Word.fromU64(1))
       run code.append(Instruction.Push{value:maximum})
       run readArgument(&mut code.*,arg,creating,runtimeSize,0)
@@ -87,7 +87,9 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
   if n>2048 {fail AssemblyError.InvalidProgram}
   let mut live=List<bool>.make()
   run live.appendRepeated(false,n)
-  if m.result!=EMPTY_RESULT {run mark(&mut live,m.result,n)}
+  let mut result:usize=0
+  while result<m.resultWords.length() {run mark(&mut live,m.resultWords.get(result),n)
+    result=result+1}
   let mut i=n
   while i>0 {
     i=i-1
@@ -421,10 +423,10 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
     }
     i=i+1
   }
-  if creating {if m.result!=EMPTY_RESULT || m.literalResult.length()!=0 {fail AssemblyError.InvalidProgram}
+  if creating {if m.resultWords.length()!=0 || m.literalResult.length()!=0 {fail AssemblyError.InvalidProgram}
     return}
   if m.literalResult.length()!=0 {
-    if m.result!=EMPTY_RESULT {fail AssemblyError.InvalidProgram}
+    if m.resultWords.length()!=0 {fail AssemblyError.InvalidProgram}
     let bytes=m.literalResult.asSlice()
     let mut offset:usize=0
     while offset<bytes.length {
@@ -441,10 +443,24 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
     run op(&mut code.*,Opcode.Return)
     return
   }
-  if m.result==EMPTY_RESULT {run op(&mut code.*,Opcode.Stop)}
-  else {
+  if m.resultWords.length()==0 {run op(&mut code.*,Opcode.Stop)}
+  else if m.resultWords.length()==1 {
     run push(&mut code.*,32)
-    run push(&mut code.*,32*u32.toUsize(m.result))
+    run push(&mut code.*,32*u32.toUsize(m.resultWords.get(0)))
+    run op(&mut code.*,Opcode.Return)
+  } else {
+    // Place the tuple after live locals so copying a word cannot overwrite a
+    // later operand, even if fields are duplicated or returned in reverse order.
+    let scratch=32*n
+    let mut j:usize=0
+    while j<m.resultWords.length() {
+      run readLocal(&mut code.*,m.resultWords.get(j))
+      run push(&mut code.*,scratch+32*j)
+      run op(&mut code.*,Opcode.Mstore)
+      j=j+1
+    }
+    run push(&mut code.*,32*j)
+    run push(&mut code.*,scratch)
     run op(&mut code.*,Opcode.Return)
   }
 }
@@ -462,7 +478,7 @@ effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfM
     }
     i=i+1
   }
-  if m.result!=EMPTY_RESULT || m.value.parameters>1024 {fail AssemblyError.InvalidProgram}
+  if m.resultWords.length()!=0 || m.value.parameters>1024 {fail AssemblyError.InvalidProgram}
   if !effects && !m.payable && m.value.parameters==0 && m.size==CalldataSize.Exact {return run E.creationForViews(runtime)}
   let mut code=List<Instruction>.make()
   let rejected=Label{index:0}
