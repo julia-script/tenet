@@ -277,11 +277,12 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List
       run CS.need(&mut c.*,b")")
       return run call(&mut b.*,b"checked__words_3a_subtract",&[hi,lo,proof],0)
     }
-    if !equal(op,b"add_wrap") && !equal(op,b"sub_wrap") && !equal(op,b"mul_wrap") && !equal(op,b"shl") {fail ContractError.Unsupported}
+    if !equal(op,b"add_wrap") && !equal(op,b"sub_wrap") && !equal(op,b"mul_wrap") && !equal(op,b"shl") && !equal(op,b"saturating_sub") {fail ContractError.Unsupported}
     let left=run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1)
     run CS.need(&mut c.*,b",")
     let right=run expression(&mut b.*,&mut c.*,ctx,locals,extra,depth+1)
     run CS.need(&mut c.*,b")")
+    if equal(op,b"saturating_sub") {return run call(&mut b.*,b"access_3a_saturating__sub",&[left,right],0)}
     if equal(op,b"shl") {return run call(&mut b.*,b"shifts_3a_left",&[left,right],0)}
     let opName=if equal(op,b"add_wrap") {b"Word.add"} else if equal(op,b"sub_wrap") {b"Word.sub"} else {b"Word.mul"}
     return run call(&mut b.*,opName,&[ctx.width,left,right],0)
@@ -428,7 +429,7 @@ effect fn fit(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Loca
 }
 // Evaluate the declared ABI arguments and recipient against one frame/state.
 // Static calls decode the result type. Mutable attempts pass their raw bounded reply to the continuation.
-effect fn foreignCall(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Local>,query:bool) -> TermId
+effect fn foreignCall(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Local>,query:bool,unitCall:bool) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
   let owner=run CS.ident(&mut row.*)
   run CS.need(&mut row.*,b".")
@@ -436,13 +437,14 @@ effect fn foreignCall(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&L
   let index=Interfaces.lookup(ctx.source,ctx.interfaces,owner,name)
   if index==usize.MAX {fail ContractError.Unknown}
   let method=&ctx.interfaces[index]
-  if method.view!=query {fail ContractError.Unsupported}
+  if method.view!=query || (unitCall && method.result.start!=method.result.end) {fail ContractError.Unsupported}
   run CS.need(&mut row.*,b"(")
   let mut values=List<TermId>.make()
+  let mut dynamic=false
   let mut i:usize=0
   while i<method.args.length() {
     if i!=0 {run CS.need(&mut row.*,b",")}
-    if ABI.dynamic(CS.bytes(ctx.source,method.args.get(i).typeName)) {fail ContractError.Unsupported}
+    if ABI.dynamic(CS.bytes(ctx.source,method.args.get(i).typeName)) {dynamic=true}
     run values.append(run expression(&mut b.*,&mut row.*,ctx,locals,2,0))
     i=i+1
   }
@@ -456,9 +458,28 @@ effect fn foreignCall(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&L
   }
   run CS.need(&mut row.*,b")")
   run CS.done(&mut row.*)
-  let mut data=run constructor(&mut b.*,b"Nil",&[])
+  let nil=run constructor(&mut b.*,b"Nil",&[])
+  let mut data=nil
   while i>0 {i=i-1
-    data=run ABI.output(&mut b.*,CS.bytes(ctx.source,method.args.get(i).typeName),values.get(i),data)
+    let ty=CS.bytes(ctx.source,method.args.get(i).typeName)
+    if dynamic {
+      let field=if ABI.dynamic(ty) {run constructor(&mut b.*,b"access_3a_DynamicField",&[values.get(i)])}
+        else {let bytes=run ABI.output(&mut b.*,ty,values.get(i),nil)
+          run constructor(&mut b.*,b"access_3a_FixedField",&[bytes])}
+      data=run constructor(&mut b.*,b"Con",&[field,data])
+    } else {data=run ABI.output(&mut b.*,ty,values.get(i),data)}
+  }
+  if dynamic {
+    let mut offset:[u8;32]=[0;32]
+    let mut length=method.args.length()*32
+    let mut j:usize=32
+    while length!=0 {
+      j=j-1
+      offset[j]=usize.toU8(length%256)
+      length=length/256
+    }
+    let start=run literalWord(&mut b.*,&offset)
+    data=run call(&mut b.*,b"access_3a_encode__fields",&[data,start],0)
   }
   let bits=run literalWord(&mut b.*,&method.selector)
   let selector=run constructor(&mut b.*,b"U32",&[bits])
@@ -785,6 +806,10 @@ effect fn comparison(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&Li
   -> Condition ! ContractError | OutOfMemoryError ? &mut Allocator {
   let negate=CS.take(&mut row.*,b"!")
   let left=run expression(&mut b.*,&mut row.*,ctx,locals,2,0)
+  return run comparisonTail(&mut b.*,&mut row.*,ctx,locals,left,negate)
+}
+effect fn comparisonTail(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Local>,left:TermId,negate:bool)
+  -> Condition ! ContractError | OutOfMemoryError ? &mut Allocator {
   let different=CS.take(&mut row.*,b"!=")
   let operation=if different || CS.take(&mut row.*,b"==") {b"Cmp.is__eq"}
     else if CS.take(&mut row.*,b"<=") {b"Cmp.is__le"}
@@ -830,12 +855,21 @@ effect fn comparison(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&Li
   let same=run call(&mut b.*,operation,&[cmp],0)
   return Condition{value:if different {run call(&mut b.*,b"Bool.not",&[same],0)} else {same},predicate:true}
 }
-effect fn condition(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Local>)
+effect fn conjunction(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Local>)
   -> Condition ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut value=run comparison(&mut b.*,&mut row.*,ctx,locals)
   while CS.take(&mut row.*,b"&&") {
     let right=run comparison(&mut b.*,&mut row.*,ctx,locals)
     value=Condition{value:run call(&mut b.*,b"Bool.and",&[value.value,right.value],0),predicate:true}
+  }
+  return value
+}
+effect fn condition(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Local>)
+  -> Condition ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut value=run conjunction(&mut b.*,&mut row.*,ctx,locals)
+  while CS.take(&mut row.*,b"||") {
+    let right=run conjunction(&mut b.*,&mut row.*,ctx,locals)
+    value=Condition{value:run call(&mut b.*,b"Bool.or",&[value.value,right.value],0),predicate:true}
   }
   return value
 }
@@ -904,7 +938,15 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result})
       i=next-1
     } else if CS.take(&mut row,b"Tx.require(") {
-      let test=(run condition(&mut b.*,&mut row,&ctx,&locals)).value
+      let test=if (run helper(&row,&ctx))!=usize.MAX {
+        // A checked arithmetic expression can fail before the comparison or its explicit revert reason.
+        let computed=run helperValue(&mut b.*,&mut row,&ctx,&locals,0)
+        run steps.append(Step{action:computed,result:ctx.word,binder:Quantity.Affine})
+        run locals.append(Local{name:Span{start:row.at,end:row.at},ty:ctx.word})
+        let value=run variable(&mut b.*,2)
+        let compared=run comparisonTail(&mut b.*,&mut row,&ctx,&locals,value,false)
+        compared.value
+      } else {(run condition(&mut b.*,&mut row,&ctx,&locals)).value}
       run CS.need(&mut row,b",")
       let bytes=run reason(&mut b.*,&mut row,&ctx,&locals,2)
       run CS.need(&mut row,b")")
@@ -918,6 +960,13 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       let action=run eventAction(&mut b.*,&mut row,&ctx,&locals)
       run steps.append(Step{action:action,result:ctx.unit,binder:Quantity.Affine})
       run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result})
+    } else if CS.take(&mut row,b"Tx.call(") {
+      let request=run foreignCall(&mut b.*,&mut row,&ctx,&locals,false,true)
+      let reply=run reference(&mut b.*,b"trace_3a_Reply")
+      let result=run call(&mut b.*,b"uniform_3a_send__result",&[state],1)
+      let action=run call(&mut b.*,b"chain_3a_Tx.bind",&[state,reply,ctx.unit,request,result],3)
+      run steps.append(Step{action:action,result:ctx.unit,binder:Quantity.Affine})
+      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:ctx.unit})
     } else if CS.take(&mut row,b"Tx.send(") {
       let action=run payment(&mut b.*,&mut row,&ctx,&locals,Payment.Send)
       run steps.append(Step{action:action,result:ctx.unit,binder:Quantity.Affine})
@@ -1018,7 +1067,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
         }
         if equal(typeBytes,b"Reply") {
           run CS.need(&mut row,b"<-")
-          let raw=if CS.take(&mut row,b"Tx.try_call(") {run foreignCall(&mut b.*,&mut row,&ctx,&locals,false)}
+          let raw=if CS.take(&mut row,b"Tx.try_call(") {run foreignCall(&mut b.*,&mut row,&ctx,&locals,false,false)}
             else {
               let mode=if CS.take(&mut row,b"Tx.try_send_stipend(") {Payment.Stipend}
                 else {run CS.need(&mut row,b"Tx.try_send(")
@@ -1059,7 +1108,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
         continue
       }
       let read=if CS.take(&mut row,b"Tx.fit(") {run fit(&mut b.*,&mut row,&ctx,&locals)}
-        else if CS.take(&mut row,b"Tx.ask(") {run foreignCall(&mut b.*,&mut row,&ctx,&locals,true)}
+        else if CS.take(&mut row,b"Tx.ask(") {run foreignCall(&mut b.*,&mut row,&ctx,&locals,true,false)}
         else if run privateValue(&row) {
           run CS.need(&mut row,b"self.")
           let target=run CS.ident(&mut row)

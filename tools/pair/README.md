@@ -116,3 +116,13 @@ git worktree add --detach ../pair-burn-input 902804e072cbe29342efde90274c94494e0
 python tools/pair/burn.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
   --source ../pair-burn-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-burn-input/tools
 ```
+
+## Swaps and flash callbacks
+
+`swap.py` replays 19 swaps on the published Pair using real token balances, ordered child frames and logs. The caller funds a 96-byte flash request. The recipient can repay, underpay, or probe the Pair's reentrancy lock before repaying. Both kernels check the full parent receipts and the generic ABI offsets and padding for multiple dynamic arguments. Py-evm also records four nested calls while the recipients run. The separate empty-code receiver case records a concrete discrepancy. Solidity uses EXTCODESIZE and reverts before issuing the callback; the unchecked source callback still requests the external call.
+
+```sh
+python tools/pair/swap.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-input/tools \
+  --solc /path/to/solcjs
+```

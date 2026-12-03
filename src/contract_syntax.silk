@@ -71,7 +71,7 @@ pub struct Parameter { pub name:Span, pub typeName:Span, pub quantity:Quantity, 
 impl Copy for Parameter {}
 pub struct Member { pub node:usize, pub limit:usize, pub form:Form, pub name:Span, pub payable:bool,
   pub args:List<Parameter>, pub result:Span, pub inlineBody:Span, pub selector:[u8;4] }
-pub struct Contract { pub name:Span, pub legacyWords:bool, pub solidity:bool, pub fields:List<Parameter>, pub members:List<Member> }
+pub struct Contract { pub name:Span, pub legacyWords:bool, pub solidity:bool, pub solidityV1:bool, pub fields:List<Parameter>, pub members:List<Member> }
 pub fn row<'a>(source:&'a [u8],tree:&Syntax,i:usize) -> Cursor<'a> {
   let n=tree.nodes.get(i)
   return Cursor{source:source,at:n.start,end:n.end}
@@ -153,11 +153,14 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
   run done(&mut head)
   let mut legacyWords=false
   let mut solidity=false
+  let mut solidityV1=false
   if node>0 && tree.nodes.get(node-1).form==Form.Abi {
     let mut attr=row(source,tree,node-1)
     at.*=Span{start:attr.at,end:attr.end}
     run need(&mut attr,b"@abi(")
-    if take(&mut attr,b"solidity") {solidity=true}
+    if take(&mut attr,b"solidity_v1") {solidity=true
+      solidityV1=true}
+    else if take(&mut attr,b"solidity") {solidity=true}
     else {
       legacyWords=true
       run need(&mut attr,b"static_words=calldataload")
@@ -167,7 +170,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
     run need(&mut attr,b")")
     run done(&mut attr)
   }
-  let mut out=Contract{name:name,legacyWords:legacyWords,solidity:solidity,fields:List<Parameter>.make(),members:List<Member>.make()}
+  let mut out=Contract{name:name,legacyWords:legacyWords,solidity:solidity,solidityV1:solidityV1,fields:List<Parameter>.make(),members:List<Member>.make()}
   let limit=after(tree,node)
   let mut i=node+1
   while i<limit {
@@ -204,6 +207,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
       if !take(&mut c,b")") {
         while true {
           let arg=run parameter(&mut c,&args,false)
+          if solidityV1 && !equal(bytes(source,arg.typeName),b"Address") && !equal(bytes(source,arg.typeName),b"U256") && !ABI.dynamic(bytes(source,arg.typeName)) {fail ContractError.Unsupported}
           if n.form!=Form.Fallback && legacyWords && !equal(bytes(source,arg.typeName),b"Address") && !equal(bytes(source,arg.typeName),b"U256") {fail ContractError.Unsupported}
           run args.append(arg)
           run ABI.signature(&mut signature,bytes(source,arg.typeName))
