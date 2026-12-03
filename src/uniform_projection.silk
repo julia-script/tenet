@@ -7,6 +7,7 @@ import kernel_eval as Eval { Relation }
 import kernel_words as W
 import kernel_text { FormatError }
 import refinement_base { authentic }
+import syntax { equal }
 import flat { Flat, Program, Operator, Fact }
 import word { Word }
 import uniform_semantics { Contract, Method, EMPTY_RESULT, isAddress, emptyInitializer }
@@ -343,6 +344,153 @@ effect fn encodedWord(c:&mut Core,b:&Book,word:usize,unit:usize) -> usize ! Erro
   return run apply(&mut c.*,bytes,&[word,empty])
 }
 
+// These partitions cover every bounded raw reply for an optional-word result.
+enum ReplyCase { Bad, Empty, Short, ZeroWord, NonzeroWord }
+struct ResultBytes {reverted:bool,bytes:List<u8>}
+
+effect fn replyTest(c:&mut Core,b:&Book,t:usize,bytes:usize,kind:ReplyCase,r:&Record,depth:usize,fuel:&mut usize) -> bool ! Error ? &mut Allocator {
+  if depth>=32 || kind==ReplyCase.Bad {fail ProjectionError.Unsupported}
+  let term=run whnf(&mut c.*,t,&mut fuel.*)
+  let operation=run spine(&c.*,term,1)
+  if named(&c.*,b,operation.root,K.REF,b"Bool.not") {
+    return !(run replyTest(&mut c.*,b,operation.args[0],bytes,kind,r,depth+1,&mut fuel.*))
+  }
+  let equal=named(&c.*,b,operation.root,K.REF,b"Cmp.is__eq")
+  if !equal && !named(&c.*,b,operation.root,K.REF,b"Cmp.is__ge") {fail ProjectionError.Unsupported}
+  let order=run whnf(&mut c.*,operation.args[0],&mut fuel.*)
+  let cmp=run application(&c.*,b,order,b"Word.cmp",3)
+  if !(run same(&mut c.*,cmp.args[0],r.width,&mut fuel.*)) {fail ProjectionError.Unsupported}
+  let x=run whnf(&mut c.*,cmp.args[1],&mut fuel.*)
+  let threshold=run W.readWord(&mut c.*,b,cmp.args[2],&mut fuel.*)
+  let app=run spine(&c.*,x,1)
+  if !(run same(&mut c.*,app.args[0],bytes,&mut fuel.*)) {fail ProjectionError.Unsupported}
+  let mut low=Word.zero()
+  let mut high=Word.zero()
+  if named(&c.*,b,app.root,K.REF,b"runtime_3a_byte__length") {
+    if kind==ReplyCase.Short {low=Word.fromU64(1)
+      high=Word.fromU64(31)}
+    else if kind!=ReplyCase.Empty {low=Word.fromU64(32)
+      high=Word.fromU64(4096)}
+  } else {
+    let read=run application(&c.*,b,app.root,b"access_3a_prefix__word",1)
+    let width=run W.natural(&mut c.*,b,32,&mut fuel.*)
+    if !(run same(&mut c.*,read.args[0],width,&mut fuel.*)) || (kind!=ReplyCase.ZeroWord && kind!=ReplyCase.NonzeroWord) {fail ProjectionError.Unsupported}
+    if kind==ReplyCase.NonzeroWord {low=Word.fromU64(1)
+      high=Word.zero().bitNot()}
+  }
+  if equal {
+    if high.compare(threshold)<0 || low.compare(threshold)>0 {return false}
+    if high.compare(low)==0 {return true}
+  } else {
+    if low.compare(threshold)>=0 {return true}
+    if high.compare(threshold)<0 {return false}
+  }
+  fail ProjectionError.Unsupported
+}
+effect fn literalBytes(c:&mut Core,b:&Book,t:usize,r:&Record,fuel:&mut usize) -> List<u8> ! Error ? &mut Allocator {
+  let mode=Eval.Mode{rigid:false,closed:false,transparent:true}
+  let mut out=List<u8>.make()
+  let mut tail=t
+  while true {
+    let head=run Eval.head(&mut c.*,mode,&mut fuel.*,tail)
+    if empty(&c.*,b,head,b"Nil") {return move out}
+    if out.length()>=4096 {fail ProjectionError.Unsupported}
+    let cons=run asNode(&c.*,head,K.TUP)
+    if !named(&c.*,b,cons.a,K.LAB,b"Con") {fail ProjectionError.Unsupported}
+    let fields=run Eval.head(&mut c.*,mode,&mut fuel.*,cons.b)
+    let pair=run asNode(&c.*,fields,K.TUP)
+    let byte=run W.readWidth(&mut c.*,b,pair.a,8,&mut fuel.*)
+    run out.append(byte.lowByte(0))
+    let rest=run Eval.head(&mut c.*,mode,&mut fuel.*,pair.b)
+    let last=run asNode(&c.*,rest,K.TUP)
+    if !(run same(&mut c.*,last.b,r.unit,&mut fuel.*)) {fail ProjectionError.Unsupported}
+    tail=last.a
+  }
+  fail ProjectionError.Unsupported
+}
+effect fn resultBytes(c:&mut Core,b:&Book,t:usize,r:&Record,fuel:&mut usize) -> List<u8> ! Error ? &mut Allocator {
+  let head=run whnf(&mut c.*,t,&mut fuel.*)
+  if empty(&c.*,b,head,b"Nil") {return List<u8>.make()}
+  let prefix=run application(&c.*,b,head,b"runtime_3a_prefix",2)
+  let tag=run whnf(&mut c.*,prefix.args[0],&mut fuel.*)
+  let ctor=run asNode(&c.*,tag,K.TUP)
+  if !named(&c.*,b,ctor.a,K.LAB,b"U32") {fail ProjectionError.Unsupported}
+  let bits=run asNode(&c.*,ctor.b,K.TUP)
+  if bits.b!=r.unit {fail ProjectionError.Unsupported}
+  let selector=run W.readWidth(&mut c.*,b,bits.a,32,&mut fuel.*)
+  let encoded=run whnf(&mut c.*,prefix.args[1],&mut fuel.*)
+  let blob=run application(&c.*,b,encoded,b"dispatch_3a_encode__blob",1)
+  let data=run literalBytes(&mut c.*,b,blob.args[0],r,&mut fuel.*)
+  let mut out=List<u8>.make()
+  let mut i:usize=0
+  while i<4 {run out.append(selector.lowByte(3-i))
+    i=i+1}
+  run out.appendRepeated(0,31)
+  run out.append(32)
+  let size=Word.fromU64(usize.toU64(data.length()))
+  i=0
+  while i<32 {run out.append(size.lowByte(31-i))
+    i=i+1}
+  run out.appendSlice(data.asSlice())
+  run out.appendRepeated(0,(32-data.length()%32)%32)
+  return move out
+}
+// Evaluate only decisions determined throughout a partition. The arbitrary
+// reply bytes and resumed state/balance stay distinct neutral variables.
+effect fn afterReply(c:&mut Core,b:&Book,r:&Record,bytes:usize,kind:ReplyCase,resume:usize,env:usize,back:usize,bal:usize,k:usize,fuel:&mut usize) -> ResultBytes ! Error ? &mut Allocator {
+  let label=run c.put(K.LAB,1,W.nameId(b,if kind==ReplyCase.Bad {b"trace_3a_Bad"} else {b"trace_3a_Good"}),0,0)
+  let response=run data(&mut c.*,label,r.unit,&[bytes])
+  let mut tx=run apply(&mut c.*,resume,&[response,back,bal])
+  let mut depth:usize=0
+  while depth<32 {
+    let term=run whnf(&mut c.*,tx,&mut fuel.*)
+    let n=c.nodes.get(term)
+    if n.op==K.TUP && named(&c.*,b,n.a,K.LAB,b"trace_3a_Stop") {
+      let why=run asNode(&c.*,n.b,K.TUP)
+      if why.b!=r.unit {fail ProjectionError.Unsupported}
+      return ResultBytes{reverted:true,bytes:run resultBytes(&mut c.*,b,why.a,r,&mut fuel.*)}
+    }
+    let mut head=term
+    while c.nodes.get(head).op==K.APP {head=c.nodes.get(head).a}
+    if head==k {
+      let done=run spine(&c.*,term,3)
+      if !(run same(&mut c.*,done.args[1],back,&mut fuel.*)) || !(run same(&mut c.*,done.args[2],bal,&mut fuel.*)) {fail ProjectionError.Unsupported}
+      return ResultBytes{reverted:false,bytes:run resultBytes(&mut c.*,b,done.args[0],r,&mut fuel.*)}
+    }
+    if named(&c.*,b,head,K.REF,b"uniform_3a_guard") {
+      let step=run spine(&c.*,term,9)
+      if step.args[0]!=r.state || !(run same(&mut c.*,step.args[5],env,&mut fuel.*)) ||
+         !(run same(&mut c.*,step.args[6],back,&mut fuel.*)) || !(run same(&mut c.*,step.args[7],bal,&mut fuel.*)) {fail ProjectionError.Unsupported}
+      if !(run replyTest(&mut c.*,b,step.args[2],bytes,kind,r,0,&mut fuel.*)) {
+        return ResultBytes{reverted:true,bytes:run resultBytes(&mut c.*,b,step.args[3],r,&mut fuel.*)}
+      }
+      tx=run apply(&mut c.*,step.args[4],&[env,back,bal,step.args[8]])
+    } else {
+      // The source branches on a checked Bool via a projection of its
+      // constructor. Replace exactly the scrutinized argument by its result.
+      if c.nodes.get(head).op!=K.PRJ {fail ProjectionError.Unsupported}
+      let step=run spine(&c.*,term,5)
+      if step.root!=head {fail ProjectionError.Unsupported}
+      let decision=run replyTest(&mut c.*,b,step.args[0],bytes,kind,r,0,&mut fuel.*)
+      let ctor=run c.put(K.LAB,1,W.nameId(b,if decision {b"True"} else {b"False"}),0,0)
+      let flag=run data(&mut c.*,ctor,r.unit,&[])
+      let mut original:[usize;5]=[0;5]
+      let mut id=term
+      let mut i:usize=5
+      while i>0 {i=i-1
+        original[i]=id
+        id=c.nodes.get(id).a}
+      tx=head
+      while i<5 {
+        let app=c.nodes.get(original[i])
+        tx=run c.put(K.APP,app.q,tx,if i==0 {flag} else {app.b},0)
+        i=i+1
+      }
+    }
+    depth=depth+1
+  }
+  fail ProjectionError.Unsupported
+}
 effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:usize,addresses:u64,selector:u32,
                      padded:bool,allowForeign:bool,fuel:&mut usize) -> Method ! Error ? &mut Allocator {
   let mut args=List<usize>.make()
@@ -420,6 +568,68 @@ effect fn specialize(c:&mut Core,b:&Book,r:&Record,method:usize,tag:usize,arity:
     let term=run whnf(&mut c.*,tx,&mut fuel.*)
     let mut head=term
     while c.nodes.get(head).op==K.APP {head=c.nodes.get(head).a}
+    if allowForeign && named(&c.*,b,head,K.REF,b"uniform_3a_try__call") && W.nameId(b,b"access_3a_prefix__word")!=K.NONE {
+      if sent {fail ProjectionError.Unsupported}
+      let step=run spine(&c.*,term,6)
+      if step.args[0]!=r.state || !(run same(&mut c.*,step.args[2],env,&mut fuel.*)) ||
+         !(run same(&mut c.*,step.args[3],record,&mut fuel.*)) || !(run same(&mut c.*,step.args[4],bal,&mut fuel.*)) {fail ProjectionError.Unsupported}
+      let request=run whnf(&mut c.*,step.args[1],&mut fuel.*)
+      let tag=run asNode(&c.*,request,K.TUP)
+      if !named(&c.*,b,tag.a,K.LAB,b"trace_3a_Request") {fail ProjectionError.Unsupported}
+      let route=run asNode(&c.*,tag.b,K.TUP)
+      let receiver=run whnf(&mut c.*,route.a,&mut fuel.*)
+      let address=run asNode(&c.*,receiver,K.VAR)
+      if address.a>=symbols.length() || !symbols.get(address.a).address {fail ProjectionError.Unsupported}
+      let pay=run asNode(&c.*,route.b,K.TUP)
+      if (run W.readWord(&mut c.*,b,pay.a,&mut fuel.*)).byteLength()!=0 {fail ProjectionError.Unsupported}
+      let input=run asNode(&c.*,pay.b,K.TUP)
+      if input.b!=r.unit {fail ProjectionError.Unsupported}
+      let callHead=run whnf(&mut c.*,input.a,&mut fuel.*)
+      let callData=run application(&c.*,b,callHead,b"runtime_3a_prefix",2)
+      let prefixHead=run whnf(&mut c.*,callData.args[0],&mut fuel.*)
+      let prefix=run asNode(&c.*,prefixHead,K.TUP)
+      if !named(&c.*,b,prefix.a,K.LAB,b"U32") {fail ProjectionError.Unsupported}
+      let bits=run asNode(&c.*,prefix.b,K.TUP)
+      if bits.b!=r.unit {fail ProjectionError.Unsupported}
+      let bytes4=run W.readWidth(&mut c.*,b,bits.a,32,&mut fuel.*)
+      let inputHead=run whnf(&mut c.*,callData.args[1],&mut fuel.*)
+      let first=run application(&c.*,b,inputHead,b"runtime_3a_bytes",2)
+      let nextHead=run whnf(&mut c.*,first.args[1],&mut fuel.*)
+      let second=run application(&c.*,b,nextHead,b"runtime_3a_bytes",2)
+      let tail=run whnf(&mut c.*,second.args[1],&mut fuel.*)
+      if !empty(&c.*,b,tail,b"Nil") {fail ProjectionError.Unsupported}
+      let amount=run arithmetic(&mut c.*,b,second.args[0],symbols.asSlice(),cells.asSlice(),r.width,0,&mut fuel.*,&mut program)
+      let mut recipient=EMPTY_RESULT
+      let mut j:usize=0
+      while j<arity {
+        if symbols.get(j).address {
+          let expected=run widen(&mut c.*,b,r,args.get(j),&mut fuel.*)
+          if run sameEncoding(&mut c.*,b,first.args[0],expected,&mut fuel.*) {recipient=symbols.get(j).id
+            break}
+        }
+        j=j+1
+      }
+      if recipient==EMPTY_RESULT {fail ProjectionError.Unsupported}
+      let bytes=run c.put(K.VAR,1,base+1030,0,0)
+      let back=run c.put(K.VAR,1,base+1031,0,0)
+      let funds=run c.put(K.VAR,1,base+1032,0,0)
+      let bad=run afterReply(&mut c.*,b,r,bytes,ReplyCase.Bad,step.args[5],env,back,funds,k,&mut fuel.*)
+      if !bad.reverted {fail ProjectionError.Unsupported}
+      let kinds=[ReplyCase.Empty,ReplyCase.Short,ReplyCase.ZeroWord,ReplyCase.NonzeroWord]
+      j=0
+      while j<kinds.length {
+        let observed=run afterReply(&mut c.*,b,r,bytes,kinds[j],step.args[5],env,back,funds,k,&mut fuel.*)
+        if observed.reverted!=(j==1 || j==2) {fail ProjectionError.Unsupported}
+        if j==2 {
+          if !equal(observed.bytes.asSlice(),bad.bytes.asSlice()) {fail ProjectionError.Unsupported}
+        } else if observed.bytes.length()!=0 {fail ProjectionError.Unsupported}
+        j=j+1
+      }
+      let reason=program.bytes.length()
+      run program.bytes.appendSlice(bad.bytes.asSlice())
+      drop run program.add(Flat.OptionalWordCall{target:symbols.get(address.a).id,selector:usize.toU32(u64.toUsize(bytes4.limbs[0])),recipient:recipient,amount:amount,reason:usize.toU32(reason),size:usize.toU32(bad.bytes.length())})
+      return Method{selector:selector,payable:payable,addresses:addresses,padded:padded,value:move program,result:EMPTY_RESULT}
+    }
     if allowForeign && named(&c.*,b,head,K.REF,b"uniform_3a_ask") {
       if sent {fail ProjectionError.Unsupported}
       let step=run spine(&c.*,term,8)
@@ -686,6 +896,14 @@ pub effect fn project(book:&Book) -> Contract ! Error | FormatError ? &mut Alloc
   if W.nameId(book,b"checked__words_3a_add")!=K.NONE {run stop(&mut c,book,b"checked__words_3a_add")}
   if W.nameId(book,b"checked__words_3a_sub")!=K.NONE {run stop(&mut c,book,b"checked__words_3a_sub")}
   if W.nameId(book,b"runtime_3a_prefix")!=K.NONE {run stop(&mut c,book,b"runtime_3a_prefix")}
+  if distinctGasPolicies && W.nameId(book,b"access_3a_prefix__word")!=K.NONE {
+    let foreign=[b"uniform_3a_try__call",b"Bool.not",b"Cmp.is__ge",b"Cmp.is__eq",b"runtime_3a_byte__length",b"access_3a_prefix__word",b"dispatch_3a_encode__blob"]
+    let mut i:usize=0
+    while i<foreign.length {
+      if W.nameId(book,foreign[i])!=K.NONE {run stop(&mut c,book,foreign[i])}
+      i=i+1
+    }
+  }
   if distinctGasPolicies && W.nameId(book,b"uniform_3a_ask")!=K.NONE {run stop(&mut c,book,b"uniform_3a_ask")}
   if distinctGasPolicies && W.nameId(book,b"uniform_3a_send")!=K.NONE {run stop(&mut c,book,b"uniform_3a_send")}
   if distinctGasPolicies && W.nameId(book,b"uniform_3a_try__send__stipend")!=K.NONE {run stop(&mut c,book,b"uniform_3a_try__send__stipend")}

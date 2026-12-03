@@ -99,6 +99,13 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
         run mark(&mut live,key,i)
         run mark(&mut live,base,i)
       }}
+      Flat.OptionalWordCall{target,recipient,amount,reason,size,..} => {
+        if creating || u32.toUsize(reason)>p.bytes.length() || u32.toUsize(size)>p.bytes.length()-u32.toUsize(reason) {fail AssemblyError.InvalidProgram}
+        live.set(i,true)
+        run mark(&mut live,target,i)
+        run mark(&mut live,recipient,i)
+        run mark(&mut live,amount,i)
+      }
       Flat.StaticQuery{target,..} => {
         if creating {fail AssemblyError.InvalidProgram}
         live.set(i,true)
@@ -179,6 +186,73 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           run push(&mut code.*,64)
           run push(&mut code.*,n*32)
           run op(&mut code.*,Opcode.Keccak256)
+        }
+        Flat.OptionalWordCall{target,selector,recipient,amount,reason,size} => {
+          let emptyFailure=Label{index:labels.*}
+          let tokenFailure=Label{index:labels.*+1}
+          let complete=Label{index:labels.*+2}
+          labels.*=labels.*+3
+          let scratch=32*n
+          run push(&mut code.*,u32.toUsize(selector))
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Mstore)
+          run readLocal(&mut code.*,recipient)
+          run push(&mut code.*,scratch+32)
+          run op(&mut code.*,Opcode.Mstore)
+          run readLocal(&mut code.*,amount)
+          run push(&mut code.*,scratch+64)
+          run op(&mut code.*,Opcode.Mstore)
+          run push(&mut code.*,0)
+          run push(&mut code.*,0)
+          run push(&mut code.*,68)
+          run push(&mut code.*,scratch+28)
+          run push(&mut code.*,0)
+          run readLocal(&mut code.*,target)
+          run op(&mut code.*,Opcode.Gas)
+          run op(&mut code.*,Opcode.Call)
+          run push(&mut code.*,4096)
+          run op(&mut code.*,Opcode.Returndatasize)
+          run op(&mut code.*,Opcode.Gt)
+          run branch(&mut code.*,emptyFailure)
+          run op(&mut code.*,Opcode.Iszero)
+          run branch(&mut code.*,tokenFailure)
+          run op(&mut code.*,Opcode.Returndatasize)
+          run op(&mut code.*,Opcode.Iszero)
+          run branch(&mut code.*,complete)
+          run push(&mut code.*,32)
+          run op(&mut code.*,Opcode.Returndatasize)
+          run op(&mut code.*,Opcode.Lt)
+          run branch(&mut code.*,emptyFailure)
+          run push(&mut code.*,32)
+          run push(&mut code.*,0)
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Returndatacopy)
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Mload)
+          run branch(&mut code.*,complete)
+          run code.append(Instruction.Mark{label:tokenFailure})
+          let mut at:usize=0
+          while at<u32.toUsize(size) {
+            let mut block:[u8;32]=[0;32]
+            let mut j:usize=0
+            while j<32 && at+j<u32.toUsize(size) {
+              block[j]=p.bytes.get(u32.toUsize(reason)+at+j)
+              j=j+1
+            }
+            run code.append(Instruction.Push{value:Word.fromBytes(&block)})
+            run push(&mut code.*,scratch+at)
+            run op(&mut code.*,Opcode.Mstore)
+            at=at+j
+          }
+          run push(&mut code.*,u32.toUsize(size))
+          run push(&mut code.*,scratch)
+          run op(&mut code.*,Opcode.Revert)
+          run code.append(Instruction.Mark{label:emptyFailure})
+          run push(&mut code.*,0)
+          run push(&mut code.*,0)
+          run op(&mut code.*,Opcode.Revert)
+          run code.append(Instruction.Mark{label:complete})
+          returns=false
         }
         Flat.StaticQuery{target,selector,selfArgument,addressResult} => {
           let bounded=Label{index:labels.*}
