@@ -121,6 +121,8 @@ python tools/pair/burn.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
 
 `swap.py` compares the complete Pair swap against its published Cancun runtime. The source checks `Tx.has_code(to)` at the flash boundary, after token transfers. The recorder observes the actual EXTCODESIZE operand and result at that point. An empty-code recipient reverts with no callback child. For a recipient with code, the 96-byte callback can repay, underpay or test the reentrancy lock before repaying. The legacy void interface accepts arbitrary bounded success bytes. Parent state, each immediate request, terminal bytes and ordered logs are included in the kernel comparisons. Py-evm separately checks all four nested calls during flash execution.
 
+Independent review reran the full gate on the frozen guarded source. Both kernels checked all 21 complete swap receipts and py-evm confirmed the four nested callback frames. The oversized reply reproduced the documented disagreement.
+
 The 4,097-byte void reply is a measured difference. The published Solidity contract continues when a void callback returns that payload. Tenet applies its specified 4,096-byte reply cap and reverts. The gate requires the candidate equality to fail. It also requires the code-guard removal, forged positive observation, callee policy removal and both public decoder substitutions to fail their respective receipts.
 
 ```sh
