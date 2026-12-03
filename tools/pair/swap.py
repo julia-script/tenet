@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 from eth_abi import encode
 from eth.vm.message import Message
@@ -146,6 +147,8 @@ def replay(args, work):
         ("truncated static calldata", (0, 2000), (10000, 0), "truncated", False, 0),
         ("already locked", (0, 2000), (10000, 0), "locked", False, 0),
         ("static swap", (0, 2000), (10000, 0), "static", False, 0),
+        ("unused bounded callback bytes", (0, 2000), (10000, 0), "arbitrary", True, 4),
+        ("unused oversized callback bytes", (0, 2000), (10000, 0), "oversized", True, 4),
         ("missing recipient code", (0, 2000), (10000, 0), "eoa", False, 1),
     ]
     out = Corpus("Uniswap v2-core v1.0.1 Pair swap", image)
@@ -174,10 +177,14 @@ def replay(args, work):
             )
             st.set_storage(assets[0], mapping_slot(dst), 10000)
             st.set_code(dst, contract)
-        elif mode in ("flash refusal", "eoa"):
+        elif mode in ("flash refusal", "eoa", "arbitrary", "oversized"):
             raw = b"flash"
             if mode == "flash refusal":
                 st.set_code(dst, response(b"callback rejected", True))
+            if mode == "arbitrary":
+                st.set_code(dst, response(b"successful void callback bytes", False))
+            if mode == "oversized":
+                st.set_code(dst, bytes.fromhex("6110015ff3"))
         data = selector("swap(uint256,uint256,address,bytes)") + encode(
             ["uint256", "uint256", "address", "bytes"], [*outputs, target, raw]
         )
@@ -188,7 +195,30 @@ def replay(args, work):
         if mode == "truncated":
             data = data[:95]
         msg = Message(10_000_000, pair, caller, 0, data, runtime, is_static=mode == "static")
-        result = st.computation_class.apply_message(st, msg, BaseTransactionContext(0, caller))
+        checks = []
+        original_opcode = st.computation_class.opcodes[0x3B]
+
+        def inspect_code(computation):
+            stack = computation._stack.values[-1]
+            target_word = stack if isinstance(stack, int) else int.from_bytes(stack, "big")
+            address = (target_word % 2**160).to_bytes(20, "big")
+            if computation.msg.depth == 0 and address == dst:
+                checks.append(
+                    dict(
+                        address=address.hex(),
+                        present=bool(computation.state.get_code(address)),
+                        afterChildren=len(out.frames[-1]["children"]),
+                    )
+                )
+            original_opcode(computation=computation)
+
+        with patch.dict(st.computation_class.opcodes, {0x3B: inspect_code}):
+            result = st.computation_class.apply_message(st, msg, BaseTransactionContext(0, caller))
+        assert checks == ([dict(address=dst.hex(), present=mode != "eoa", afterChildren=1)] if raw else []), (
+            label,
+            checks,
+        )
+        corpus["cases"][-1]["codeObservations"] = checks
         assert result.is_error != success and len(result.children) == count, (label, len(result.children))
         for child, frame in zip(result.children, corpus["cases"][-1]["children"], strict=True):
             assert child.msg.sender == pair and child.msg.value == 0
@@ -248,23 +278,48 @@ def replay(args, work):
             {3: int(lp["domainSeparator"], 0)},
         )
 
+    def compare_only(idx, observation, accepted, definitions):
+        book.write_bytes(definitions)
+        pool = H["BytePool"]()
+        with book.open("a") as f:
+            text = claim(idx, observation, pool)
+            pool.flush(f)
+            f.write(text)
+        result = subprocess.run([args.tenet.resolve(), "kernel", book], text=True, capture_output=True)
+        if accepted:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode == 1 and f"rejected Anchor{idx}" in result.stderr, result.stderr
+
     definitions = book.read_bytes()
+    oversized = next(i for i, c in enumerate(cases) if c[3] == "oversized")
     with book.open("a") as f:
-        for i, case in enumerate(corpus["cases"][:-1]):
+        for i, case in enumerate(corpus["cases"]):
+            if i == oversized:
+                continue
             text = claim(i, case, pool)
             pool.flush(f)
             f.write(text)
     subprocess.run([args.tenet.resolve(), "kernel", book], check=True)
-    # The frame currently has no code-presence query. The unmodified 0.5.16
-    # contract rejects an empty-code callback before CALL; retain that refutation.
-    book.write_bytes(definitions)
-    pool = H["BytePool"]()
-    with book.open("a") as f:
-        text = claim(len(cases) - 1, corpus["cases"][-1], pool)
-        pool.flush(f)
-        f.write(text)
-    refused = subprocess.run([args.tenet.resolve(), "kernel", book], text=True, capture_output=True)
-    assert refused.returncode == 1 and f"rejected Anchor{len(cases)-1}" in refused.stderr
+    # The real callback returns 4097 bytes. The independently required source
+    # reply bound refuses that result even though Solidity ignores it.
+    compare_only(oversized, corpus["cases"][oversized], False, definitions)
+    eoa = len(cases) - 1
+    present = dict(corpus["cases"][eoa])
+    present["codeObservations"] = [dict(corpus["cases"][eoa]["codeObservations"][0], present=True)]
+    compare_only(eoa, present, False, definitions)
+    guard = "        present: Bool <- Tx.has_code(to)\n        Tx.require(present,Bytes.empty())\n"
+    assert original.count(guard) == 1
+    source.write_text(original.replace(guard, ""))
+    H["export_observer"](args.tenet.resolve(), source, work / "observed.tenet", book)
+    erased = dict(corpus["cases"][eoa], codeObservations=[])
+    compare_only(eoa, erased, False, book.read_bytes())
+    callee = "@abi(solidity_v1)\ninterface Callee:"
+    assert original.count(callee) == 1
+    source.write_text(original.replace(callee, "interface Callee:"))
+    H["export_observer"](args.tenet.resolve(), source, work / "observed.tenet", book)
+    arbitrary = next(i for i, c in enumerate(cases) if c[3] == "arbitrary")
+    compare_only(arbitrary, corpus["cases"][arbitrary], False, book.read_bytes())
     # Each of these calls succeeds under the published decoder and fails under
     # the canonical decoder. Keep both concrete ABI policy distinctions.
     attr = "@abi(solidity_v1)\ncontract LiquidityPair:"
@@ -293,7 +348,7 @@ def replay(args, work):
         assert r.returncode == 1 and "live check rejected action.swap" in r.stderr
     dynamic_fields(args.tenet.resolve(), work)
     print(
-        f"Both kernels checked {len(cases)-1} full published swaps and {total_nested} nested callback calls. The separate zero-code callback refuted equivalence. All ten marker reversions failed."
+        f"Both kernels checked {len(cases)-1} full published swaps and {total_nested} nested callback calls. The empty-code and nonempty void-reply cases agreed. The separate 4097-byte reply disagreed. All ten marker reversions failed."
     )
 
 

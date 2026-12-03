@@ -224,9 +224,11 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
             continue
         spec = (scalar_specs or {}).get(str(i), {"slot": i, "bits": 256})
         scalar_type = spec.get("type")
-        if "transient" in spec:
+        if scalar_type:
+            spec = {key: value for key, value in spec.items() if key != "type"}
+        if set(spec) == {"transient", "bits"}:
             value = transient.pop(spec["transient"], 0)
-        elif "slot" in spec:
+        elif set(spec) == {"slot", "bits"}:
             value = slots.pop(spec["slot"], 0)
         elif set(spec) == {"slot", "offset", "bits"}:
             slot, offset, bits = (spec[k] for k in ("slot", "offset", "bits"))

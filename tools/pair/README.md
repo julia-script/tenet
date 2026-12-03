@@ -119,7 +119,9 @@ python tools/pair/burn.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
 
 ## Swaps and flash callbacks
 
-`swap.py` replays 19 swaps on the published Pair using real token balances, ordered child frames and logs. The caller funds a 96-byte flash request. The recipient can repay, underpay, or probe the Pair's reentrancy lock before repaying. Both kernels check the full parent receipts and the generic ABI offsets and padding for multiple dynamic arguments. Py-evm also records four nested calls while the recipients run. The separate empty-code receiver case records a concrete discrepancy. Solidity uses EXTCODESIZE and reverts before issuing the callback; the unchecked source callback still requests the external call.
+`swap.py` compares the complete Pair swap against its published Cancun runtime. The source checks `Tx.has_code(to)` at the flash boundary, after token transfers. The recorder observes the actual EXTCODESIZE operand and result at that point. An empty-code recipient reverts with no callback child. For a recipient with code, the 96-byte callback can repay, underpay or test the reentrancy lock before repaying. The legacy void interface accepts arbitrary bounded success bytes. Parent state, each immediate request, terminal bytes and ordered logs are included in the kernel comparisons. Py-evm separately checks all four nested calls during flash execution.
+
+The 4,097-byte void reply is a measured difference. The published Solidity contract continues when a void callback returns that payload. Tenet applies its specified 4,096-byte reply cap and reverts. The gate requires the candidate equality to fail. It also requires the code-guard removal, forged positive observation, callee policy removal and both public decoder substitutions to fail their respective receipts.
 
 ```sh
 python tools/pair/swap.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \

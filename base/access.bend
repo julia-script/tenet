@@ -107,6 +107,9 @@ def v1_low(value: Maybe<&2,N.U256>) -> Maybe<&2,F.Address>:
 def v1_address(bs: F.Bytes) -> Maybe<&2,F.Address>:
   v1_low(v1_word(bs))
 
+# Solidity ignores all success bytes when the declared method returns nothing.
+def v1_unit(bs: F.Bytes) -> Maybe<&2,Unit>: Some{Unit{}}
+
 # Restoring division needs only k bits of remainder for a k-bit divisor. The
 # highest k-1 dividend bits fit in that remainder before any quotient bit is set.
 type Dividend<-bits: Nat,-k: Nat> is Data:
