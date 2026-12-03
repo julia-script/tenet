@@ -5,6 +5,7 @@ import ./uniform.bend as U
 import ./trace.bend as F
 import ./checked_words.bend as W
 import ./shifts.bend as Shifts
+import ./division.bend as Div
 import ./numbers.bend as N
 import ./runtime.bend as R
 
@@ -90,3 +91,45 @@ def v1_low(value: Maybe<&2,N.U256>) -> Maybe<&2,F.Address>:
     case Some{w}: Some{N.Word.low(160n,N.U256.num(w))}
 def v1_address(bs: F.Bytes) -> Maybe<&2,F.Address>:
   v1_low(v1_word(bs))
+
+# Restoring division needs only k bits of remainder for a k-bit divisor. The
+# highest k-1 dividend bits fit in that remainder before any quotient bit is set.
+type Dividend<-bits: Nat,-k: Nat> is Data:
+  Dividend{low: Word(bits),seed: Word(k)}
+def low_bit(-n: Nat,-k: Nat,bit: Bool,d: Dividend<n,k>) -> Dividend<1n+n,k>:
+  match d:
+    case Dividend{lo,hi}: Dividend{WCon{bit,lo},hi}
+def separate(remaining: Nat,n: Nat,w: Word(n),+k: Nat) -> Dividend<remaining,k>:
+  match remaining n:
+    case 0n p: Dividend{WNil{},Div.pad_quotient(k,p,w)}
+    case 1n+p 0n: Dividend{Word.zero(1n+p),Word.zero(k)}
+    case 1n+p 1n+h:
+      match w:
+        case WCon{bit,rest}: low_bit(p,k,bit,separate(p,h,rest,k))
+def quotient_bit(-p: Nat,+k: Nat,+b: Word(k),bit: Bool,qr: Word(p) & Word(k)) -> Word(1n+p) & Word(k):
+  (q,r) = qr
+  Div.ones_shifted(p,k,q,b,Word.shl.out(k,bit,r))
+def quotient_bits(n: Nat,low: Word(n),+k: Nat,+b: Word(k),seed: Word(k)) -> Word(n) & Word(k):
+  match n:
+    case 0n: (WNil{},seed)
+    case 1n+p:
+      match low:
+        case WCon{bit,tail}: quotient_bit(p,k,b,bit,quotient_bits(p,tail,k,b,seed))
+def finish_div(+n: Nat,+k: Nat,b: Word(k),d: Dividend<n,k>) -> N.U256:
+  match d:
+    case Dividend{lo,seed}: Div.ones_first(n,k,quotient_bits(n,lo,k,b,seed))
+def trimmed_div(a: Div.Divisor,+k: Nat,b: Word(k)) -> N.U256:
+  match a:
+    case Div.ZeroDivisor{}: Word.zero(256n)
+    case Div.PositiveDivisor{+n,w}:
+      +steps = Nat.sub(1n+n,k)
+      finish_div(steps,k,b,separate(steps,n,w,k))
+def choose_div(a: N.U256,b: Div.Divisor,otherwise: N.U256) -> N.U256:
+  match b:
+    case Div.ZeroDivisor{}: otherwise
+    case Div.PositiveDivisor{k,w}: trimmed_div(Div.trim(256n,a),k,w)
+def div_or(a: N.U256,b: N.U256,otherwise: N.U256) -> N.U256:
+  choose_div(a,Div.trim(256n,b),otherwise)
+
+def apply_word(-S: Data,f: @+a: N.U256 -> N.U256,input: C.Tx(S,N.U256)) -> C.Tx(S,N.U256):
+  C.Tx.bind(S,N.U256,N.U256,input,a => C.Tx.pure(S,N.U256,f(a)))

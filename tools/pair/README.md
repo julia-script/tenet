@@ -65,3 +65,18 @@ git worktree add --detach ../pair-v1-input 087a645a02dd06a482da3538a9f62b8f69132
 python tools/pair/check-v1-queries.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
   --source ../pair-v1-input/spike/s2/contracts/pair/pair.tenet --anchor-tools ../pair-v1-input/tools
 ```
+
+## Bounded square root
+
+The pure helper used by mint compiles to a structural recursion on its source iteration limit. Each iteration reads registers in assignment order. The sourced checker compares 19 closed results against the published Uniswap Math library running on Cancun and Python's integer square root. Inputs include adjacent square boundaries, the initial liquidity product of ten billion, and the maximum 112-bit reserve. The 224-bit and 256-bit maxima are independently checked in Solidity and Python. Normalizing a closed source square-root equality for either of those inputs currently exceeds the native kernel's reduction budget.
+
+The same gate checks 13 independent division/fallback values and three normal ABI calls that nest checked multiplication inside the loop helper, including its overflow revert. A second function with renamed registers checks the zero, one and two iteration limits. Removing any of the three copyable marks in the original helper must fail its live check.
+
+```sh
+git worktree add --detach ../pair-sqrt-input 3fbac6493b0295c72588d62bae3f9325251a4b27
+npm install --prefix /tmp/uniswap-math --ignore-scripts solc@0.5.16 @uniswap/v2-core@1.0.1
+python tools/pair/sqrt.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-sqrt-input/spike/s2/contracts/pair/pair.tenet \
+  --solc /tmp/uniswap-math/node_modules/.bin/solcjs \
+  --math /tmp/uniswap-math/node_modules/@uniswap/v2-core/contracts/libraries/Math.sol
+```
