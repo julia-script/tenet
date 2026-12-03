@@ -80,6 +80,17 @@ def self_transfers(artifact, balance_slot, allowance_slot):
     return outputs
 
 
+def check_law_sources(artifact, sources):
+    theorem = next(t for t in artifact["manifest"]["executionTheorems"] if t["family"] == "receipts")
+    for law in theorem["laws"]:
+        name = law["name"].split("_3a_")[-1].removeprefix("ensures.")
+        method = name.split(".")[0]
+        span = sources[law["module"]][law["start"]:law["end"]]
+        assert f"W.WrappedEther.{method}(".encode() in span, (name, span)
+        starts = b"begins Resume{" if name == "withdraw.resume" else b"begins Call{"
+        assert starts in span and span.count(b"begins ") == 1, (name, span)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tenet", required=True, type=Path)
@@ -120,7 +131,9 @@ def main():
         assert artifact["manifest"]["unsafe"] == []
         methods = ("name", "symbol", "decimals", "totalSupply", "balanceOf", "allowance", "receive", "fallback", "deposit",
                    "withdraw.open", "withdraw.resume", "approve", "transfer", "transferFrom")
-        verify_executions(artifact, book.read_bytes(), [(root / name).read_bytes() for name in artifact["sourceUris"]], {
+        sources = [(root / name).read_bytes() for name in artifact["sourceUris"]]
+        check_law_sources(artifact, sources)
+        verify_executions(artifact, book.read_bytes(), sources, {
             "execution.observations": ("observations", ["solvent"]),
             "execution.stretches": ("receipts", ["ensures." + method for method in methods]),
         }, receipt_table="receipts.local")
