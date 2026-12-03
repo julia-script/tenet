@@ -62,7 +62,7 @@ effect fn addressChecks(m:&Method,code:&mut List<Instruction>,rejected:Label,cre
 }
 // Keep live SSA values in frame-private memory. A resumed read of an old
 // slot must survive any intervening store to the same physical location.
-effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize:usize,labels:&mut u32,alternate:Label) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
   let p=&m.value
   let n=p.nodes.length()
   if n>2048 {fail AssemblyError.InvalidProgram}
@@ -86,6 +86,11 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
         live.set(i,true)
         run mark(&mut live,target,i)
         run mark(&mut live,amount,i)
+      }
+      Flat.Assume{condition,take} => {
+        if creating {fail AssemblyError.InvalidProgram}
+        live.set(i,take)
+        if take {run mark(&mut live,condition,i)}
       }
       Flat.Guard{failure,words,count,..} => {
         let at=u32.toUsize(words)
@@ -191,6 +196,13 @@ effect fn action(m:&Method,code:&mut List<Instruction>,creating:bool,runtimeSize
           run push(&mut code.*,0)
           run op(&mut code.*,Opcode.Revert)
           run code.append(Instruction.Mark{label:success})
+          returns=false
+        }
+        Flat.Assume{condition,take} => {
+          if !take || alternate.index==u32.MAX {fail AssemblyError.InvalidProgram}
+          run readLocal(&mut code.*,condition)
+          run op(&mut code.*,Opcode.Iszero)
+          run branch(&mut code.*,alternate)
           returns=false
         }
         Flat.Guard{failure,prefixed,selector,words,count} => {
@@ -325,7 +337,7 @@ effect fn creation(m:&Method,runtime:&[u8]) -> List<u8> ! AssemblyError | OutOfM
   run branch(&mut code,rejected)
   run addressChecks(m,&mut code,rejected,true,runtime.length)
   let mut labels:u32=2
-  run action(m,&mut code,true,runtime.length,&mut labels)
+  run action(m,&mut code,true,runtime.length,&mut labels,Label{index:u32.MAX})
   run push(&mut code,runtime.length)
   run push(&mut code,1)
   run code.append(Instruction.PushLabel{label:data})
@@ -413,7 +425,14 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
       run branch(&mut code,rejected)
       if m.size!=CalldataSize.Padded {run addressChecks(m,&mut code,rejected,false,0)}
     }
-    run action(m,&mut code,false,0,&mut labels)
+    let alternate=Label{index:if m.alternate==usize.MAX {u32.MAX} else {labels}}
+    if m.alternate!=usize.MAX {labels=labels+1}
+    run action(m,&mut code,false,0,&mut labels,alternate)
+    if m.alternate!=usize.MAX {
+      if m.alternate>=contract.branches.length() {fail AssemblyError.InvalidProgram}
+      run code.append(Instruction.Mark{label:alternate})
+      run action(&contract.branches.asSlice()[m.alternate],&mut code,false,0,&mut labels,Label{index:u32.MAX})
+    }
     i=i+1
   }
   let runtime=run E.assemble(&code)
