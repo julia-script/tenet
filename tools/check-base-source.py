@@ -171,13 +171,15 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
             for template in templates:
                 assert any(re.fullmatch(re.escape(template) + r"_7e_\d+\.generic0", key)
                            for key in checked), template
-            assert old in native_source
+            assert native_source.count(old) == 1
             source.write_text(native_source.replace(old, new, 1))
             diagnostic = run([tenet, "prove", "--check-only", source], directory, native_env, False)
-            assert "native type check rejected" in diagnostic, diagnostic
+            assert re.search(r"native type check rejected " + templates[0] + r"_7e_\d+\.generic0",
+                             diagnostic), diagnostic
             reference = directory / "wrong-obligation.bend"
             reference.write_text(original.replace(old, new, 1))
-            run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
+            report = run(["bun", frontend / "main.ts", reference, "--check-only"], directory, success=False)
+            assert "Location: " + templates[0] + "\n" in report and "- observed : Unit" in report, report
             print(f"{module}: both kernels checked every original declaration and closed generic")
     print(f"{len(declarations)} upstream source declarations, {len(symbols)} kernel definitions, both kernels agree")
     for path in sorted((ROOT / "base/kernel").glob("*.bendtt")):
