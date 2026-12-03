@@ -263,6 +263,13 @@ effect fn expectedLambda(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut Li
 
 effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let head=run primary(&mut st.*,m,&mut c.*,&mut scope.*,depth)
+  if !take(&mut c.*,b"<>") {return head}
+  let tail=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  return run constructor(&mut st.book,b"Con",&[head,tail])
+}
+effect fn primary(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>512 {fail ElabError.Unsupported}
   ws(&mut c.*)
   if take(&mut c.*,b"&0") {return run label(&mut st.book,b"Q0")}
@@ -1218,6 +1225,27 @@ effect fn underBinders(b:&mut Book,value:BoundValue,depth:usize) -> TermId ! Ela
 effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,inputType:TermId,scrutinee:Quantity,scope:&mut List<Binding>,inputs:&[Binding],steps:&mut List<PatternStep>,depth:usize) -> ParsedPattern
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>64 {fail ElabError.Unsupported}
+  // Bend's h <> t pattern is the List.Con constructor with two fields.
+  let mut list=Cursor{text:arm.text,at:arm.at}
+  drop q(&mut list)
+  ws(&mut list)
+  if list.at<list.text.length && letter(list.text[list.at]) {
+    drop run ident(&mut list)
+    let stop=list.at
+    if take(&mut list,b"<>") {
+      let tail=list.at
+      drop q(&mut list)
+      drop run symbolName(&mut list)
+      let mut expanded=run Bytes.copy(b"Con{")
+      run expanded.append(Slice.view(arm.text,arm.at,stop-arm.at))
+      run expanded.append(b",")
+      run expanded.append(Slice.view(arm.text,tail,list.at-tail))
+      run expanded.append(b"}")
+      arm.at=list.at
+      let mut con=Cursor{text:expanded.asSlice(),at:0}
+      return run pattern(&mut st.*,m,&mut con,parent,inputType,scrutinee,&mut scope.*,inputs,&mut steps.*,depth)
+    }
+  }
   let zero=take(&mut arm.*,b"0n")
   let natural=zero || take(&mut arm.*,b"1n+")
   let alias=if natural {run Bytes.copy(if zero {b"Zero"} else {b"Succ"})} else {run ident(&mut arm.*)}
@@ -2182,7 +2210,7 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       if arm.at<arm.text.length && letter(arm.text[arm.at]) {
         drop run ident(&mut arm)
         ws(&mut arm)
-        variable=arm.at<arm.text.length && arm.text[arm.at]!=123 && arm.text[arm.at]!=46
+        variable=arm.at<arm.text.length && arm.text[arm.at]!=123 && arm.text[arm.at]!=46 && !take(&mut arm,b"<>")
       }
       arm.at=saved
       let aliasAt=locals.length()
@@ -3554,6 +3582,12 @@ pub effect fn projectWithTrust(dir:&Path,root:&[u8],ctx:&mut Trust.Context,issue
       i=last
     }
     m=m+1
+  }
+  // A contract expression can introduce this library without a surface import.
+  // Load its source only when the checked term actually references the digest.
+  let digest=lookupName(&state.book,b"keccak_3a_digest")
+  if digest!=usize.MAX && definition(&state.book,NameId{index:usize.toU32(digest)})==usize.MAX {
+    run sourceModule(&mut state,b"keccak",Source.read("base/keccak.tenet"))
   }
   let mut d:usize=0
   while d<state.pending.length() {if state.pending.get(d) {
