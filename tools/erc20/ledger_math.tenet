@@ -1,0 +1,78 @@
+import Base
+import Tenet.Frame as F
+import Tenet.Numbers as N
+import Tenet.Debits as D
+import Tenet.Cancel as K
+import Tenet.Maps as M
+import Tenet.WordMap as WM
+import Tenet.Surface as T
+import Tenet.WordExact as X
+import ./word_bounds.tenet as W
+import ../weth/solvency.tenet as B
+
+def num(v: N.U256) -> N.Num: N.U256.num(v)
+def plus(x: N.Num,y: N.Num) -> N.Num: N.Num.add(x,y)
+def covered(m: M.Table,src: F.Address,n: N.U256) -> Data:
+  {True{} == Cmp.is_le(Word.cmp(256n,n,M.get(m,src))) : Bool}
+def consistent(m: M.Table,supply: N.U256) -> Data: {T.sum(m) == num(supply) : N.Num}
+def debit(+m: M.Table,+src: F.Address,n: N.U256) -> M.Table:
+  M.put(m,src,Word.sub(256n,M.get(m,src),n))
+def credit(+m: M.Table,+dst: F.Address,n: N.U256) -> M.Table:
+  M.put(m,dst,Word.add(256n,M.get(m,dst),n))
+def moved(m: M.Table,src: F.Address,dst: F.Address,+n: N.U256) -> M.Table:
+  credit(debit(m,src,n),dst,n)
+def debit_total(+m: M.Table,+src: F.Address,+n: N.U256,h: covered(m,src,n)) ->
+    {plus(T.sum(debit(m,src,n)),num(n)) == T.sum(m) : N.Num}:
+  +old = M.get(m,src)
+  WM.debited(m,src,Word.sub(256n,old,n),num(n),B.exact_debit(n,old,h))
+def member_bound(+m: M.Table,+dst: F.Address,+n: N.U256,+limit: N.U256,h: {plus(T.sum(m),num(n)) == num(limit) : N.Num}) ->
+    D.LE<plus(num(M.get(m,dst)),num(n)),num(limit)>:
+  +old = num(M.get(m,dst))
+  +sum = T.sum(m)
+  W.le_to(plus(old,num(n)),plus(sum,num(n)),num(limit),h,D.both_credit(old,sum,num(n),B.member(m,dst)))
+
+# The recipient is read from the debited map, including on a self transfer.
+def transfer_credit(+m: M.Table,+src: F.Address,+dst: F.Address,+n: N.U256,+supply: N.U256,
+                    in_bounds: covered(m,src,n),inv: consistent(m,supply)) ->
+    {num(Word.add(256n,M.get(debit(m,src,n),dst),n)) == plus(num(M.get(debit(m,src,n),dst)),num(n)) : N.Num}:
+  +debited = debit(m,src,n)
+  W.exact_add(M.get(debited,dst),n,supply,member_bound(debited,dst,n,supply,
+    Equal.trans(N.Num,plus(T.sum(debited),num(n)),T.sum(m),num(supply),debit_total(m,src,n,in_bounds),inv)))
+def transfer_total(+m: M.Table,+src: F.Address,+dst: F.Address,+n: N.U256,+supply: N.U256,
+                   +ok: covered(m,src,n),+inv: consistent(m,supply)) -> consistent(moved(m,src,dst,n),supply):
+  +debited = debit(m,src,n)
+  +value = Word.add(256n,M.get(debited,dst),n)
+  Equal.trans(N.Num,T.sum(moved(m,src,dst,n)),plus(T.sum(debited),num(n)),num(supply),
+    WM.credited(debited,dst,value,num(n),transfer_credit(m,src,dst,n,supply,ok,inv)),
+    Equal.trans(N.Num,plus(T.sum(debited),num(n)),T.sum(m),num(supply),debit_total(m,src,n,ok),inv))
+
+# A successful checked supply addition bounds the recipient's new balance.
+def mint_limit(+m: M.Table,+supply: N.U256,+n: N.U256,+after: N.U256,inv: consistent(m,supply),
+               supply_add: {num(after) == plus(num(supply),num(n)) : N.Num}) ->
+    {plus(T.sum(m),num(n)) == num(after) : N.Num}:
+  Equal.trans(N.Num,plus(T.sum(m),num(n)),plus(num(supply),num(n)),num(after),
+    Equal.cong(N.Num,N.Num,x => plus(x,num(n)),T.sum(m),num(supply),inv),
+    Equal.sym(N.Num,num(after),plus(num(supply),num(n)),supply_add))
+def mint_credit(+m: M.Table,+dst: F.Address,+n: N.U256,+after: N.U256,limit: {plus(T.sum(m),num(n)) == num(after) : N.Num}) ->
+    {num(Word.add(256n,M.get(m,dst),n)) == plus(num(M.get(m,dst)),num(n)) : N.Num}:
+  W.exact_add(M.get(m,dst),n,after,member_bound(m,dst,n,after,limit))
+def mint_total(+m: M.Table,+dst: F.Address,+supply: N.U256,+n: N.U256,+after: N.U256,inv: consistent(m,supply),
+               supply_add: {num(after) == plus(num(supply),num(n)) : N.Num}) -> consistent(credit(m,dst,n),after):
+  +limit = mint_limit(m,supply,n,after,inv,supply_add)
+  Equal.trans(N.Num,T.sum(credit(m,dst,n)),plus(T.sum(m),num(n)),num(after),
+    WM.credited(m,dst,Word.add(256n,M.get(m,dst),n),num(n),mint_credit(m,dst,n,after,limit)),limit)
+
+def burn_supply(+m: M.Table,+src: F.Address,+n: N.U256,+supply: N.U256,ok: covered(m,src,n),inv: consistent(m,supply)) ->
+    {plus(num(Word.sub(256n,supply,n)),num(n)) == num(supply) : N.Num}:
+  +old = M.get(m,src)
+  +bounded = W.le_to(num(old),T.sum(m),num(supply),inv,B.member(m,src))
+  +safe = B.affordable(n,supply,B.chain(num(n),num(old),num(supply),B.source_order(n,old,ok),bounded))
+  +small = Cmp.is_lt(Word.cmp(256n,supply,n))
+  X.sub_exact(256n,supply,n,Equal.sym(Bool,True{},Bool.not(small),Equal.cong(Bool,Bool,Bool.not,False{},small,safe)))
+def burn_total(+m: M.Table,+src: F.Address,+n: N.U256,+supply: N.U256,+ok: covered(m,src,n),+inv: consistent(m,supply)) ->
+    consistent(debit(m,src,n),Word.sub(256n,supply,n)):
+  +debited = T.sum(debit(m,src,n))
+  +after = num(Word.sub(256n,supply,n))
+  K.cancel_right(num(n),debited,after,Equal.trans(N.Num,plus(debited,num(n)),T.sum(m),plus(after,num(n)),debit_total(m,src,n,ok),
+    Equal.trans(N.Num,T.sum(m),num(supply),plus(after,num(n)),inv,
+      Equal.sym(N.Num,plus(after,num(n)),num(supply),burn_supply(m,src,n,supply,ok,inv)))))
