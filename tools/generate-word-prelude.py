@@ -206,8 +206,10 @@ def main():
         "for(const name of Object.keys(table).sort()) console.log(tag+' '+name);",
         str(frontend / "bend.ts"), str(frontend / "base.bend"),
     ], text=True)
+    if foundation_source.remaining(result, foundation).strip():
+        raise SystemExit("word dependency slice contains terms that were not compiled from Base source")
     for filename, content in (
-        ("words.bendtt", result), ("stateful.bendtt", entry), ("stateful-sources.txt", fingerprint_text),
+        ("stateful.bendtt", entry), ("stateful-sources.txt", fingerprint_text),
         ("library-instances.txt", "\n".join(instances) + "\n"),
         ("library-templates.txt", "".join(f"{public} {helper} {count}\n" for public, helper, count in templates)),
         ("library.bendtt", proof), ("library-sources.txt", proof_versions),
