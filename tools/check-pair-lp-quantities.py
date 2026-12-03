@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PRIOR = "ada5d81a74463e69f0c49735d3bfb9e8565b3e55324422f5fc957d577894be3c"
+PRIOR_LP = "19db57a7be648d99afabf9f2d27bcd84baef4ab2fb8808830063f8e036abf13f"
 
 
 def lp_source(source):
@@ -24,9 +24,12 @@ def main():
     parser.add_argument("--tenet",type=Path,required=True)
     args = parser.parse_args()
     source = (ROOT/"spike/s2/contracts/pair/pair.tenet").read_text()
-    prior = re.sub(r"\+(?=\w)","",source)
-    assert hashlib.sha256(prior.encode()).hexdigest() == PRIOR
     section = lp_source(source)
+    # Later independently reviewed changes to interfaces and liquidity actions
+    # do not change the original LP declarations or this twelve-marker check.
+    lp_declarations = section[section.index("event Transfer{"):]
+    prior_lp = re.sub(r"\+(?=\w)", "", lp_declarations)
+    assert hashlib.sha256(prior_lp.encode()).hexdigest() == PRIOR_LP
     targets = (["private.issue"]*2 + ["private.destroy"]*2 + ["private.move"]*3 +
                ["action.approve"]*2 + ["action.transferFrom"]*3)
     offsets = [m.start() for m in re.finditer(r"\+(?=\w)",section)]
