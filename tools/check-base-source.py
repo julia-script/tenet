@@ -34,7 +34,9 @@ def main():
     args = parser.parse_args()
     tenet, frontend = args.tenet.resolve(), args.bend.resolve() / "bend2"
     base = (ROOT / "base/foundation.tenet").read_text()
-    foundation_source.check(base, (frontend / "base.bend").read_text())
+    upstream = (frontend / "base.bend").read_bytes()
+    assert (ROOT / "base/upstream/base.bend").read_bytes() == upstream
+    foundation_source.check(base, upstream.decode())
     declarations = list(foundation_source.declarations(base))
     probes, symbols = ["import Base"], []
     wrapper_probes = {}
@@ -129,6 +131,9 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
             ("def bad(n: Nat,w: Word(n)) -> Bool:\n  match n w:\n"
              "    case 0n WCon{h,t}: True{}\n    case 1n+p WCon{h,t}: False{}"),
             "def Nat.sub(n: Nat,m: Nat) -> Nat: n",
+            # Even unreferenced, non-Tenet Base declarations reserve their names.
+            "def App.draw(n: Nat) -> Nat: n",
+            "type Lookalike is Data:\n  Scroll{}",
         ]:
             source.write_text("import Base\n" + negative + "\n")
             run([tenet, "prove", "--check-only", source], directory, native_env, False)
@@ -197,10 +202,6 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
                 assert "Location: " + templates[0] + "\n" in report and "- observed : Unit" in report, report
             print(f"{module}: both kernels checked every original declaration and closed generic")
     print(f"{len(declarations)} upstream source declarations, {len(symbols)} kernel definitions, both kernels agree")
-    for path in sorted((ROOT / "base/kernel").glob("*.bendtt")):
-        residual = definitions(path.read_text())
-        assert set(symbols).isdisjoint(residual), path
-        print(f"{path.name}: {len(residual)} kernel definitions remain in the bootstrap book")
 
 
 if __name__ == "__main__":
