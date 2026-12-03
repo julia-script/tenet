@@ -1,97 +1,112 @@
 import Base
-import ./LAWS.tenet as L
-import ./lender.tenet as V
-import Tenet.Numbers as N
-import Tenet.Runtime as RT
-import Tenet.ABI as A
 import Tenet.Frame as F
 import Tenet.Chain as C
-import Tenet.CheckedWords as W
-import Tenet.WordExact as X
+import Tenet.Runtime as RT
+import Tenet.Stretch as S
+import Tenet.GuardProjection as G
+import Tenet.Numbers as N
+import ./LAWS.tenet as L
+import ./receipt_laws.tenet as R
+import ./settlement.tenet as E
+import Tenet.Uniform as U
+import ./lender.tenet as V
+import ./lock_policy.tenet as P
+import ./lock_law.tenet as Q
 
-def L.repaid_or_rejected(to,amount,before,after,back): {==}
 def I(s: V.Lender,b: N.U256) -> Type: L.Lender.Inv(s,b)
-def L.Lender.init(): RT.initial_clear(V.Lender,List<&2,N.U256>,I,L.tenetTr,V.empty_state(),b => Unit{})
+def Mark() -> Data: G.Projection<N.U256,Unit>
+def marked(w: N.U256) -> Maybe<&2,Unit>:
+  G.capture(Unit,Cmp.is_eq(Word.cmp(256n,w,N.U256.one())),Unit{})
+def projection(+w: N.U256) -> Mark: G.Projection{w,marked(w)}
+def L.Lender.init(): RT.initial_clear(V.Lender,Mark,I,L.tenetTr,V.empty_state(),b => Unit{})
 def L.Lender.gift(): s => b => g => fit => h => h
 
-def zero() -> N.U256: Word.zero(256n)
-def locked() -> V.Lender: V.Lender{Word.inc(256n,zero())}
+def keep_leaf(+old: N.U256,+b: N.U256,-tree: F.Run<V.Lender>,p: Q.Receipt<old,tree>) ->
+    F.Keeps(V.Lender,Mark,I,L.tenetTr,projection(old),b,tree):
+  match p:
+    case Q.Returned{+s,data,same,result}:
+      %result : F.Keeps(V.Lender,Mark,I,L.tenetTr,projection(old),b,_)
+      (Unit{},Equal.cong(N.U256,Mark,projection,V.Lender.read.held(s),old,same))
+    case Q.Failed{data,result}:
+      %result : F.Keeps(V.Lender,Mark,I,L.tenetTr,projection(old),b,_)
+      Unit{}
 
-def K(+old: N.U256,b: N.U256,t: F.Run<V.Lender>) -> Type:
-  F.Keeps(V.Lender,List<&2,N.U256>,I,L.tenetTr,L.tenetTr(V.Lender{old}),b,t)
+def keep(+old: N.U256,+b: N.U256,tree: F.Run<V.Lender>,h: Q.Held(old,tree)) ->
+    F.Keeps(V.Lender,Mark,I,L.tenetTr,projection(old),b,tree):
+  match tree:
+    case F.Over{+s,data}: (Unit{},Equal.cong(N.U256,Mark,projection,V.Lender.read.held(s),old,h))
+    case F.Stop{x}: Unit{}
+    case F.Yield{+s,req,k}:
+      (held,success,failure) = h
+      (can => Unit{},
+       can => +back => +funds => inv => same => +x => keep_leaf(old,funds,k(back,funds,F.Good{x}),success(back,funds,x)),
+       +x => keep_leaf(old,b,k(s,b,F.Bad{x}),failure(s,b,x)))
+    case F.Logged{log,r}: C.absurd(F.Keeps(V.Lender,Mark,I,L.tenetTr,projection(old),b,r),h)
+    case F.Ask{s,q,k}:
+      C.absurd(F.Keeps(V.Lender,Mark,I,L.tenetTr,projection(old),b,F.Ask{s,q,k}),h)
 
-def gated(+old: N.U256,+b: N.U256,ok: Bool,-t: F.Run<V.Lender>,h: K(old,b,t)) ->
-    K(old,b,RT.gate(V.Lender,ok,t)):
-  match ok:
-    case False{}: Unit{}
-    case True{}: h
+def L.Lender.step(): +s => +b => +e => +d => fit => inv => keep(V.Lender.read.held(s),N.U256.add_wrap(b,C.pay(e)),V.observed_entry(s,N.U256.add_wrap(b,C.pay(e)),e,d),P.entry(s,N.U256.add_wrap(b,C.pay(e)),e,d))
 
-def choose(-P: V.Checked -> Type,+lo: N.U256,+hi: N.U256,flag: Bool,eq: {W.le(lo,hi) == flag : Bool},
-           -bad: V.Checked,-good: V.Checked,no: P(bad),yes: P(good)) ->
-    P(W.checked_branch(V.Checked,lo,hi,flag,eq,bad,_ => good)):
-  match flag:
-    case False{}: no
-    case True{}: yes
+def restored(+start: Maybe<&2,Unit>,-end: Maybe<&2,Unit>,h: {end == start : Maybe<&2,Unit>}) -> G.protects(Unit,start,end):
+  match start:
+    case None{}: Unit{}
+    case Some{u}: h
+def issued(start: Maybe<&2,Unit>,-end: Maybe<&2,Unit>,h: {end == Some{Unit{}} : Maybe<&2,Unit>}) -> G.protects(Unit,start,end):
+  match start:
+    case None{}: Unit{}
+    case Some{Unit{}}: h
 
-def refused(+to: F.Address,+v: N.U256,+b: N.U256,+after: N.U256) -> V.Checked:
-  V.Deferred{locked(),to,v,Nil{},V.Underpaid{b,after}}
-def committed(old: N.U256,to: F.Address,v: N.U256) -> V.Checked:
-  V.Continued{locked(),to,v,V.Lender{old}}
+def visible_leaf(+e: C.Env,+d: F.Bytes,+initial: V.Lender,+credit: N.U256,+start: V.Lender,+b: N.U256,
+    +history: S.History<V.Lender>,+logs: List<&2,F.Log>,-tree: F.Run<V.Lender>,p: Q.Receipt<V.Lender.read.held(initial),tree>) ->
+    S.Local(V.Lender,Mark,I,L.tenetTr,L.held_while_lending,tree,S.Span{e,d,initial,credit,start,b,history,logs},b):
+  match p:
+    case Q.Returned{+s,data,same,result}:
+      %result : S.Local(V.Lender,Mark,I,L.tenetTr,L.held_while_lending,_,S.Span{e,d,initial,credit,start,b,history,logs},b)
+      restored(L.held_while_lending.mark(initial),L.held_while_lending.mark(s),
+        Equal.cong(N.U256,Maybe<&2,Unit>,marked,V.Lender.read.held(s),V.Lender.read.held(initial),same))
+    case Q.Failed{data,result}:
+      %result : S.Local(V.Lender,Mark,I,L.tenetTr,L.held_while_lending,_,S.Span{e,d,initial,credit,start,b,history,logs},b)
+      Unit{}
 
-# Eliminate the two live word comparisons in the compiled loan.
-def cases(-P: V.Checked -> Type,+old: N.U256,+to: F.Address,+v: N.U256,+b: N.U256,back: N.U256,+after: N.U256,
-          locked_out: P(V.Rejected{V.Locked{}}),short: P(refused(to,v,b,after)),ok: P(committed(old,to,v))) ->
-    P(V.loan(V.Lender{old},to,v,b,V.Lender{back},after)):
-  choose(P,old,zero(),W.le(old,zero()),{==},V.Rejected{V.Locked{}},
-    V.require_bound(b,after,refused(to,v,b,after),_ => committed(old,to,v)),locked_out,
-    choose(P,b,after,W.le(b,after),{==},refused(to,v,b,after),committed(old,to,v),short,ok))
+def visible(+e: C.Env,+d: F.Bytes,+initial: V.Lender,+credit: N.U256,+start: V.Lender,+b: N.U256,
+    +history: S.History<V.Lender>,+logs: List<&2,F.Log>,tree: F.Run<V.Lender>,h: Q.Held(V.Lender.read.held(initial),tree)) ->
+    S.Local(V.Lender,Mark,I,L.tenetTr,L.held_while_lending,tree,S.Span{e,d,initial,credit,start,b,history,logs},b):
+  match tree:
+    case F.Over{+s,data}:
+      restored(L.held_while_lending.mark(initial),L.held_while_lending.mark(s),
+        Equal.cong(N.U256,Maybe<&2,Unit>,marked,V.Lender.read.held(s),V.Lender.read.held(initial),h))
+    case F.Stop{x}: Unit{}
+    case F.Yield{+s,+req,k}:
+      (held,success,failure) = h
+      (issued(L.held_while_lending.mark(initial),L.held_while_lending.mark(s),Equal.cong(N.U256,Maybe<&2,Unit>,marked,V.Lender.read.held(s),N.U256.one(),held)),
+       can => Unit{},
+       can => +back => +funds => inv => same => +x => visible_leaf(e,d,initial,credit,back,funds,S.Resume{history,start,b,logs,s,S.Call{req},F.Good{x}},Nil{},k(back,funds,F.Good{x}),success(back,funds,x)),
+       +x => visible_leaf(e,d,initial,credit,s,b,S.Resume{history,start,b,logs,s,S.Call{req},F.Bad{x}},Nil{},k(s,b,F.Bad{x}),failure(s,b,x)))
+    case F.Logged{l,r}:
+      C.absurd(S.Local(V.Lender,Mark,I,L.tenetTr,L.held_while_lending,r,S.Span{e,d,initial,credit,start,b,history,S.append_log(logs,l)},b),h)
+    case F.Ask{s,q,k}:
+      C.absurd(S.Local(V.Lender,Mark,I,L.tenetTr,L.held_while_lending,F.Ask{s,q,k},S.Span{e,d,initial,credit,start,b,history,logs},b),h)
+def L.Lender.guards.held_while_lending(): +s => +b => +e => +d => fit => inv => visible(e,d,s,N.U256.add_wrap(b,C.pay(e)),s,N.U256.add_wrap(b,C.pay(e)),S.First{},Nil{},V.observed_entry(s,N.U256.add_wrap(b,C.pay(e)),e,d),P.entry(s,N.U256.add_wrap(b,C.pay(e)),e,d))
 
-def finish(+old: N.U256,+to: F.Address,+v: N.U256,+b: N.U256,+static: Bool,back: V.Lender,+after: N.U256) ->
-    K(old,after,V.finish_continued(static,True{},V.loan(V.Lender{old},to,v,b,back,after))):
-  match back:
-    case V.Lender{x}:
-      cases(r => K(old,after,V.finish_continued(static,True{},r)),old,to,v,b,x,after,Unit{},Unit{},
-        gated(old,after,Bool.not(Bool.and(static,True{})),F.Over{V.Lender{old},Nil{}},(Unit{},{==})))
+def L.repaid_or_rejected(): E.checked_settlement()
+def L.held_lock_refuses(): E.locked_at
 
-def next(+old: N.U256,+to: F.Address,+v: N.U256,+b: N.U256,+static: Bool,back: V.Lender,liquid: N.U256) -> F.Run<V.Lender>:
-  V.finish_continued(static,True{},V.loan(V.Lender{old},to,v,b,back,liquid))
+def proof_total(+lo: N.U256,+hi: N.U256,+old: N.U256,s: V.Lender,data: F.Bytes,h: R.post(lo,hi,old,F.Over{s,data})) ->
+    {N.Num.add(N.U256.num(Word.sub(256n,hi,lo)),N.U256.num(lo)) == N.U256.num(hi) : N.Num}:
+  (restored,receipt) = h
+  (empty,repayment) = receipt
+  (bound,exact) = repayment
+  exact
 
-def pay(+old: N.U256,+to: F.Address,+v: N.U256,+b: N.U256,+static: Bool) ->
-    K(old,b,V.start_continued(static,True{},committed(old,to,v),next(old,to,v,b,static))):
-  gated(old,b,Bool.not(Bool.and(static,Bool.or(True{},Bool.not(RT.zero(v))))),
-    F.Yield{locked(),F.Request{to,v,Nil{}},back => liquid => reply =>
-      RT.transfer_reply(V.Lender,reply,next(old,to,v,b,static,back,liquid))},
-    (can => Unit{},(can => back => liquid => inv => same => data => finish(old,to,v,b,static,back,liquid),data => Unit{})))
+def covered(+lo: N.U256,+hi: N.U256,+old: N.U256,t: F.Run<V.Lender>) -> R.post(lo,hi,old,t) -> R.covered(lo,hi,t):
+  match t:
+    case F.Over{s,data}: h => proof_total(lo,hi,old,s,data,h)
+    case F.Stop{x}: h => Unit{}
+    case F.Logged{l,r}: h => Unit{}
+    case F.Ask{s,r,k}: h => Unit{}
+    case F.Yield{s,r,k}: h => Unit{}
 
-def loan(+old: N.U256,+to: F.Address,+v: N.U256,+b: N.U256,+static: Bool) ->
-    K(old,b,V.start_continued(static,True{},V.loan(V.Lender{old},to,v,b,V.Lender{old},zero()),next(old,to,v,b,static))):
-  cases(r => K(old,b,V.start_continued(static,True{},r,next(old,to,v,b,static))),old,to,v,b,old,zero(),
-        Unit{},pay(old,to,v,b,static),pay(old,to,v,b,static))
-
-def keeps(s: V.Lender,+b: N.U256,+e: C.Env,call: V.TenetCall) ->
-    F.Keeps(V.Lender,List<&2,N.U256>,I,L.tenetTr,L.tenetTr(s),b,V.step(s,e,b,call)):
-  match s call:
-    case V.Lender{old} V.UnknownCall{}: Unit{}
-    case V.Lender{old} V.Invoke_repay{}: (Unit{},{==})
-    case V.Lender{+old} V.Invoke_loan{+to,+v}:
-      gated(old,b,RT.zero(C.pay(e)),
-        V.start_continued(RT.frozen(e),True{},V.loan(V.Lender{old},to,v,b,V.Lender{old},zero()),next(old,to,v,b,RT.frozen(e))),
-        loan(old,to,v,b,RT.frozen(e)))
-
-def L.Lender.step():
-  s => +b => +e => d => fit => h => keeps(s,N.U256.add_wrap(b,C.pay(e)),e,V.dispatch(A.Abi.take(4n,d)))
-
-def L.held_lock_refuses(to,amount,before,back,after): {==}
-
-def live(-P: V.Checked -> Type,+lo: N.U256,+hi: N.U256,flag: Bool,eq: {W.le(lo,hi) == flag : Bool},
-         -bad: V.Checked,-good: W.Bound(lo,hi) -> V.Checked,no: P(bad),yes: @h: W.Bound(lo,hi) -> P(good(h))) ->
-    P(W.checked_branch(V.Checked,lo,hi,flag,eq,bad,good)):
-  match flag:
-    case False{}: no
-    case True{}: yes(eq)
-
-def L.committed_balance_covers_loan(old,to,amount,before,after,back):
-  live(r => L.covered(before,after,r),old,zero(),W.le(old,zero()),{==},V.Rejected{V.Locked{}},
-       open => V.require_bound(before,after,refused(to,amount,before,after),paid => committed(old,to,amount)),Unit{},
-       open => live(r => L.covered(before,after,r),before,after,W.le(before,after),{==},refused(to,amount,before,after),
-                    paid => committed(old,to,amount),Unit{},paid => X.sub_exact(256n,after,before,paid)))
+def L.committed_balance_covers_loan():
+  +to => +v => +old => +open => +before => +after => +a => +t => +n => +self => +id => +back =>
+    covered(before,after,old,U.run(V.Lender,V.continuation.loan.s6(to,v,old,R.z(),open,before,Unit{},Unit{}),R.env(a,t,n,self,id,False{}),back,after),
+      E.settled(to,v,old,open,before,after,a,t,n,self,id,back))
