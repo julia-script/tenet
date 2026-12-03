@@ -1,0 +1,70 @@
+//! Lower the closed scalar entry semantics to Cancun instructions.
+import evm as E { AssemblyError, Instruction, Label, Opcode }
+import pipeline { wordExpression }
+import uniform_semantics { Contract }
+import word { Word }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+pub struct Image { pub creation:List<u8>, pub runtime:List<u8> }
+
+effect fn push(code:&mut List<Instruction>,n:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Push{value:Word.fromU64(usize.toU64(n))})
+}
+effect fn op(code:&mut List<Instruction>,kind:Opcode) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.Plain{opcode:kind})
+}
+effect fn branch(code:&mut List<Instruction>,label:Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  run code.append(Instruction.PushLabel{label:label})
+  run op(&mut code.*,Opcode.Jumpi)
+}
+
+pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let mut code=List<Instruction>.make()
+  let rejected=Label{index:0}
+  run push(&mut code,0)
+  run op(&mut code,Opcode.Calldataload)
+  run push(&mut code,224)
+  run op(&mut code,Opcode.Shr)
+  let mut i:usize=0
+  while i<contract.methods.length() {
+    let m=&contract.methods.asSlice()[i]
+    run code.append(Instruction.Dup{depth:1})
+    run push(&mut code,u32.toUsize(m.selector))
+    run op(&mut code,Opcode.Eq)
+    run branch(&mut code,Label{index:usize.toU32(i+1)})
+    i=i+1
+  }
+  run code.append(Instruction.Mark{label:rejected})
+  run push(&mut code,0)
+  run push(&mut code,0)
+  run op(&mut code,Opcode.Revert)
+  i=0
+  while i<contract.methods.length() {
+    let m=&contract.methods.asSlice()[i]
+    run code.append(Instruction.Mark{label:Label{index:usize.toU32(i+1)}})
+    run op(&mut code,Opcode.Pop)
+    if !m.payable {
+      run op(&mut code,Opcode.Callvalue)
+      run branch(&mut code,rejected)
+    }
+    run op(&mut code,Opcode.Calldatasize)
+    run push(&mut code,4+32*m.value.parameters)
+    run op(&mut code,Opcode.Eq)
+    run op(&mut code,Opcode.Iszero)
+    run branch(&mut code,rejected)
+    run wordExpression(&m.value,m.result,&mut code)
+    run push(&mut code,0)
+    run op(&mut code,Opcode.Mstore)
+    run push(&mut code,32)
+    run push(&mut code,0)
+    run op(&mut code,Opcode.Return)
+    i=i+1
+  }
+  let runtime=run E.assemble(&code)
+  if runtime.length()>24576 {fail AssemblyError.InvalidProgram}
+  let init=run E.creationForViews(runtime.asSlice())
+  return Image{creation:move init,runtime:move runtime}
+}
