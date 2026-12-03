@@ -5,7 +5,6 @@ import argparse
 import json
 from pathlib import Path
 import runpy
-import re
 import subprocess
 import sys
 import tempfile
@@ -173,21 +172,10 @@ def main():
             send["scalar"]["verify"](tool, book, work, send["install"](changed), changed, False)
         defs = book.read_text().strip().split("\n\n")
         (ix,) = [i for i, d in enumerate(defs) if d.startswith("clear__transient :")]
+        # Keep every other declaration from the actual, accepted source book.
         defs[ix] = defs[ix].split(" =\n", 1)[0] + " =\n  λ_v0 => _v0"
         changed = work / "bad-clear.bendtt"
-        # Remove proof declarations that cite the changed reset. Its new body
-        # must still type-check before physical projection independently refuses it.
-        removed = {"clear__transient"}
-        kept = []
-        for declaration in defs:
-            name, rest = declaration.split(" : ", 1)
-            if name != "clear__transient" and removed.intersection(
-                re.findall(r"(?<![.\w])([A-Za-z_]\w*(?:\.\w+)*)", rest)
-            ):
-                removed.add(name.removeprefix("opaque "))
-            else:
-                kept.append(declaration)
-        changed.write_text("\n\n".join(kept))
+        changed.write_text("\n\n".join(defs))
         send["process"](tool, ["kernel", changed], True)
         send["process"](tool, ["lower-book", changed, "-o", work / "bad.json"], False, "unsupported")
     print(
