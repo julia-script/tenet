@@ -937,28 +937,30 @@ fn forwardedVariable(b:&Book,value:TermId,index:usize,depth:usize) -> bool {
 // A source wrapper that forwards its complete parameter list to an ordinary
 // definition with an erased prefix can also be checked at its ordinary
 // telescope. Retain that entire definition and body in the kernel book.
-fn erasedForward(st:&State,term:TermId,count:usize,arity:usize) -> bool {
+fn forwardingTarget(st:&State,term:TermId,count:usize,arity:usize,erasedPrefix:bool) -> NameId {
+  let unknown=NameId{index:u32.MAX}
   let mut body=term
-  let mut n:usize=0
+  let mut total:usize=0
   while let Term.Lam{quantity:_,body:next}=get(&st.book,body) {body=next
-    n=n+1}
-  if n!=arity {return false}
+    total=total+1}
+  if total<arity {return unknown}
+  let mut n=total
   while n>0 {
     n=n-1
     if let Term.App{quantity,function,argument}=get(&st.book,body) {
-      if !forwardedVariable(&st.book,argument,arity-1-n,0) {return false}
-      if n<count && quantity!=Quantity.Erased {return false}
+      if !forwardedVariable(&st.book,argument,total-1-n,0) {return unknown}
+      if erasedPrefix && n<count && quantity!=Quantity.Erased {return unknown}
       body=function
-    } else {return false}
+    } else {return unknown}
   }
   if let Term.Ref{name}=get(&st.book,body) {
-    if definition(&st.book,name)==usize.MAX {return false}
+    if definition(&st.book,name)==usize.MAX {return unknown}
     let mut k:usize=0
-    while k<st.templates.length() {if st.templates.get(k).name.index==name.index {return false}
+    while k<st.templates.length() {if st.templates.get(k).name.index==name.index {return unknown}
       k=k+1}
-    return true
+    return name
   }
-  return false
+  return unknown
 }
 
 effect fn templateCall(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,decl:usize,template:Template) -> TermId
@@ -993,9 +995,21 @@ effect fn templateCall(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List
     }
     i=i+1
   }
-  if open && ordinaryWrapper(&st.*,template.name) {
-    let mut head=run add(&mut st.book,Term.Ref{name:template.name})
-    let mut ty=st.book.defs.get(decl).annotation
+  let mut target=if ordinaryWrapper(&st.*,template.name) {template.name} else {NameId{index:u32.MAX}}
+  if open && target.index==u32.MAX && st.headerStatic!=0 {
+    // A type-valued forwarder may pass a static predicate to an affine
+    // parameter of its ordinary helper. Elaborate its use in a dependent
+    // signature against that same helper and its complete checked telescope.
+    let wrapper=st.book.defs.get(decl)
+    let mut result=wrapper.annotation
+    let mut arity:usize=0
+    while let Term.All{quantity:_,domain:_,codomain}=get(&st.book,result) {result=codomain
+      arity=arity+1}
+    if let Term.Kind{quantity:_}=get(&st.book,result) {target=forwardingTarget(&st.*,wrapper.body,template.count,arity,false)}
+  }
+  if open && target.index!=u32.MAX {
+    let mut head=run add(&mut st.book,Term.Ref{name:target})
+    let mut ty=st.book.defs.get(definition(&st.book,target)).annotation
     i=0
     while i<values.length() {
       if let Term.All{quantity,domain,codomain}=get(&st.book,ty) {
@@ -3611,7 +3625,7 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
   let value=run body(&mut st.*,m,&mut c,&mut scope,i+1,last,result)
   st.activeDef=u32.MAX
   st.activeTemplate=u32.MAX
-  if count!=0 && erasedForward(&st.*,value,count,scope.length()) {run st.wrappers.append(st.book.defs.get(own).name)}
+  if count!=0 && forwardingTarget(&st.*,value,count,scope.length(),true).index!=u32.MAX {run st.wrappers.append(st.book.defs.get(own).name)}
   let current=&mut st.book.defs.asMutSlice()[own]
   current.body=value
   if own+1<st.book.defs.length() {run afterInstances(&mut st.*,own)}
