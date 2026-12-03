@@ -7,7 +7,7 @@ from eth.vm.message import Message
 from eth.vm.transaction_context import BaseTransactionContext
 
 
-def replay(project, frozen, creation, runtime):
+def replay(project, frozen, creation, runtime, references=()):
     from anchor_observations import Corpus, restore
 
     oracle = Corpus(
@@ -15,12 +15,14 @@ def replay(project, frozen, creation, runtime):
     )
     vm = oracle.vm()
     blobs = frozen["blobs"] | oracle.data["blobs"]
-    old_init = bytes.fromhex(blobs[frozen["creation"]])
+    images = [(frozen["creation"], frozen["runtime"]), *references]
+    prefixes = [bytes.fromhex(blobs[original]) for original, _ in images]
+    runtimes = {original for _, original in images}
 
     def adjusted(state_id):
         allocation = copy.deepcopy(frozen["states"][state_id])
         for account in allocation.values():
-            if account.get("code") == frozen["runtime"]:
+            if account.get("code") in runtimes:
                 account["code"] = oracle.data["runtime"]
         return allocation
 
@@ -33,10 +35,11 @@ def replay(project, frozen, creation, runtime):
         state = restore(vm, {"blobs": blobs, "states": {"input": before}}, "input", env)
         code = bytes.fromhex(blobs[expected["code"]])
         if create:
-            if not code.startswith(old_init):
+            old_init = next((p for p in prefixes if code.startswith(p)), None)
+            if old_init is None:
                 raise ValueError("unknown constructor mutation in the anchor corpus")
             code = creation + code[len(old_init) :]
-        elif expected["code"] == frozen["runtime"]:
+        elif expected["code"] in runtimes:
             code = runtime
         else:
             raise ValueError("unexpected foreign input in local contract cohort")
@@ -59,7 +62,7 @@ def replay(project, frozen, creation, runtime):
         actual = oracle.data["cases"].pop()
         wanted_output = expected["output"]
         if create and expected["status"] == "success":
-            assert wanted_output == frozen["runtime"]
+            assert wanted_output in runtimes
             wanted_output = oracle.data["runtime"]
         if expected["children"]:
             raise ValueError("unexpected outbound call in local contract cohort")

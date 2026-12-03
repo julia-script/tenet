@@ -13,6 +13,11 @@ scalar = runpy.run_path(str(Path(__file__).with_name("check-scalar-refinement.py
 process = runpy.run_path(str(Path(__file__).with_name("check-register-refinement.py")))["process"]
 
 
+# The independent cohort also deploys solc 0.8.30's equivalent Journal.
+SOLIDITY = ("328071feff5dfd63911bbc75be5af5ecf78bce362bc50524e44f0f6ad8409e81",
+            "6f9bccc3daaba9c2b9510eff7f136159930df977ac38896cb0d31921c81e77b5")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("tenet", "book", "caller-book", "anchors"):
@@ -36,8 +41,12 @@ def main():
         book = args.book.resolve()
         creation, runtime = image(book)
         scalar["verify"](tool, book, directory, creation, runtime, True)
+        def differences(cohort, creation, runtime):
+            other = [SOLIDITY] if SOLIDITY[0] in cohort["blobs"] else []
+            return replay("event-history", cohort, creation, runtime, other)
+
         for cohort in inputs:
-            assert not replay("event-history", cohort, creation, runtime)
+            assert not differences(cohort, creation, runtime)
         assert creation.endswith(runtime)
         prefix = creation[:-len(runtime)]
         # A reduced topic count changes an externally recorded event, even when
@@ -46,7 +55,7 @@ def main():
         for pc, op, _ in scalar["instructions"](runtime):
             if 0xa1 <= op <= 0xa4:
                 mutant = runtime[:pc] + bytes([op - 1]) + runtime[pc + 1:]
-                assert any(replay("event-history", cohort, prefix + mutant, mutant)
+                assert any(differences(cohort, prefix + mutant, mutant)
                            for cohort in inputs)
                 scalar["verify"](tool, book, directory, prefix + mutant, mutant, False)
                 observed += 1

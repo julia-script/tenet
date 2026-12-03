@@ -87,12 +87,12 @@ def main():
                 assert log == (account, (signature, users[0]), word(100) + word(107))
         # The modified definition still has the advertised type; its changed
         # meaning cannot be interpreted as the authentic trie update.
-        decls = writing.read_text().split("\\n\\n")
+        decls = writing.read_text().split("\n\n")
         (i,) = [i for i, decl in enumerate(decls) if decl.startswith("map__words_3a_put : ")]
-        header, _ = decls[i].split(" =\\n", 1)
-        decls[i] = header + " =\\n  λ_v0 => λ_v1 => λ_v2 => _v0"
+        header, _ = decls[i].split(" =\n", 1)
+        decls[i] = header + " =\n  λ_v0 => λ_v1 => λ_v2 => _v0"
         changed_book = d / "changed-map.bendtt"
-        changed_book.write_text("\\n\\n".join(decls))
+        changed_book.write_text("\n\n".join(decls))
         process(tool, ["kernel", changed_book], True)
         process(tool, ["lower-book", changed_book, "-o", target], False, "unauthenticated")
         assert c.endswith(r) and wc.endswith(wr)
@@ -109,7 +109,8 @@ def main():
                 scalar["verify"](tool, book, d, c[:-len(r)] + changed, changed, False)
                 kept += 1
         assert kept >= 4
-        print(f"Checked address maps: 12 independent Cancun reads, {kept} changed reads refused")
+        print(f"Checked address maps: 12 Cancun reads; static/ordinary update and log; "
+              f"{kept} changed reads, {len(stores)} changed stores and one changed primitive refused")
 
 
 if __name__ == "__main__":
