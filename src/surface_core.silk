@@ -282,6 +282,32 @@ effect fn quantType(b:&mut Book) -> TermId ! OutOfMemoryError ? &mut Allocator {
   run b.labels.appendSlice(&[erased,affine,copy])
   return run add(&mut b.*,Term.Enu{labels:usize.toU32(at),count:3})
 }
+// Carry the expected function telescope into a source lambda. Constructor
+// arguments and bodies without a known domain retain ordinary inference.
+effect fn expectedLambda(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,expected:TermId) -> TermId
+  ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let unknown=TermId{index:u32.MAX}
+  let binder=functionBinder(&st.book,expected)
+  if binder.index==u32.MAX {return unknown}
+  let mut look=Cursor{text:c.text,at:c.at}
+  let mark=q(&mut look)
+  ws(&mut look)
+  if look.at>=look.text.length || !letter(look.text[look.at]) {return unknown}
+  let name=run ident(&mut look)
+  if !take(&mut look,b"=>") {return unknown}
+  if reserved(name.asSlice()) || depth>512 {fail ElabError.Unsupported}
+  if let Term.All{quantity,domain,codomain}=get(&st.book,binder) {
+    if quantity==Quantity.Erased && mark==Quantity.Copyable {fail ElabError.Unsupported}
+    let mult=if quantity==Quantity.Erased {Quantity.Erased} else {mark}
+    c.at=look.at
+    run scope.append(Binding{name:move name,typeId:domain,q:mult})
+    let inner=run lambdaBody(&mut st.*,m,&mut c.*,&mut scope.*,depth+1,codomain)
+    drop scope.pop()
+    return run add(&mut st.book,Term.Lam{quantity:mult,body:inner})
+  }
+  return unknown
+}
+
 effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   if depth>512 {fail ElabError.Unsupported}
@@ -357,7 +383,7 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
   if take(&mut c.*,b"=>") {
     if reserved(name.asSlice()) {fail ElabError.Unsupported}
     run scope.append(Binding{name:move name,typeId:TermId{index:u32.MAX},q:mult})
-    let inner=run lambdaBody(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+    let inner=run lambdaBody(&mut st.*,m,&mut c.*,&mut scope.*,depth+1,TermId{index:u32.MAX})
     drop scope.pop()
     return run add(&mut st.book,Term.Lam{quantity:mult,body:inner})
   }
@@ -607,7 +633,8 @@ effect fn applyArgs(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Bi
       let signature=functionBinder(&st.book,ty)
       if signature.index==u32.MAX {fail ElabError.Unsupported}
       if let Term.All{quantity,domain:argType,codomain}=get(&st.book,signature) {
-        let input=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+        let lambda=run expectedLambda(&mut st.*,m,&mut c.*,&mut scope.*,depth+1,argType)
+        let input=if lambda.index!=u32.MAX {lambda} else {run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)}
         let arg=run functionArgument(&mut st.book,&scope.*,input,argType)
         t=run add(&mut st.book,Term.App{quantity:quantity,function:t,argument:arg})
         ty=codomain
@@ -1363,9 +1390,20 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
   return run lambdas(&mut st.book,&scope.*,first,split)
 }
 
-effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,start:usize,last:usize) -> TermId
+effect fn body(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,start:usize,last:usize,expected:TermId) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let params=scope.length()
+  ws(&mut c.*)
+  // Only a single expression can be the body here. Nested blocks and local
+  // declarations continue through the ordinary statement elaborator.
+  if start==last || (c.at==c.text.length && start+1==last && !m.tree.nodes.get(start).block) {
+    let mut expr=if start==last {Cursor{text:c.text,at:c.at}} else {Cursor{text:line(m,start),at:0}}
+    let term=run expectedLambda(&mut st.*,m,&mut expr,&mut scope.*,0,expected)
+    if term.index!=u32.MAX {
+      run end(&mut expr)
+      return run lambdas(&mut st.book,&scope.*,params,term)
+    }
+  }
   return run blockBody(&mut st.*,m,&mut c.*,&mut scope.*,start,last,params)
 }
 
@@ -1396,7 +1434,7 @@ effect fn localBinding(st:&mut State,m:&Module,value:&mut Cursor<'_>,scope:&mut 
 
 // Within a parenthesized call, the source tree keeps a multiline lambda
 // and its local declarations in the same logical line.
-effect fn lambdaBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize) -> TermId
+effect fn lambdaBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<Binding>,depth:usize,expected:TermId) -> TermId
   ! ElabError | OutOfMemoryError ? &mut Allocator {
   let mut lets=List<Local>.make()
   while true {
@@ -1416,7 +1454,8 @@ effect fn lambdaBody(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
     run lets.append(run localBinding(&mut st.*,m,&mut row,&mut scope.*,depth))
     c.at=last
   }
-  let mut body=run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)
+  let lambda=run expectedLambda(&mut st.*,m,&mut c.*,&mut scope.*,depth+1,expected)
+  let mut body=if lambda.index!=u32.MAX {lambda} else {run expression(&mut st.*,m,&mut c.*,&mut scope.*,depth+1)}
   let mut i=lets.length()
   while i>0 {i=i-1
     drop scope.pop()
@@ -1810,7 +1849,7 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
       k=k+1
     }
     let before=st.book.defs.length()
-    let proof=run body(&mut st.*,m,&mut c,&mut scope,i+1,last)
+    let proof=run body(&mut st.*,m,&mut c,&mut scope,i+1,last,ty)
     st.activeTemplate=u32.MAX
     let target=&mut st.book.defs.asMutSlice()[d]
     target.body=proof
@@ -1859,7 +1898,7 @@ effect fn declaration(st:&mut State,m:&Module,i:usize,last:usize) -> () ! ElabEr
     run st.templates.append(Template{name:st.book.defs.asSlice()[own].name,count:count})
     st.activeTemplate=st.book.defs.asSlice()[own].name.index
   }
-  let value=run body(&mut st.*,m,&mut c,&mut scope,i+1,last)
+  let value=run body(&mut st.*,m,&mut c,&mut scope,i+1,last,result)
   st.activeTemplate=u32.MAX
   let current=&mut st.book.defs.asMutSlice()[own]
   current.body=value
