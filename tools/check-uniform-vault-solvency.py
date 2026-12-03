@@ -43,7 +43,7 @@ def main():
         source, witness = d / "vault.tenet", d / "WITNESS.tenet"
         source.write_text("".join(lines))
         shutil.copyfile(vault / "LAWS.tenet", d / "LAWS.tenet")
-        shutil.copyfile(FIXTURE / "refutation.tenet", witness)
+        shutil.copyfile(vault / "refutation_support.tenet", witness)
         claims, proof, complete = (d / name for name in ("claims.bendtt", "witness.bendtt", "refutation.bendtt"))
         # Tenet exports the open obligation as a type. Neither input book
         # contains a proof of the false step.
@@ -60,7 +60,45 @@ def main():
                             (FIXTURE / "specialize.bendtt").read_text())
         subprocess.run([tenet, "kernel", "--native", complete], env=offline, check=True)
         subprocess.run([bendtt, complete], env=offline, check=True)
+        for companion in ("REFUTE.tenet", "refutation_support.tenet"):
+            shutil.copyfile(vault / companion, d / companion)
+        ordinary = d / "PROOF.tenet"
+        shutil.copyfile(vault / "UNIFORM_PROOF.tenet", ordinary)
+
+        def diagnostic(mode, expected):
+            result = subprocess.run([tenet, "prove", mode, ordinary], env=env if mode == "--verdict" else offline,
+                                    capture_output=True, text=True)
+            if result.returncode != 1:
+                raise ValueError(f"expected the wrong proof to fail: {result.stderr}")
+            found = "withdraw breaks invariant solvent at the call out" in result.stderr
+            if found != expected:
+                raise ValueError(f"wrong counterexample disposition: {result.stderr}")
+            return result.stderr
+
+        for mode in ("--check-only", "--verdict"):
+            report = diagnostic(mode, True)
+            claim_line = next(i for i, line in enumerate(ordinary.read_text().splitlines(), 1)
+                              if line.startswith("def Laws.Vault.step("))
+            for text in (f"{source}:{debit + 1}:", f"{ordinary}:{claim_line}, Laws.Vault.step, case withdraw",
+                         "need  U256.LE(s.owed, U256.sub(balance, amount))",
+                         "solvent : U256.LE(s.owed, balance)", "can : U256.LE(amount, balance)"):
+                if text not in report:
+                    raise ValueError(f"missing diagnostic {text!r}: {report}")
+        witness_source = (d / "REFUTE.tenet").read_text()
+        (d / "REFUTE.tenet").write_text(witness_source.replace("at withdraw on solvent", "at deposit on solvent"))
+        diagnostic("--check-only", False)
+        (d / "REFUTE.tenet").write_text(witness_source.replace("W.incoming(),{==},{==},W.contradiction",
+                                                                "W.incoming(),{==},{==},Unit{}"))
+        diagnostic("--check-only", False)
+        (d / "REFUTE.tenet").write_text(witness_source)
         source.write_text(original)
+        # A malformed proof on the safe source still gives no certified call fault.
+        proof_source = ordinary.read_text()
+        original_body = "gift(s,b,g,fit,h)"
+        if proof_source.count(original_body) != 1:
+            raise ValueError("vault gift proof changed")
+        ordinary.write_text(proof_source.replace(original_body, "Unit{}"))
+        diagnostic("--check-only", False)
         safe = subprocess.run([tenet, "prove", "--check-only", witness], env=offline,
                               capture_output=True, text=True)
         if safe.returncode != 1 or "native type check rejected at__entry" not in safe.stderr:

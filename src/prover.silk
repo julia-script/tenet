@@ -1,6 +1,8 @@
 //! Bootstrap adapter for the shared Bend surface. Snapshot the import graph
 //! before checking it so the verifier and optional export see the same book.
 import silk.build.source { Source }
+import handoff_diagnostic as Handoff
+import contract_syntax as ContractSyntax
 import surface_core as Surface { ElabError, Issue }
 import contract_syntax { ContractError }
 import decimal { number }
@@ -101,12 +103,12 @@ struct Snapshots { uniformEntries:bool, properties:List<Declaration>, contracts:
 
 struct ProofContract {index:usize, source:Bytes, domains:List<Domain>}
 
-effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Path, build: bool) -> bool
+effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Path, build: bool, startIndex:usize) -> bool
   ! FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
   let mut proofContracts=List<ProofContract>.make()
   let mut sourceEntries=inputs.uniformEntries
   let mut structured=List<usize>.make()
-  let mut index: usize = 0
+  let mut index=startIndex
   while index < files.length() {
     let file = run Path.fromBytes(files.asSlice()[index].rawBytes())
     let dir = match move run file.parent() {
@@ -389,7 +391,7 @@ effect fn lawReport(scratch:&Path,dir:&Path,laws:&Path,contract:&Path,output:&Op
   let mut files=List<Path>.make()
   run files.append(run Path.fromBytes(laws.rawBytes()))
   let mut inputs=Snapshots { uniformEntries:true, properties:List<Declaration>.make(),contracts:List<Contract>.make(),indices:List<usize>.make(),hashes:List<[u8;32]>.make(),laws:Bytes.make() }
-  if !(run snapshot(&mut files,&mut inputs,scratch,false)) {return 1}
+  if !(run snapshot(&mut files,&mut inputs,scratch,false,0)) {return 1}
   let mut present=false
   let mut f:usize=0
   while f<inputs.indices.length() {present=present || equal(files.asSlice()[inputs.indices.get(f)].rawBytes(),contract.rawBytes())
@@ -501,6 +503,93 @@ pub effect fn lawsCore(dir:&Path,laws:&Path,contract:&Path,output:&Option<Path>)
   }
 }
 
+// A counterexample belongs to the failed source graph. Stage only its optional
+// companion; contracts and laws must refer to the copies already in scratch.
+effect fn diagnoseHandoff(scratch:&Path,source:&Path,files:&List<Path>,contractIndex:usize,official:bool) -> ()
+  ! FileError | ContractError | ElabError | FormatError | CheckError | LiveError | ProcessError | WriterError | HostInputError | OutOfMemoryError
+  ? &mut FileSystem | &mut HostInput | &mut Allocator {
+  let dir=match move run source.parent() {
+    Option<Path>.Some{value} => move value
+    Option<Path>.None => {return}
+  }
+  let witness=run Path.join(&dir,"REFUTE.tenet")
+  let raw=run FileSystem.readFile(&witness)
+  let spec=run Handoff.subject(raw.asSlice())
+  let sibling=run Path.join(&dir,"LAWS.tenet")
+  let mut index:usize=0
+  let mut inputs=List<Path>.make()
+  let mut law=files.length()
+  while index<files.length() {
+    let f=&files.asSlice()[index]
+    if equal(f.rawBytes(),sibling.rawBytes()) {law=index}
+    run inputs.append(run Path.fromBytes(f.rawBytes()))
+    index=index+1
+  }
+  if law==files.length() {return}
+  run inputs.append(move witness)
+  let mut staged=Snapshots{uniformEntries:true,properties:List<Declaration>.make(),contracts:List<Contract>.make(),indices:List<usize>.make(),hashes:List<[u8;32]>.make(),laws:Bytes.make()}
+  if !(run snapshot(&mut inputs,&mut staged,scratch,false,index)) {return}
+  let proofFile=run name(0)
+  let lawFile=run name(law)
+  let ctFile=run name(contractIndex)
+  let refFile=run name(index)
+  let proofPath=run Path.joinBytes(scratch,proofFile.asSlice())
+  let lawPath=run Path.joinBytes(scratch,lawFile.asSlice())
+  let ctPath=run Path.joinBytes(scratch,ctFile.asSlice())
+  let proof=run FileSystem.readFile(&proofPath)
+  let laws=run FileSystem.readFile(&lawPath)
+  let ct=run FileSystem.readFile(&ctPath)
+  let sites=run Handoff.sites(raw.asSlice(),spec,ct.asSlice(),laws.asSlice(),proof.asSlice())
+  let mut info=LawInspection.make()
+  let mut book=run Surface.inspectLaws(scratch,Slice.view(refFile.asSlice(),0,refFile.length()-5),&mut info)
+  run Handoff.bind(&mut book,&info,spec,raw.asSlice(),Slice.view(lawFile.asSlice(),0,lawFile.length()-5),Slice.view(ctFile.asSlice(),0,ctFile.length()-5))
+  let stack=KernelStack.acquire()
+  let checked=run Effect.result(silentBook(&book))
+  KernelStack.restore(&stack)
+  let bytes=match move checked {
+    Result<Bytes,FormatError | LiveError | CheckError | OutOfMemoryError>.Success{value} => move value
+    Result<Bytes,FormatError | LiveError | CheckError | OutOfMemoryError>.Failure{error} => {fail move error}
+  }
+  if official {
+    let path=run Path.join(scratch,"counterexample.bendtt")
+    run FileSystem.writeFile(&path,bytes.asSlice())
+    if !(run replay(scratch,&path,true)) {return}
+  }
+  let mut message=run Bytes.copy(files.asSlice()[contractIndex].rawBytes())
+  run message.append(b":")
+  run number(&mut message,sites.send)
+  run message.append(b": ")
+  run message.append(ContractSyntax.bytes(raw.asSlice(),spec.method))
+  run message.append(b" breaks invariant ")
+  run message.append(ContractSyntax.bytes(raw.asSlice(),spec.invariant))
+  run message.append(b" at the call out\n  need  ")
+  let formula=ContractSyntax.bytes(laws.asSlice(),sites.formula)
+  let pay=if sites.payment.end>sites.payment.start {ContractSyntax.bytes(ct.asSlice(),sites.payment)} else {b"request.pay"}
+  run Handoff.formula(&mut message,formula,pay)
+  run message.append(b"\n  have  ")
+  run message.append(ContractSyntax.bytes(raw.asSlice(),spec.invariant))
+  run message.append(b" : ")
+  run Handoff.formula(&mut message,formula,b"")
+  run message.append(b" at entry\n        can : U256.LE(")
+  run message.append(pay)
+  run message.append(b", balance) at the handoff\n  in    ")
+  run message.append(source.rawBytes())
+  run message.append(b":")
+  run number(&mut message,sites.claim)
+  run message.append(b", ")
+  run message.append(ContractSyntax.bytes(proof.asSlice(),sites.lawName))
+  run message.append(b", case ")
+  run message.append(ContractSyntax.bytes(raw.asSlice(),spec.method))
+  run message.append(b"\n")
+  run write(message.asSlice(),true)
+}
+effect fn silentBook(book:&Book) -> Bytes ! LiveError | CheckError | FormatError | OutOfMemoryError ? &mut Allocator {
+  let mut index:usize=0
+  run KernelLive.check(book,&mut index)
+  run KernelCheck.book(book,&mut index)
+  return run KernelExport.encode(book)
+}
+
 struct CandidateImage { creation: Bytes, runtimeCode: Bytes }
 
 effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path>, verdict: bool, build: bool, allowUnsafe:bool, candidate:&Option<CandidateImage>) -> i32
@@ -509,7 +598,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   run files.append(run Path.fromBytes(source.rawBytes()))
   let mut inputs = Snapshots { uniformEntries:false, properties:List<Declaration>.make(), contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
   let mut lawsIndex: usize = 0
-  if !(run snapshot(&mut files, &mut inputs, scratch,build)) { return 1 }
+  if !(run snapshot(&mut files, &mut inputs, scratch,build,0)) { return 1 }
   if ends(source.rawBytes(), b"/PROOF.tenet") {
     let parent = match move run source.parent() {
       Option<Path>.Some { value } => move value
@@ -548,6 +637,9 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   let nativeBookText=match move run checkedModule(scratch,dir,b"module0",verdict,build,allowUnsafe,inputs.uniformEntries,&mut trustState) {
     Option<Bytes>.Some{value} => move value
     Option<Bytes>.None => {
+      if !build && inputs.uniformEntries && inputs.indices.length()==1 {
+        drop run Effect.result(diagnoseHandoff(scratch,source,&files,inputs.indices.get(0),verdict))
+      }
       let mut i:usize=0
       while i<files.length() {
         let module=run name(i)
@@ -834,7 +926,7 @@ effect fn verifyExport(scratch:&Path,native:Bytes,official:bool) -> Option<Bytes
   if !official {return Option<Bytes>.some(move native)}
   let normalized = run Path.join(scratch,"native.bendtt")
   run FileSystem.writeFile(&normalized,native.asSlice())
-  if !(run replay(scratch,&normalized)) { return Option<Bytes>.none() }
+  if !(run replay(scratch,&normalized,false)) { return Option<Bytes>.none() }
   return Option<Bytes>.some(move native)
 }
 
@@ -923,7 +1015,7 @@ effect fn checkBook(book:&Book) -> Bytes ! FormatError | LiveError | CheckError 
 
 // Both kernels see the exact same normalized book. The independent verifier
 // is loaded only on verdict paths. Its platform lock is embedded at compile time.
-effect fn replay(scratch: &Path,file: &Path) -> bool
+effect fn replay(scratch: &Path,file: &Path,quiet:bool) -> bool
   ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut HostInput | &mut FileSystem | &mut Allocator {
   let script=run Path.join(scratch,"verifier.mjs")
   let lock=run Path.join(scratch,"verifiers.json")
@@ -949,8 +1041,10 @@ effect fn replay(scratch: &Path,file: &Path) -> bool
   let mut child=OsChildProcess.make()
   let checked=run ChildProcess.submit(&req) |> Effect.provideMut<ChildProcess>(&mut child)
   if ChildProcess.exitCode(&checked).unwrapOr(1)==0 && equal(ChildProcess.outputBytes(&checked),b"ALL PROOFS CHECK\n") {return true}
-  run write(ChildProcess.outputBytes(&checked),true)
-  run write(ChildProcess.errorBytes(&checked),true)
+  if !quiet {
+    run write(ChildProcess.outputBytes(&checked),true)
+    run write(ChildProcess.errorBytes(&checked),true)
+  }
   return false
 }
 
@@ -1090,5 +1184,5 @@ effect fn checkStandalone(scratch:&Path,text:&[u8]) -> bool
   ! FileError | ProcessError | HostInputError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let file = run Path.join(scratch,"native.bendtt")
   run FileSystem.writeFile(&file,text)
-  return run replay(scratch,&file)
+  return run replay(scratch,&file,false)
 }
