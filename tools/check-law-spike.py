@@ -10,9 +10,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOKS = {
-    "guarded-pair": {"sound", "observe", "stretch", "executes", "evil__unprovable"},
+    "guard-projection": {"unpack", "transport"},
+    "guard-stretch": {"every", "rejects__temporary__change", "free__does__not__freeze", "no__commit__on__bad"},
+    "guarded-pair": {"sound", "observe", "stretch", "executes", "changed", "evil__unprovable"},
     "nested-query": {"rejects__vacuity", "nested"},
-    "pair-queries": {"updates", "correct__commits", "wrong__commits", "rejects__duplicate"},
+    "weth": {"proved__withdraw", "proved__view", "whole__call__refuted", "nested__exec", "gift__commits", "gift__view"},
+    "pair-queries": {"updates", "public__updates", "public__commits", "correct__commits", "wrong__commits", "rejects__duplicate"},
 }
 
 

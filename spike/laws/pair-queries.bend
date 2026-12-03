@@ -53,7 +53,7 @@ def first(broken: Bool,r: Reading,+e: C.Env,s: Reserves,b: N.U256,k: F.Bytes -> 
 def method(broken: Bool,u: Unit) -> C.Tx(Reserves,F.Bytes):
   +e => s => b => k => U.try_ask(Reserves,first_query())(e,s,b,raw => st => bal => first(broken,reading(raw),e,st,bal,k))
 def tree(broken: Bool,+e: C.Env,s: Reserves,b: N.U256) -> F.Run<Reserves>:
-  U.run(Reserves,U.step(Reserves,Unit,u => method(broken,u),Unit{}),e,s,b)
+  U.run(Reserves,U.step(Reserves,Unit,u => U.Nonpayable{method(broken,u)},Unit{}),e,s,b)
 def done(d: F.Bytes,s: Reserves,b: N.U256) -> F.Run<Reserves>: F.Over{s,d}
 
 def observed(h: L.History<Reserves>,x: N.U256,y: N.U256) -> Type:
@@ -97,9 +97,17 @@ def after_first(what: Reading,+e: C.Env,+d: F.Bytes,+s: Reserves,+b: N.U256,+r: 
     case Read{+x}:
       (Unit{},Unit{},+v => accept(B.acceptable(B.limit(),v),v,ack => second(False{},x,reading(ack),U.static(e),b,done),
         c2(e,d,s,b,r,v),b,after_second(reading(v),U.static(e),e,d,s,b,r,v,x,ex,{==})))
-def updates(+e: C.Env,+d: F.Bytes,+s: Reserves,+b: N.U256) -> Good(tree(False{},e,s,b),c0(e,d,s,b),b):
+def writable(+e: C.Env,+d: F.Bytes,+s: Reserves,+b: N.U256) -> Good(method(False{},Unit{})(e,s,b,done),c0(e,d,s,b),b):
   (Unit{},Unit{},+r => accept(B.acceptable(B.limit(),r),r,ack => first(False{},reading(ack),e,s,b,done),
     c1(e,d,s,b,r),b,after_first(reading(r),e,d,s,b,r,{==})))
+
+def allowed(ok: Bool,+e: C.Env,+d: F.Bytes,+s: Reserves,+b: N.U256) ->
+    Good(U.guard(Reserves,F.Bytes,ok,Nil{},method(False{},Unit{}))(e,s,b,done),c0(e,d,s,b),b):
+  match ok:
+    case False{}: Unit{}
+    case True{}: writable(e,d,s,b)
+def updates(+e: C.Env,+d: F.Bytes,+s: Reserves,+b: N.U256) -> Good(tree(False{},e,s,b),c0(e,d,s,b),b):
+  allowed(Cmp.is_eq(Word.cmp(256n,C.pay(e),P.zero())),e,d,s,b)
 
 def env() -> C.Env: C.Env{addr(51),P.zero(),P.zero(),P.zero(),addr(66),P.zero(),False{}}
 def initial() -> Reserves: Reserves{P.zero(),P.zero()}
@@ -138,3 +146,28 @@ def rejects_duplicate(h: Good(tree(True{},env(),initial(),P.zero()),c0(env(),Nil
   second_answer(answered(initial(),first_query(),
     back => funds => raw => U.resume(Reserves,raw,initial(),P.zero(),ack => st => bal => first(True{},reading(ack),env(),st,bal,done)),
     c0(env(),Nil{},initial(),P.zero()),P.zero(),a(),h))
+
+# The public sync() entry has no ABI arguments. Treat a malformed selector
+# or trailing words as a dispatcher revert, before starting either query.
+def accepts(ok: Bool) -> Maybe<&2,Unit>:
+  match ok:
+    case True{}: Some{Unit{}}
+    case False{}: None{}
+def selector(h: Maybe<&2,Word(32n)>) -> Maybe<&2,Unit>:
+  match h:
+    case None{}: None{}
+    case Some{v}: accepts(Cmp.is_eq(Word.cmp(32n,v,bits(4294363881))))
+def decode(d: F.Bytes) -> Maybe<&2,Unit>: selector(ABI.Abi.exact(4n,ABI.Abi.take(4n,d)))
+def public_tree(broken: Bool,d: F.Bytes,e: C.Env,s: Reserves,b: N.U256) -> F.Run<Reserves>:
+  U.run(Reserves,U.entry(Reserves,Unit,decode,u => U.Nonpayable{method(broken,u)},d),e,s,b)
+def shift(-X: Data,-K: X -> Type,-a: X,-b: X,p: {a == b : X},h: K(a)) -> K(b):
+  %p : K(_)
+  h
+def public_updates(+d: F.Bytes,+e: C.Env,+s: Reserves,+b: N.U256,h: {Some{Unit{}} == decode(d) : Maybe<&2,Unit>}) ->
+  Good(public_tree(False{},d,e,s,b),c0(e,d,s,b),b):
+  shift(Maybe<&2,Unit>,m => Good(U.run(Reserves,U.decoded(Reserves,Unit,m,u => U.Nonpayable{method(False{},u)}),e,s,b),c0(e,d,s,b),b),
+    Some{Unit{}},decode(d),h,updates(e,d,s,b))
+def sync_input() -> F.Bytes: Con{byte(255),Con{byte(246),Con{byte(202),Con{byte(233),Nil{}}}}}
+def public_commits() ->
+    {F.finish(Reserves,schedule(),P.zero(),public_tree(False{},sync_input(),env(),initial(),P.zero()))
+     == Some{F.Acct{Reserves{P.zero(),one()},P.zero()}} : Maybe<&2,F.Account<Reserves>>}: {==}

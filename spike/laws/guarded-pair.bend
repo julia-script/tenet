@@ -56,7 +56,7 @@ def work(s: Pool,ro: Bool,broken: Bool,b: N.U256,k: F.Bytes -> Pool -> N.U256 ->
 def method(+broken: Bool,call: Unit) -> C.Tx(Pool,F.Bytes):
   e => s => b => k => work(s,U.static(e),broken,b,k)
 def enter(broken: Bool,s: Pool,b: N.U256,e: C.Env,d: F.Bytes) -> F.Run<Pool>:
-  U.run(Pool,U.entry(Pool,Unit,raw => Some{Unit{}},u => method(broken,u),d),e,s,b)
+  U.run(Pool,U.entry(Pool,Unit,raw => Some{Unit{}},u => U.Payable{method(broken,u)},d),e,s,b)
 def entry(s: Pool,b: N.U256,e: C.Env,d: F.Bytes) -> F.Run<Pool>: enter(False{},s,b,e,d)
 def evil(s: Pool,b: N.U256,e: C.Env,d: F.Bytes) -> F.Run<Pool>: enter(True{},s,b,e,d)
 def done(d: F.Bytes,s: Pool,b: N.U256) -> F.Run<Pool>: F.Over{s,d}
@@ -126,4 +126,14 @@ def callback() -> C.Script<Pool>:
 def execution() -> C.Script<Pool>:
   C.Invoke{P.ordinary(),Nil{},Settled{True{},True{}},P.zero(),callback(),C.EndBatch{}}
 def executes() -> C.Valid(Pool,entry,execution(),Free{True{}},P.zero(),C.Batch{},Settled{True{},True{}},P.zero()):
+  ({==},({==},({==},({==},{==}),({==},{==})),{==},({==},{==})),({==},{==}))
+
+# The bad entry is reachable from the same unlocked start, with the same
+# environment, zero call value, empty replies and one real nested call.
+def changes() -> C.Script<Pool>:
+  C.Invoke{P.ordinary(),Nil{},Busy{False{}},P.zero(),C.ReturnFrame{},C.EndBatch{}}
+def bad_execution() -> C.Script<Pool>:
+  C.Invoke{P.ordinary(),Nil{},Settled{True{},False{}},P.zero(),
+    C.PaidBack{Busy{False{}},P.zero(),P.zero(),Nil{},changes(),C.ReturnFrame{}},C.EndBatch{}}
+def changed() -> C.Valid(Pool,evil,bad_execution(),Free{True{}},P.zero(),C.Batch{},Settled{True{},False{}},P.zero()):
   ({==},({==},({==},({==},{==}),({==},{==})),{==},({==},{==})),({==},{==}))
