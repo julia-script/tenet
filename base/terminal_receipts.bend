@@ -86,10 +86,12 @@ def closed(~S: Data,~Call: Data,~decode: F.Bytes -> Maybe<&2,Call>,~method: Call
     p = raw(S,Call,method,answers,table,decode(d),e,s,bal)
     %Equal.sym(F.Run<S>,V.entry(S,Call,decode,method,s,bal,e,d),tree(S,r),p) : L.Local(S,Unit,V.invariant(S),V.projection(S),predicate(S,Call,decode,answers),_,L.open(S,e,d,s,bal),bal)
     terminal(S,Call,decode,answers,r,s,bal,e,d,{==})
-def reject_if(-S: Data,condition: Bool,answer: Receipt<S>) -> Receipt<S>:
+def reject(-S: Data,condition: Bool,reason: F.Bytes,answer: Receipt<S>) -> Receipt<S>:
   match condition:
-    case True{}: Reverted{Nil{}}
+    case True{}: Reverted{reason}
     case False{}: answer
+def reject_if(-S: Data,condition: Bool,answer: Receipt<S>) -> Receipt<S>:
+  reject(S,condition,Nil{},answer)
 def with_value(-S: Data,e: C.Env,answer: Receipt<S>) -> Receipt<S>:
   reject_if(S,Bool.not(RT.zero(C.pay(e))),answer)
 def row(-S: Data,-Call: Data,-method: Call -> U.Method<S>,selected: Call,answer: C.Env -> S -> N.U256 -> Receipt<S>) -> Type:
