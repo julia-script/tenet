@@ -147,17 +147,17 @@ def rejects_duplicate(h: Good(tree(True{},env(),initial(),P.zero()),c0(env(),Nil
     back => funds => raw => U.resume(Reserves,raw,initial(),P.zero(),ack => st => bal => first(True{},reading(ack),env(),st,bal,done)),
     c0(env(),Nil{},initial(),P.zero()),P.zero(),a(),h))
 
-# The public sync() entry has no ABI arguments. Treat a malformed selector
-# or trailing words as a dispatcher revert, before starting either query.
+# The pinned Solidity 0.5.16 pair reads the four-byte selector. sync()
+# has no argument words; the dispatcher ignores all remaining bytes.
 def accepts(ok: Bool) -> Maybe<&2,Unit>:
   match ok:
     case True{}: Some{Unit{}}
     case False{}: None{}
-def selector(h: Maybe<&2,Word(32n)>) -> Maybe<&2,Unit>:
+def selector(h: Maybe<&2,ABI.Decoded<4n>>) -> Maybe<&2,Unit>:
   match h:
     case None{}: None{}
-    case Some{v}: accepts(Cmp.is_eq(Word.cmp(32n,v,bits(4294363881))))
-def decode(d: F.Bytes) -> Maybe<&2,Unit>: selector(ABI.Abi.exact(4n,ABI.Abi.take(4n,d)))
+    case Some{ABI.ReadBytes{v,tail}}: accepts(Cmp.is_eq(Word.cmp(32n,v,bits(4294363881))))
+def decode(d: F.Bytes) -> Maybe<&2,Unit>: selector(ABI.Abi.take(4n,d))
 def public_tree(broken: Bool,d: F.Bytes,e: C.Env,s: Reserves,b: N.U256) -> F.Run<Reserves>:
   U.run(Reserves,U.entry(Reserves,Unit,decode,u => U.Nonpayable{method(broken,u)},d),e,s,b)
 def shift(-X: Data,-K: X -> Type,-a: X,-b: X,p: {a == b : X},h: K(a)) -> K(b):
@@ -167,7 +167,10 @@ def public_updates(+d: F.Bytes,+e: C.Env,+s: Reserves,+b: N.U256,h: {Some{Unit{}
   Good(public_tree(False{},d,e,s,b),c0(e,d,s,b),b):
   shift(Maybe<&2,Unit>,m => Good(U.run(Reserves,U.decoded(Reserves,Unit,m,u => U.Nonpayable{method(False{},u)}),e,s,b),c0(e,d,s,b),b),
     Some{Unit{}},decode(d),h,updates(e,d,s,b))
-def sync_input() -> F.Bytes: Con{byte(255),Con{byte(246),Con{byte(202),Con{byte(233),Nil{}}}}}
+def sync_bytes(tail: F.Bytes) -> F.Bytes: Con{byte(255),Con{byte(246),Con{byte(202),Con{byte(233),tail}}}}
+def sync_input() -> F.Bytes: sync_bytes(Nil{})
+def trailing_sync(tail: F.Bytes) -> {decode(sync_bytes(tail)) == Some{Unit{}} : Maybe<&2,Unit>}: {==}
+def short_sync() -> {decode(Con{byte(255),Con{byte(246),Con{byte(202),Nil{}}}}) == None{} : Maybe<&2,Unit>}: {==}
 def public_commits() ->
     {F.finish(Reserves,schedule(),P.zero(),public_tree(False{},sync_input(),env(),initial(),P.zero()))
      == Some{F.Acct{Reserves{P.zero(),one()},P.zero()}} : Maybe<&2,F.Account<Reserves>>}: {==}

@@ -7,6 +7,7 @@ import ../certificate/uniform.bend as U
 import ./stretch.bend as L
 import ./guarded-pair.bend as G
 import ./premises.bend as P
+import ./deep-observations.bend as O
 
 def initial(c: L.Span<G.Pool>) -> G.Mark:
   match c:
@@ -83,3 +84,8 @@ def no_commit_on_bad(claim:
   P.incompatible(Equal.cong(F.Run<G.Pool>,Bool,is_stop,
     B.deliver(G.Pool,B.limit(),F.Bad{Nil{}},r => G.finish(True{},G.Free{False{}},Word.zero(256n),r,G.done)),
     F.Over{G.Settled{True{},False{}},Nil{}},claim))
+
+
+def every_observation(p: O.Point<G.Pool>,+s: G.Pool,+b: N.U256,-t: G.Pool,-v: N.U256,h: G.inv(s,b),
+                      loc: O.Located(G.Pool,G.entry,p,s,b,C.Batch{},t,v)) -> G.inv(t,v):
+  O.every(G.Pool,G.Mark,G.inv,G.mark,G.entry,G.gifts,G.entry_keeps,p,s,b,C.Batch{},G.mark(s),t,v,(h,{==}),loc)

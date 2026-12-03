@@ -10,12 +10,15 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOKS = {
+    # The pinned exporter names generic theorem bodies by their template arity.
+    "stretch": {"Local", "At", "at.qvvvvvvvvv", "deployed.qvvvvvvvvvvvvv"},
+    "deep-observations": {"every.qvvvvvvv", "deployed.qvvvvvvvvvvv", "nested__return", "reject__fake"},
     "guard-projection": {"unpack", "transport"},
-    "guard-stretch": {"every", "rejects__temporary__change", "free__does__not__freeze", "no__commit__on__bad"},
+    "guard-stretch": {"every", "every__observation", "rejects__temporary__change", "free__does__not__freeze", "no__commit__on__bad"},
     "guarded-pair": {"sound", "observe", "stretch", "executes", "changed", "evil__unprovable"},
     "nested-query": {"rejects__vacuity", "nested"},
     "weth": {"proved__withdraw", "proved__view", "whole__call__refuted", "nested__exec", "gift__commits", "gift__view"},
-    "pair-queries": {"updates", "public__updates", "public__commits", "correct__commits", "wrong__commits", "rejects__duplicate"},
+    "pair-queries": {"updates", "public__updates", "public__commits", "trailing__sync", "short__sync", "correct__commits", "wrong__commits", "rejects__duplicate"},
 }
 
 
