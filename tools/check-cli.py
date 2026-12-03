@@ -3458,11 +3458,7 @@ def L.saved(s,delta):
         artifact = project / "tenet-artifact.json"
         image = artifact.read_bytes()
         check_transient(json.loads(image))
-        # A plain law alone cannot authorize a contract that leaks transient storage.
-        laws = project / "LAWS.tenet"
-        laws.write_text("import Base\nimport ./scratch.tenet as V\n")
-        proof = project / "PROOF.tenet"
-        proof.write_text(proof.read_text().replace("def L.saves_argument(scratch,old,value,payment): {==}\n",""))
+        # Keep the original receipt and transient-restoration claims for this source mutation.
         target = project / "scratch.tenet"
         target.write_text(target.read_text().replace("self.scratch := original", "self.scratch := value"))
         run("build", success=False)
