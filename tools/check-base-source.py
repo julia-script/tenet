@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Check native Base source against the pinned frontend using both kernels."""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+import foundation_source
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(command, directory, env=None, success=True):
+    result = subprocess.run(command, cwd=directory, env=env, text=True, capture_output=True, timeout=120)
+    assert (result.returncode == 0) == success, (command, result.stdout, result.stderr)
+    return result.stdout + result.stderr
+
+
+def definitions(book):
+    result = {}
+    for definition in book.strip().split("\n\n"):
+        name, remainder = definition.split(" : ", 1)
+        result[name] = remainder.rsplit(" =\n", 1)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tenet", type=Path, required=True)
+    parser.add_argument("--bend", type=Path, required=True)
+    args = parser.parse_args()
+    tenet, frontend = args.tenet.resolve(), args.bend.resolve() / "bend2"
+    base = (ROOT / "base/foundation.tenet").read_text()
+    foundation_source.check(base, (frontend / "base.bend").read_text())
+    declarations = list(foundation_source.declarations(base))
+    probes, symbols = ["import Base"], []
+    for i, (kind, name, body) in enumerate(declarations):
+        symbol = name.replace("_", "__")
+        symbols.append(symbol)
+        if kind == "type":
+            probes.append(f"def probe{i}(x: {name}) -> {name}: x")
+            symbols.append(symbol + ".arms")
+        else:
+            header = body.split(":\n", 1)[0]
+            params = re.search(r"\((.*)\) ->", header)[1]
+            args = ",".join(arg.split(":")[0].strip().lstrip("+-") for arg in params.split(","))
+            probes.append(header.replace("def " + name + "(", f"def probe{i}(") + f": {name}({args})")
+    probes.extend([
+        "def sub() -> {Nat.sub(4n,2n) == 2n : Nat}: {==}",
+        "def underflow() -> {Nat.sub(1n,3n) == 0n : Nat}: {==}",
+        "def mul() -> {Nat.mul(3n,3n) == 9n : Nat}: {==}",
+    ])
+    native_env = {k: v for k, v in os.environ.items() if k != "TENET_BEND"}
+    native_env["PATH"] = "/nonexistent"
+    with tempfile.TemporaryDirectory() as work:
+        directory = Path(work)
+        source = directory / "proof.bend"
+        source.write_text("\n".join(probes) + "\n")
+        run([tenet, "prove", "--check-only", source], directory, native_env)
+        run([tenet, "prove", "--verdict", source, "-o", "native.bendtt"], directory)
+        run(["bun", frontend / "main.ts", source, "-o", "upstream.bendtt"], directory)
+        native = (directory / "native.bendtt").read_text()
+        got, expected = definitions(native), definitions((directory / "upstream.bendtt").read_text())
+        # Check the original bodies, including open branches under binders.
+        # Each side refers to the same declarations in the same kernel book.
+        comparisons = []
+        for i, name in enumerate(symbols):
+            signature, body = expected[name]
+            actual = got[name][1].strip()
+            comparisons.append(f"same{i} : {{{actual} == {body.strip()} : {signature}}} =\n  {{==}}")
+        same = directory / "comparison.bendtt"
+        same.write_text(native + "\n\n".join(comparisons) + "\n")
+        run([tenet, "kernel", same], directory)
+        run(["bun", ROOT / "runtime/verifier.mjs", same], directory)
+        for negative in [
+            "def bad() -> {Nat.sub(2n,3n) == 1n : Nat}: {==}",
+            ("def bad(a: Nat,b: Nat) -> Nat:\n  match a b:\n    case 0n _: 0n\n"
+             "    case 1n+p 0n: Nat.add(p,p)\n    case 1n+p 1n+q: Nat.sub(p,q)"),
+            "def Nat.sub(n: Nat,m: Nat) -> Nat: n",
+        ]:
+            source.write_text("import Base\n" + negative + "\n")
+            run([tenet, "prove", "--check-only", source], directory, native_env, False)
+            run(["bun", frontend / "main.ts", source, "--check-only"], directory, success=False)
+    print(f"{len(declarations)} upstream source declarations, {len(symbols)} kernel definitions, both kernels agree")
+    for path in sorted((ROOT / "base/kernel").glob("*.bendtt")):
+        residual = definitions(path.read_text())
+        assert set(symbols).isdisjoint(residual), path
+        print(f"{path.name}: {len(residual)} kernel definitions remain in the bootstrap book")
+
+
+if __name__ == "__main__":
+    main()

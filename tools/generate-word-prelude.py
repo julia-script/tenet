@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import library_instances
+import foundation_source
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE_SHA256 = "88187bc8e1154f7db5687acf91d93394371470155417732a02aef5c5b8313d18"
@@ -68,6 +69,8 @@ def main():
     frontend = args.bend.resolve() / "bend2"
     if hashlib.sha256((frontend / "base.bend").read_bytes()).hexdigest() != BASE_SHA256:
         raise SystemExit("unexpected Bend Base revision")
+    foundation = (ROOT / "base/foundation.tenet").read_text()
+    foundation_source.check(foundation, (frontend / "base.bend").read_text())
     source = ["import Base", "def tenetProbeUnit(x: Unit) -> Unit: x",
               "def tenetProbeBool(x: Bool) -> Bool: x",
               "def tenetProbeZero(+n: Nat) -> Word(n): Word.zero(n)"]
@@ -211,6 +214,8 @@ def main():
         ("library-patterns.txt", "\n".join(library_shapes) + "\n"),
         ("library-names.txt", "\n".join(public_names) + "\n"), ("base-names.txt", symbols),
     ):
+        if filename.endswith(".bendtt"):
+            content = foundation_source.remaining(content, foundation)
         target = ROOT / "base/kernel" / filename
         if args.check:
             if target.read_text() != content:
