@@ -3850,7 +3850,7 @@ def preserve?(~A: Data,x: A) -> A: x
         (project / "module0.bend.source").write_text(marked)
         (project / "module0.bend.roots").write_text("witness\n")
         (project / "trust-laws.json").write_text("[]")
-        subprocess.run(["bun", ROOT / "runtime/trust.mjs", Path(os.environ["TENET_BEND"]) / "bend2/main.ts",
+        subprocess.run(["bun", ROOT / "tools/reference/upstream-trust.mjs", Path(os.environ["TENET_BEND"]) / "bend2/main.ts",
                         "./module0.bend", "allow"], cwd=project, check=True)
         book = project / "checked.bendtt"
         body = book.read_text()

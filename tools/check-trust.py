@@ -71,7 +71,7 @@ def compare(project, oracle, exe, bend, native, reference, foreign):
         return run([exe, "build", *flags], project, reference if foreign else native, success)
 
     def check(mode, success=True):
-        return run(["bun", ROOT / "runtime/trust.mjs", bend / "bend2/main.ts", "./module0.bend", mode],
+        return run(["bun", ROOT / "tools/reference/upstream-trust.mjs", bend / "bend2/main.ts", "./module0.bend", mode],
                    oracle, reference, success)
 
     output = project / "tenet-artifact.json"
