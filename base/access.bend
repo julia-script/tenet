@@ -6,6 +6,7 @@ import ./trace.bend as F
 import ./checked_words.bend as W
 import ./shifts.bend as Shifts
 import ./division.bend as Div
+import ./dispatch.bend as D
 import ./numbers.bend as N
 import ./runtime.bend as R
 
@@ -106,6 +107,9 @@ def v1_low(value: Maybe<&2,N.U256>) -> Maybe<&2,F.Address>:
 def v1_address(bs: F.Bytes) -> Maybe<&2,F.Address>:
   v1_low(v1_word(bs))
 
+# Solidity ignores all success bytes when the declared method returns nothing.
+def v1_unit(bs: F.Bytes) -> Maybe<&2,Unit>: Some{Unit{}}
+
 # Restoring division needs only k bits of remainder for a k-bit divisor. The
 # highest k-1 dividend bits fit in that remainder before any quotient bit is set.
 type Dividend<-bits: Nat,-k: Nat> is Data:
@@ -162,3 +166,9 @@ def natural_product(a: N.Num,b: N.Num) -> N.Num:
     case N.NPos{x} N.NPos{y}: N.NPos{positive_product(x,y)}
 def mul_wrap(a: N.U256,b: N.U256) -> N.U256:
   N.Word.low(256n,natural_product(N.U256.num(a),N.U256.num(b)))
+
+def min_word(-S: Data,left: C.Tx(S,N.U256),right: C.Tx(S,N.U256)) -> C.Tx(S,N.U256):
+  C.Tx.bind(S,N.U256,N.U256,left,+a => C.Tx.bind(S,N.U256,N.U256,right,+b => C.Tx.pure(S,N.U256,Bool.pick(N.U256,Cmp.is_le(Word.cmp(256n,a,b)),a,b))))
+
+def saturating_sub(+a: N.U256,+b: N.U256) -> N.U256:
+  Bool.pick(N.U256,Cmp.is_lt(Word.cmp(256n,a,b)),Word.zero(256n),Word.sub(256n,a,b))

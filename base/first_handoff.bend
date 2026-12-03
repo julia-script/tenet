@@ -10,6 +10,7 @@ def Failed(-S: Data,-I: S -> N.U256 -> Type,+b: N.U256,tree: F.Run<S>) -> Type:
     case F.Over{s,data}: Empty
     case F.Stop{reason}: Empty
     case F.Logged{log,rest}: Failed(S,I,b,rest)
+    case F.InspectCode{target,next}: @bit: Bool -> Failed(S,I,b,next(bit))
     case F.Ask{s,query,next}: Empty
     case F.Yield{s,+req,next}: (F.CanPay(req,b) & (I(s,Word.sub(256n,b,F.Request.pay(req))) -> Empty))
 

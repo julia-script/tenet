@@ -155,3 +155,32 @@ def canonical_blob(data: F.Bytes,+value: F.Bytes) -> Maybe<&2,F.Bytes>:
 def decode_canonical_blob(+data: F.Bytes) -> Maybe<&2,F.Bytes>:
   blob(F.Bytes,data,data,value => rest => canonical_blob(data,value))
 def decode_blob(data: F.Bytes) -> Maybe<&2,F.Bytes>: decode_canonical_blob(data)
+
+# The 0.5.x dynamic ABI decoder checks word availability and masks addresses to low160.
+def v1_account(-T: Data,bs: F.Bytes,k: F.Address -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  word(T,bs,w => rest => k(N.Word.low(160n,N.U256.num(w)),rest))
+
+# Encode several dynamic values while consuming each input exactly once.
+type TupleField is Data:
+  FixedField{word: F.Bytes}
+  DynamicField{payload: F.Bytes}
+type TupleParts is Data:
+  TupleParts{heads: F.Bytes,tails: F.Bytes}
+def prepend_fixed(w: F.Bytes,p: TupleParts) -> TupleParts:
+  match p:
+    case TupleParts{h,t}: TupleParts{concat(w,h),t}
+def prepend_blob(offset: N.U256,tail: F.Bytes,p: TupleParts) -> TupleParts:
+  match p:
+    case TupleParts{h,t}: TupleParts{R.bytes(offset,h),concat(tail,t)}
+def tuple_parts(fields: List<&2,TupleField>,+offset: N.U256) -> TupleParts:
+  match fields:
+    case Nil{}: TupleParts{Nil{},Nil{}}
+    case Con{FixedField{w},rest}: prepend_fixed(w,tuple_parts(rest,offset))
+    case Con{DynamicField{raw},rest}:
+      +tail = append_blob(raw,Nil{})
+      prepend_blob(offset,tail,tuple_parts(rest,Word.add(256n,offset,R.byte_length(tail))))
+def join_parts(p: TupleParts) -> F.Bytes:
+  match p:
+    case TupleParts{heads,tails}: concat(heads,tails)
+def encode_fields(fields: List<&2,TupleField>,offset: N.U256) -> F.Bytes:
+  join_parts(tuple_parts(fields,offset))

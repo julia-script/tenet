@@ -64,7 +64,9 @@ def main():
         p.add_argument("--" + label, type=Path, required=True)
     args = p.parse_args()
     original = args.source.read_text()
-    source = original[original.index("def sqrt(") : original.index("contract LiquidityPair:")]
+    source = original[original.index("def sqrt(") : original.index("contract LiquidityPair:")].removesuffix(
+        "@abi(solidity_v1)\n"
+    )
     adapters = (
         "contract Root:\n  state:\n    value: U256\n"
         "  view root(x: U256) -> U256: sqrt(x)\n"

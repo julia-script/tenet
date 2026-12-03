@@ -198,9 +198,11 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
             continue
         spec = (scalar_specs or {}).get(str(i), {"slot": i, "bits": 256})
         scalar_type = spec.get("type")
-        if "transient" in spec:
+        if scalar_type:
+            spec = {key: value for key, value in spec.items() if key != "type"}
+        if set(spec) == {"transient", "bits"}:
             value = transient.pop(spec["transient"], 0)
-        elif "slot" in spec:
+        elif set(spec) == {"slot", "bits"}:
             value = slots.pop(spec["slot"], 0)
         elif set(spec) == {"slot", "offset", "bits"}:
             slot, offset, bits = (spec[k] for k in ("slot", "offset", "bits"))
@@ -293,8 +295,14 @@ def owned_logs(corpus, case, pool):
 
 
 def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool,
-                stipend=False, constants=None, *, source_book=None, flip_termination=False):
-    if case["status"] not in ("success", "Revert", "WriteProtection"):
+                stipend=False, constants=None, *, invalid_empty_failure=False, source_book=None, flip_termination=False):
+    # Some legacy Solidity arithmetic executes INVALID. This opt-in compares
+    # only the empty public failure, rollback and observable handoffs. The
+    # original outcome and zero remaining gas stay explicit in its fixture.
+    invalid = case["status"] == "InvalidInstruction" and invalid_empty_failure
+    if invalid and (case.get("remainingGas") != 0 or blob(corpus,case["output"])):
+        raise ValueError("malformed exceptional arithmetic halt")
+    if not invalid and case["status"] not in ("success", "Revert", "WriteProtection"):
         raise ValueError("unsupported frame termination")
     if case["status"] == "WriteProtection" and (not case["static"] or blob(corpus, case["output"])):
         raise ValueError("malformed static write-protection receipt")
@@ -363,11 +371,23 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     if integer(after,"balance") != (integer(before,"balance") if reverted else liquid):
         raise ValueError("unexplained terminal balance")
     replies = data("AnchorEmpty")
-    for answer in reversed(answers):
-        replies = data("AnchorAnswer",*answer,replies)
+    # Each observation is positioned between two immediate child frames.
+    # The checked observer binds the full address and consumes the bit without
+    # adding a child or changing its account. Several reads may share a position.
+    observations = case.get("codeObservations", [])
+    if any(not 0 <= row["afterChildren"] <= len(answers) or type(row["present"]) is not bool for row in observations):
+        raise ValueError("invalid code observation in the frame")
+    if [row["afterChildren"] for row in observations] != sorted(row["afterChildren"] for row in observations):
+        raise ValueError("unordered code observations")
+    for position in reversed(range(len(answers) + 1)):
+        for row in reversed([item for item in observations if item["afterChildren"] == position]):
+            target = word(int(row["address"], 16), 160)
+            replies = data("AnchorCode", target, data("True" if row["present"] else "False"), replies)
+        if position:
+            replies = data("AnchorAnswer", *answers[position - 1], replies)
     logs = owned_logs(corpus,case,pool)
     fuel = data("Zero")
-    for _ in range(4 + len(requests) + len(logs)):
+    for _ in range(4 + len(requests) + len(logs) + len(observations)):
         fuel = data("Succ",fuel)
     def observe(run):
         return applications("anchor__observe","-"+state_name,fuel,run,replies)
@@ -451,7 +471,9 @@ def check_spare_bits(corpus, cases, config, mapping, paths):
                                  "changed unused bits in a typed mapping slot")
 
 
-def export_observer(tenet, original_file, original, source, book, env):
+def export_observer(tenet, original_file, source, book, *, original=None, env=None):
+    if original is None:
+        original = original_file.read_text()
     observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
     local = re.compile(r"(?m)^(import\s+)(\.{1,2}/[^\s]+)")
     original = local.sub(lambda m: m[1] + str((original_file.parent / m[2]).resolve()), original)
@@ -600,7 +622,7 @@ def main():
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
         env = kernel_environment(tenet, Path(d))
-        export_observer(tenet, config.source, original.decode(), source, book, env)
+        export_observer(tenet, config.source, source, book, original=original.decode(), env=env)
         source_book = book.read_bytes()
         # Large SHA witnesses introduce named compression lemmas in their own book.
         # Keep the ordinary frames batched and each large certificate independent.
