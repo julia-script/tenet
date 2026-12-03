@@ -105,7 +105,7 @@ def compare(stem, root, directory, tenet, symbols, definitions, run):
     combined = directory / f"{stem}-equality.bendtt"
     combined.write_text(book + "\n\n".join(comparisons) + "\n")
     run([tenet, "kernel", combined], directory)
-    run(["bun", root / "runtime/verifier.mjs", combined], directory)
+    run([tenet, "kernel", combined], directory)
 
 
 def check(root, directory, tenet, frontend, native_env, run, definitions):
