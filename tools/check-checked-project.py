@@ -35,8 +35,10 @@ def check(tool, directory):
     proof.write_text("import Base\nimport ./LAWS.tenet as Laws\n")
     native = {"PATH": "/nonexistent", "HOME": str(directory), "TENET_BENDTT": "/absent"}
     cli("build", "-o", "native.json", env=native)
-    cli("build", "--release", "-o", "release.json")
-    cli("prove", "--verdict", "PROOF.tenet", "-o", "checked.bendtt")
+    verifier = cli("verifier", "--install").strip()
+    provisioned = {**native, "TENET_BENDTT": verifier}
+    cli("build", "--release", "-o", "release.json", env=provisioned)
+    cli("prove", "--verdict", "PROOF.tenet", "-o", "checked.bendtt", env=provisioned)
     cli("lower-book", "checked.bendtt", "-o", "from-book.json", env=native)
     inspection = cli("laws", "--core", "math.tenet", env=native)
     for name in ("ensures.difference", "ensures.double"):
