@@ -4,7 +4,7 @@ import map_keys { Key }
 import contract_tuple_abi as Tuple
 import contract_abi as ABI
 import contract_interfaces as Interfaces
-import contract_branches as Branch
+import contract_branches as Branch { Local }
 import contract_events as Events { Decl }
 import contract_errors as Errors { CustomError }
 import contract_syntax as CS { ContractError, Cursor, Member, Span }
@@ -28,8 +28,6 @@ pub union Component {Whole,Member{pub read:TermId,pub write:TermId}}
 impl Copy for Component {}
 pub struct Lens {pub value:Value,pub component:Component,pub name:Span,pub member:Span,pub leaf:Span,pub read:TermId,pub write:TermId,pub valueType:TermId,pub outer:usize,pub inner:usize,pub path:Span,pub depth:usize}
 impl Copy for Lens {}
-struct Local {name:Span,ty:TermId}
-impl Copy for Local {}
 struct Step { action:TermId, result:TermId, binder:Quantity }
 impl Copy for Step {}
 struct Context<'a> {source:&'a [u8],fields:&'a [Lens],errors:&'a [CustomError],events:&'a [Decl],interfaces:&'a [Interfaces.Method],helpers:&'a [CS.Helper],scope:&'a CS.Scope,state:TermId,word:TermId,bytes:TermId,unit:TermId,width:TermId}
@@ -844,7 +842,7 @@ effect fn taggedBranch(b:&mut Book,ctx:&Context<'_>,tree:&Syntax,m:&Member,local
         if equal(CS.bytes(ctx.source,bound),CS.bytes(ctx.source,scope.get(prev).name)) {fail ContractError.Duplicate}
         prev=prev+1
       }
-      run scope.append(Local{name:bound,ty:field.ty})
+      run scope.append(Local{name:bound,ty:field.ty,quantity:q})
       run binders.append(q)
       f=f+1
     }
@@ -937,7 +935,7 @@ effect fn pureBranch(b:&mut Book,ctx:&Context<'_>,tree:&Syntax,m:&Member,locals:
   }
   let bool=run reference(&mut b.*,b"Bool")
   let inspected=run inspect(&mut b.*,ctx,test,bool)
-  let select=run Branch.choose(&mut b.*,yes,no)
+  let select=run Branch.conditional(&mut b.*,yes,no,locals.asSlice(),ctx.state,ctx.bytes)
   return run call(&mut b.*,b"chain_3a_Tx.bind",&[ctx.state,bool,ctx.bytes,inspected,select],3)
 }
 effect fn replyValue(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,tree:&Syntax,node:usize,locals:&mut List<Local>,ty:TermId,at:&mut Span)
@@ -961,7 +959,7 @@ effect fn replyValue(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,tree:&Synt
     if (ok && haveGood) || (!ok && haveBad) {fail ContractError.Duplicate}
     run CS.need(&mut arm,b"{")
     let q=if CS.take(&mut arm,b"+") {Quantity.Copyable} else {Quantity.Affine}
-    run locals.append(Local{name:run CS.ident(&mut arm),ty:ctx.bytes})
+    run locals.append(Local{name:run CS.ident(&mut arm),ty:ctx.bytes,quantity:q})
     run CS.need(&mut arm,b"}:")
     let value=run expression(&mut b.*,&mut arm,ctx,&locals.*,2,0)
     run CS.done(&mut arm)
@@ -998,7 +996,7 @@ effect fn replyEnd(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,tree:&Syntax
     if (ok && haveGood) || (!ok && haveBad) {fail ContractError.Duplicate}
     run CS.need(&mut arm,b"{")
     let q=if CS.take(&mut arm,b"+") {Quantity.Copyable} else {Quantity.Affine}
-    run locals.append(Local{name:run CS.ident(&mut arm),ty:ctx.bytes})
+    run locals.append(Local{name:run CS.ident(&mut arm),ty:ctx.bytes,quantity:q})
     run CS.need(&mut arm,b"}:")
     let next=CS.after(tree,i)
     CS.skip(&mut arm)
@@ -1062,7 +1060,7 @@ effect fn privateCall(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&L
         run inspect(&mut b.*,ctx,value,ty)
       }
     run args.append(Step{action:action,result:ty,binder:parameter.quantity})
-    run scope.append(Local{name:Span{start:row.at,end:row.at},ty:ty})
+    run scope.append(Local{name:Span{start:row.at,end:row.at},ty:ty,quantity:parameter.quantity})
     let captured=run variable(&mut b.*,target.args.length()-1-i)
     invoked=run add(&mut b.*,Term.App{quantity:parameter.quantity,function:invoked,argument:captured})
     i=i+1
@@ -1183,10 +1181,10 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       }
       let flag=run reference(&mut b.*,b"Bool")
       let inspected=run inspect(&mut b.*,&ctx,pred,flag)
-      let choose=run Branch.choose(&mut b.*,yes,no)
+      let choose=run Branch.conditional(&mut b.*,yes,no,locals.asSlice(),state,ctx.bytes)
       let selected=run call(&mut b.*,b"chain_3a_Tx.bind",&[state,flag,ctx.bytes,inspected,choose],3)
       run steps.append(Step{action:selected,result:ctx.bytes,binder:Quantity.Affine})
-      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result})
+      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result,quantity:steps.get(steps.length()-1).binder})
       i=next-1
     } else if CS.take(&mut row,b"Tx.require(") {
       let test=run condition(&mut b.*,&mut row,&ctx,&locals)
@@ -1198,29 +1196,29 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       let why=run closure(&mut b.*,bytes)
       let checked=run call(&mut b.*,b"access_3a_require__from",&[state,pred,why],1)
       run steps.append(Step{action:checked,result:ctx.unit,binder:Quantity.Affine})
-      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result})
+      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result,quantity:steps.get(steps.length()-1).binder})
     } else if CS.take(&mut row,b"Tx.emit(") {
       if m.form==Form.View {fail ContractError.Unsupported}
       let action=run eventAction(&mut b.*,&mut row,&ctx,&locals)
       run steps.append(Step{action:action,result:ctx.unit,binder:Quantity.Affine})
-      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result})
+      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result,quantity:steps.get(steps.length()-1).binder})
     } else if CS.take(&mut row,b"Tx.call(") {
       if m.form==Form.View {fail ContractError.Unsupported}
       let invocation=run foreignCall(&mut b.*,&mut row,&ctx,&locals,ForeignMode.Call)
       run steps.append(invocation)
-      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:invocation.result})
+      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:invocation.result,quantity:invocation.binder})
     } else if CS.take(&mut row,b"Tx.send(") {
       if m.form==Form.View {fail ContractError.Unsupported}
       let action=run payment(&mut b.*,&mut row,&ctx,&locals,Payment.Send)
       run steps.append(Step{action:action,result:ctx.unit,binder:Quantity.Affine})
-      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result})
+      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result,quantity:steps.get(steps.length()-1).binder})
     } else if CS.take(&mut row,b"self.") {
       if m.form==Form.View {fail ContractError.Unsupported}
       let name=run CS.ident(&mut row)
       if CS.take(&mut row,b"(") {
         let action=run privateCall(&mut b.*,&mut row,&ctx,&locals,prefix,members,name)
         run steps.append(Step{action:action,result:ctx.bytes,binder:Quantity.Affine})
-        run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result})
+        run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result,quantity:steps.get(steps.length()-1).binder})
         i=i+1
         continue
       }
@@ -1231,7 +1229,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       let value=if (run helper(&row,&ctx))!=usize.MAX {
         let computed=run helperValue(&mut b.*,&mut row,&ctx,&locals,0)
         run steps.append(Step{action:computed,result:ctx.word,binder:Quantity.Affine})
-        run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result})
+        run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result,quantity:steps.get(steps.length()-1).binder})
         let mut keyRow=Cursor{source:source,at:keysAt,end:row.end}
         selected=run target(&mut b.*,&mut keyRow,&ctx,&locals,name,0)
         run variable(&mut b.*,2)
@@ -1243,7 +1241,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
       let transform=run closure(&mut b.*,updated)
       let assigned=run call(&mut b.*,b"access_3a_assign",&[state,transform],1)
       run steps.append(Step{action:assigned,result:ctx.unit,binder:Quantity.Affine})
-      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result})
+      run locals.append(Local{name:Span{start:row.at,end:row.at},ty:steps.get(steps.length()-1).result,quantity:steps.get(steps.length()-1).binder})
     } else {
       let q=if CS.take(&mut row,b"+") {Quantity.Copyable} else {Quantity.Affine}
       let name=run CS.ident(&mut row)
@@ -1264,7 +1262,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
             else {run CS.need(&mut row,b"MulFits")
               BoundKind.Product}
           run steps.append(run proofStep(&mut b.*,&mut row,&ctx,&locals,q,kind))
-          run locals.append(Local{name:name,ty:steps.get(steps.length()-1).result})
+          run locals.append(Local{name:name,ty:steps.get(steps.length()-1).result,quantity:steps.get(steps.length()-1).binder})
             i=i+1
           continue
         }
@@ -1281,7 +1279,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
             }
           let reply=run reference(&mut b.*,b"trace_3a_Reply")
           run steps.append(Step{action:raw,result:reply,binder:q})
-          run locals.append(Local{name:name,ty:steps.get(steps.length()-1).result})
+          run locals.append(Local{name:name,ty:steps.get(steps.length()-1).result,quantity:steps.get(steps.length()-1).binder})
             i=i+1
           continue
         }
@@ -1310,7 +1308,7 @@ effect fn actionBlock(b:&mut Book,ctx:Context<'_>,tree:&Syntax,m:&Member,scope:&
           run inspect(&mut b.*,&ctx,value,ty)
         }
       run steps.append(Step{action:read,result:ty,binder:q})
-      run locals.append(Local{name:name,ty:steps.get(steps.length()-1).result})
+      run locals.append(Local{name:name,ty:steps.get(steps.length()-1).result,quantity:steps.get(steps.length()-1).binder})
     }
     i=i+1
   }
@@ -1333,7 +1331,7 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
   let mut i:usize=0
   while i<m.args.length() {
     let p=m.args.get(i)
-    run locals.append(Local{name:p.name,ty:run ABI.representation(&mut b.*,CS.bytes(source,p.typeName))})
+    run locals.append(Local{name:p.name,ty:run ABI.representation(&mut b.*,CS.bytes(source,p.typeName)),quantity:p.quantity})
     i=i+1
   }
   let first=m.node+1
