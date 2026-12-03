@@ -54,8 +54,8 @@ def operation(name, signature):
     # A Tx is observed by applying its environment, initial state, balance and
     # continuation. Keep every one universal, including the continuation's
     # output Run. Eta-expand the callable input at its point of application.
-    arity = {"uniform_3a_send": 3, "uniform_3a_step": 4, "uniform_3a_entry": 5}[name]
-    result = "Unit" if arity == 3 else "trace_3a_Bytes"
+    arity = {"uniform_3a_send": 3, "uniform_3a_try__send__stipend": 3, "uniform_3a_step": 4, "uniform_3a_entry": 5}[name]
+    result = "trace_3a_Reply" if name == "uniform_3a_try__send__stipend" else "Unit" if arity == 3 else "trace_3a_Bytes"
     result_type = "(trace_3a_Run -_v0)"
     prefix, tx = signature.rsplit(" -> ((chain_3a_Tx ", 1)
     assert tx == f"_v0) {result})"
@@ -140,7 +140,7 @@ def value_agreement(name, kind):
 def check(args):
     previous = inventory(PINS / "available-send.sha256")
     current = inventory(PINS / "source.sha256")
-    reference, native = declarations(args.reference), declarations([args.source])
+    reference, native = declarations(args.reference), declarations(args.source)
     pinned(previous, reference)
     pinned(current, native)
     changes = {n for n in previous if current.get(n) != previous[n]}
@@ -204,7 +204,8 @@ def check(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("source", "tenet", "bendtt"):
+    p.add_argument("--source", type=Path, nargs="+", required=True)
+    for name in ("tenet", "bendtt"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--reference", type=Path, nargs="+", required=True)
     check(p.parse_args())

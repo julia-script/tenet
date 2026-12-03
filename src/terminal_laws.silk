@@ -1,5 +1,8 @@
 //! Resolve terminal receipt cases against the public entries and storage record.
 import contract_syntax as CS { Contract, ContractError, Cursor, Span }
+import contract_actions as Actions
+import contract_abi as ABI
+import law_case_groups as CaseGroups
 import entry_laws as Entry { Claims }
 import uniform_contract as Uniform { Origin, symbol }
 import kernel { Book, NameId, Quantity, Term, TermId }
@@ -18,13 +21,12 @@ pub fn applies(contract:&Contract) -> bool {
   }
   return false
 }
-struct Scope<'a> {source:&'a [u8],contract:&'a Contract,fields:&'a [u8],parameters:&'a [Span],env:&'a [u8],state:&'a [u8],balance:&'a [u8]}
+struct Scope<'a> {source:&'a [u8],lawSource:&'a [u8],contract:&'a Contract,fields:&'a [u8],parameters:&'a [Span],env:&'a [u8],state:&'a [u8],balance:&'a [u8]}
 effect fn field(scope:&Scope<'_>,key:&[u8]) -> usize ! ContractError {
   let mut i:usize=0
   while i<scope.contract.fields.length() {
     let f=scope.contract.fields.get(i)
     if equal(CS.bytes(scope.source,f.name),key) {
-      if !equal(CS.bytes(scope.source,f.typeName),b"U256") {fail ContractError.Unsupported}
       return i
     }
     i=i+1
@@ -41,7 +43,18 @@ effect fn word(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> Te
   let key=CS.bytes(c.source,run CS.ident(&mut c.*))
   if equal(key,scope.state) {
     run CS.need(&mut c.*,b".")
-    return run prior(&mut b.*,scope,run field(scope,CS.bytes(c.source,run CS.ident(&mut c.*))))
+    let i=run field(scope,CS.bytes(c.source,run CS.ident(&mut c.*)))
+    let f=scope.contract.fields.get(i)
+    let value=run prior(&mut b.*,scope,i)
+    if f.outer==0 {return value}
+    run CS.need(&mut c.*,b"[")
+    let outerKey=run word(&mut b.*,&mut c.*,scope,depth+1)
+    run CS.need(&mut c.*,b"]")
+    if f.inner==0 {return run call(&mut b.*,b"map__words_3a_get",&[value,outerKey],0)}
+    run CS.need(&mut c.*,b"[")
+    let innerKey=run word(&mut b.*,&mut c.*,scope,depth+1)
+    run CS.need(&mut c.*,b"]")
+    return run call(&mut b.*,b"map__words_3a_nested__get",&[value,outerKey,innerKey],0)
   }
   if equal(key,scope.env) {
     run CS.need(&mut c.*,b".value")
@@ -51,7 +64,7 @@ effect fn word(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,depth:usize) -> Te
   if equal(key,scope.balance) {return run variable(&mut b.*,0)}
   let mut i:usize=0
   while i<scope.parameters.length {
-    if equal(key,CS.bytes(c.source,scope.parameters[i])) {return run variable(&mut b.*,scope.parameters.length+2-i)}
+    if equal(key,CS.bytes(scope.lawSource,scope.parameters[i])) {return run variable(&mut b.*,scope.parameters.length+2-i)}
     i=i+1
   }
   if !equal(key,b"U256") {fail ContractError.Unknown}
@@ -90,30 +103,83 @@ effect fn after(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,tag:&[u8]) -> Ter
   }
   return run constructor(&mut b.*,tag,values.asSlice())
 }
-pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],contract:&Contract,prefix:&[u8],law:&[u8],at:&mut Span,origins:&mut List<Origin>,needed:&mut usize,inspect:bool) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
-  let mut head=CS.row(src,tree,node)
-  drop run Entry.owner(&mut head)
+pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],contract:&Contract,prefix:&[u8],law:&[u8],at:&mut Span,origins:&mut List<Origin>,needed:&mut List<usize>,inspect:bool) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut header=CS.row(src,tree,node)
+  let unused=Span{start:0,end:0}
+  if !CS.take(&mut header,b"for ") {
+    drop run Entry.owner(&mut header)
+    run entryRow(&mut b.*,src,tree,node,source,contract,prefix,law,&mut header,Entry.TableBinders{view:unused,answer:unused},&mut at.*,&mut origins.*,&mut needed.*,inspect)
+    return
+  }
+  let binders=run Entry.tableBinders(&mut header)
+  let body=node+1
+  if body>=CS.after(tree,node) || tree.nodes.get(body).form!=Form.Ensures || CS.after(tree,body)!=CS.after(tree,node) {fail ContractError.Syntax}
+  let mut clause=CS.row(src,tree,body)
+  run CS.need(&mut clause,b"ensures ")
+  run Entry.expectName(&mut clause,CS.bytes(src,binders.view))
+  run CS.need(&mut clause,b":")
+  run CS.done(&mut clause)
+  let firstOwner=run CS.ident(&mut header)
+  header.at=firstOwner.start
+  while true {
+    at.*=Span{start:header.at,end:header.end}
+    run Entry.expectName(&mut header,CS.bytes(src,firstOwner))
+    run CS.need(&mut header,b".")
+    run entryRow(&mut b.*,src,tree,body,source,contract,prefix,law,&mut header,binders,&mut at.*,&mut origins.*,&mut needed.*,inspect)
+    run CS.need(&mut header,b")")
+    if CS.take(&mut header,b"]") {break}
+    run CS.need(&mut header,b",")
+    run CS.need(&mut header,b"(")
+  }
+  run CS.need(&mut header,b":")
+  run CS.done(&mut header)
+}
+effect fn answerBytes(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,nil:TermId) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if CS.take(&mut c.*,b"0x") {return nil}
+  run CS.need(&mut c.*,b"Abi.")
+  let shape=CS.bytes(c.source,run CS.ident(&mut c.*))
+  run CS.need(&mut c.*,b"(")
+  let mut abi:&[u8]=b"U256"
+  let value=if equal(shape,b"string") {
+    abi=b"String"
+    let bytes=run Actions.quoted(&mut c.*)
+    run ABI.literalBytes(&mut b.*,bytes.asSlice())
+  } else if equal(shape,b"uint8") {
+    abi=b"U8"
+    CS.skip(&mut c.*)
+    if c.at==c.end || c.source[c.at]<48 || c.source[c.at]>57 {fail ContractError.Syntax}
+    run Actions.decimalWord(&mut b.*,&mut c.*,8)
+  } else {
+    if equal(shape,b"address") {abi=b"Address"} else if !equal(shape,b"word") {fail ContractError.Unsupported}
+    run word(&mut b.*,&mut c.*,scope,0)
+  }
+  run CS.need(&mut c.*,b")")
+  return run ABI.output(&mut b.*,abi,value,nil)
+}
+effect fn entryRow(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],contract:&Contract,prefix:&[u8],law:&[u8],head:&mut Cursor<'_>,binders:Entry.TableBinders,at:&mut Span,origins:&mut List<Origin>,needed:&mut List<usize>,inspect:bool) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let tabular=binders.view.start!=binders.view.end
   let contractName=CS.bytes(source,contract.name)
-  run Entry.expectName(&mut head,contractName)
-  run CS.need(&mut head,b".")
-  let key=CS.bytes(src,run CS.ident(&mut head))
+  run Entry.expectName(&mut head.*,contractName)
+  run CS.need(&mut head.*,b".")
+  let methodName=run CS.ident(&mut head.*)
+  let key=CS.bytes(src,methodName)
   let mut i:usize=0
   while i<contract.members.length() && !equal(key,CS.bytes(source,contract.members.asSlice()[i].name)) {i=i+1}
   if i==contract.members.length() {fail ContractError.Unknown}
   let method=&contract.members.asSlice()[i]
   if method.form!=Form.View && method.form!=Form.Entry {fail ContractError.Unsupported}
-  run CS.need(&mut head,b"(")
+  run CS.need(&mut head.*,b"(")
   let count=method.args.length()
   let mut names=List<Span>.make()
   i=0
   while i<count {
-    if i!=0 {run CS.need(&mut head,b",")}
-    if !equal(CS.bytes(source,method.args.get(i).typeName),b"U256") {fail ContractError.Unsupported}
-    drop run Entry.bind(&mut head,&mut names)
+    if i!=0 {run CS.need(&mut head.*,b",")}
+    drop run Entry.bind(&mut head.*,&mut names)
     i=i+1
   }
-  run CS.need(&mut head,b"):")
-  run CS.done(&mut head)
+  run CS.need(&mut head.*,b")")
+  if tabular {run CS.need(&mut head.*,b",")} else {run CS.need(&mut head.*,b":")
+    run CS.done(&mut head.*)}
   let limit=CS.after(tree,node)
   if limit<node+5 {fail ContractError.Syntax}
   let mut loc=node+1
@@ -137,19 +203,26 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
   run CS.done(&mut caseHeader)
   let record=run symbol(prefix,contractName)
   let fields=run symbol(record.asSlice(),b".read.")
-  let scope=Scope{source:source,contract:contract,fields:fields.asSlice(),parameters:Slice.view(names.asSlice(),0,count),env:CS.bytes(src,env),state:CS.bytes(src,initial),balance:CS.bytes(src,balance)}
-  let mut row=CS.row(src,tree,limit-1)
-  at.*=Span{start:row.at,end:row.end}
+  let scope=Scope{source:source,lawSource:src,contract:contract,fields:fields.asSlice(),parameters:Slice.view(names.asSlice(),0,count),env:CS.bytes(src,env),state:CS.bytes(src,initial),balance:CS.bytes(src,balance)}
+  let clauses=run CaseGroups.expand(src,tree,node+3,names.asSlice(),&mut at.*)
+  if clauses.rows.length()==0 {fail ContractError.Syntax}
+  let last=clauses.rows.get(clauses.rows.length()-1)
+  let mut row=Cursor{source:clauses.source.asSlice(),at:last.text.start,end:last.text.end}
+  at.*=last.origin
   run CS.need(&mut row,b"otherwise")
   run CS.need(&mut row,b"=>")
   run CS.need(&mut row,b"Returned{")
   let nil=run constructor(&mut b.*,b"Nil",&[])
-  let data=if CS.take(&mut row,b"0x") {nil} else {
-    run CS.need(&mut row,b"Abi.word(")
-    let v=run word(&mut b.*,&mut row,&scope,0)
-    run CS.need(&mut row,b")")
-    run call(&mut b.*,b"runtime_3a_bytes",&[v,nil],0)
-  }
+  let data=if tabular {
+    let mut idx:usize=0
+    while idx<names.length() {
+      let local=CS.bytes(src,names.get(idx))
+      if equal(local,CS.bytes(src,binders.view)) || equal(local,CS.bytes(src,binders.answer)) {fail ContractError.Duplicate}
+      idx=idx+1
+    }
+    run Entry.expectName(&mut row,CS.bytes(src,binders.answer))
+    run answerBytes(&mut b.*,&mut head.*,&scope,nil)
+  } else {run answerBytes(&mut b.*,&mut row,&scope,nil)}
   run CS.need(&mut row,b",")
   run CS.need(&mut row,b"[]")
   run CS.need(&mut row,b",")
@@ -160,11 +233,12 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
   let mut predicted=run constructor(&mut b.*,b"terminal__receipts_3a_Returned",&[finalState,data])
   let mut seenPay=false
   let mut seenStatic=false
-  loc=limit-1
-  while loc>node+4 {
+  loc=clauses.rows.length()-1
+  while loc>0 {
     loc=loc-1
-    let mut guard=CS.row(src,tree,loc)
-    at.*=Span{start:guard.at,end:guard.end}
+    let arm=clauses.rows.get(loc)
+    let mut guard=Cursor{source:clauses.source.asSlice(),at:arm.text.start,end:arm.text.end}
+    at.*=arm.origin
     run Entry.expectName(&mut guard,scope.env)
     run CS.need(&mut guard,b".")
     let e=run variable(&mut b.*,2)
@@ -195,16 +269,20 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
   let stateBody=run lam(&mut b.*,Quantity.Copyable,balanceBody)
   let mut answerBody=run lam(&mut b.*,Quantity.Copyable,stateBody)
   let mut args=List<TermId>.make()
+  let mut domains=List<TermId>.make()
   i=0
   while i<count {
     run args.append(run variable(&mut b.*,count-1-i))
-    answerTy=run arrow(&mut b.*,Quantity.Copyable,u,answerTy)
+    let domain=run ABI.representation(&mut b.*,CS.bytes(source,method.args.get(count-1-i).typeName))
+    run domains.append(domain)
+    answerTy=run arrow(&mut b.*,Quantity.Copyable,domain,answerTy)
     answerBody=run lam(&mut b.*,Quantity.Copyable,answerBody)
     i=i+1
   }
   let answerPrefix=run symbol(law,b"answer.")
   let answerName=run symbol(answerPrefix.asSlice(),key)
-  let span=Span{start:tree.nodes.get(node).start,end:tree.nodes.get(limit-1).end}
+  let span=if tabular {Span{start:methodName.start,end:head.at}}
+    else {Span{start:tree.nodes.get(node).start,end:tree.nodes.get(limit-1).end}}
   drop run Uniform.define(&mut b.*,answerName.asSlice(),answerTy,answerBody,span,&mut origins.*)
   let lawPrefix=run symbol(law,b"ensures.")
   let lawName=run symbol(lawPrefix.asSlice(),key)
@@ -216,12 +294,12 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
   let answers=run call(&mut b.*,answerName.asSlice(),args.asSlice(),0)
   let mut ty=run call(&mut b.*,b"terminal__receipts_3a_row",&[st,callType,methodFn,selected,answers],3)
   i=0
-  while i<count {ty=run arrow(&mut b.*,Quantity.Copyable,u,ty)
+  while i<count {ty=run arrow(&mut b.*,Quantity.Copyable,domains.get(i),ty)
     i=i+1}
   let rowPrefix=run symbol(law,b"row.")
   let rowName=run symbol(rowPrefix.asSlice(),key)
   let placeholder=run add(&mut b.*,Term.Rfl)
-  needed.*=b.defs.length()
+  run needed.append(b.defs.length())
   drop run Uniform.define(&mut b.*,rowName.asSlice(),ty,placeholder,span,&mut origins.*)
   let decoder=run Entry.named(&mut b.*,prefix,b"decode")
   let witness=run call(&mut b.*,rowName.asSlice(),args.asSlice(),0)
@@ -229,10 +307,11 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
   let mut checked=run call(&mut b.*,b"terminal__receipts_3a_establish",&[st,callType,decoder,methodFn,selected,answers,witness],6)
   i=0
   while i<count {
-    raw=run arrow(&mut b.*,Quantity.Copyable,u,raw)
+    raw=run arrow(&mut b.*,Quantity.Copyable,domains.get(i),raw)
     checked=run lam(&mut b.*,Quantity.Copyable,checked)
     i=i+1
   }
+  if inspect {run needed.append(b.defs.length())}
   drop run Uniform.define(&mut b.*,lawName.asSlice(),raw,if inspect {placeholder} else {checked},span,&mut origins.*)
   let lawId=run intern(&mut b.*,lawName.asSlice())
   run b.receiptLaws.append(lawId)
@@ -254,7 +333,7 @@ pub effect fn table(b:&mut Book,source:&[u8],contract:&Contract,prefix:&[u8],law
   while i>0 {
     i=i-1
     let m=&contract.members.asSlice()[i]
-    if m.form==Form.Init {continue}
+    if m.form==Form.Init || m.form==Form.Action {continue}
     let key=CS.bytes(source,m.name)
     let answerName=run symbol(answerPrefix.asSlice(),key)
     let lawName=run symbol(lawPrefix.asSlice(),key)

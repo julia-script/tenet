@@ -1,0 +1,96 @@
+import Base
+import ./weth.tenet as W
+import ./withdraw.tenet as V
+import ./stretch.tenet as H
+import Tenet.Frame as F
+import Tenet.Numbers as N
+import Tenet.WordMap as WM
+import Tenet.Debits as D
+import Tenet.Surface as T
+import Tenet.Chain as C
+import Tenet.Runtime as R
+import Tenet.Uniform as U
+import Tenet.Stretch as L
+
+# For every raw input the legacy ABI decodes as withdraw, the open frame
+# selects exactly one of the two cases in the frozen opening declaration.
+def fee(value: N.U256) -> Bool: Cmp.is_eq(Word.cmp(256n,value,V.zero()))
+def credit(v: N.U256,s: W.WrappedEther,a: F.Address) -> Bool: Cmp.is_le(Word.cmp(256n,v,V.credited(s,a)))
+def permit(free: Bool,ro: Bool,enough: Bool) -> Bool:
+  match free ro:
+    case False{} any: False{}
+    case True{} True{}: False{}
+    case True{} False{}: enough
+def outcome(ok: Bool,a: F.Address,v: N.U256) -> L.Law(W.WrappedEther):
+  match ok:
+    case True{}: H.expect(a,v)
+    case False{}: H.terminal(L.Reverted{Nil{}})
+def opening(ok: Bool,a: F.Address,v: N.U256,+e: C.Env,+d: F.Bytes,+s: W.WrappedEther,+b: N.U256) -> Type:
+  L.Local(W.WrappedEther,Unit,V.solvent,H.mark,outcome(ok,a,v),W.observed_entry(s,b,e,d),H.opened(e,d,s,b),b)
+def writable(ok: Bool,+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},inv: V.solvent(s,b),eq: {ok == credit(v,s,a) : Bool}) ->
+    opening(ok,a,v,V.wallet(a,t,n,self,id),d,s,b):
+  match ok:
+    case True{}: H.withdraw_stretches(v,s,b,a,t,n,self,id,d,selected,eq,inv)
+    case False{}: H.insufficient_credit(v,s,b,a,t,n,self,id,d,selected,eq)
+def zero_frame(ro: Bool,+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},inv: V.solvent(s,b)) ->
+    opening(permit(True{},ro,credit(v,s,a)),a,v,C.Env{a,V.zero(),t,n,self,id,ro},d,s,b):
+  match ro:
+    case True{}: H.read_only(a,v,t,n,self,id,d,s,b,selected)
+    case False{}: writable(credit(v,s,a),v,s,b,a,t,n,self,id,d,selected,inv,{==})
+def no_value(+p: N.U256,h: {True{} == fee(p) : Bool}) -> {p == V.zero() : N.U256}:
+  %Equal.sym(Bool,True{},fee(p),h) : WM.IsZero(256n,p,_)
+  WM.zero_sound(256n,p)
+def guarded(ok: Bool,+p: N.U256,+ro: Bool,+v: N.U256,+s: W.WrappedEther,+b: N.U256,+a: F.Address,+t: N.U256,+n: N.U256,+self: F.Address,+id: N.U256,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},inv: V.solvent(s,b),eq: {ok == fee(p) : Bool}) ->
+    opening(permit(ok,ro,credit(v,s,a)),a,v,C.Env{a,p,t,n,self,id,ro},d,s,b):
+  match ok:
+    case False{}: H.with_value(v,C.Env{a,p,t,n,self,id,ro},d,s,b,selected,eq)
+    case True{}:
+      %Equal.sym(N.U256,p,V.zero(),no_value(p,eq)) : opening(permit(True{},ro,credit(v,s,a)),a,v,C.Env{a,_,t,n,self,id,ro},d,s,b)
+      zero_frame(ro,v,s,b,a,t,n,self,id,d,selected,inv)
+def withdrawal(+v: N.U256,+s: W.WrappedEther,+b: N.U256,+e: C.Env,+d: F.Bytes,
+    selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>},inv: V.solvent(s,b)) ->
+    opening(permit(fee(C.pay(e)),U.static(e),credit(v,s,U.caller(e))),U.caller(e),v,e,d,s,b):
+  match e:
+    case C.Env{a,+p,t,n,self,id,ro}: guarded(fee(p),p,ro,v,s,b,a,t,n,self,id,d,selected,inv,{==})
+
+# The supply view reports the live balance, including any previously forced
+# ether. Its nonpayable guard checks every incoming environment independently.
+def view_body(ok: Bool,s: W.WrappedEther,b: N.U256,e: C.Env) -> F.Run<W.WrappedEther>:
+  U.guard(W.WrappedEther,F.Bytes,ok,Nil{},V.action(W.WrappedEther,W.action.totalSupply()))(e,s,b,x => st => bal => F.Over{st,x})
+def view_selected(+s: W.WrappedEther,+b: N.U256,+e: C.Env,+d: F.Bytes,
+    selected: {Some{W.Call.totalSupply{}} == W.decode(d) : Maybe<&2,W.Call>}) ->
+    {W.observed_entry(s,b,e,d) == view_body(fee(C.pay(e)),s,b,e) : F.Run<W.WrappedEther>}:
+  %selected : {V.chosen(_,s,b,e) == view_body(fee(C.pay(e)),s,b,e) : F.Run<W.WrappedEther>}
+  {==}
+def view_end(ok: Bool,s: W.WrappedEther,b: N.U256) -> L.End<W.WrappedEther>:
+  match ok:
+    case False{}: L.Reverted{Nil{}}
+    case True{}: L.Returned{s,R.bytes(b,Nil{})}
+def view_local(ok: Bool,+s: W.WrappedEther,+b: N.U256,+e: C.Env,+d: F.Bytes) ->
+    H.single(view_end(ok,s,b),view_body(ok,s,b,e),e,d,s,b):
+  match ok:
+    case False{}: ({==},{==})
+    case True{}: ({==},{==})
+def total_supply(+s: W.WrappedEther,+b: N.U256,+e: C.Env,+d: F.Bytes,
+    selected: {Some{W.Call.totalSupply{}} == W.decode(d) : Maybe<&2,W.Call>}) ->
+    H.single(view_end(fee(C.pay(e)),s,b),W.observed_entry(s,b,e,d),e,d,s,b):
+  %Equal.sym(F.Run<W.WrappedEther>,W.observed_entry(s,b,e,d),view_body(fee(C.pay(e)),s,b,e),view_selected(s,b,e,d,selected)) : H.single(view_end(fee(C.pay(e)),s,b),_,e,d,s,b)
+  view_local(fee(C.pay(e)),s,b,e,d)
+
+# Chain rules supply the balance before crediting the incoming call value.
+# The same transport covers arbitrary forced gifts to an unchanged ledger.
+def credited_funds(+s: W.WrappedEther,+b: N.U256,+value: N.U256,+fit: N.U256.Fits(b,value),inv: V.solvent(s,b)) ->
+    V.solvent(s,N.U256.add_wrap(b,value)):
+  %Equal.sym(N.Num,N.U256.num(N.U256.add_wrap(b,value)),N.Num.add(N.U256.num(b),N.U256.num(value)),N.U256.add_num(b,value,fit)) : D.LE<T.sum(W.WrappedEther.read.balances(s)),_>
+  D.survives_credit(T.sum(W.WrappedEther.read.balances(s)),N.U256.num(b),N.U256.num(value),inv)
+def entered_withdrawal(+v: N.U256,+s: W.WrappedEther,+before: N.U256,+e: C.Env,+d: F.Bytes,
+    fit: N.U256.Fits(before,C.pay(e)),inv: V.solvent(s,before),selected: {Some{W.Call.withdraw{v}} == W.decode(d) : Maybe<&2,W.Call>}) ->
+    opening(permit(fee(C.pay(e)),U.static(e),credit(v,s,U.caller(e))),U.caller(e),v,e,d,s,N.U256.add_wrap(before,C.pay(e))):
+  withdrawal(v,s,N.U256.add_wrap(before,C.pay(e)),e,d,selected,credited_funds(s,before,C.pay(e),fit,inv))
+def entered_supply(+s: W.WrappedEther,+before: N.U256,+e: C.Env,+d: F.Bytes,
+    fit: N.U256.Fits(before,C.pay(e)),selected: {Some{W.Call.totalSupply{}} == W.decode(d) : Maybe<&2,W.Call>}) ->
+    H.single(view_end(fee(C.pay(e)),s,N.U256.add_wrap(before,C.pay(e))),W.observed_entry(s,N.U256.add_wrap(before,C.pay(e)),e,d),e,d,s,N.U256.add_wrap(before,C.pay(e))):
+  total_supply(s,N.U256.add_wrap(before,C.pay(e)),e,d,selected)
