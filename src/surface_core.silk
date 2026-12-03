@@ -29,9 +29,9 @@ import silk.num.u32
 import silk.num.usize
 
 pub enum ElabError { Unsupported, Invalid }
-pub struct Issue {pub module:Bytes,pub start:usize,pub end:usize,pub why:ContractError}
+pub struct Issue {pub ordinary:bool,pub module:Bytes,pub start:usize,pub end:usize,pub why:ContractError}
 impl Issue {
-  pub fn empty() -> Issue {return Issue{module:Bytes.make(),start:0,end:0,why:ContractError.Syntax}}
+  pub fn empty() -> Issue {return Issue{ordinary:false,module:Bytes.make(),start:0,end:0,why:ContractError.Syntax}}
 }
 struct Cursor<'a> { text:&'a [u8], at:usize }
 struct Alias { name:Bytes, module:Bytes }
@@ -162,7 +162,7 @@ fn baseMember(name:&[u8],member:&[u8]) -> bool {
   if equal(name,b"Equal") {return equal(member,b"sym") || equal(member,b"trans") || equal(member,b"cong")}
   if equal(name,b"U32") {return equal(member,b"is_eq")}
   if equal(name,b"Pair") {return equal(member,b"fst") || equal(member,b"snd")}
-  if equal(name,b"Cmp") {return equal(member,b"is_lt") || equal(member,b"is_eq")}
+  if equal(name,b"Cmp") {return equal(member,b"is_lt") || equal(member,b"is_eq") || equal(member,b"is_le")}
   if !equal(name,b"Word") && !equal(name,b"Bool") {return false}
   if equal(name,b"Bool") && equal(member,b"pick") {return true}
   if equal(member,b"and") || equal(member,b"or") || equal(member,b"xor") || equal(member,b"not") {return true}
@@ -191,6 +191,7 @@ effect fn resolve(st:&State,m:&Module,c:&mut Cursor<'_>,name:&[u8]) -> Bytes ! E
       run local.append(path.asSlice())
       return run qualified(st,m.name.asSlice(),local.asSlice())
     }
+    if equal(name,b"Word") && equal(path.asSlice(),b"cmp.fin") {return run Bytes.copy(b"Word.cmp.fin")}
     if path.length()!=member.length() {fail ElabError.Unsupported}
     if !baseMember(name,member.asSlice()) {fail ElabError.Unsupported}
     let mut symbol=run Bytes.copy(name)
@@ -2433,6 +2434,10 @@ pub struct LawInspection {
   pub obligations:List<Claim>, pub base:List<bool>, pub digest:[u8;32],
 }
 impl LawInspection {
+  effect fn record(self:&mut LawInspection,b:&Book,claim:Def) -> () ! OutOfMemoryError ? &mut Allocator {
+    let title=run Bytes.copy(b.names.asSlice()[u32.toUsize(claim.name.index)].asSlice())
+    run self.obligations.append(Claim{title:move title,statement:claim.annotation})
+  }
   pub fn make() -> LawInspection {
     return LawInspection{obligations:List<Claim>.make(),base:List<bool>.make(),digest:[0;32]}
   }
@@ -2479,6 +2484,9 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
   run basePattern(&mut state,b"Unit",b"Unit",0)
   run basePattern(&mut state,b"Bool",b"True",0)
   run basePattern(&mut state,b"Bool",b"False",0)
+  run basePattern(&mut state,b"Cmp",b"LT",0)
+  run basePattern(&mut state,b"Cmp",b"EQ",0)
+  run basePattern(&mut state,b"Cmp",b"GT",0)
   run basePattern(&mut state,b"Nat",b"Zero",0)
   run basePattern(&mut state,b"Nat",b"Succ",1)
   if stateful {run basePattern(&mut state,b"U32",b"U32",1)}
@@ -2513,7 +2521,7 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
           while d<state.book.defs.length() {
             if inspect && state.pending.get(d) {
               let claim=state.book.defs.get(d)
-              run info.obligations.append(Claim{title:run Bytes.copy(state.book.names.asSlice()[u32.toUsize(claim.name.index)].asSlice()),statement:claim.annotation})
+              run info.record(&state.book,claim)
             }
             d=d+1
           }
@@ -2532,7 +2540,7 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
           Result<(),ContractError | OutOfMemoryError>.Success{..} => {}
           Result<(),ContractError | OutOfMemoryError>.Failure{error} => match move error {
             ContractError why => {
-              issue.*=Issue{module:run Bytes.copy(mod.name.asSlice()),start:span.start,end:span.end,why:why}
+              issue.*=Issue{ordinary:false,module:run Bytes.copy(mod.name.asSlice()),start:span.start,end:span.end,why:why}
               fail ElabError.Invalid}
             OutOfMemoryError oom => {fail move oom}
           }
@@ -2576,16 +2584,26 @@ effect fn elaborateGraph(dir:&Path,root:&[u8],ctx:&mut Trust.Context,inspect:boo
         }
         run state.pending.appendRepeated(false,origins.length())
         if mod.tree.nodes.get(i).form==Form.Ensures {
+          if inspect {run info.record(&state.book,state.book.defs.get(state.book.defs.length()-1))}
           let mut following=last
           while following<mod.tree.nodes.length() && mod.tree.nodes.get(following).form!=Form.Ensures {following=following+1}
           if following==mod.tree.nodes.length() {run finishEntries(&mut state,mod,modules.asSlice(),i,&mut span)}
         }
       }
       else if mod.tree.nodes.get(i).form!=Form.Import && mod.tree.nodes.get(i).form!=Form.Abi && mod.tree.nodes.get(i).form!=Form.Error && mod.tree.nodes.get(i).form!=Form.Event {
-        run declaration(&mut state,mod,i,last)
+        let ordinary=run Effect.result(declaration(&mut state,mod,i,last))
+        if let Result<(),ElabError | OutOfMemoryError>.Failure{error}=move ordinary {
+          match move error {
+            ElabError why => {
+              let node=mod.tree.nodes.get(i)
+              issue.*=Issue{ordinary:true,module:run Bytes.copy(mod.name.asSlice()),start:node.start,end:mod.tree.nodes.get(last-1).end,why:ContractError.Unsupported}
+              fail why}
+            OutOfMemoryError oom => {fail move oom}
+          }
+        }
         if inspect && mod.tree.nodes.get(i).form==Form.Law {
           let declared=state.book.defs.get(state.book.defs.length()-1)
-          run info.obligations.append(Claim{title:run Bytes.copy(state.book.names.asSlice()[u32.toUsize(declared.name.index)].asSlice()),statement:declared.annotation})
+          run info.record(&state.book,declared)
         }
       }
       if ctx.build {
