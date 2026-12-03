@@ -92,7 +92,7 @@ def state(corpus, key, address):
     return accounts.get(address, {})
 
 
-def mapping_paths(corpus, mapping):
+def mapping_paths(corpus, mapping, base_slots=None):
     if not mapping:
         return {}
     from eth_hash.auto import keccak
@@ -120,7 +120,7 @@ def mapping_paths(corpus, mapping):
     paths = {}
     for base, depth in mapping.items():
         for k in keys:
-            outer = slot(k, base)
+            outer = slot(k, base if base_slots is None else base_slots.get(base, base))
             if depth == 1:
                 paths[outer] = (base, k)
             else:
@@ -129,13 +129,65 @@ def mapping_paths(corpus, mapping):
     return paths
 
 
-def source_state(name, fields, account, mapping, paths, layout=None):
-    if layout is not None and not mapping:
+def check_scalar_projection(specs, fields, mapping, base_slots, constants):
+    if not specs:
+        return
+    expected = {str(i) for i in range(fields) if i not in mapping}
+    if set(specs) != expected:
+        raise ValueError("each scalar field needs an explicit reference source")
+    occupied = list(base_slots.values()) + list(constants)
+    for spec in specs.values():
+        if "type" in spec:
+            if spec["type"] not in ("I256", "Bytes32") or spec["bits"] != 256:
+                raise ValueError("invalid nominal scalar storage type")
+            spec = {key: value for key, value in spec.items() if key != "type"}
+        if not 1 <= spec["bits"] <= 256:
+            raise ValueError("invalid scalar projection width")
+        if set(spec) == {"transient", "bits"} and spec["transient"] >= 0:
+            occupied.append(("transient", spec["transient"]))
+        elif set(spec) == {"slot", "bits"} and spec["slot"] >= 0:
+            occupied.append(spec["slot"])
+        elif set(spec) != {"immutableOffsets", "bits"} or not spec["immutableOffsets"]:
+            raise ValueError("invalid scalar slot or immutable projection")
+    if len(occupied) != len(set(occupied)):
+        raise ValueError("overlapping physical fields in the reference projection")
+
+
+def source_state(name, fields, account, mapping, paths, layout=None, constants=None, scalar_specs=None, code=b""):
+    if layout is not None and not mapping and not scalar_specs:
         return data(name, *(word(value, bits) for value, bits in scalar_fields(layout, fields, account)))
     slots = {int(k, 16): int(v, 16) for k, v in account.get("storage", {}).items() if int(v, 16)}
-    if account.get("transient"):
-        raise ValueError("unexpected transient storage in persistent fixture")
-    values = [data("None") if i in mapping else word(slots.pop(i, 0), 256) for i in range(fields)]
+    for slot, expected in (constants or {}).items():
+        if (slot in slots or account.get("code")) and slots.pop(slot, 0) != expected:
+            raise ValueError(f"reference metadata at slot {slot} differs from the source constant")
+    transient = {int(k, 16): int(v, 16) for k, v in account.get("transient", {}).items() if int(v, 16)}
+    values = []
+    for i in range(fields):
+        if i in mapping:
+            values.append(data("None"))
+            continue
+        spec = (scalar_specs or {}).get(str(i), {"slot": i, "bits": 256})
+        scalar_type = spec.get("type")
+        if "transient" in spec:
+            value = transient.pop(spec["transient"], 0)
+        elif "slot" in spec:
+            value = slots.pop(spec["slot"], 0)
+        elif set(spec) == {"immutableOffsets", "bits"}:
+            offsets = spec["immutableOffsets"]
+            if not offsets or any(at < 0 or (code and at + 32 > len(code)) for at in offsets):
+                raise ValueError("invalid Solidity immutable reference")
+            copies = {int.from_bytes(code[at:at + 32], "big") for at in offsets}
+            if len(copies) != 1:
+                raise ValueError("Solidity immutable copies disagree in deployed code")
+            value = copies.pop()
+        else:
+            raise ValueError(f"unknown scalar projection for field {i}")
+        encoded = word(value, spec["bits"])
+        if scalar_type:
+            encoded = data({"I256": "signed_3a_Signed", "Bytes32": "bytes32_3a_Bytes32"}[scalar_type], encoded)
+        values.append(data("access_3a_TransientSlot", encoded) if "transient" in spec else encoded)
+    if transient:
+        raise ValueError("unaccounted reference transient storage")
     for index, value in sorted(slots.items()):
         if index not in paths:
             raise ValueError(f"missing declared mapping preimage for storage slot {index:#x}")
@@ -176,7 +228,7 @@ def owned_logs(corpus, case, pool):
     return result
 
 
-def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False):
+def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False, constants=None):
     if case["status"] not in ("success", "Revert", "WriteProtection"):
         raise ValueError("unsupported frame termination")
     if case["status"] == "WriteProtection" and (not case["static"] or blob(corpus, case["output"])):
@@ -189,7 +241,11 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     entered = state(corpus, case["at_entry"], address)
     funded = integer(entered, "balance")
     reverted = case["status"] != "success"
-    typed = lambda account: source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"))
+    def typed(account):
+        code = blob(corpus, account["code"]) if corpus.get("projectedScalars") and account.get("code") else b""
+        return source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"),
+                            constants, corpus.get("projectedScalars"), code)
+
     initial = "empty__state" if create else typed(entered)
     expected_state = typed(after)
     if reverted and (after.get("storage", {}) != before.get("storage", {}) or
@@ -268,6 +324,17 @@ def subject_frames(corpus):
     return targets, foreign
 
 
+def export_observer(tenet, original_file, source, book):
+    observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
+    original = original_file.read_text()
+    local = re.compile(r"(?m)^(import\s+)(\.{1,2}/[^\s]+)")
+    original = local.sub(lambda m: m[1] + str((original_file.parent / m[2]).resolve()), original)
+    observation = observer.read_text().replace("F.", "AnchorFrame.").replace("N.", "AnchorNumbers.")
+    source.write_text("import Tenet.Frame as AnchorFrame\nimport Tenet.Numbers as AnchorNumbers\n" +
+                      original + "\n" + observation)
+    subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--tenet", type=Path, required=True)
@@ -279,8 +346,12 @@ def main():
     args.add_argument("--fields", type=int, required=True)
     args.add_argument("--stipend", action="store_true",
                       help="require every CALL to deliver exactly 2300 gas and expose the fixed policy in its checked request")
-    args.add_argument("--mapping", action="append", default=[], metavar="FIELD:DEPTH",
-                      help="address mapping slot and nesting depth")
+    args.add_argument("--mapping", action="append", default=[], metavar="FIELD:DEPTH[:PHYSICAL_SLOT]",
+                      help="logical field number and nesting depth; an optional physical mapping slot locates reference state")
+    args.add_argument("--scalar", action="append", default=[], metavar="FIELD:BANK:SLOT:BITS[:TYPE]",
+                      help="physical reference layout for scalar fields in persistent or transient storage")
+    args.add_argument("--constant-slot", action="append", default=[], metavar="SLOT:VALUE",
+                      help="verify a stored reference constant represented by a source view")
     config = args.parse_args()
     tenet = config.tenet.resolve()
     with gzip.open(config.corpus) as f:
@@ -291,34 +362,53 @@ def main():
     if expected_source and hashlib.sha256(config.source.read_bytes()).hexdigest() != expected_source:
         raise ValueError("candidate Tenet source differs from the frozen Solidity control")
     cases, foreign = subject_frames(corpus)
-    mapping = dict(tuple(map(int, pair.split(":"))) for pair in config.mapping)
+    mapping, base_slots = {}, {}
+    for spec in config.mapping:
+        values = tuple(int(x, 0) for x in spec.split(":"))
+        if len(values) not in (2, 3) or values[0] in mapping:
+            raise ValueError(f"invalid or repeated mapping {spec}")
+        field, depth = values[:2]
+        mapping[field] = depth
+        base_slots[field] = values[2] if len(values) == 3 else field
+    constants = {int(slot, 0): int(value, 0) for slot, value in
+                 (spec.split(":") for spec in config.constant_slot)}
     if any(k < 0 or k >= config.fields or depth not in (1,2) for k,depth in mapping.items()):
         raise ValueError("invalid mapping schema")
-    paths = mapping_paths(corpus, mapping)
+    if config.scalar:
+        if "projectedScalars" in corpus:
+            raise ValueError("explicit field layout conflicts with the recorded scalar projection")
+        specs = {}
+        for specification in config.scalar:
+            field, bank, slot, bits, *nominal = specification.split(":")
+            if len(nominal) > 1:
+                raise ValueError("unexpected fields in scalar layout")
+            if field in specs or bank not in ("slot", "transient"):
+                raise ValueError("duplicate field or unsupported storage bank")
+            specs[field] = {bank: int(slot, 0), "bits": int(bits)}
+            if nominal:
+                specs[field]["type"] = nominal[0]
+        corpus["projectedScalars"] = specs
+    check_scalar_projection(corpus.get("projectedScalars"), config.fields, mapping, base_slots, constants)
+    paths = mapping_paths(corpus, mapping, base_slots)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
-        observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
-        original = config.source.read_text()
-        local = re.compile(r"(?m)^(import\s+)(\.{1,2}/[^\s]+)")
-        original = local.sub(lambda m: m[1] + str((config.source.parent / m[2]).resolve()), original)
-        observation = observer.read_text().replace("F.", "AnchorFrame.").replace("N.", "AnchorNumbers.")
-        source.write_text("import Tenet.Frame as AnchorFrame\nimport Tenet.Numbers as AnchorNumbers\n" +
-                          original + "\n" + observation)
-        subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
+        export_observer(tenet, config.source, source, book)
+        source_book = book.read_bytes() if config.check_negative else b""
         pool = BytePool()
         with book.open("a") as out:
             for i, case in enumerate(cases):
-                goal = proposition(corpus,i,case,config.state,config.fields,mapping,paths,pool,config.stipend)
+                goal = proposition(corpus,i,case,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
                 pool.flush(out)
                 out.write(goal)
         subprocess.run([tenet, "kernel", book], check=True)
         if config.check_negative and config.stipend:
             case = next(c for c in cases if any(k["kind"] == "call" for k in c["children"]))
             wrong = Path(d) / "wrong-policy.bendtt"
-            wrong.write_bytes(book.read_bytes())
+            wrong.write_bytes(source_book)
+            pool = BytePool()
             with wrong.open("a") as out:
-                goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,False)
+                goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,False,constants)
                 pool.flush(out)
                 out.write(goal)
             rejected = subprocess.run([tenet, "kernel", wrong], capture_output=True, text=True)
@@ -333,11 +423,14 @@ def main():
                 raw.append(1)
             changed["output"] = hashlib.sha256(raw).hexdigest()
             corpus["blobs"][changed["output"]] = raw.hex()
-            with book.open("a") as out:
-                goal = proposition(corpus,len(cases),changed,config.state,config.fields,mapping,paths,pool,config.stipend)
+            wrong = Path(d) / "changed-result.bendtt"
+            wrong.write_bytes(source_book)
+            pool = BytePool()
+            with wrong.open("a") as out:
+                goal = proposition(corpus,len(cases),changed,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
                 pool.flush(out)
                 out.write(goal)
-            rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
+            rejected = subprocess.run([tenet, "kernel", wrong], capture_output=True, text=True)
             if not rejected.returncode or f"native type check rejected Anchor{len(cases)}" not in rejected.stderr:
                 raise ValueError(f"changed oracle result did not fail the expected theorem: {rejected.stderr}")
     print(f"Both kernels checked {len(cases)} frozen {corpus['project']} frame outcomes; "

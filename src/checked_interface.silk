@@ -1,6 +1,7 @@
 //! ABI and storage declarations for the checked-book backend. Statement bodies
 //! are elaborated once by the source frontend; they do not determine layout.
 import contract_syntax as CS { ContractError, Span }
+import uniform_semantics { StorageField }
 import contract_events as Events
 import contract_errors as Errors
 import syntax as S { Form, Diagnostic, equal }
@@ -18,7 +19,7 @@ pub struct Constructor {pub params:usize,pub payable:bool,pub addresses:u64,pub 
 pub enum Action { Store, Guard, Log }
 pub struct SourceEffect {pub kind:Action,pub field:usize,pub span:Span}
 impl Copy for SourceEffect {}
-pub struct Interface {pub initEffects:List<SourceEffect>,pub constructor:Constructor,pub name:Bytes,pub methods:List<Method>,pub maps:List<bool>,pub abi:Bytes,pub layout:Bytes}
+pub struct Interface {pub initEffects:List<SourceEffect>,pub constructor:Constructor,pub name:Bytes,pub methods:List<Method>,pub fields:List<StorageField>,pub abi:Bytes,pub layout:Bytes,pub transientLayout:Bytes}
 
 effect fn separator(out:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
   if out.length()!=0 {run out.append(b",")}
@@ -151,35 +152,55 @@ effect fn members(iface:&mut Interface,src:&[u8],schema:&CS.Contract,tree:&S.Syn
   }
 }
 
+effect fn layoutBank(out:&mut Bytes,src:&[u8],schema:&CS.Contract,fields:&List<StorageField>,transient:bool) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut hasMap=false
+  let mut count:usize=0
+  run out.append(b"{\"storage\":[")
+  let mut i:usize=0
+  while i<fields.length() {
+    let field=fields.get(i)
+    let f=schema.fields.get(i)
+    i=i+1
+    if field.transient!=transient {continue}
+    let map=field.mappingDepth!=0
+    hasMap=hasMap || map
+    if count!=0 {run out.append(b",")}
+    count=count+1
+    run out.append(b"{\"label\":\"")
+    run out.append(CS.bytes(src,f.name))
+    run out.append(b"\",\"slot\":\"")
+    run number(&mut out.*,field.slot)
+    run out.append(b"\",\"offset\":0,\"type\":\"")
+    run out.append(if map {b"t_mapping(t_address,t_uint256)"} else {b"t_uint256"})
+    run out.append(b"\"}")
+  }
+  run out.append(b"],\"types\":{")
+  if count!=0 {run out.append(b"\"t_uint256\":{\"encoding\":\"inplace\",\"label\":\"uint256\",\"numberOfBytes\":\"32\"}")}
+  if hasMap {
+    run out.append(b",\"t_address\":{\"encoding\":\"inplace\",\"label\":\"address\",\"numberOfBytes\":\"20\"}")
+    run out.append(b",\"t_mapping(t_address,t_uint256)\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_uint256\",\"label\":\"mapping(address => uint256)\",\"numberOfBytes\":\"32\"}")
+  }
+  run out.append(b"}}")
+}
+
 effect fn storage(iface:&mut Interface,src:&[u8],schema:&CS.Contract,at:&mut Span) -> ()
   ! ContractError | OutOfMemoryError ? &mut Allocator {
-  let mut hasMap=false
-  run iface.layout.append(b"{\"storage\":[")
+  let mut persistent:usize=0
+  let mut transient:usize=0
   let mut i:usize=0
   while i<schema.fields.length() {
     let f=schema.fields.get(i)
     at.*=f.typeName
     let map=f.outer==160 && f.inner==0
-    if !map && !equal(CS.bytes(src,f.typeName),b"U256") {fail ContractError.Unsupported}
-    run iface.maps.append(map)
-    hasMap=hasMap || map
-    if i!=0 {run iface.layout.append(b",")}
-    run iface.layout.append(b"{\"label\":\"")
-    run iface.layout.append(CS.bytes(src,f.name))
-    run iface.layout.append(b"\",\"slot\":\"")
-    run number(&mut iface.layout,i)
-    run iface.layout.append(b"\",\"offset\":0,\"type\":\"")
-    run iface.layout.append(if map {b"t_mapping(t_address,t_uint256)"} else {b"t_uint256"})
-    run iface.layout.append(b"\"}")
+    if (map && f.transient) || (!map && !equal(CS.bytes(src,f.typeName),b"U256")) {fail ContractError.Unsupported}
+    let slot=if f.transient {transient} else {persistent}
+    run iface.fields.append(StorageField{slot:slot,offsetBits:0,bits:256,mappingDepth:if map {1} else {0},transient:f.transient})
+    if f.transient {transient=transient+1} else {persistent=persistent+1}
     i=i+1
   }
-  run iface.layout.append(b"],\"types\":{")
-  if i!=0 {run iface.layout.append(b"\"t_uint256\":{\"encoding\":\"inplace\",\"label\":\"uint256\",\"numberOfBytes\":\"32\"}")}
-  if hasMap {
-    run iface.layout.append(b",\"t_address\":{\"encoding\":\"inplace\",\"label\":\"address\",\"numberOfBytes\":\"20\"}")
-    run iface.layout.append(b",\"t_mapping(t_address,t_uint256)\":{\"encoding\":\"mapping\",\"key\":\"t_address\",\"value\":\"t_uint256\",\"label\":\"mapping(address => uint256)\",\"numberOfBytes\":\"32\"}")
-  }
-  run iface.layout.append(b"}}")
+  run layoutBank(&mut iface.layout,src,schema,&iface.fields,false)
+  if transient!=0 {run layoutBank(&mut iface.transientLayout,src,schema,&iface.fields,true)}
 }
 
 pub effect fn parse(src:&[u8],at:&mut Span) -> Interface ! ContractError | OutOfMemoryError ? &mut Allocator {
@@ -197,7 +218,7 @@ pub effect fn parse(src:&[u8],at:&mut Span) -> Interface ! ContractError | OutOf
     if tree.nodes.get(j).form==Form.Contract {fail ContractError.Duplicate}
     j=j+1
   }
-  let mut iface=Interface{initEffects:List<SourceEffect>.make(),constructor:Constructor{params:0,payable:false,addresses:0,start:tree.nodes.get(node).start,end:tree.nodes.get(node).end},name:run Bytes.copy(CS.bytes(src,schema.name)),methods:List<Method>.make(),maps:List<bool>.make(),abi:Bytes.make(),layout:Bytes.make()}
+  let mut iface=Interface{initEffects:List<SourceEffect>.make(),constructor:Constructor{params:0,payable:false,addresses:0,start:tree.nodes.get(node).start,end:tree.nodes.get(node).end},name:run Bytes.copy(CS.bytes(src,schema.name)),methods:List<Method>.make(),fields:List<StorageField>.make(),abi:Bytes.make(),layout:Bytes.make(),transientLayout:Bytes.make()}
   run namedEvents(&mut iface.abi,src,&tree,&mut at.*)
   run members(&mut iface,src,&schema,&tree,&mut at.*)
   run storage(&mut iface,src,&schema,&mut at.*)
