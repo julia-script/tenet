@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import tempfile
 
+from execution_manifest import verify_executions
+
 ROOT = Path(__file__).resolve().parents[1]
 SCALAR = runpy.run_path(str(ROOT / "tools/check-scalar-refinement.py"))
 
@@ -32,7 +34,9 @@ def check(tool, directory):
     shutil.copyfile(original / "math.tenet", source)
     shutil.copyfile(original / "RECEIPTS.tenet", directory / "LAWS.tenet")
     proof = directory / "PROOF.tenet"
-    proof.write_text("import Base\nimport ./LAWS.tenet as Laws\n")
+    # A user can use a similar spelling in a different module. It cannot
+    # register a compiler-generated theorem.
+    proof.write_text("import Base\nimport ./LAWS.tenet as Laws\ndef execution.observations() -> Unit: Unit{}\n")
     native = {"PATH": "/nonexistent", "HOME": str(directory), "TENET_BENDTT": "/absent"}
     cli("build", "-o", "native.json", env=native)
     verifier = cli("verifier", "--install").strip()
@@ -52,6 +56,10 @@ def check(tool, directory):
     assert artifact == release
     manifest = artifact["manifest"]
     blobs = [(directory / uri).read_bytes() for uri in artifact["sourceUris"]]
+    verify_executions(artifact, (directory / "checked.bendtt").read_bytes(), blobs, {
+        "execution.observations": ("observations", []),
+        "execution.stretches": ("receipts", ["ensures.difference", "ensures.double"]),
+    })
     assert manifest["sourcesSha256"] == list(map(digest, blobs))
     assert manifest["lawsFileSha256"] == digest((directory / "LAWS.tenet").read_bytes())
     assert manifest["checkedBookSha256"] == digest((directory / "checked.bendtt").read_bytes())

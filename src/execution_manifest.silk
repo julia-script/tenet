@@ -1,0 +1,163 @@
+//! Render generated families from the same checked arena as the published book.
+import decimal { number }
+import json_text { quoted }
+import kernel { Book, Def, ExecutionFamily, ExecutionTheorem, NameId, Term, TermId }
+import kernel_export as Export
+import kernel_terms { lookupName }
+import kernel_text { FormatError }
+import trust { LawLocation }
+import trust_native { moduleNumber }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+fn name(b:&Book,id:NameId) -> &[u8] {return b.names.asSlice()[u32.toUsize(id.index)].asSlice()}
+
+effect fn definition(b:&Book,indices:&[usize],id:usize) -> Def ! FormatError {
+  if id>=indices.length || indices[id]>=b.defs.length() {fail FormatError.ExpectedName}
+  return b.defs.get(indices[id])
+}
+
+effect fn term(out:&mut Bytes,b:&Book,t:TermId,scope:usize) -> () ! FormatError | OutOfMemoryError ? &mut Allocator {
+  let printed=run Export.statementAt(b,t,scope)
+  run quoted(&mut out.*,printed.asSlice())
+}
+
+effect fn sourceLaw(out:&mut Bytes,b:&Book,indices:&[usize],positions:&[LawLocation],id:NameId,predicate:bool) -> () ! FormatError | OutOfMemoryError ? &mut Allocator {
+  let d=run definition(b,indices,u32.toUsize(id.index))
+  let mut i:usize=0
+  while i<b.lawDeclarations.length() && b.lawDeclarations.get(i).name.index!=id.index {i=i+1}
+  if i==b.lawDeclarations.length() {fail FormatError.ExpectedName}
+  let origin=b.lawDeclarations.get(i)
+  let module=moduleNumber(name(b,origin.module))
+  i=0
+  while i<positions.length && (positions[i].module!=module || positions[i].ordinal!=origin.ordinal) {i=i+1}
+  if i==positions.length {fail FormatError.ExpectedName}
+  run out.append(b"{\"name\":")
+  run quoted(&mut out.*,name(b,d.name))
+  run out.append(b",\"module\":")
+  run number(&mut out.*,module)
+  run out.append(b",\"start\":")
+  run number(&mut out.*,positions[i].start)
+  run out.append(b",\"end\":")
+  run number(&mut out.*,positions[i].end)
+  run out.append(b",\"statement\":")
+  run term(&mut out.*,b,d.annotation,0)
+  if predicate {
+    run out.append(b",\"predicate\":")
+    run term(&mut out.*,b,d.body,0)
+  }
+  run out.append(b"}")
+}
+
+// The static arguments are themselves typed definitions in the exported book.
+// The public alias must point at the recorded specialization.
+effect fn arguments(out:&mut Bytes,b:&Book,indices:&[usize],theorem:&ExecutionTheorem,roles:&[&[u8]]) -> ()
+  ! FormatError | OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  while i<roles.length {
+    let mut key=run Bytes.copy(name(b,theorem.instance))
+    run key.append(b".arg")
+    run number(&mut key,i)
+    let d=run definition(b,indices,lookupName(b,key.asSlice()))
+    if i!=0 {run out.append(b",")}
+    run out.append(b"{\"role\":")
+    run quoted(&mut out.*,roles[i])
+    run out.append(b",\"name\":")
+    run quoted(&mut out.*,key.asSlice())
+    run out.append(b",\"type\":")
+    run term(&mut out.*,b,d.annotation,0)
+    run out.append(b",\"value\":")
+    run term(&mut out.*,b,d.body,0)
+    run out.append(b"}")
+    i=i+1
+  }
+}
+
+effect fn binders(out:&mut Bytes,b:&Book,signature:TermId,roles:&[&[u8]]) -> ()
+  ! FormatError | OutOfMemoryError ? &mut Allocator {
+  let mut next=signature
+  let mut i:usize=0
+  while i<roles.length {
+    match b.terms.get(u32.toUsize(next.index)) {
+      Term.All{quantity:_,domain,codomain} => {
+        if i!=0 {run out.append(b",")}
+        run out.append(b"{\"name\":")
+        run quoted(&mut out.*,roles[i])
+        run out.append(b",\"type\":")
+        run term(&mut out.*,b,domain,i)
+        run out.append(b"}")
+        next=codomain
+      }
+      _ => {fail FormatError.ExpectedName}
+    }
+    i=i+1
+  }
+}
+
+effect fn render(out:&mut Bytes,b:&Book,indices:&[usize],positions:&[LawLocation],theorem:&ExecutionTheorem) -> ()
+  ! FormatError | OutOfMemoryError ? &mut Allocator {
+  let root=run definition(b,indices,u32.toUsize(theorem.name.index))
+  match b.terms.get(u32.toUsize(root.body.index)) {
+    Term.Ref{name:target} => {if target.index!=theorem.instance.index {fail FormatError.ExpectedName}}
+    _ => {fail FormatError.ExpectedName}
+  }
+  run out.append(b"{\"name\":")
+  run quoted(&mut out.*,name(b,root.name))
+  run out.append(b",\"family\":")
+  run quoted(&mut out.*,match theorem.family {
+    ExecutionFamily.Observation => b"observations"
+    ExecutionFamily.Receipt => b"receipts"
+    ExecutionFamily.Transition => b"transitions"
+  })
+  run out.append(b",\"statement\":")
+  run term(&mut out.*,b,root.annotation,0)
+  run out.append(b",\"laws\":[")
+  let mut i=theorem.laws.length()
+  while i>0 {
+    if i!=theorem.laws.length() {run out.append(b",")}
+    i=i-1
+    run sourceLaw(&mut out.*,b,indices,positions,theorem.laws.get(i),theorem.family!=ExecutionFamily.Receipt)
+  }
+  run out.append(b"],\"arguments\":[")
+  let observation=theorem.family==ExecutionFamily.Observation
+  let local:&[u8]=if theorem.family==ExecutionFamily.Receipt {b"receiptRule"} else {b"transitionRule"}
+  if observation {
+    run arguments(&mut out.*,b,indices,theorem,&[b"state",b"protected",b"invariant",b"projection",b"entry",b"giftRule",b"stepRule",b"clear",b"emptyState",b"initializer",b"initRule"])
+  } else {
+    run arguments(&mut out.*,b,indices,theorem,&[b"state",b"protected",b"invariant",b"projection",b"law",b"entry",b"giftRule",b"stepRule",local,b"clear",b"emptyState",b"initializer",b"initRule"])
+  }
+  run out.append(b"],\"binders\":[")
+  if observation {
+    run binders(&mut out.*,b,root.annotation,&[b"ctor",b"point",b"pre",b"env",b"data",b"mid",b"balance",b"state",b"value",b"fit",b"created",b"located"])
+  } else {
+    run binders(&mut out.*,b,root.annotation,&[b"ctor",b"after",b"pre",b"constructorEnv",b"args",b"mid",b"initialBalance",b"state",b"balance",b"env",b"data",b"path",b"fits",b"created",b"intervening",b"canEnter"])
+  }
+  // GiftRule's checked body exposes the overflow bound on exogenous balance
+  // increments, which is inside the rule rather than a binder of deployed.
+  let gift=run definition(b,indices,lookupName(b,b"chain_3a_GiftRule"))
+  run out.append(b"],\"giftRuleDefinition\":")
+  run term(&mut out.*,b,gift.body,0)
+  run out.append(b"}")
+}
+
+pub effect fn entries(b:&Book,positions:&[LawLocation]) -> Bytes ! FormatError | OutOfMemoryError ? &mut Allocator {
+  let mut out=Bytes.make()
+  if b.executions.length()==0 {return move out}
+  let mut indices=List<usize>.make()
+  run indices.appendRepeated(usize.MAX,b.names.length())
+  let mut i:usize=0
+  while i<b.defs.length() {
+    indices.set(u32.toUsize(b.defs.get(i).name.index),i)
+    i=i+1
+  }
+  i=0
+  while i<b.executions.length() {
+    if i!=0 {run out.append(b",")}
+    run render(&mut out,b,indices.asSlice(),positions,&b.executions.asSlice()[i])
+    i=i+1
+  }
+  return move out
+}

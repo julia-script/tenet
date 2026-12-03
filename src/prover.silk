@@ -15,6 +15,7 @@ import contract_syntax { ContractError, Span }
 import checked_artifact as CheckedArtifact
 import uniform_semantics as CheckedModel
 import uniform_validator as ImageValidator
+import execution_manifest as ExecutionManifest
 import uniform_projection { ProjectionError }
 import core_words
 import kernel_stack as KernelStack
@@ -105,7 +106,7 @@ fn contains(text:&[u8],part:&[u8]) -> bool {
   return false
 }
 
-struct Snapshots { uniformEntries:bool, holeNotes:Bytes, interfaces:List<Declared.Interface>, properties:List<Declaration>, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
+struct Snapshots { positions:List<Trust.LawLocation>,uniformEntries:bool, holeNotes:Bytes, interfaces:List<Declared.Interface>, properties:List<Declaration>, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
 
 struct ProofContract {index:usize, source:Bytes, domains:List<Domain>}
 
@@ -151,7 +152,8 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
     let original=content.asSlice()
     run sourceNotes(&file,original,&mut inputs.holeNotes)
     run inputs.hashes.append(Sha256.hash(original))
-    run Artifact.lawHashes(original, index, &mut inputs.laws)
+    let originalLaws=run Artifact.lawSpans(original)
+    run Artifact.lawHashes(original,index,originalLaws.asSlice(),&mut inputs.laws)
     let mut prepared=Bytes.make()
     let mut specs=Bytes.make()
     if contains(original,b"@spec") {
@@ -227,6 +229,12 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
     let filename = run name(index)
     let destination = run Path.joinBytes(scratch, filename.asSlice())
     if build {
+      let mut k:usize=0
+      while k<originalLaws.length() {
+        let span=originalLaws.get(k)
+        run inputs.positions.append(Trust.LawLocation{module:index,ordinal:k,start:span.start,end:span.end})
+        k=k+1
+      }
       let mut raw=run Bytes.copy(filename.asSlice())
       run raw.append(b".source")
       let saved=run Path.joinBytes(scratch,raw.asSlice())
@@ -427,7 +435,7 @@ effect fn lawReport(scratch:&Path,dir:&Path,laws:&Path,contract:&Path,output:&Op
   ! FileError | HostInputError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files=List<Path>.make()
   run files.append(run Path.fromBytes(laws.rawBytes()))
-  let mut inputs=Snapshots { uniformEntries:true, holeNotes:Bytes.make(), interfaces:List<Declared.Interface>.make(), properties:List<Declaration>.make(),contracts:List<Contract>.make(),indices:List<usize>.make(),hashes:List<[u8;32]>.make(),laws:Bytes.make() }
+  let mut inputs=Snapshots { positions:List<Trust.LawLocation>.make(),uniformEntries:true, holeNotes:Bytes.make(), interfaces:List<Declared.Interface>.make(), properties:List<Declaration>.make(),contracts:List<Contract>.make(),indices:List<usize>.make(),hashes:List<[u8;32]>.make(),laws:Bytes.make() }
   if !(run snapshot(&mut files,&mut inputs,scratch,false)) {return 1}
   let mut present=false
   let mut f:usize=0
@@ -546,7 +554,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
   run files.append(run Path.fromBytes(source.rawBytes()))
-  let mut inputs = Snapshots { uniformEntries:false, holeNotes:Bytes.make(), interfaces:List<Declared.Interface>.make(), properties:List<Declaration>.make(), contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
+  let mut inputs = Snapshots { positions:List<Trust.LawLocation>.make(),uniformEntries:false, holeNotes:Bytes.make(), interfaces:List<Declared.Interface>.make(), properties:List<Declaration>.make(), contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
   let mut lawsIndex: usize = 0
   if !(run snapshot(&mut files, &mut inputs, scratch,build)) { return 1 }
   if ends(source.rawBytes(), b"/PROOF.tenet") {
@@ -572,6 +580,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   let reportPath=run Path.join(scratch,"trust-report.json")
   let mut trustState=Trust.build()
   if build {
+    run trustState.positions.appendSlice(inputs.positions.asSlice())
     let mut i:usize=0
     while i<inputs.properties.length() {
       let property=&inputs.properties.asSlice()[i]
@@ -630,7 +639,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
         }
         let uris=run sourceUris(&files)
         let trust=run FileSystem.readFile(&reportPath)
-        return match move run Effect.result(CheckedArtifact.publish(&path,&checked,source,nativeBookText.asSlice(),uris.asSlice(),&inputs.hashes,&inputs.hashes.asSlice()[lawsIndex],inputs.laws.asSlice(),trust.asSlice(),verdict)) {
+        return match move run Effect.result(CheckedArtifact.publish(&path,&checked,source,nativeBookText.asSlice(),uris.asSlice(),&inputs.hashes,&inputs.hashes.asSlice()[lawsIndex],inputs.laws.asSlice(),trust.asSlice(),trustState.executions.asSlice(),verdict)) {
           Result<i32,AssemblyError | AtomicWriteError | WriterError | OutOfMemoryError>.Success{value} => value
           Result<i32,AssemblyError | AtomicWriteError | WriterError | OutOfMemoryError>.Failure{error} => match move error {
             AssemblyError _ => {run write(b"could not assemble checked contract\n",true)
@@ -671,7 +680,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
       }
       let uris = run sourceUris(&files)
       let trustReport=run FileSystem.readFile(&reportPath)
-      let built = match move run Effect.result(Artifact.prepare(&inputs.contracts.asSlice()[0], module.asSlice(), inputs.indices.get(0), uris.asSlice(), &inputs.hashes.asSlice()[lawsIndex], &inputs.hashes, inputs.laws.asSlice(),trustReport.asSlice(),verdict)) {
+      let built = match move run Effect.result(Artifact.prepare(&inputs.contracts.asSlice()[0], module.asSlice(), inputs.indices.get(0), uris.asSlice(), &inputs.hashes.asSlice()[lawsIndex], &inputs.hashes, inputs.laws.asSlice(),trustReport.asSlice(),trustState.executions.asSlice(),verdict)) {
         Result<TestedBuild, BackendError | VmError | AssemblyError | OutOfMemoryError>.Success { value } => move value
         Result<TestedBuild, BackendError | VmError | AssemblyError | OutOfMemoryError>.Failure { error } => {
           let message=match move error {
@@ -850,7 +859,21 @@ effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build
       KernelStack.restore(&stack)
       match move checked {
         Result<Bytes,FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Success{value:bytes} =>
-          {return run verifyExport(scratch,move bytes,official)}
+          {
+            let result=run verifyExport(scratch,move bytes,official)
+            if build && !comparison && result.isSome() {
+              match move run Effect.result(ExecutionManifest.entries(&value,state.positions.asSlice())) {
+                Result<Bytes,FormatError | OutOfMemoryError>.Success{value:items} => {state.executions=move items}
+                Result<Bytes,FormatError | OutOfMemoryError>.Failure{error} => match move error {
+                  FormatError why => {drop why
+                    run write(b"invalid checked execution theorem metadata\n",true)
+                    return Option<Bytes>.none()}
+                  OutOfMemoryError oom => {fail move oom}
+                }
+              }
+            }
+            return move result
+          }
         Result<Bytes,FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Failure{error} => {drop error
           // Bend can validate and then discard a dead @unsafe body. The native
           // frontend only checks ordinary bodies; use Bend for that case.
