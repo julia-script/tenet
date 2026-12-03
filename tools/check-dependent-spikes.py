@@ -37,11 +37,13 @@ def main():
     offline.pop("TENET_BEND", None)
     with tempfile.TemporaryDirectory() as work:
         d = Path(work)
-        for filename, replacing, replacement, blame in [
-            ("transition.bend", "LE.succ(a1, b1, h)", "match h:", "LE.succ"),
-            ("chain.bend", "Both{LE.gift(g, owed, bal, inv), same}", "Both{same, inv}", "gift__good"),
+        for source, replacing, replacement, blame in [
+            (ROOT / "spike/transition.bend", "LE.succ(a1, b1, h)", "match h:", "LE.succ"),
+            (ROOT / "spike/chain.bend", "Both{LE.gift(g, owed, bal, inv), same}", "Both{same, inv}", "gift__good"),
+            (ROOT / "tools/fixtures/pattern-shadow.bend", "Box{x} Box{x}: x", "Box{x} Box{y}: x", "is__inner"),
+            (ROOT / "tools/fixtures/pattern-default.bend", "Nat.add(value(fallback),v)", "v", "fallback__case"),
         ]:
-            source = ROOT / "spike" / filename
+            filename = source.name
             run([tenet, "prove", "--check-only", source], d, offline)
             native = d / "native.bendtt"
             reference = d / "reference.bendtt"
