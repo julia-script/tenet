@@ -1,6 +1,6 @@
 //! Native elaboration of word modules, tagged data, functions and dependent equality laws.
 //! A project leaves this path as a whole if it needs another surface construct.
-import uniform_contract as Uniform
+import uniform_contract as Uniform { Constructor, Getter, Interface }
 import contract_syntax { Span, ContractError }
 import kernel_terms { lookupName, intern, add, label, pair, constructor }
 import kernel_instance as InstanceCore
@@ -40,7 +40,7 @@ impl Copy for Family {}
 struct Template { name:NameId, count:usize }
 impl Copy for Template {}
 struct Instance { template:NameId, key:Bytes, name:NameId }
-struct State { publicNames:List<bool>, templates:List<Template>, instances:List<Instance>,activeTemplate:u32, emptyTypes:List<NameId>, families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
+struct State { getters:List<Getter>, publicNames:List<bool>, templates:List<Template>, instances:List<Instance>,activeTemplate:u32, emptyTypes:List<NameId>, families:List<Family>, ctors:List<Ctor>, book:Book, baseCount:usize, pending:List<bool>, root:Bytes }
 struct Binding { name:Bytes, typeId:TermId, q:Quantity }
 union Local { Let { q:Quantity, value:TermId }, Rewrite { proof:TermId, motive:TermId } }
 impl Copy for Local {}
@@ -155,6 +155,16 @@ fn reservedBase(name:&[u8],constructorName:bool) -> bool {
   }
   return false
 }
+// Qualified constructors can belong to a module or a local generated family.
+effect fn constructorKey(st:&State,m:&Module,first:&[u8],tail:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let module=owner(m,first)
+  if module.length!=0 {return run qualified(st,module,tail)}
+  let mut local=run Bytes.copy(first)
+  run local.append(b".")
+  run local.append(tail)
+  return run qualified(st,m.name.asSlice(),local.asSlice())
+}
+
 fn baseName(name:&[u8]) -> bool {
   return equal(name,b"Equal") || equal(name,b"U32") || equal(name,b"Empty") || equal(name,b"Maybe") || equal(name,b"List") || equal(name,b"Pair") || equal(name,b"Exists") || equal(name,b"Word") || equal(name,b"Nat") || equal(name,b"Cmp") || equal(name,b"Bool") || equal(name,b"Unit")
 }
@@ -376,7 +386,10 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
   }
   let memberStart=c.at
   let mut member=Bytes.make()
-  if take(&mut c.*,b".") {member=run symbolName(&mut c.*)}
+  if take(&mut c.*,b".") {
+    let first=run symbolName(&mut c.*)
+    member=run dotted(&mut c.*,first.asSlice())
+  }
   if take(&mut c.*,b"{") {
     let mut args=List<TermId>.make()
     if !take(&mut c.*,b"}") {
@@ -392,11 +405,7 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
       return run constructor(&mut st.book,name.asSlice(),args.asSlice())
     }
     let key=if member.length()==0 {run qualified(&st.*,m.name.asSlice(),name.asSlice())}
-      else {
-        let module=owner(m,name.asSlice())
-        if module.length==0 {fail ElabError.Unsupported}
-        run qualified(&st.*,module,member.asSlice())
-      }
+      else {run constructorKey(&st.*,m,name.asSlice(),member.asSlice())}
     let index=ctorIndex(&st.*,key.asSlice())
     if index==usize.MAX {fail ElabError.Unsupported}
     let spec=&st.ctors.asSlice()[index]
@@ -414,6 +423,26 @@ effect fn expression(st:&mut State,m:&Module,c:&mut Cursor<'_>,scope:&mut List<B
     if equal(name.asSlice(),scope.asSlice()[i].name.asSlice()) {
       let domain=scope.asSlice()[i].typeId
       let bound=run add(&mut st.book,Term.Var{index:usize.toU32(scope.length()-i-1)})
+      if member.length()!=0 {
+        drop take(&mut c.*,b".")
+        let field=run symbolName(&mut c.*)
+        let tag=lookupName(&st.book,field.asSlice())
+        if domain.index!=u32.MAX {
+          if let Term.Ref{name:owner}=get(&st.book,domain) {
+            let mut j:usize=0
+            while j<st.getters.length() {
+              let g=&st.getters.asSlice()[j]
+              if g.parent.index==owner.index && u32.toUsize(g.field.index)==tag {
+                let term=run add(&mut st.book,Term.App{quantity:Quantity.Affine,function:g.value,argument:bound})
+                let ty=g.typeId
+                return run applyArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,term,ty)
+              }
+              j=j+1
+            }
+          }
+        }
+        fail ElabError.Invalid
+      }
       return run applyArgs(&mut st.*,m,&mut c.*,&mut scope.*,depth,bound,domain)
 
     }
@@ -1108,10 +1137,9 @@ effect fn pattern(st:&mut State,m:&Module,arm:&mut Cursor<'_>,parent:NameId,scop
   let natural=zero || take(&mut arm.*,b"1n+")
   let alias=if natural {run Bytes.copy(if zero {b"Zero"} else {b"Succ"})} else {run ident(&mut arm.*)}
   let key=if !natural && take(&mut arm.*,b".") {
-    let module=owner(m,alias.asSlice())
-    if module.length==0 {fail ElabError.Unsupported}
     let name=run symbolName(&mut arm.*)
-    run qualified(&st.*,module,name.asSlice())
+    let tail=run dotted(&mut arm.*,name.asSlice())
+    run constructorKey(&st.*,m,alias.asSlice(),tail.asSlice())
   } else if baseCtor(alias.asSlice())!=usize.MAX {run Bytes.copy(alias.asSlice())}
     else {run qualified(&st.*,m.name.asSlice(),alias.asSlice())}
   let index=ctorIndex(&st.*,key.asSlice())
@@ -2076,7 +2104,7 @@ pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabErr
   let mut offset:usize=0
   let prelude=run Text.parse(if advanced {Source.read("base/kernel/library.bendtt")} else if stateful {Source.read("base/kernel/stateful.bendtt")} else {Source.read("base/kernel/words.bendtt")},&mut offset)
   let baseCount=prelude.defs.length()
-  let mut state=State{publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
+  let mut state=State{getters:List<Getter>.make(),publicNames:List<bool>.make(),templates:List<Template>.make(),instances:List<Instance>.make(),activeTemplate:u32.MAX,emptyTypes:List<NameId>.make(),families:List<Family>.make(),ctors:List<Ctor>.make(),book:move prelude,baseCount:baseCount,pending:List<bool>.make(),root:run Bytes.copy(root)}
   if stateful {run sourceNames(&mut state)}
   run state.pending.appendRepeated(false,state.book.defs.length())
   let vacuous=run intern(&mut state.book,b"Empty")
@@ -2121,8 +2149,9 @@ pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabErr
       else if mod.tree.nodes.get(i).form==Form.Contract {
         let prefix=run qualified(&state,mod.name.asSlice(),b"")
         let mut origins=List<Uniform.Origin>.make()
+        let mut api=Interface{ctors:List<Constructor>.make(),getters:List<Getter>.make()}
         let mut span=Span{start:mod.tree.nodes.get(i).start,end:mod.tree.nodes.get(i).end}
-        match move run Effect.result(Uniform.elaborate(&mut state.book,mod.source.asSlice(),&mod.tree,i,prefix.asSlice(),&mut span,&mut origins)) {
+        match move run Effect.result(Uniform.elaborate(&mut state.book,mod.source.asSlice(),&mod.tree,i,prefix.asSlice(),&mut span,&mut origins,&mut api)) {
           Result<(),ContractError | OutOfMemoryError>.Success{..} => {}
           Result<(),ContractError | OutOfMemoryError>.Failure{error} => match move error {
             ContractError why => {
@@ -2130,6 +2159,24 @@ pub effect fn projectAt(dir:&Path,root:&[u8],issue:&mut Issue) -> Book ! ElabErr
               fail ElabError.Invalid}
             OutOfMemoryError oom => {fail move oom}
           }
+        }
+        let mut index:usize=0
+        while index<api.ctors.length() {
+          let spec=&api.ctors.asSlice()[index]
+          let mut fields=List<Field>.make()
+          let mut f:usize=0
+          while f<spec.fields.length() {
+            run fields.append(Field{quantity:Quantity.Affine,typeId:spec.fields.get(f)})
+            f=f+1
+          }
+          run state.ctors.append(Ctor{parent:spec.parent,tag:spec.tag,fields:move fields})
+          index=index+1
+        }
+        index=0
+        while index<api.getters.length() {
+          let g=&api.getters.asSlice()[index]
+          run state.getters.append(Getter{parent:g.parent,field:g.field,value:g.value,typeId:g.typeId})
+          index=index+1
         }
         let owner=run intern(&mut state.book,mod.name.asSlice())
         let mut j:usize=0
