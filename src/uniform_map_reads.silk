@@ -1,0 +1,77 @@
+//! Determine which keys the checked method reads at each logical map version.
+//! Capture only those physical cells at that point, before a later store or call.
+import flat { Flat, Program }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+
+pub struct Snapshot {pub term:usize,pub depth:usize,pub base:u32}
+impl Copy for Snapshot {}
+pub struct Read {pub version:usize,pub key:usize,pub value:u32}
+impl Copy for Read {}
+
+pub struct MapReads {
+  pub addresses:List<u32>,
+  pub snapshots:List<Snapshot>,
+  pub reads:List<Read>,
+  pub collecting:bool,
+}
+
+impl MapReads {
+  pub fn make() -> Self {
+    return Self{addresses:List<u32>.make(),snapshots:List<Snapshot>.make(),reads:List<Read>.make(),collecting:true}
+  }
+
+  pub fn replay(self:&mut Self) -> () {
+    self.collecting=false
+    self.addresses.clear()
+    self.snapshots.clear()
+    let mut i:usize=0
+    while i<self.reads.length() {
+      let mut read=self.reads.get(i)
+      read.value=u32.MAX
+      self.reads.set(i,read)
+      i=i+1
+    }
+  }
+
+  pub effect fn slot(self:&Self,program:&mut Program,base:u32,depth:usize,key:usize) -> u32 ! OutOfMemoryError ? &mut Allocator {
+    if depth==1 {return run program.add(Flat.MappingSlot{key:self.addresses.get(key),base:base})}
+    let width=self.addresses.length()
+    let outer=run program.add(Flat.MappingSlot{key:self.addresses.get(key/width),base:base})
+    return run program.add(Flat.MappingSlot{key:self.addresses.get(key%width),base:outer})
+  }
+
+  pub effect fn capture(self:&mut Self,program:&mut Program,term:usize,base:u32,depth:usize) -> () ! OutOfMemoryError ? &mut Allocator {
+    let version=self.snapshots.length()
+    run self.snapshots.append(Snapshot{term:term,depth:depth,base:base})
+    if !self.collecting {
+      let mut i:usize=0
+      while i<self.reads.length() {
+        let mut read=self.reads.get(i)
+        if read.version==version {
+          let position=run self.slot(&mut program.*,base,depth,read.key)
+          read.value=run program.add(Flat.Load{slot:position})
+          self.reads.set(i,read)
+        }
+        i=i+1
+      }
+    }
+  }
+
+  pub effect fn read(self:&mut Self,program:&mut Program,version:usize,key:usize) -> u32 ! OutOfMemoryError ? &mut Allocator {
+    let mut i:usize=0
+    while i<self.reads.length() {
+      let read=self.reads.get(i)
+      if read.version==version && read.key==key {return read.value}
+      i=i+1
+    }
+    if !self.collecting {return u32.MAX}
+    let snapshot=self.snapshots.get(version)
+    let position=run self.slot(&mut program.*,snapshot.base,snapshot.depth,key)
+    let value=run program.add(Flat.Load{slot:position})
+    run self.reads.append(Read{version:version,key:key,value:value})
+    return value
+  }
+}
