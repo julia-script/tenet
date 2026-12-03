@@ -345,7 +345,7 @@ def replay(args, work):
         r = subprocess.run(
             [args.tenet.resolve(), "prove", "--check-only", source], text=True, capture_output=True
         )
-        assert r.returncode == 1 and "live check rejected action.swap" in r.stderr
+        assert r.returncode == 1 and re.search(r"live check rejected (?:action\.swap|continuation\.swap\.s\d+)(?:\s|$)", r.stderr), r.stderr
     dynamic_fields(args.tenet.resolve(), work)
     print(
         f"Both kernels checked {len(cases)-1} full published swaps and {total_nested} nested callback calls. The empty-code and nonempty void-reply cases agreed. The separate 4097-byte reply disagreed. All ten marker reversions failed."
