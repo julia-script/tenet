@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Constant-product pair and LP operations after Uniswap v2-core v1.0.1.
+import Base
+
+@abi(solidity_v1)
+interface Asset:
+  view balanceOf(account: Address) -> U256
+  entry transfer(to: Address, amount: U256) -> Bool
+@abi(solidity_v1)
+interface Factory:
+  view feeTo() -> Address
+interface Callee:
+  entry uniswapV2Call(sender: Address, amount0: U256, amount1: U256, data: Bytes)
+
+event Sync{reserve0: U112, reserve1: U112}
+
+def quotient<A: Type>(x: U256, y: U256) -> Tx<A,U256>:
+  Tx.require(y != 0,Bytes.empty())
+  return U256.div_floor(x,y)
+
+contract LiquidityPair:
+  state:
+    supply: U256
+    shares: Map<Address,U256>
+    approvals: Map<Address,Map<Address,U256>>
+    source: Address
+    asset0: Address
+    asset1: Address
+    r0: U112
+    r1: U112
+    timestamp: U32
+    p0: U256
+    p1: U256
+    k: U256
+    unlocked: U256
+
+  init(factory: Address, token0: Address, token1: Address):
+    do Tx<LiquidityPair,Unit>:
+      self.source := factory
+      self.asset0 := token0
+      self.asset1 := token1
+      self.unlocked := 1
+
+  action lock():
+    Tx.require(self.unlocked == 1,Error{"UniswapV2: LOCKED"})
+    self.unlocked := 0
+
+  action update(+b0: U256, +b1: U256, +old0: U256, +old1: U256):
+    Tx.require(b0 <= U256.from(U112.max()) && b1 <= U256.from(U112.max()),Error{"UniswapV2: OVERFLOW"})
+    +now = U32.low(Tx.timestamp())
+    +elapsed = U32.sub_wrap(now,self.timestamp)
+    if elapsed != 0 && old0 != 0 && old1 != 0:
+      price0: U256 <- quotient(U256.shl(old1,112),old0)
+      self.p0 := U256.add_wrap(self.p0,U256.mul_wrap(price0,U256.from(elapsed)))
+      price1: U256 <- quotient(U256.shl(old0,112),old1)
+      self.p1 := U256.add_wrap(self.p1,U256.mul_wrap(price1,U256.from(elapsed)))
+    self.r0 := U112.low(b0)
+    self.r1 := U112.low(b1)
+    self.timestamp := now
+    Tx.emit(Sync{self.r0,self.r1})
+
+  entry sync():
+    do Tx<LiquidityPair,Unit>:
+      self.lock()
+      b0: U256 <- Tx.ask(Asset.balanceOf(Tx.address()),self.asset0)
+      b1: U256 <- Tx.ask(Asset.balanceOf(Tx.address()),self.asset1)
+      self.update(b0,b1,U256.from(self.r0),U256.from(self.r1))
+      self.unlocked := 1

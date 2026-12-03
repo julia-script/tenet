@@ -1,6 +1,7 @@
 """Refute the generated Vault.step of the pay-first mutation with both kernels."""
 import argparse
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,6 +21,20 @@ def declarations(path):
             raise ValueError(f"invalid declaration in {path.name}")
         result[name] = declaration
     return result
+
+
+def reachable(declarations, roots):
+    """Keep the complete transitive definitions used by a kernel-level term."""
+    tokens = re.compile(r"[A-Za-z_][A-Za-z_0-9.]*")
+    needed = set()
+    pending = list(roots)
+    while pending:
+        name = pending.pop()
+        if name in needed:
+            continue
+        needed.add(name)
+        pending.extend(token for token in tokens.findall(declarations[name]) if token in declarations and token not in needed)
+    return {name: row for name, row in declarations.items() if name in needed}
 
 
 def main():
@@ -53,11 +68,15 @@ def main():
         generated, lemmas = declarations(claims), declarations(proof)
         if "Vault.step_7e_statement" not in generated or "Vault.step" in generated:
             raise ValueError("expected the type of the generated and unfilled step")
+        specialize = (FIXTURE / "specialize.bendtt").read_text()
+        tokens = set(re.findall(r"[A-Za-z_][A-Za-z_0-9.]*", specialize))
+        generated = reachable(generated, {"Vault.step_7e_statement"})
+        lemmas = reachable(lemmas, (tokens & lemmas.keys()) - {"Vault.step_7e_statement"})
         for name in generated.keys() & lemmas.keys():
             if generated[name] != lemmas[name]:
                 raise ValueError(f"the two exports disagree on {name}")
         complete.write_text("\n\n".join((generated | lemmas).values()) + "\n\n" +
-                            (FIXTURE / "specialize.bendtt").read_text())
+                            specialize)
         subprocess.run([tenet, "kernel", "--native", complete], env=offline, check=True)
         subprocess.run([bendtt, complete], env=offline, check=True)
         source.write_text(original)

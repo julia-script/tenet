@@ -52,7 +52,7 @@ def check(tenet, directory, legacy, receive):
             result = data("None") if selected is None else data("Some", selected)
             output.write(f"Route{i} : {{(decode {original}) == {result} : ((Maybe -.Q2) -Call)}} = {{==}}\n")
     subprocess.run([tenet, "kernel", book], check=True)
-    subprocess.run(["bun", ROOT / "runtime/verifier.mjs", book], check=True)
+    subprocess.run([subprocess.check_output([tenet, "verifier", "--install"], text=True).strip(), book], check=True)
     # Short nonempty calldata must reach fallback with every byte intact.
     with book.open("a") as output:
         short, empty = pool.bytes(b"\x01"), pool.bytes(b"")

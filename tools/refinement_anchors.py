@@ -7,10 +7,20 @@ from eth.vm.message import Message
 from eth.vm.transaction_context import BaseTransactionContext
 
 
-def replay(project, frozen, creation, runtime, references=(), nested=False, fixed_gas=False, storage_projection=None):
+def replay(project, frozen, creation, runtime, references=(), nested=False, fixed_gas=False, storage_projection=None, distinguish_staticcall=False):
     from anchor_observations import Corpus, restore
 
-    oracle = Corpus(
+    class CallCorpus(Corpus):
+        def wrap(self, kind, invoke, state, msg, tx, parent):
+            if distinguish_staticcall and kind == "call" and parent is not None:
+                opcode = parent.msg.code[parent.code.program_counter-1]
+                if opcode == 0xfa:
+                    kind = "staticcall"
+                elif opcode != 0xf1:
+                    raise ValueError(f"unexpected child instruction 0x{opcode:02x}")
+            return super().wrap(kind, invoke, state, msg, tx, parent)
+
+    oracle = CallCorpus(
         project, {"bytecode": "0x" + creation.hex(), "deployedBytecode": "0x" + runtime.hex()}
     )
     vm = oracle.vm()
