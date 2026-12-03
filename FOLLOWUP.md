@@ -167,6 +167,8 @@ Otherwise the outcome is "trusted validator": M4 writes a general symbolic valid
 manifest says so, and the M1 mutation harness is the standing defence. Either way the outcome
 is written into this plan before M4 is designed.
 
+**Recorded S1 outcome — trusted validator.** The fixed primitive and composition lemmas certified whole-slot writes and a new held-out term. Each complete target reached an unsupported opcode, so the three complete simulation certificates did not meet the gate. The native and independent checkers verified the source targets, and independent Cancun executions covered nested withdrawal, payable construction and bounded dynamic bytes. M4 owns a general symbolic validator for creation, dispatch and all call boundaries, the mutation gate, and an explicit trust entry in the manifest. The execution-prefix premise covers overlapping record offsets and scalar slots. M2 and M4 must also retain WETH’s stipend policy. [Experiment and timings](https://github.com/julia-script/tenet/blob/d9e691ecc2e15ea7019f2fb7c455afc33d4d9246/spike/certificate/DECISION.md)
+
 ### S2. Spike: the law language (starts now)
 
 The design test is the ERC-20, WETH and pair contracts of M5, written before any compiler
