@@ -1,6 +1,7 @@
 //! Elaborate a contract into the same kernel term arena as ordinary source.
 //! An ABI call has one constructor per method; the decoder constructs that
 //! value and the uniform library interprets the selected method's payability.
+import contract_abi as ABI
 import contract_syntax as CS { ContractError, Cursor, Member, Parameter, Span }
 import kernel { Book, Def, Emission, NameId, Quantity, Term, TermId }
 import kernel_terms { add, apply, arrow, call, constructor, intern, label, lam, nat, reference, variable }
@@ -101,23 +102,29 @@ effect fn literalSelector(b:&mut Book,bytes:&[u8;4]) -> TermId ! OutOfMemoryErro
   }
   return result
 }
-// Under each pair of binders, the previously decoded words remain in scope.
-// Each recursive step consumes exactly 32 ABI bytes and finish requires EOF.
-effect fn arguments(b:&mut Book,callType:TermId,tag:&[u8],count:usize) -> TermId ! OutOfMemoryError ? &mut Allocator {
+// Each decoded head binds a value and a remainder. Dynamic offsets refer
+// to the complete argument region that the selector continuation captured.
+effect fn arguments(b:&mut Book,callType:TermId,tag:&[u8],source:&[u8],parameters:&[Parameter]) -> TermId ! OutOfMemoryError ? &mut Allocator {
   let data=run variable(&mut b.*,0)
   let mut args=List<TermId>.make()
+  let mut hasTail=false
   let mut i:usize=0
-  while i<count {
-    run args.append(run variable(&mut b.*,2*(count-i)-1))
+  while i<parameters.length {
+    hasTail=hasTail || ABI.dynamic(CS.bytes(source,parameters[i].typeName))
+    run args.append(run variable(&mut b.*,2*(parameters.length-i)-1))
     i=i+1
   }
   let value=run constructor(&mut b.*,tag,args.asSlice())
-  let mut body=run call(&mut b.*,b"dispatch_3a_finish",&[callType,data,value],1)
+  let mut body=if hasTail {run constructor(&mut b.*,b"Some",&[value])}
+    else {run call(&mut b.*,b"dispatch_3a_finish",&[callType,data,value],1)}
   while i>0 {
     i=i-1
     let rest=run lam(&mut b.*,Quantity.Affine,body)
-    let word=run lam(&mut b.*,Quantity.Affine,rest)
-    body=run call(&mut b.*,b"dispatch_3a_word",&[callType,data,word],1)
+    let item=run lam(&mut b.*,Quantity.Affine,rest)
+    if ABI.dynamic(CS.bytes(source,parameters[i].typeName)) {
+      let original=run variable(&mut b.*,2*i)
+      body=run call(&mut b.*,b"dispatch_3a_blob",&[callType,original,data,item],1)
+    } else {body=run call(&mut b.*,b"dispatch_3a_word",&[callType,data,item],1)}
   }
   return body
 }
@@ -154,13 +161,24 @@ effect fn expression(b:&mut Book,c:&mut Cursor<'_>,args:&[Parameter],extra:usize
 }
 effect fn method(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,bytes:TermId,at:&mut Span) -> TermId
   ! ContractError | OutOfMemoryError ? &mut Allocator {
-  if m.form!=Form.View || m.limit!=m.node+2 || tree.nodes.get(m.node+1).parent!=m.node {fail ContractError.Unsupported}
-  let mut c=CS.row(source,tree,m.node+1)
+  if m.form!=Form.View {fail ContractError.Unsupported}
+  let mut c=Cursor{source:source,at:m.inlineBody.start,end:m.inlineBody.end}
+  if c.at==c.end {
+    if m.limit!=m.node+2 || tree.nodes.get(m.node+1).parent!=m.node {fail ContractError.Unsupported}
+    c=CS.row(source,tree,m.node+1)
+  }
   at.*=Span{start:c.at,end:c.end}
-  let value=run expression(&mut b.*,&mut c,m.args.asSlice(),0,0)
+  let result=CS.bytes(source,m.result)
+  let value=if ABI.dynamic(result) {
+    let name=run CS.ident(&mut c)
+    let mut pos:usize=0
+    while pos<m.args.length() && !equal(CS.bytes(source,name),CS.bytes(source,m.args.get(pos).name)) {pos=pos+1}
+    if pos==m.args.length() || !equal(result,CS.bytes(source,m.args.get(pos).typeName)) {fail ContractError.Unsupported}
+    run variable(&mut b.*,m.args.length()-pos-1)
+  } else {run expression(&mut b.*,&mut c,m.args.asSlice(),0,0)}
   run CS.done(&mut c)
   let nil=run constructor(&mut b.*,b"Nil",&[])
-  let output=run call(&mut b.*,b"runtime_3a_bytes",&[value,nil],0)
+  let output=run ABI.output(&mut b.*,result,value,nil)
   let action=run call(&mut b.*,b"chain_3a_Tx.pure",&[state,bytes,output],2)
   return run constructor(&mut b.*,if m.payable {b"uniform_3a_Payable"} else {b"uniform_3a_Nonpayable"},&[action])
 }
@@ -192,7 +210,13 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
     at.*=m.name
     if m.form==Form.Init {fail ContractError.Unsupported}
     let tag=run symbol(tags.asSlice(),CS.bytes(source,m.name))
-    run variants.append(run variant(&mut b.*,tag.asSlice(),m.args.length(),word))
+    let mut fields=List<TermId>.make()
+    let mut j:usize=0
+    while j<m.args.length() {
+      run fields.append(run ABI.representation(&mut b.*,CS.bytes(source,m.args.get(j).typeName)))
+      j=j+1
+    }
+    run variants.append(Variant{tag:run intern(&mut b.*,tag.asSlice()),fields:move fields})
     i=i+1
   }
   let callName=run symbol(prefix,b"Call")
@@ -214,7 +238,8 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
       j=j-1
       let q=m.args.get(j).quantity
       function=run lam(&mut b.*,q,function)
-      signature=run arrow(&mut b.*,q,word,signature)
+      let ty=run ABI.representation(&mut b.*,CS.bytes(source,m.args.get(j).typeName))
+      signature=run arrow(&mut b.*,q,ty,signature)
     }
     let actionPrefix=run symbol(prefix,b"action.")
     let name=run symbol(actionPrefix.asSlice(),CS.bytes(source,m.name))
@@ -229,7 +254,7 @@ pub effect fn elaborate(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:
     let id=variants.asSlice()[i].tag
     cases=run add(&mut b.*,Term.Mat{label:id,handler:body,otherwise:cases})
     let tag=run symbol(tags.asSlice(),CS.bytes(source,m.name))
-    let decode=run arguments(&mut b.*,callType,tag.asSlice(),m.args.length())
+    let decode=run arguments(&mut b.*,callType,tag.asSlice(),source,m.args.asSlice())
     let literal=run literalSelector(&mut b.*,&m.selector)
     choices=run call(&mut b.*,b"dispatch_3a_arm",&[callType,sel,literal,decode,choices],1)
   }

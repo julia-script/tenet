@@ -23,3 +23,42 @@ def finish(-T: Data,bs: F.Bytes,value: T) -> Maybe<&2,T>:
   match bs:
     case Nil{}: Some{value}
     case Con{h,t}: None{}
+
+# Solidity offsets are relative to the full argument region. A later argument
+# need not follow the preceding tail and only the requested data need exist.
+def minus_one(n: N.U256) -> N.U256: Word.sub(256n,n,Word.inc(256n,Word.zero(256n)))
+def at_offset(data: F.Bytes,+n: N.U256) -> Maybe<&2,F.Bytes>:
+  match data:
+    case Nil{}: Bool.pick(Maybe<&2,F.Bytes>,R.zero(n),Some{Nil{}},None{})
+    case Con{h,+t}: Bool.pick(Maybe<&2,F.Bytes>,R.zero(n),Some{Con{h,t}},at_offset(t,minus_one(n)))
+def cons_byte(h: Word(8n),xs: Maybe<&2,F.Bytes>) -> Maybe<&2,F.Bytes>:
+  match xs:
+    case None{}: None{}
+    case Some{t}: Some{Con{h,t}}
+def payload(data: F.Bytes,+n: N.U256) -> Maybe<&2,F.Bytes>:
+  match data:
+    case Nil{}: Bool.pick(Maybe<&2,F.Bytes>,R.zero(n),Some{Nil{}},None{})
+    case Con{h,t}: Bool.pick(Maybe<&2,F.Bytes>,R.zero(n),Some{Nil{}},cons_byte(h,payload(t,minus_one(n))))
+def field_piece(-T: Data,value: Maybe<&2,F.Bytes>,rest: F.Bytes,k: F.Bytes -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  match value:
+    case None{}: None{}
+    case Some{bs}: k(bs,rest)
+def field_offset(-T: Data,prefix: Maybe<&2,F.Bytes>,rest: F.Bytes,k: F.Bytes -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  match prefix:
+    case None{}: None{}
+    case Some{tail}: word(T,tail,n => bs => field_piece(T,payload(bs,n),rest,k))
+def blob(-T: Data,all: F.Bytes,heads: F.Bytes,k: F.Bytes -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  word(T,heads,idx => rest => field_offset(T,at_offset(all,idx),rest,k))
+type Measured is Data:
+  Measured{length: N.U256,body: F.Bytes}
+def increment(h: Word(8n),tail: Measured) -> Measured:
+  match tail:
+    case Measured{n,bs}: Measured{Word.inc(256n,n),Con{h,bs}}
+def measure(data: F.Bytes,position: Word(5n)) -> Measured:
+  match data:
+    case Nil{}: Measured{Word.zero(256n),A.Abi.zeros(Word.to_nat(5n,Word.sub(5n,Word.zero(5n),position)))}
+    case Con{h,t}: increment(h,measure(t,Word.inc(5n,position)))
+def encode_measured(item: Measured) -> F.Bytes:
+  match item:
+    case Measured{n,bs}: R.bytes(N.Word.low(256n,N.Word.num(32n,R.bits(32))),R.bytes(n,bs))
+def encode_blob(data: F.Bytes) -> F.Bytes: encode_measured(measure(data,Word.zero(5n)))

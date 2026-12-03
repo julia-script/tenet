@@ -1,4 +1,5 @@
 //! Structured contract declarations retain offsets into their original file.
+import contract_abi as ABI
 import syntax { Form, Syntax, equal }
 import keccak { keccak256 }
 import kernel { Quantity }
@@ -44,7 +45,7 @@ pub effect fn ident(c:&mut Cursor<'_>) -> Span ! ContractError {
 pub struct Parameter { pub name:Span, pub typeName:Span, pub quantity:Quantity }
 impl Copy for Parameter {}
 pub struct Member { pub node:usize, pub limit:usize, pub form:Form, pub name:Span, pub payable:bool,
-  pub args:List<Parameter>, pub result:Span, pub selector:[u8;4] }
+  pub args:List<Parameter>, pub result:Span, pub inlineBody:Span, pub selector:[u8;4] }
 pub struct Contract { pub name:Span, pub fields:List<Parameter>, pub members:List<Member> }
 pub fn row<'a>(source:&'a [u8],tree:&Syntax,i:usize) -> Cursor<'a> {
   let n=tree.nodes.get(i)
@@ -60,7 +61,7 @@ effect fn parameter(c:&mut Cursor<'_>,prior:&List<Parameter>) -> Parameter ! Con
   }
   run need(&mut c.*,b":")
   let typeName=run ident(&mut c.*)
-  if !equal(bytes(c.source,typeName),b"U256") {fail ContractError.Unsupported}
+  if ABI.spelling(bytes(c.source,typeName)).length==0 {fail ContractError.Unsupported}
   return Parameter{name:name,typeName:typeName,quantity:q}
 }
 pub fn after(tree:&Syntax,node:usize) -> usize {
@@ -95,6 +96,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
         if field.parent!=i {fail ContractError.Syntax}
         let mut child=row(source,tree,j)
         let value=run parameter(&mut child,&out.fields)
+        if ABI.dynamic(bytes(source,value.typeName)) {fail ContractError.Unsupported}
         run done(&mut child)
         run out.fields.append(value)
         j=j+1
@@ -113,7 +115,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
         while true {
           let arg=run parameter(&mut c,&args)
           run args.append(arg)
-          run signature.append(b"uint256")
+          run signature.append(ABI.spelling(bytes(source,arg.typeName)))
           if take(&mut c,b")") {break}
           run need(&mut c,b",")
           run signature.append(b",")
@@ -123,9 +125,11 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
       let hash=keccak256(signature.asSlice())
       let mut result=Span{start:c.at,end:c.at}
       if take(&mut c,b"->") {result=run ident(&mut c)}
-      if n.form==Form.View && !equal(bytes(source,result),b"U256") {fail ContractError.Unsupported}
+      if n.form==Form.View && ABI.spelling(bytes(source,result)).length==0 {fail ContractError.Unsupported}
       run need(&mut c,b":")
-      run done(&mut c)
+      skip(&mut c)
+      let inlineBody=Span{start:c.at,end:c.end}
+      if inlineBody.start!=inlineBody.end && (n.form!=Form.View || end!=i+1) {fail ContractError.Syntax}
       let mut j:usize=0
       while j<out.members.length() {
         let old=&out.members.asSlice()[j]
@@ -133,7 +137,7 @@ pub effect fn parse(source:&[u8],tree:&Syntax,node:usize,at:&mut Span) -> Contra
           (old.form!=Form.Init && n.form!=Form.Init && equal(&old.selector,Slice.view(&hash,0,4))) {fail ContractError.Duplicate}
         j=j+1
       }
-      run out.members.append(Member{node:i,limit:end,form:n.form,name:member,payable:pay,args:move args,result:result,
+      run out.members.append(Member{node:i,limit:end,form:n.form,name:member,payable:pay,args:move args,result:result,inlineBody:inlineBody,
         selector:[hash[0],hash[1],hash[2],hash[3]]})
     }
     i=end
