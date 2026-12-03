@@ -5,10 +5,17 @@ import silk.collections.list { List }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.u32
+import silk.num.usize
 
-pub struct Snapshot {pub term:usize,pub depth:usize,pub base:u32}
+pub struct Snapshot {pub term:usize,pub depth:usize,pub base:u32,pub available:usize}
 impl Copy for Snapshot {}
-pub struct Read {pub version:usize,pub key:usize,pub value:u32}
+pub struct MapKey {pub outer:usize,pub inner:usize}
+impl Copy for MapKey {}
+impl MapKey {
+  pub fn equal(self:&Self,other:MapKey) -> bool {return self.outer==other.outer && self.inner==other.inner}
+  pub fn available(self:&Self,count:usize) -> bool {return self.outer<count && (self.inner==usize.MAX || self.inner<count)}
+}
+pub struct Read {pub version:usize,pub key:MapKey,pub value:u32}
 impl Copy for Read {}
 
 pub struct MapReads {
@@ -36,23 +43,24 @@ impl MapReads {
     }
   }
 
-  pub effect fn slot(self:&Self,program:&mut Program,base:u32,depth:usize,key:usize) -> u32 ! OutOfMemoryError ? &mut Allocator {
-    if depth==1 {return run program.add(Flat.MappingSlot{key:self.addresses.get(key),base:base})}
-    let width=self.addresses.length()
-    let outer=run program.add(Flat.MappingSlot{key:self.addresses.get(key/width),base:base})
-    return run program.add(Flat.MappingSlot{key:self.addresses.get(key%width),base:outer})
+  pub effect fn slot(self:&Self,program:&mut Program,base:u32,depth:usize,key:MapKey) -> u32 ! OutOfMemoryError ? &mut Allocator {
+    if !key.available(self.addresses.length()) || depth<1 || depth>2 || (depth==1)!=(key.inner==usize.MAX) {return u32.MAX}
+    if depth==1 {return run program.add(Flat.MappingSlot{key:self.addresses.get(key.outer),base:base})}
+    if key.inner==usize.MAX {return u32.MAX}
+    let outer=run program.add(Flat.MappingSlot{key:self.addresses.get(key.outer),base:base})
+    return run program.add(Flat.MappingSlot{key:self.addresses.get(key.inner),base:outer})
   }
 
   pub effect fn capture(self:&mut Self,program:&mut Program,term:usize,base:u32,depth:usize) -> () ! OutOfMemoryError ? &mut Allocator {
     let version=self.snapshots.length()
-    run self.snapshots.append(Snapshot{term:term,depth:depth,base:base})
+    run self.snapshots.append(Snapshot{term:term,depth:depth,base:base,available:self.addresses.length()})
     if !self.collecting {
       let mut i:usize=0
       while i<self.reads.length() {
         let mut read=self.reads.get(i)
         if read.version==version {
           let position=run self.slot(&mut program.*,base,depth,read.key)
-          read.value=run program.add(Flat.Load{slot:position})
+          if position!=u32.MAX {read.value=run program.add(Flat.Load{slot:position})}
           self.reads.set(i,read)
         }
         i=i+1
@@ -60,16 +68,18 @@ impl MapReads {
     }
   }
 
-  pub effect fn read(self:&mut Self,program:&mut Program,version:usize,key:usize) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  pub effect fn read(self:&mut Self,program:&mut Program,version:usize,key:MapKey) -> u32 ! OutOfMemoryError ? &mut Allocator {
+    if version>=self.snapshots.length() || !key.available(self.snapshots.get(version).available) {return u32.MAX}
     let mut i:usize=0
     while i<self.reads.length() {
       let read=self.reads.get(i)
-      if read.version==version && read.key==key {return read.value}
+      if read.version==version && read.key.equal(key) {return read.value}
       i=i+1
     }
     if !self.collecting {return u32.MAX}
     let snapshot=self.snapshots.get(version)
     let position=run self.slot(&mut program.*,snapshot.base,snapshot.depth,key)
+    if position==u32.MAX {return u32.MAX}
     let value=run program.add(Flat.Load{slot:position})
     run self.reads.append(Read{version:version,key:key,value:value})
     return value
