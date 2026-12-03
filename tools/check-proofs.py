@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BEND_REVISION = "6180be5b21c4af6895395b27ad3cde026909364e"
@@ -36,27 +37,37 @@ def main():
     books = sorted((ROOT / "spike").glob("*.bend"))
     if not args.require_agreement:
         books.extend(sorted((ROOT / "base").glob("*.bend")))
-    for book in books:
-        for flag in ("--check-only", "--verdict"):
-            result = subprocess.run(
-                ["bun", bend / "bend2/main.ts", book, flag], env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            )
-            reason = OPEN_GOALS.get(book.name) if book.parent.name == "spike" else None
-            if not args.require_agreement and flag == "--verdict" and book == ROOT / "spike/erased.bend":
-                reason = "BendTT: out of scope:\n- cheat:"
-            if reason:
-                ok = (result.returncode == 1 and "SOME PROOFS FAIL" in result.stdout.splitlines()
-                      and reason in result.stdout)
-                if book.name == "erased.bend":
-                    ok = ok and "- main: a λ that uses a variable twice" in result.stdout
-            else:
-                ok = result.returncode == 0 and "ALL PROOFS CHECK" in result.stdout.splitlines()
-            status = ("rejected as expected" if reason else "accepted") if ok else "UNEXPECTED"
-            print(f"{book.relative_to(ROOT)} {flag}  {status}", flush=True)
-            if not ok:
-                print(result.stdout, file=sys.stderr)
-                failed = True
+    # Bend resolves only .bend imports. Stage Base from the same sources Tenet
+    # reads so modules such as uniform can import reply_bounds.tenet.
+    with tempfile.TemporaryDirectory(prefix="tenet-base-proof-") as directory:
+        staged = Path(directory)
+        for module in (ROOT / "base").iterdir():
+            if module.suffix in {".bend", ".tenet"}:
+                (staged / (module.stem + ".bend")).write_bytes(
+                    module.read_bytes().replace(b".tenet as", b".bend as")
+                )
+        for book in books:
+            source = staged / book.name if book.parent.name == "base" else book
+            for flag in ("--check-only", "--verdict"):
+                result = subprocess.run(
+                    ["bun", bend / "bend2/main.ts", source, flag], env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                reason = OPEN_GOALS.get(book.name) if book.parent.name == "spike" else None
+                if not args.require_agreement and flag == "--verdict" and book == ROOT / "spike/erased.bend":
+                    reason = "BendTT: out of scope:\n- cheat:"
+                if reason:
+                    ok = (result.returncode == 1 and "SOME PROOFS FAIL" in result.stdout.splitlines()
+                          and reason in result.stdout)
+                    if book.name == "erased.bend":
+                        ok = ok and "- main: a λ that uses a variable twice" in result.stdout
+                else:
+                    ok = result.returncode == 0 and "ALL PROOFS CHECK" in result.stdout.splitlines()
+                status = ("rejected as expected" if reason else "accepted") if ok else "UNEXPECTED"
+                print(f"{book.relative_to(ROOT)} {flag}  {status}", flush=True)
+                if not ok:
+                    print(result.stdout, file=sys.stderr)
+                    failed = True
     if args.tenet:
         tenet = args.tenet.resolve()
         env["TENET_BEND"] = str(bend)
