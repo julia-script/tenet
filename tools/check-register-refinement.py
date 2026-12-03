@@ -15,6 +15,48 @@ from eth.vm.message import Message
 from eth.vm.transaction_context import BaseTransactionContext
 
 
+def independent_image():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "spike/certificate"))
+    from lowering import Code, require, selector
+
+    body = Code()
+    methods = ("last()", "credit()", "current()", "advance(uint256)")
+    body.jump("bad", ("LT", "CALLDATASIZE", 4))
+    for name in methods:
+        body.jump(name, ("EQ", selector(name), ("SHR", 224, ("CALLDATALOAD", 0))))
+    body.reject()
+    for name in reversed(methods):
+        body.label(name)
+        require(body, ("EQ", "CALLDATASIZE", 36 if name == "advance(uint256)" else 4))
+        if name != "credit()":
+            body.jump("bad", "CALLVALUE")
+        if name == "advance(uint256)":
+            body.emit(("SLOAD", 0))
+            body.raw.append(0x80)  # Keep the pre-write value on the EVM stack.
+            body.emit(("CALLDATALOAD", 4))
+            body.emit("ADD")
+            body.emit(("SSTORE", 0))
+            body.emit(("SSTORE", 1))
+            body.emit("STOP")
+        elif name == "credit()":
+            body.emit(("SSTORE", 0, ("ADD", "CALLVALUE", ("SLOAD", 0))))
+            body.emit("STOP")
+        else:
+            body.emit(("MSTORE", 17, ("SLOAD", int(name == "last()"))))
+            body.emit(("RETURN", 17, 32))
+    runtime = body.image()
+    init = Code()
+    init.jump("bad", "CALLVALUE")
+    require(init, ("EQ", "CODESIZE", ("address", "end")))
+    init.emit(("CODECOPY", 23, ("address", "runtime"), len(runtime)))
+    init.emit(("RETURN", 23, len(runtime)))
+    init.reject()
+    init.label("runtime", False)
+    init.raw.extend(runtime)
+    init.label("end", False)
+    return init.image(), runtime
+
+
 def process(tool, arguments, success, diagnostic=None):
     command = subprocess.run([tool, *arguments], capture_output=True, text=True, timeout=90)
     if (command.returncode == 0) != success or (
@@ -119,7 +161,6 @@ def main():
         runtime = bytes.fromhex(candidate["deployedBytecode"].removeprefix("0x"))
         if not creation.endswith(runtime):
             raise ValueError("Register mutation fixture expects the embedded runtime at end of initcode")
-        prefix = creation[: -len(runtime)]
         init_file, run_file = directory / "init.bin", directory / "runtime.bin"
 
         def check(c, r, accept):
@@ -191,32 +232,39 @@ def main():
             "bytecode refinement rejected",
         )
 
-        for f in inputs:
-            changes = replay(f, creation, runtime)
-            if changes:
-                raise AssertionError(f"candidate disagrees with frozen Register frames {changes}")
-        kept = {0x54: 0, 0x55: 0}
-        equivalent = 0
-        pc = 0
-        while pc < len(runtime):
-            op = runtime[pc]
-            if op in kept:
-                # Replace one persistent access by its transient counterpart.
-                changed = runtime[:pc] + bytes([0x5C if op == 0x54 else 0x5D]) + runtime[pc + 1 :]
-                mutant = prefix + changed
-                if any(replay(f, mutant, changed) for f in inputs):
-                    check(mutant, changed, False)
-                    kept[op] += 1
-                else:
-                    equivalent += 1
-            pc += 1 + (op - 0x5F if 0x60 <= op <= 0x7F else 0)
-        if not all(kept.values()):
-            raise AssertionError("missing independently observable read or write mutation")
-        print(
-            f"Register: {sum(len(f['cases']) for f in inputs)} frozen Cancun frames replayed; "
-            f"{kept[0x54]} changed loads and {kept[0x55]} changed stores rejected, "
-            f"{equivalent} indistinguishable"
-        )
+        second = independent_image()
+        if runtime == second[1]:
+            raise AssertionError("independent Register layout matches emitter")
+        for label, (creation, runtime) in (("emitted", (creation, runtime)), ("hand-assembled", second)):
+            prefix = creation[: -len(runtime)]
+            check(creation, runtime, True)
+            for f in inputs:
+                changes = replay(f, creation, runtime)
+                if changes:
+                    raise AssertionError(f"candidate disagrees with frozen Register frames {changes}")
+            kept = {0x54: 0, 0x55: 0}
+            equivalent = 0
+            pc = 0
+            while pc < len(runtime):
+                op = runtime[pc]
+                if op in kept:
+                    # Replace one persistent access by its transient counterpart.
+                    changed = runtime[:pc] + bytes([0x5C if op == 0x54 else 0x5D]) + runtime[pc + 1 :]
+                    mutant = prefix + changed
+                    if any(replay(f, mutant, changed) for f in inputs):
+                        check(mutant, changed, False)
+                        kept[op] += 1
+                    else:
+                        equivalent += 1
+                pc += 1 + (op - 0x5F if 0x60 <= op <= 0x7F else 0)
+            if not all(kept.values()):
+                raise AssertionError("missing independently observable read or write mutation")
+            print(
+                f"{label} Register: {sum(len(f['cases']) for f in inputs)} frozen Cancun frames replayed; "
+                f"{kept[0x54]} changed loads and {kept[0x55]} changed stores rejected, "
+                f"{equivalent} indistinguishable"
+            )
+
 
 
 if __name__ == "__main__":
