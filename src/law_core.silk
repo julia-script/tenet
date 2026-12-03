@@ -1,0 +1,152 @@
+//! Render the exact kernel annotations and the non-Base definitions they use.
+import kernel { Book, Term, TermId }
+import syntax { equal }
+import silk.collections.slice { Slice }
+import surface_core { Claim, LawInspection }
+import kernel_export { statement }
+import kernel_text { FormatError }
+import kernel_slice { children }
+import artifact { hex }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+
+// Preserve the exported identifier inside terms; the obligation heading also
+// gives its authored spelling and the original module path.
+effect fn origin(out:&mut Bytes,title:&[u8],uris:&List<Bytes>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i:usize=0
+  let mut module:usize=0
+  if title.length>6 && equal(Slice.view(title,0,6),b"module") {
+    let mut j:usize=6
+    while j<title.length && title[j]>=48 && title[j]<=57 && module<uris.length() {
+      module=module*10+(u8.toUsize(title[j])-48)
+      j=j+1
+    }
+    if j>6 && j+4<=title.length && module<uris.length() && equal(Slice.view(title,j,4),b"_3a_") {i=j+4} else {module=0}
+  }
+  run out.append(uris.asSlice()[module].asSlice())
+  run out.append(b"::")
+  while i<title.length {
+    run out.append(Slice.view(title,i,1))
+    if title[i]==95 && i+1<title.length && title[i+1]==95 {i=i+1}
+    i=i+1
+  }
+}
+
+pub effect fn render(book:&Book,info:&LawInspection,uris:&List<Bytes>) -> Bytes ! FormatError | OutOfMemoryError ? &mut Allocator {
+  let mut out=run Bytes.copy(b"# Authenticated Base kernel book, SHA-256 ")
+  run hex(&mut out,&info.digest)
+  run out.append(b"\n")
+  let mut indices=List<usize>.make()
+  run indices.appendRepeated(usize.MAX,book.names.length())
+  let mut i:usize=0
+  while i<book.defs.length() {
+    indices.set(u32.toUsize(book.defs.get(i).name.index),i)
+    i=i+1
+  }
+  let mut unionDefs=List<bool>.make()
+  run unionDefs.appendRepeated(false,book.defs.length())
+  i=0
+  while i<info.obligations.length() {
+    let claim=&info.obligations.asSlice()[i]
+    let title=claim.title.asSlice()
+    let ty=run statement(book,claim.statement)
+    run out.append(b"\nobligation ")
+    run origin(&mut out,title,uris)
+    run out.append(b" [")
+    run out.append(title)
+    run out.append(b"] : ")
+    run out.append(ty.asSlice())
+    run out.append(b"\ndepends on")
+    let mut seen=List<bool>.make()
+    run seen.appendRepeated(false,book.terms.length())
+    let mut reached=List<bool>.make()
+    run reached.appendRepeated(false,book.defs.length())
+    let mut work=List<TermId>.make()
+    run work.append(claim.statement)
+    while work.length()!=0 {
+      let at=u32.toUsize(work.get(work.length()-1).index)
+      drop work.pop()
+      if seen.get(at) {continue}
+      seen.set(at,true)
+      let term=book.terms.get(at)
+      match term {
+        Term.Ref{name} => {
+          let id=u32.toUsize(name.index)
+          if id<info.base.length() && info.base.get(id) {continue}
+          let d=indices.get(id)
+          if d==usize.MAX {fail FormatError.ExpectedName}
+          if !reached.get(d) {
+            reached.set(d,true)
+            unionDefs.set(d,true)
+            run work.append(book.defs.get(d).annotation)
+            run work.append(book.defs.get(d).body)
+          }
+        }
+        _ => {run children(term,&mut work,false)}
+      }
+    }
+    let mut d:usize=0
+    while d<book.defs.length() {
+      if reached.get(d) {run out.append(b" ")
+        run out.append(book.names.asSlice()[u32.toUsize(book.defs.get(d).name.index)].asSlice())}
+      d=d+1
+    }
+    run out.append(b"\n")
+    i=i+1
+  }
+  run out.append(b"\n# Reached definitions\n")
+  i=0
+  while i<book.defs.length() {
+    if unionDefs.get(i) {
+      let def=book.defs.get(i)
+      let ty=run statement(book,def.annotation)
+      let body=run statement(book,def.body)
+      if def.opaque {run out.append(b"opaque ")}
+      run out.append(book.names.asSlice()[u32.toUsize(def.name.index)].asSlice())
+      run out.append(b" : ")
+      run out.append(ty.asSlice())
+      run out.append(b" =\n  ")
+      run out.append(body.asSlice())
+      run out.append(b"\n\n")
+    }
+    i=i+1
+  }
+  let end=out.length()
+  if end>=2 && out.asSlice()[end-2]==10 {out.truncate(end-1)}
+  return move out
+}
+
+pub effect fn importMetadata(book:&Book,metadata:&[u8],info:&mut LawInspection) -> ()
+  ! FormatError | OutOfMemoryError ? &mut Allocator {
+  run info.base.appendRepeated(false,book.names.length())
+  let mut at:usize=0
+  while at<metadata.length {
+    let mut end=at
+    while end<metadata.length && metadata[end]!=10 {end=end+1}
+    if end==at {at=end+1
+      continue}
+    let row=Slice.view(metadata,at,end-at)
+    if row.length<5 {fail FormatError.ExpectedName}
+    let base=equal(Slice.view(row,0,5),b"base ")
+    let mut sep:usize=4
+    if !base {
+      if !equal(Slice.view(row,0,4),b"law ") {fail FormatError.ExpectedName}
+      while sep<row.length && row[sep]!=32 {sep=sep+1}
+      if sep==row.length {fail FormatError.ExpectedName}
+    }
+    let target=Slice.view(row,sep+1,row.length-sep-1)
+    let mut d:usize=0
+    while d<book.defs.length() && !equal(book.names.asSlice()[u32.toUsize(book.defs.get(d).name.index)].asSlice(),target) {d=d+1}
+    if d==book.defs.length() {fail FormatError.ExpectedName}
+    let def=book.defs.get(d)
+    if base {info.base.set(u32.toUsize(def.name.index),true)} else {
+      let key=Slice.view(row,4,sep-4)
+      run info.obligations.append(Claim{title:run Bytes.copy(key),statement:def.body})
+    }
+    at=end+1
+  }
+}
