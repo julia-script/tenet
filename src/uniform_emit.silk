@@ -1,7 +1,8 @@
 //! Lower the closed scalar entry semantics to Cancun instructions.
 import evm as E { AssemblyError, Instruction, Label, Opcode }
-import pipeline { wordExpression }
-import uniform_semantics { Contract }
+import pipeline { arity, opcode }
+import flat { Flat, Fact, Operator }
+import uniform_semantics { Contract, Method, EMPTY_RESULT }
 import word { Word }
 import silk.collections.list { List }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -19,6 +20,107 @@ effect fn op(code:&mut List<Instruction>,kind:Opcode) -> () ! OutOfMemoryError ?
 effect fn branch(code:&mut List<Instruction>,label:Label) -> () ! OutOfMemoryError ? &mut Allocator {
   run code.append(Instruction.PushLabel{label:label})
   run op(&mut code.*,Opcode.Jumpi)
+}
+
+effect fn mark(live:&mut List<bool>,id:u32,limit:usize) -> () ! AssemblyError {
+  let i=u32.toUsize(id)
+  if i>=limit {fail AssemblyError.InvalidProgram}
+  live.set(i,true)
+}
+effect fn readLocal(code:&mut List<Instruction>,id:u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  run push(&mut code.*,32*u32.toUsize(id))
+  run op(&mut code.*,Opcode.Mload)
+}
+// Keep live SSA values in frame-private memory. A resumed read of an old
+// slot must survive any intervening store to the same physical location.
+effect fn action(m:&Method,code:&mut List<Instruction>) -> () ! AssemblyError | OutOfMemoryError ? &mut Allocator {
+  let p=&m.value
+  let n=p.nodes.length()
+  if n>2048 {fail AssemblyError.InvalidProgram}
+  let mut live=List<bool>.make()
+  run live.appendRepeated(false,n)
+  if m.result!=EMPTY_RESULT {run mark(&mut live,m.result,n)}
+  let mut i=n
+  while i>0 {
+    i=i-1
+    let used=live.get(i)
+    match p.nodes.get(i) {
+      Flat.Parameter{index} => {if u32.toUsize(index)>=p.parameters {fail AssemblyError.InvalidProgram}}
+      Flat.Constant{..} => {}
+      Flat.Environment{fact} => {if fact!=Fact.Value {fail AssemblyError.InvalidProgram}}
+      Flat.Load{slot} => {if used {run mark(&mut live,slot,i)}}
+      Flat.TransientLoad{slot} => {if used {run mark(&mut live,slot,i)}}
+      Flat.Store{slot,value} => {
+        live.set(i,true)
+        run mark(&mut live,slot,i)
+        run mark(&mut live,value,i)
+      }
+      Flat.TransientStore{slot,value} => {
+        live.set(i,true)
+        run mark(&mut live,slot,i)
+        run mark(&mut live,value,i)
+      }
+      Flat.Primitive{operator,arguments,count} => {
+        let at=u32.toUsize(arguments)
+        let num=u32.toUsize(count)
+        if num!=arity(operator) || at>p.operands.length() || num>p.operands.length()-at {fail AssemblyError.InvalidProgram}
+        let mut j:usize=0
+        while j<num {
+          if used {run mark(&mut live,p.operands.get(at+j),i)}
+          j=j+1
+        }
+      }
+      _ => {fail AssemblyError.InvalidProgram}
+    }
+  }
+  while i<n {
+    if live.get(i) {
+      let mut returns=true
+      match p.nodes.get(i) {
+        Flat.Parameter{index} => {
+          run push(&mut code.*,4+32*u32.toUsize(index))
+          run op(&mut code.*,Opcode.Calldataload)
+        }
+        Flat.Constant{value} => {run code.append(Instruction.Push{value:value})}
+        Flat.Environment{fact:_} => {run op(&mut code.*,Opcode.Callvalue)}
+        Flat.Load{slot} => {run readLocal(&mut code.*,slot)
+          run op(&mut code.*,Opcode.Sload)}
+        Flat.TransientLoad{slot} => {run readLocal(&mut code.*,slot)
+          run op(&mut code.*,Opcode.Tload)}
+        Flat.Store{slot,value} => {run readLocal(&mut code.*,value)
+          run readLocal(&mut code.*,slot)
+          run op(&mut code.*,Opcode.Sstore)
+          returns=false}
+        Flat.TransientStore{slot,value} => {run readLocal(&mut code.*,value)
+          run readLocal(&mut code.*,slot)
+          run op(&mut code.*,Opcode.Tstore)
+          returns=false}
+        Flat.Primitive{operator,arguments,count} => {
+          let at=u32.toUsize(arguments)
+          let num=u32.toUsize(count)
+          let shift=operator==Operator.ShiftLeft || operator==Operator.ShiftRight || operator==Operator.ShiftRightSigned
+          let mut j:usize=0
+          while j<num {
+            run readLocal(&mut code.*,p.operands.get(at+if shift {j} else {num-1-j}))
+            j=j+1
+          }
+          run op(&mut code.*,opcode(operator))
+        }
+        _ => {fail AssemblyError.InvalidProgram}
+      }
+      if returns {
+        run push(&mut code.*,i*32)
+        run op(&mut code.*,Opcode.Mstore)
+      }
+    }
+    i=i+1
+  }
+  if m.result==EMPTY_RESULT {run op(&mut code.*,Opcode.Stop)}
+  else {
+    run push(&mut code.*,32)
+    run push(&mut code.*,32*u32.toUsize(m.result))
+    run op(&mut code.*,Opcode.Return)
+  }
 }
 
 pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryError ? &mut Allocator {
@@ -55,12 +157,7 @@ pub effect fn lower(contract:&Contract) -> Image ! AssemblyError | OutOfMemoryEr
     run op(&mut code,Opcode.Eq)
     run op(&mut code,Opcode.Iszero)
     run branch(&mut code,rejected)
-    run wordExpression(&m.value,m.result,&mut code)
-    run push(&mut code,0)
-    run op(&mut code,Opcode.Mstore)
-    run push(&mut code,32)
-    run push(&mut code,0)
-    run op(&mut code,Opcode.Return)
+    run action(m,&mut code)
     i=i+1
   }
   let runtime=run E.assemble(&code)
