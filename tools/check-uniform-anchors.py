@@ -92,7 +92,7 @@ def state(corpus, key, address):
     return accounts.get(address, {})
 
 
-def mapping_paths(corpus, mapping):
+def mapping_paths(corpus, mapping, base_slots=None):
     if not mapping:
         return {}
     from eth_hash.auto import keccak
@@ -120,7 +120,7 @@ def mapping_paths(corpus, mapping):
     paths = {}
     for base, depth in mapping.items():
         for k in keys:
-            outer = slot(k, base)
+            outer = slot(k, base if base_slots is None else base_slots.get(base, base))
             if depth == 1:
                 paths[outer] = (base, k)
             else:
@@ -129,10 +129,13 @@ def mapping_paths(corpus, mapping):
     return paths
 
 
-def source_state(name, fields, account, mapping, paths, layout=None):
+def source_state(name, fields, account, mapping, paths, layout=None, constants=None):
     if layout is not None and not mapping:
         return data(name, *(word(value, bits) for value, bits in scalar_fields(layout, fields, account)))
     slots = {int(k, 16): int(v, 16) for k, v in account.get("storage", {}).items() if int(v, 16)}
+    for slot, expected in (constants or {}).items():
+        if (slot in slots or account.get("code")) and slots.pop(slot, 0) != expected:
+            raise ValueError(f"reference metadata at slot {slot} differs from the source constant")
     if account.get("transient"):
         raise ValueError("unexpected transient storage in persistent fixture")
     values = [data("None") if i in mapping else word(slots.pop(i, 0), 256) for i in range(fields)]
@@ -176,7 +179,7 @@ def owned_logs(corpus, case, pool):
     return result
 
 
-def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False):
+def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool, stipend=False, constants=None):
     if case["status"] not in ("success", "Revert", "WriteProtection"):
         raise ValueError("unsupported frame termination")
     if case["status"] == "WriteProtection" and (not case["static"] or blob(corpus, case["output"])):
@@ -189,7 +192,7 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     entered = state(corpus, case["at_entry"], address)
     funded = integer(entered, "balance")
     reverted = case["status"] != "success"
-    typed = lambda account: source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"))
+    typed = lambda account: source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"), constants)
     initial = "empty__state" if create else typed(entered)
     expected_state = typed(after)
     if reverted and (after.get("storage", {}) != before.get("storage", {}) or
@@ -268,6 +271,17 @@ def subject_frames(corpus):
     return targets, foreign
 
 
+def export_observer(tenet, original_file, source, book):
+    observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
+    original = original_file.read_text()
+    local = re.compile(r"(?m)^(import\s+)(\.{1,2}/[^\s]+)")
+    original = local.sub(lambda m: m[1] + str((original_file.parent / m[2]).resolve()), original)
+    observation = observer.read_text().replace("F.", "AnchorFrame.").replace("N.", "AnchorNumbers.")
+    source.write_text("import Tenet.Frame as AnchorFrame\nimport Tenet.Numbers as AnchorNumbers\n" +
+                      original + "\n" + observation)
+    subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--tenet", type=Path, required=True)
@@ -279,8 +293,10 @@ def main():
     args.add_argument("--fields", type=int, required=True)
     args.add_argument("--stipend", action="store_true",
                       help="require every CALL to deliver exactly 2300 gas and expose the fixed policy in its checked request")
-    args.add_argument("--mapping", action="append", default=[], metavar="FIELD:DEPTH",
-                      help="address mapping slot and nesting depth")
+    args.add_argument("--mapping", action="append", default=[], metavar="FIELD:DEPTH[:PHYSICAL_SLOT]",
+                      help="logical field number and nesting depth; an optional physical mapping slot locates reference state")
+    args.add_argument("--constant-slot", action="append", default=[], metavar="SLOT:VALUE",
+                      help="verify a stored reference constant represented by a source view")
     config = args.parse_args()
     tenet = config.tenet.resolve()
     with gzip.open(config.corpus) as f:
@@ -291,25 +307,27 @@ def main():
     if expected_source and hashlib.sha256(config.source.read_bytes()).hexdigest() != expected_source:
         raise ValueError("candidate Tenet source differs from the frozen Solidity control")
     cases, foreign = subject_frames(corpus)
-    mapping = dict(tuple(map(int, pair.split(":"))) for pair in config.mapping)
+    mapping, base_slots = {}, {}
+    for spec in config.mapping:
+        values = tuple(int(x, 0) for x in spec.split(":"))
+        if len(values) not in (2, 3) or values[0] in mapping:
+            raise ValueError(f"invalid or repeated mapping {spec}")
+        field, depth = values[:2]
+        mapping[field] = depth
+        base_slots[field] = values[2] if len(values) == 3 else field
+    constants = {int(slot, 0): int(value, 0) for slot, value in
+                 (spec.split(":") for spec in config.constant_slot)}
     if any(k < 0 or k >= config.fields or depth not in (1,2) for k,depth in mapping.items()):
         raise ValueError("invalid mapping schema")
-    paths = mapping_paths(corpus, mapping)
+    paths = mapping_paths(corpus, mapping, base_slots)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
         source = Path(d) / "anchored.tenet"
-        observer = Path(__file__).resolve().parent / "fixtures/uniform-receipt.tenet"
-        original = config.source.read_text()
-        local = re.compile(r"(?m)^(import\s+)(\.{1,2}/[^\s]+)")
-        original = local.sub(lambda m: m[1] + str((config.source.parent / m[2]).resolve()), original)
-        observation = observer.read_text().replace("F.", "AnchorFrame.").replace("N.", "AnchorNumbers.")
-        source.write_text("import Tenet.Frame as AnchorFrame\nimport Tenet.Numbers as AnchorNumbers\n" +
-                          original + "\n" + observation)
-        subprocess.run([tenet, "prove", "--verdict", source, "-o", book], check=True)
+        export_observer(tenet, config.source, source, book)
         pool = BytePool()
         with book.open("a") as out:
             for i, case in enumerate(cases):
-                goal = proposition(corpus,i,case,config.state,config.fields,mapping,paths,pool,config.stipend)
+                goal = proposition(corpus,i,case,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
                 pool.flush(out)
                 out.write(goal)
         subprocess.run([tenet, "kernel", book], check=True)
@@ -318,7 +336,7 @@ def main():
             wrong = Path(d) / "wrong-policy.bendtt"
             wrong.write_bytes(book.read_bytes())
             with wrong.open("a") as out:
-                goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,False)
+                goal = proposition(corpus,len(cases),case,config.state,config.fields,mapping,paths,pool,False,constants)
                 pool.flush(out)
                 out.write(goal)
             rejected = subprocess.run([tenet, "kernel", wrong], capture_output=True, text=True)
@@ -334,7 +352,7 @@ def main():
             changed["output"] = hashlib.sha256(raw).hexdigest()
             corpus["blobs"][changed["output"]] = raw.hex()
             with book.open("a") as out:
-                goal = proposition(corpus,len(cases),changed,config.state,config.fields,mapping,paths,pool,config.stipend)
+                goal = proposition(corpus,len(cases),changed,config.state,config.fields,mapping,paths,pool,config.stipend,constants)
                 pool.flush(out)
                 out.write(goal)
             rejected = subprocess.run([tenet, "kernel", book], capture_output=True, text=True)
