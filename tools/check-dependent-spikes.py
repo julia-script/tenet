@@ -37,33 +37,37 @@ def main():
     offline.pop("TENET_BEND", None)
     with tempfile.TemporaryDirectory() as work:
         d = Path(work)
-        source = ROOT / "spike/transition.bend"
-        run([tenet, "prove", "--check-only", source], d, offline)
-        native = d / "native.bendtt"
-        reference = d / "reference.bendtt"
-        run([tenet, "prove", "--verdict", source, "-o", native], d)
-        run([*frontend, source, "-o", reference], d)
-        run([*pinned, reference], d)
-        got, expected = definitions(native), definitions(reference)
-        roots = {name.replace("_", "__") for name in re.findall(
-            r"^(?:def|type|law) ([\w.]+)", source.read_text(), re.M)}
-        assert roots <= expected.keys() <= got.keys()
-        # Comparing bodies under binders covers each arithmetic lemma and the
-        # full original theorem. Both kernels must check every added equality.
-        equalities = []
-        for i, (key, (ty, body)) in enumerate(expected.items()):
-            equalities.append(f"same{i} : {{{got[key][1].strip()} == {body.strip()} : {ty}}} =\n  {{==}}")
-        equivalent = d / "equivalent.bendtt"
-        equivalent.write_text(native.read_text() + "\n\n".join(equalities) + "\n")
-        run([tenet, "kernel", equivalent], d)
-        run([*pinned, equivalent], d)
-        negative = d / "negative.bend"
-        bad = source.read_text().replace("LE.succ(a1, b1, h)", "match h:")
-        assert bad != source.read_text()
-        negative.write_text(bad)
-        run([tenet, "prove", "--check-only", negative], d, offline, "rejected LE.succ")
-        run([*frontend, negative, "--check-only"], d, rejected="LE.succ")
-        print(f"{source.name}: {len(roots)} named roots and {len(equalities)} checked definition equalities")
+        for filename, replacing, replacement, blame in [
+            ("transition.bend", "LE.succ(a1, b1, h)", "match h:", "LE.succ"),
+            ("chain.bend", "Both{LE.gift(g, owed, bal, inv), same}", "Both{same, inv}", "gift__good"),
+        ]:
+            source = ROOT / "spike" / filename
+            run([tenet, "prove", "--check-only", source], d, offline)
+            native = d / "native.bendtt"
+            reference = d / "reference.bendtt"
+            run([tenet, "prove", "--verdict", source, "-o", native], d)
+            run([*frontend, source, "-o", reference], d)
+            run([*pinned, reference], d)
+            got, expected = definitions(native), definitions(reference)
+            roots = {name.replace("_", "__") for name in re.findall(
+                r"^(?:def|type|law) ([\w.]+)", source.read_text(), re.M)}
+            assert roots <= expected.keys() <= got.keys()
+            # Comparing bodies under binders covers each arithmetic lemma and the
+            # full original theorem. Both kernels must check every added equality.
+            equalities = []
+            for i, (key, (ty, body)) in enumerate(expected.items()):
+                equalities.append(f"same{i} : {{{got[key][1].strip()} == {body.strip()} : {ty}}} =\n  {{==}}")
+            equivalent = d / "equivalent.bendtt"
+            equivalent.write_text(native.read_text() + "\n\n".join(equalities) + "\n")
+            run([tenet, "kernel", equivalent], d)
+            run([*pinned, equivalent], d)
+            negative = d / "negative.bend"
+            bad = source.read_text().replace(replacing, replacement)
+            assert bad != source.read_text()
+            negative.write_text(bad)
+            run([tenet, "prove", "--check-only", negative], d, offline, "rejected " + blame)
+            run([*frontend, negative, "--check-only"], d, rejected=blame.replace("__", "_"))
+            print(f"{source.name}: {len(roots)} named roots and {len(equalities)} checked definition equalities")
 
 
 if __name__ == "__main__":
