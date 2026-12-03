@@ -2,7 +2,9 @@
 import kernel { Book, NameId, Quantity, Term, TermId }
 import syntax { equal }
 import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
 import silk.num.usize
 
 pub fn lookupName(b:&Book,key:&[u8]) -> usize {
@@ -66,6 +68,26 @@ pub effect fn apply(b:&mut Book,f:TermId,args:&[TermId],erased:usize) -> TermId 
 }
 pub effect fn call(b:&mut Book,key:&[u8],args:&[TermId],erased:usize) -> TermId ! OutOfMemoryError ? &mut Allocator {
   let f=run reference(&mut b.*,key)
+  // Named functions can require a copyable argument, notably proof-producing
+  // arithmetic. Recover those markers from the already elaborated telescope.
+  let name=lookupName(&b.*,key)
+  let mut j=b.defs.length()
+  while j>0 {
+    j=j-1
+    let d=b.defs.get(j)
+    if u32.toUsize(d.name.index)!=name {continue}
+    let mut ty=d.annotation
+    let mut result=f
+    let mut i:usize=0
+    while i<args.length {
+      if let Term.All{quantity,domain:_,codomain}=b.terms.get(u32.toUsize(ty.index)) {
+        result=run add(&mut b.*,Term.App{quantity:quantity,function:result,argument:args[i]})
+        ty=codomain
+      } else {return run apply(&mut b.*,result,Slice.view(args,i,args.length-i),0)}
+      i=i+1
+    }
+    return result
+  }
   return run apply(&mut b.*,f,args,erased)
 }
 pub effect fn nat(b:&mut Book,n:usize) -> TermId ! OutOfMemoryError ? &mut Allocator {
@@ -76,4 +98,21 @@ pub effect fn nat(b:&mut Book,n:usize) -> TermId ! OutOfMemoryError ? &mut Alloc
     i=i+1
   }
   return value
+}
+
+pub effect fn literalSelector(b:&mut Book,bytes:&[u8;4]) -> TermId ! OutOfMemoryError ? &mut Allocator {
+  let yes=run constructor(&mut b.*,b"True",&[])
+  let no=run constructor(&mut b.*,b"False",&[])
+  let mut result=run constructor(&mut b.*,b"WNil",&[])
+  let mut i:usize=0
+  while i<4 {
+    let mut mask:u8=128
+    while mask!=0 {
+      let bit=if bytes[i]/mask%2==1 {yes} else {no}
+      result=run constructor(&mut b.*,b"WCon",&[bit,result])
+      mask=mask/2
+    }
+    i=i+1
+  }
+  return result
 }
