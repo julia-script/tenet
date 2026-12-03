@@ -80,3 +80,8 @@ def load_word(-T: Data,bs: F.Bytes,k: N.U256 -> F.Bytes -> Maybe<&2,T>) -> Maybe
   word(T,pad_word(bs),k)
 def load_account(-T: Data,bs: F.Bytes,k: F.Address -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
   load_word(T,bs,w => rest => k(N.Word.low(160n,N.U256.num(w)),rest))
+
+def receive(-T: Data,input: F.Bytes,empty: T,methods: F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
+  match input:
+    case Nil{}: Some{empty}
+    case Con{head,tail}: methods(Con{head,tail})
