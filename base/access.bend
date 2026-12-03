@@ -29,6 +29,10 @@ def require_le(-S: Data,+lo: N.U256,+hi: N.U256,reason: F.Bytes) -> C.Tx(S,W.Bou
 def require(-S: Data,test: Frame -> S -> Bool,reason: F.Bytes) -> C.Tx(S,Unit):
   C.Tx.bind(S,Bool,Unit,inspect(S,Bool,test),ok => U.guard(S,Unit,ok,reason,C.Tx.pure(S,Unit,Unit{})))
 
+# Both expressions see the same active frame and state. Neither read yields or writes.
+def require_from(-S: Data,test: Frame -> S -> Bool,reason: Frame -> S -> F.Bytes) -> C.Tx(S,Unit):
+  C.Tx.bind(S,F.Bytes,Unit,inspect(S,F.Bytes,reason),why => require(S,test,why))
+
 def fit(-S: Data,checked: W.GuardedWord) -> C.Tx(S,N.U256):
   match checked:
     case W.GuardedWord{result,ok}: U.guard(S,N.U256,ok,R.panic(),C.Tx.pure(S,N.U256,result))

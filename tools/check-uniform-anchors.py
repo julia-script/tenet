@@ -129,7 +129,34 @@ def mapping_paths(corpus, mapping, base_slots=None):
     return paths
 
 
-def source_state(name, fields, account, mapping, paths, layout=None, constants=None):
+def check_scalar_projection(specs, fields, mapping, base_slots, constants):
+    if not specs:
+        return
+    expected = {str(i) for i in range(fields) if i not in mapping}
+    if set(specs) != expected:
+        raise ValueError("each scalar field needs an explicit reference source")
+    occupied = list(base_slots.values()) + list(constants)
+    masks = {}
+    for spec in specs.values():
+        if not 1 <= spec["bits"] <= 256:
+            raise ValueError("invalid scalar projection width")
+        if set(spec) == {"slot", "bits"} and spec["slot"] >= 0:
+            occupied.append(spec["slot"])
+        elif set(spec) == {"slot", "offset", "bits"}:
+            slot, offset, bits = (spec[k] for k in ("slot", "offset", "bits"))
+            if slot < 0 or offset < 0 or offset+bits > 256:
+                raise ValueError("invalid packed scalar projection")
+            mask = ((1 << bits)-1) << offset
+            if masks.get(slot,0) & mask:
+                raise ValueError("overlapping packed fields in the reference projection")
+            masks[slot] = masks.get(slot,0) | mask
+        elif set(spec) != {"immutableOffsets", "bits"} or not spec["immutableOffsets"]:
+            raise ValueError("invalid scalar slot or immutable projection")
+    if len(occupied) != len(set(occupied)) or set(occupied) & masks.keys():
+        raise ValueError("overlapping physical fields in the reference projection")
+
+
+def source_state(name, fields, account, mapping, paths, layout=None, constants=None, scalar_specs=None, code=b""):
     if layout is not None and not mapping:
         return data(name, *(word(value, bits) for value, bits in scalar_fields(layout, fields, account)))
     slots = {int(k, 16): int(v, 16) for k, v in account.get("storage", {}).items() if int(v, 16)}
@@ -138,7 +165,34 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
             raise ValueError(f"reference metadata at slot {slot} differs from the source constant")
     if account.get("transient"):
         raise ValueError("unexpected transient storage in persistent fixture")
-    values = [data("None") if i in mapping else word(slots.pop(i, 0), 256) for i in range(fields)]
+    values = []
+    for i in range(fields):
+        if i in mapping:
+            values.append(data("None"))
+            continue
+        spec = (scalar_specs or {}).get(str(i), {"slot": i, "bits": 256})
+        if set(spec) == {"slot", "bits"}:
+            value = slots.pop(spec["slot"], 0)
+        elif set(spec) == {"slot", "offset", "bits"}:
+            slot, offset, bits = (spec[k] for k in ("slot", "offset", "bits"))
+            mask = (1 << bits)-1
+            value = (slots.get(slot,0) >> offset) & mask
+            remaining = slots.get(slot,0) & ~(mask << offset)
+            if remaining:
+                slots[slot] = remaining
+            else:
+                slots.pop(slot,None)
+        elif set(spec) == {"immutableOffsets", "bits"}:
+            offsets = spec["immutableOffsets"]
+            if not offsets or any(at < 0 or (code and at + 32 > len(code)) for at in offsets):
+                raise ValueError("invalid Solidity immutable reference")
+            copies = {int.from_bytes(code[at:at + 32], "big") for at in offsets}
+            if len(copies) != 1:
+                raise ValueError("Solidity immutable copies disagree in deployed code")
+            value = copies.pop()
+        else:
+            raise ValueError(f"unknown scalar projection for field {i}")
+        values.append(word(value, spec["bits"]))
     for index, value in sorted(slots.items()):
         if index not in paths:
             raise ValueError(f"missing declared mapping preimage for storage slot {index:#x}")
@@ -192,7 +246,11 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     entered = state(corpus, case["at_entry"], address)
     funded = integer(entered, "balance")
     reverted = case["status"] != "success"
-    typed = lambda account: source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"), constants)
+    def typed(account):
+        code = blob(corpus, account["code"]) if corpus.get("projectedScalars") and account.get("code") else b""
+        return source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"),
+                            constants, corpus.get("projectedScalars"), code)
+
     initial = "empty__state" if create else typed(entered)
     expected_state = typed(after)
     if reverted and (after.get("storage", {}) != before.get("storage", {}) or
@@ -319,6 +377,7 @@ def main():
                  (spec.split(":") for spec in config.constant_slot)}
     if any(k < 0 or k >= config.fields or depth not in (1,2) for k,depth in mapping.items()):
         raise ValueError("invalid mapping schema")
+    check_scalar_projection(corpus.get("projectedScalars"), config.fields, mapping, base_slots, constants)
     paths = mapping_paths(corpus, mapping, base_slots)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
         book = Path(d) / "anchors.bendtt"
