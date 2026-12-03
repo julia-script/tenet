@@ -8,6 +8,22 @@ import subprocess
 import tempfile
 
 
+def check(binary, root, mode, valid, rejected=None):
+    env = os.environ.copy()
+    env.pop("TENET_BEND", None)
+    if mode == "--check-only":
+        env["PATH"] = "/nonexistent"
+    result = subprocess.run([binary, "prove", mode, root], env=env, capture_output=True, text=True)
+    diagnostic = result.stdout + result.stderr
+    if valid:
+        if result.returncode or "ALL PROOFS CHECK" not in diagnostic:
+            raise RuntimeError(diagnostic)
+    elif result.returncode != 1 or "SOME PROOFS FAIL" not in diagnostic:
+        raise RuntimeError(f"expected a native proof rejection: {diagnostic}")
+    elif rejected and f"native type check rejected {rejected}\n" not in diagnostic:
+        raise RuntimeError(f"expected rejection at {rejected}: {diagnostic}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tenet", type=Path, required=True)
@@ -19,21 +35,8 @@ def main():
             shutil.copyfile(fixture / f"{name}.tenet", case / f"{name}.tenet")
         root = case / "PROOF.tenet"
 
-        def check(mode, valid):
-            env = os.environ.copy()
-            env.pop("TENET_BEND", None)
-            if mode == "--check-only":
-                env["PATH"] = "/nonexistent"
-            result = subprocess.run([binary, "prove", mode, root], env=env, capture_output=True, text=True)
-            diagnostic = result.stdout + result.stderr
-            if valid:
-                if result.returncode or "ALL PROOFS CHECK" not in diagnostic:
-                    raise RuntimeError(diagnostic)
-            elif result.returncode != 1 or "SOME PROOFS FAIL" not in diagnostic:
-                raise RuntimeError(f"expected a native proof rejection: {diagnostic}")
-
-        check("--check-only", True)
-        check("--verdict", True)
+        check(binary, root, "--check-only", True)
+        check(binary, root, "--verdict", True)
         mutations = [
             ("contract", "do Tx<Box,Unit>: return Unit{}", "do Tx<Box,Unit>:\n      self.value := 1"),
             ("LAWS", "first.value == last.value", "Word.inc(256n,first.value) == last.value"),
@@ -47,10 +50,26 @@ def main():
                 raise ValueError(f"mutation site changed in {filename}")
             path.write_text(original.replace(old, new))
             try:
-                check("--check-only", False)
+                check(binary, root, "--check-only", False)
             except RuntimeError as failure:
                 raise RuntimeError(f"{filename} mutation {old!r}: {failure}") from failure
             path.write_text(original)
+    vault = Path(__file__).resolve().parents[1] / "examples/vault/UNIFORM_PROOF.tenet"
+    check(binary, vault, "--check-only", True)
+    check(binary, vault, "--verdict", True)
+    with tempfile.TemporaryDirectory(prefix="tenet-vault-accounting-") as temp:
+        case = Path(temp)
+        for source in (vault, vault.with_name("LAWS.tenet"), vault.with_name("vault.tenet")):
+            shutil.copyfile(source, case / source.name)
+        contract = case / "vault.tenet"
+        original = contract.read_text()
+        writes = "self.deposits[who] := new\n      self.owed          := all"
+        swapped = "self.deposits[who] := all\n      self.owed          := new"
+        if original.count(writes) != 1:
+            raise ValueError("vault deposit writes changed")
+        contract.write_text(original.replace(writes, swapped))
+        check(binary, case / vault.name, "--check-only", False, rejected="deposited")
+    print("Both kernels accepted the original vault proofs. Swapping its deposit writes failed at deposited.")
     print("Both kernels accepted the structured laws; four invalid variants were rejected.")
 
 
