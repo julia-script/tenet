@@ -27,7 +27,8 @@ import silk.crypto.sha2 { Sha256 }
 import match_domains as MatchDomains { Domain }
 import views as Views { Contract, SourceError }
 import console { write }
-import syntax { equal }
+import syntax as Syntax { equal, Diagnostic }
+import decimal { number }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
@@ -93,7 +94,26 @@ fn contains(text:&[u8],part:&[u8]) -> bool {
   return false
 }
 
-struct Snapshots { properties:List<Declaration>, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
+struct Snapshots { holeNotes:Bytes, properties:List<Declaration>, contracts: List<Contract>, indices: List<usize>, hashes: List<[u8; 32]>, laws: Bytes }
+
+effect fn sourceNotes(file:&Path,source:&[u8],notes:&mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  if !contains(source,b"?") {return}
+  let mut diagnostics=List<Diagnostic>.make()
+  let syntax=run Syntax.parse(source,&mut diagnostics)
+  let mut i:usize=0
+  while i<syntax.holes.length() {
+    let hole=syntax.holes.get(i)
+    run notes.append(file.rawBytes())
+    run notes.append(b":")
+    run number(&mut notes.*,hole.line)
+    run notes.append(b":")
+    run number(&mut notes.*,hole.column)
+    run notes.append(b": unfilled proof hole ")
+    run notes.append(Slice.view(source,hole.start,hole.end-hole.start))
+    run notes.append(b"\n")
+    i=i+1
+  }
+}
 
 effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Path, build: bool) -> bool
   ! FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
@@ -114,6 +134,7 @@ effect fn snapshot(files: &mut List<Path>, inputs: &mut Snapshots, scratch: &Pat
         return false }
     }
     let original=content.asSlice()
+    run sourceNotes(&file,original,&mut inputs.holeNotes)
     run inputs.hashes.append(Sha256.hash(original))
     run Artifact.lawHashes(original, index, &mut inputs.laws)
     let mut prepared=Bytes.make()
@@ -333,7 +354,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   ! AtomicWriteError | FileError | OutOfMemoryError | ProcessError | HostInputError | WriterError ? &mut FileSystem | &mut HostInput | &mut Allocator {
   let mut files = List<Path>.make()
   run files.append(run Path.fromBytes(source.rawBytes()))
-  let mut inputs = Snapshots { properties:List<Declaration>.make(), contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
+  let mut inputs = Snapshots { holeNotes:Bytes.make(), properties:List<Declaration>.make(), contracts: List<Contract>.make(), indices: List<usize>.make(), hashes: List<[u8; 32]>.make(), laws: Bytes.make() }
   let mut lawsIndex: usize = 0
   if !(run snapshot(&mut files, &mut inputs, scratch,build)) { return 1 }
   if ends(source.rawBytes(), b"/PROOF.tenet") {
@@ -374,6 +395,7 @@ effect fn verify(scratch: &Path, dir: &Path, source: &Path, output: &Option<Path
   let nativeBookText=match move run checkedModule(scratch,dir,b"module0",verdict,build,allowUnsafe,&mut trustState) {
     Option<Bytes>.Some{value} => move value
     Option<Bytes>.None => {
+      run write(inputs.holeNotes.asSlice(),true)
       let mut i:usize=0
       while i<files.length() {
         let module=run name(i)

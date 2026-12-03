@@ -125,6 +125,28 @@ def main():
             run([tenet, "prove", "--check-only", negative], d, offline, "rejected " + name)
             run([*frontend, negative, "--check-only"], d, rejected=name)
 
+        for filename, names in [
+            ("dao.bend", ("at_the_call", "after_the_call")),
+            ("twice.bend", ("second_payment",)),
+        ]:
+            source = ROOT / "spike" / filename
+            lines = source.read_text().splitlines()
+            output = run([tenet, "prove", "--check-only", source], d, offline, "unfilled proof hole")
+            for name in names:
+                token = "?" + name
+                line, column = next((n, row.index(token) + 1) for n, row in enumerate(lines, 1) if token in row)
+                assert f"{source}:{line}:{column}: unfilled proof hole {token}" in output, output
+            run([*frontend, source, "--check-only"], d, rejected="?" + names[0])
+
+        imported = d / "unfinished.bend"
+        imported.write_bytes(b'import Base\r\n# ?comment\r\ndef label() -> String: "?quoted"\r\n'
+                             b'def outstanding() -> Nat: ?unfinished\r\n')
+        importer = d / "importer.bend"
+        importer.write_text("import ./unfinished.bend as Other\ndef root() -> Nat: Other.outstanding()\n")
+        output = run([tenet, "prove", "--check-only", importer], d, offline, "?unfinished")
+        assert f"{imported}:4:27: unfilled proof hole ?unfinished" in output, output
+        assert output.count("unfilled proof hole") == 1, output
+
     print("Both kernels checked the original monad, polymorphic do-blocks, yield state and both reply outcomes.")
 
 
