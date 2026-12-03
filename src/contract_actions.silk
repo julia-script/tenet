@@ -136,15 +136,36 @@ effect fn result(b:&mut Book,ctx:&Context<'_>,c:&mut Cursor<'_>,locals:&List<Spa
     return run call(&mut b.*,b"chain_3a_Tx.pure",&[ctx.state,ctx.bytes,nil],2)
   }
   let ty=CS.bytes(ctx.source,m.result)
-  let value=if ABI.dynamic(ty) {
-    let name=run CS.ident(&mut c.*)
-    let mut j:usize=0
-    while j<m.args.length() && !equal(CS.bytes(ctx.source,name),CS.bytes(ctx.source,m.args.get(j).name)) {j=j+1}
-    if j==m.args.length() || !equal(ty,CS.bytes(ctx.source,m.args.get(j).typeName)) {fail ContractError.Unsupported}
-    run variable(&mut b.*,locals.length()-j-1+2)
-  } else {run expression(&mut b.*,&mut c.*,ctx,locals,2,0)}
+  let mut output=nil
+  if ty.length!=0 && ty[0]==40 {
+    let mut types=Cursor{source:ctx.source,at:m.result.start+1,end:m.result.end}
+    run CS.need(&mut c.*,b"(")
+    let mut values=List<TermId>.make()
+    let mut names=List<Span>.make()
+    while true {
+      run names.append(run CS.ident(&mut types))
+      run values.append(run expression(&mut b.*,&mut c.*,ctx,locals,2,0))
+      if CS.take(&mut types,b")") {break}
+      run CS.need(&mut types,b",")
+      run CS.need(&mut c.*,b",")
+    }
+    run CS.need(&mut c.*,b")")
+    let mut i=values.length()
+    while i>0 {
+      i=i-1
+      output=run ABI.output(&mut b.*,CS.bytes(ctx.source,names.get(i)),values.get(i),output)
+    }
+  } else {
+    let value=if ABI.dynamic(ty) {
+      let name=run CS.ident(&mut c.*)
+      let mut j:usize=0
+      while j<m.args.length() && !equal(CS.bytes(ctx.source,name),CS.bytes(ctx.source,m.args.get(j).name)) {j=j+1}
+      if j==m.args.length() || !equal(ty,CS.bytes(ctx.source,m.args.get(j).typeName)) {fail ContractError.Unsupported}
+      run variable(&mut b.*,locals.length()-j-1+2)
+    } else {run expression(&mut b.*,&mut c.*,ctx,locals,2,0)}
+    output=run ABI.output(&mut b.*,ty,value,nil)
+  }
   run CS.done(&mut c.*)
-  let output=run ABI.output(&mut b.*,ty,value,nil)
   return run inspect(&mut b.*,ctx,output,ctx.bytes)
 }
 effect fn boundArguments(b:&mut Book,row:&mut Cursor<'_>,ctx:&Context<'_>,locals:&List<Span>) -> [TermId;2]
@@ -252,10 +273,10 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
     let stateType=run CS.ident(&mut c)
     if !equal(CS.bytes(source,stateType),CS.bytes(source,contract)) {fail ContractError.Syntax}
     run CS.need(&mut c,b",")
-    let res=run CS.ident(&mut c)
+    let res=run CS.resultType(&mut c)
     let unit=equal(CS.bytes(source,res),b"Unit")
-    if (!unit && ABI.spelling(CS.bytes(source,res)).length==0) || (m.result.start==m.result.end && !unit) ||
-      (m.result.start!=m.result.end && !equal(CS.bytes(source,res),CS.bytes(source,m.result))) {fail ContractError.Syntax}
+    if (!unit && source[res.start]!=40 && ABI.spelling(CS.bytes(source,res)).length==0) || (m.result.start==m.result.end && !unit) ||
+      (m.result.start!=m.result.end && !CS.sameType(source,res,m.result)) {fail ContractError.Syntax}
     run CS.need(&mut c,b">:")
     run CS.done(&mut c)
     let nil=run constructor(&mut b.*,b"Nil",&[])
@@ -303,15 +324,17 @@ pub effect fn body(b:&mut Book,source:&[u8],tree:&Syntax,m:&Member,state:TermId,
           if equal(CS.bytes(source,locals.get(j)),CS.bytes(source,name)) {fail ContractError.Duplicate}
           j=j+1
         }
-        run CS.need(&mut row,b":")
-        run CS.need(&mut row,b"U256")
-        if CS.take(&mut row,b".LE") {
-          run steps.append(run proofStep(&mut b.*,&mut row,&ctx,&locals,q))
-          run locals.append(name)
-          i=i+1
-          continue
+        if !CS.take(&mut row,b"=") {
+          run CS.need(&mut row,b":")
+          run CS.need(&mut row,b"U256")
+          if CS.take(&mut row,b".LE") {
+            run steps.append(run proofStep(&mut b.*,&mut row,&ctx,&locals,q))
+            run locals.append(name)
+            i=i+1
+            continue
+          }
+          run CS.need(&mut row,b"<-")
         }
-        run CS.need(&mut row,b"<-")
         let value=run expression(&mut b.*,&mut row,&ctx,&locals,2,0)
         run CS.done(&mut row)
         let read=run inspect(&mut b.*,&ctx,value,ctx.word)
