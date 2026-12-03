@@ -200,7 +200,7 @@ def check_scalar_projection(specs, fields, mapping, base_slots, constants):
         raise ValueError("overlapping physical fields in the reference projection")
 
 
-def source_state(name, fields, account, mapping, paths, layout=None, constants=None, scalar_specs=None, code=b"", key_widths=None, leaf_types=None):
+def source_state(name, fields, account, mapping, paths, layout=None, constants=None, scalar_specs=None, code=b"", key_widths=None, leaf_types=None, positions=None):
     if layout is not None and not mapping and not scalar_specs:
         return data(name, *(word(value, bits) for value, bits in scalar_fields(layout, fields, account)))
     slots = {int(k, 16): int(v, 16) for k, v in account.get("storage", {}).items() if int(v, 16)}
@@ -235,14 +235,21 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
         values.append(data("access_3a_TransientSlot", encoded) if "transient" in spec else encoded)
     if transient:
         raise ValueError("unaccounted reference transient storage")
-    typed_entries = {field: [] for field in leaf_types or {}}
+    typed_entries = {field: {} for field in leaf_types or {}}
     for index, value in sorted(slots.items()):
+        if positions and index in positions:
+            path, offset, _ = positions[index]
+            base, keys = path[0], tuple(path[1:])
+            if isinstance(leaf_types[base], uniform_map_values.Record):
+                typed_entries[base].setdefault(keys, {})[offset] = value
+            else:
+                typed_entries[base][keys] = value
+            continue
         if index not in paths:
             raise ValueError(f"missing declared mapping preimage for storage slot {index:#x}")
         base, *keys = paths[index]
         if base in typed_entries:
-            typed_entries[base].append((keys, value))
-            continue
+            raise ValueError("storage word is outside the declared mapping value layout")
         widths = (key_widths or {}).get(base, [160] * len(keys))
         words = [word(k, n) for k, n in zip(keys, widths)]
         args = [values[base], *words, word(value, 256)]
@@ -256,7 +263,7 @@ def source_state(name, fields, account, mapping, paths, layout=None, constants=N
             args = ["+" + natural(n) for n in widths] + args
         values[base] = applications(action, *args)
     for field, entries in typed_entries.items():
-        values[field] = uniform_map_values.trie(entries, key_widths[field], leaf_types[field], word, natural, data, applications)
+        values[field] = uniform_map_values.trie(entries.items(), key_widths[field], leaf_types[field], word, natural, data, applications)
     return data(name, *values)
 
 
@@ -301,7 +308,8 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
     funded = integer(entered, "balance")
     reverted = case["status"] != "success"
     leaves = corpus.get("leafTypes", {})
-    if leaves and uniform_map_values.padding(before, paths, leaves) != uniform_map_values.padding(after, paths, leaves):
+    positions = corpus.get("mapPositions")
+    if positions and uniform_map_values.padding(before, positions) != uniform_map_values.padding(after, positions):
         raise ValueError("changed unused bits in a typed mapping slot")
     physical = corpus.get("bankedLayout")
     if physical and physical.padding(before) != physical.padding(after):
@@ -311,7 +319,7 @@ def proposition(corpus, idx, case, state_name, field_count, mapping, paths, pool
             return physical.state(state_name, account, data, word)
         code = blob(corpus, account["code"]) if corpus.get("projectedScalars") and account.get("code") else b""
         return source_state(state_name, field_count, account, mapping, paths, corpus.get("storageLayout"),
-                            constants, corpus.get("projectedScalars"), code, corpus.get("keyWidths"), leaves)
+                            constants, corpus.get("projectedScalars"), code, corpus.get("keyWidths"), leaves, positions)
 
     initial = "empty__state" if create else typed(entered)
     expected_state = typed(after)
@@ -426,11 +434,12 @@ def check_spare_bits(corpus, cases, config, mapping, paths):
                 reject_spare_bit(corpus, cases, config, {}, {}, "transient" if bank else "storage",
                                  *partial, "frame changed padding or unrelated physical storage")
     for field, kind in corpus.get("leafTypes", {}).items():
-        bits = uniform_map_values.SCALARS[kind][2]
-        if bits < 256:
-            slot = next(k for k, path in paths.items() if path[0] == field)
-            reject_spare_bit(corpus, cases, config, mapping, paths, "storage", slot, (1 << bits) - 1,
-                             "changed unused bits in a typed mapping slot")
+        base = next(k for k, path in paths.items() if path[0] == field)
+        for offset, mask in uniform_map_values.masks(kind).items():
+            if mask.bit_count() < 256:
+                slot = (base + offset) % 2**256
+                reject_spare_bit(corpus, cases, config, mapping, paths, "storage", slot, mask,
+                                 "changed unused bits in a typed mapping slot")
 
 
 def export_observer(tenet, original_file, source, book):
@@ -526,6 +535,8 @@ def main():
             raise ValueError("source field count disagrees with the Solidity layout")
         corpus["bankedLayout"] = physical
     paths = mapping_paths(corpus, mapping, base_slots, widths)
+    if config.mapping_layout:
+        corpus["mapPositions"] = uniform_map_values.locations(paths, corpus["leafTypes"])
     if config.check_negative:
         check_spare_bits(corpus, cases, config, mapping, paths)
     with tempfile.TemporaryDirectory(prefix="tenet-uniform-anchors-") as d:
