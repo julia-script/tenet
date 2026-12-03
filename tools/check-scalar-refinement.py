@@ -26,9 +26,10 @@ ACCOUNT = (0x5678).to_bytes(20, "big")
 NAMES = ("difference(uint256,uint256)", "double(uint256)")
 SELECTORS = tuple(int.from_bytes(keccak(name.encode())[:4], "big") for name in NAMES)
 MAX = 2**256 - 1
+RARE = 2**248 + 19
 
 
-def independent_image():
+def independent_image(reject_one_word=False):
     # One reject block, two dispatch arms in the opposite order to the source,
     # unaligned return memory and a different constructor copy destination.
     body = Code()
@@ -41,6 +42,8 @@ def independent_image():
         require(body, ("EQ", "CALLDATASIZE", 36 if i else 68))
         body.jump("bad", "CALLVALUE")
         x = ("CALLDATALOAD", 4)
+        if i and reject_one_word:
+            body.jump("bad", ("EQ", x, RARE))
         result = ("ADD", x, x) if i else ("SUB", x, ("CALLDATALOAD", 36))
         body.emit(("MSTORE", 13, result))
         body.emit(("RETURN", 13, 32))
@@ -57,7 +60,7 @@ def independent_image():
     return init.image(), runtime
 
 
-def executions(creation, runtime):
+def executions(creation, runtime, rare=False):
     state = CancunVM.get_state_class()(
         AtomicDB(),
         ExecutionContext(bytes(20), 0, 1, 0, bytes(32), 30_000_000, [], 1, 0, 0),
@@ -104,6 +107,13 @@ def executions(creation, runtime):
         run(False, body, 1, None)
         run(False, body[:-1], 0, None)
         run(False, body + b"\0", 0, None)
+    if rare:
+        run(
+            False,
+            SELECTORS[1].to_bytes(4, "big") + RARE.to_bytes(32, "big"),
+            0,
+            (2 * RARE).to_bytes(32, "big"),
+        )
     for bad in (b"", b"\x12", b"\xff" * 36, b"\xef" * 68):
         run(False, bad, 0, None)
     return outcomes
@@ -187,6 +197,20 @@ def main():
         emitted = tuple(
             bytes.fromhex(artifact[k].removeprefix("0x")) for k in ("bytecode", "deployedBytecode")
         )
+        # A single additional restriction changes none of the ordinary Math probes.
+        # The all-input symbolic checker must nevertheless refuse it.
+        rare_image = independent_image(reject_one_word=True)
+        ordinary_observations = executions(*rare_image)
+        assert all(
+            actual == ("Revert" if expected is None else "success", expected or b"", (), 0, 0)
+            for actual, expected in ordinary_observations
+        )
+        rare_observations = executions(*rare_image, rare=True)
+        assert any(
+            actual[0] == "Revert" and expected == (2 * RARE).to_bytes(32, "big")
+            for actual, expected in rare_observations
+        )
+        verify(tool, book, directory, *rare_image, False)
         for label, images in (("emitted", emitted), ("independently assembled", independent_image())):
             creation, runtime = images
             baseline = executions(*images)
