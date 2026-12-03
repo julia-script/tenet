@@ -1,4 +1,5 @@
 //! Resolve terminal receipt cases against the public entries and storage record.
+import contract_errors as Errors { CustomError }
 import contract_actions as Actions
 import contract_syntax as CS { Contract, ContractError, Cursor, Span }
 import entry_laws as Entry { Claims }
@@ -27,6 +28,14 @@ pub fn applies(contract:&Contract,source:&[u8],tree:&Syntax) -> bool {
           if CS.take(&mut cursor,b"init") && CS.take(&mut cursor,b"(") {return true}
         } else {cursor.at=cursor.at+1}
       }
+      // Payload-bearing reverts need the stateful receipt table even for a view-only contract.
+      let mut j=i+1
+      while j<CS.after(tree,i) {
+        let mut clause=CS.row(source,tree,j)
+        while clause.at+1<clause.end && (source[clause.at]!=61 || source[clause.at+1]!=62) {clause.at=clause.at+1}
+        if CS.take(&mut clause,b"=>") && CS.take(&mut clause,b"Reverted{") && !CS.take(&mut clause,b"0x") {return true}
+        j=j+1
+      }
     }
     i=i+1
   }
@@ -38,7 +47,7 @@ effect fn field(scope:&Scope<'_>,key:&[u8]) -> usize ! ContractError {
   while i<scope.contract.fields.length() {
     let f=scope.contract.fields.get(i)
     if equal(CS.bytes(scope.source,f.name),key) {
-      if !equal(CS.bytes(scope.source,f.typeName),b"U256") {fail ContractError.Unsupported}
+      if f.depth!=0 || !equal(CS.bytes(scope.source,f.typeName),b"U256") {fail ContractError.Unsupported}
       return i
     }
     i=i+1
@@ -113,7 +122,37 @@ effect fn after(b:&mut Book,c:&mut Cursor<'_>,scope:&Scope<'_>,tag:&[u8]) -> Ter
   }
   return run constructor(&mut b.*,tag,values.asSlice())
 }
-pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],contract:&Contract,prefix:&[u8],law:&[u8],at:&mut Span,origins:&mut List<Origin>,needed:&mut usize,inspect:bool) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
+effect fn wordGuard(b:&mut Book,guard:&mut Cursor<'_>,scope:&Scope<'_>,errors:&List<CustomError>,st:TermId,predicted:TermId) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let source=scope.source
+  let left=run word(&mut b.*,&mut guard.*,scope,0)
+  run CS.need(&mut guard.*,b">")
+  let right=run word(&mut b.*,&mut guard.*,scope,0)
+  run CS.need(&mut guard.*,b"=>")
+  run CS.need(&mut guard.*,b"Reverted{")
+  let error=CS.bytes(guard.source,run CS.ident(&mut guard.*))
+  let mut index:usize=0
+  while index<errors.length() && !equal(CS.bytes(source,errors.asSlice()[index].name),error) {index=index+1}
+  if index==errors.length() {fail ContractError.Unknown}
+  let spec=&errors.asSlice()[index]
+  let mut args=List<TermId>.make()
+  run CS.need(&mut guard.*,b"{")
+  let mut j:usize=0
+  while j<spec.types.length() {
+    if !equal(CS.bytes(source,spec.types.get(j)),b"U256") {fail ContractError.Unsupported}
+    if j!=0 {run CS.need(&mut guard.*,b",")}
+    run args.append(run word(&mut b.*,&mut guard.*,scope,0))
+    j=j+1
+  }
+  run CS.need(&mut guard.*,b"}}")
+  run CS.done(&mut guard.*)
+  let payload=run Errors.encode(&mut b.*,source,spec,args.asSlice())
+  let rejection=run constructor(&mut b.*,b"terminal__receipts_3a_Reverted",&[payload])
+  let good=run call(&mut b.*,b"checked__words_3a_le",&[left,right],0)
+  let receipt=run call(&mut b.*,b"terminal__receipts_3a_Receipt",&[st],1)
+  return run call(&mut b.*,b"Bool.pick",&[receipt,good,predicted,rejection],1)
+}
+pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u8],contractTree:&Syntax,contract:&Contract,prefix:&[u8],law:&[u8],at:&mut Span,origins:&mut List<Origin>,needed:&mut usize,inspect:bool) -> () ! ContractError | OutOfMemoryError ? &mut Allocator {
   let mut head=CS.row(src,tree,node)
   drop run Entry.owner(&mut head)
   let contractName=CS.bytes(source,contract.name)
@@ -182,6 +221,7 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
   run CS.done(&mut row)
   let st=run reference(&mut b.*,record.asSlice())
   let mut predicted=run constructor(&mut b.*,b"terminal__receipts_3a_Returned",&[finalState,data])
+  let errors=run Errors.declarations(source,contractTree,&mut at.*)
   let mut seenPay=false
   let mut seenStatic=false
   loc=limit-1
@@ -189,6 +229,14 @@ pub effect fn elaborate(b:&mut Book,src:&[u8],tree:&Syntax,node:usize,source:&[u
     loc=loc-1
     let mut guard=CS.row(src,tree,loc)
     at.*=Span{start:guard.at,end:guard.end}
+    let mut context=CS.row(src,tree,loc)
+    let contextName=CS.bytes(src,run CS.ident(&mut context))
+    let builtin=equal(contextName,scope.env) && CS.take(&mut context,b".") &&
+      (CS.take(&mut context,b"readonly") || (CS.take(&mut context,b"value") && CS.take(&mut context,b"!=")))
+    if !builtin {
+      predicted=run wordGuard(&mut b.*,&mut guard,&scope,&errors,st,predicted)
+      continue
+    }
     run Entry.expectName(&mut guard,scope.env)
     run CS.need(&mut guard,b".")
     let e=run variable(&mut b.*,2)
