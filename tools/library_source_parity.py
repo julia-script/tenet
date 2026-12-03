@@ -13,6 +13,10 @@ MODULES = [
     ("cancel.bend", "Cancel", "Can"),
     ("sums.bend", "Sums", "Su"),
     ("debits.bend", "Debits", "D"),
+    ("division.bend", "Division", "Div"),
+    ("shifts.tenet", "Shifts", "Sh"),
+    ("checked_words.tenet", "CheckedWords", "Ck"),
+    ("word_exact.bend", "WordExact", "Ex"),
 ]
 
 
@@ -29,6 +33,8 @@ def probes(module, alias):
 
     def qualify(match):
         value = match[0]
+        if value in arguments:
+            return value
         if value in names:
             return alias + "." + value
         head, dot, tail = value.partition(".")

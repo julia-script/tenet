@@ -1422,6 +1422,17 @@ effect fn sourceUses(book:&Book,term:TermId,index:u32,depth:usize) -> usize ! El
   }
 }
 
+// A binder before the first discriminant can be read once in each source
+// arm. A nominal Data value can then be shared across the kernel match.
+effect fn branchLambda(b:&mut Book,q:Quantity,body:TermId) -> TermId ! ElabError | OutOfMemoryError ? &mut Allocator {
+  let mut mark=q
+  if q==Quantity.Affine && (run occurrences(&b.*,body,0))>1 {
+    if (run sourceUses(&b.*,body,0,0))>1 {fail ElabError.Invalid}
+    mark=Quantity.Copyable
+  }
+  return run add(&mut b.*,Term.Lam{quantity:mark,body:body})
+}
+
 // Several source rows can bind an affine field independently. When their
 // common constructor prefix is shared, Bend's kernel counts occurrences in
 // all its arms. A copyable projection is sound only for a copyable field
@@ -1759,7 +1770,18 @@ effect fn caseSwitch(st:&mut State,rows:&List<CaseRow>,selected:&[usize],parents
     }
   }
   let mut found=false
-  let order=run caseOrder(&st.*,rows,selected,column,usize.MAX,parents[column])
+  let mut family=parents[column]
+  let mut n:usize=0
+  while n<selected.length {
+    let arm=rows.asSlice()[selected[n]].patterns.asSlice()[column].ctor
+    if arm!=usize.MAX {
+      let name=st.ctors.asSlice()[arm].parent
+      if family.index!=u32.MAX && family.index!=name.index {fail ElabError.Invalid}
+      family=name
+    }
+    n=n+1
+  }
+  let order=run caseOrder(&st.*,rows,selected,column,usize.MAX,family)
   let mut at=order.length()
   while at>0 {at=at-1
     let k=order.get(at)
@@ -2013,9 +2035,18 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
     run positions.append(at)
     let binding=&scope.asSlice()[at]
     if binding.q==Quantity.Erased || parents.length()>=64 {fail ElabError.Unsupported}
-    let global=run qualified(&st.*,m.name.asSlice(),input.asSlice())
-    if baseName(input.asSlice()) || owner(m,input.asSlice()).length!=0 || lookupName(&st.book,global.asSlice())!=usize.MAX {fail ElabError.Unsupported}
-    run parents.append(run datatypeHead(&mut st.*,binding.typeId))
+    if baseName(input.asSlice()) || owner(m,input.asSlice()).length!=0 {fail ElabError.Unsupported}
+    // Earlier patterns may determine the family of this later argument.
+    // Concrete constructor rows resolve their actual refined domain below.
+    let family=match move run Effect.result(datatypeHead(&mut st.*,binding.typeId)) {
+      Result<NameId,ElabError | OutOfMemoryError>.Success{value} => value
+      Result<NameId,ElabError | OutOfMemoryError>.Failure{error} => match move error {
+        ElabError why => {if why!=ElabError.Unsupported {fail why}
+          NameId{index:u32.MAX}}
+        OutOfMemoryError oom => {fail move oom}
+      }
+    }
+    run parents.append(family)
     at=at+1
     if take(&mut header,b":") {break}
   }
@@ -2060,7 +2091,8 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       } else {
         let pos=positions.get(j)
         let ty=run branchDomain(&mut st.*,&scope.*,&locals,&positions,&patterns,pos)
-        run pattern(&mut st.*,m,&mut arm,parents.get(j),ty,scope.asSlice()[pos].q,&mut locals,inputs,&mut steps,0)
+        let family=run datatypeHead(&mut st.*,ty)
+        run pattern(&mut st.*,m,&mut arm,family,ty,scope.asSlice()[pos].q,&mut locals,inputs,&mut steps,0)
       }
       if j+1<positions.length() {
         let mut between=positions.get(j)+1
@@ -2101,7 +2133,7 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
       else if nested {run matchBody(&mut st.*,m,&mut locals,i+1,armEnd,bindings)} else {run blockBody(&mut st.*,m,&mut arm,&mut locals,i+1,armEnd,0)}
     j=scope.length()
     while !nested && assignment==usize.MAX && j>suffix {j=j-1
-      value=run add(&mut st.book,Term.Lam{quantity:scope.asSlice()[j].q,body:value})
+      value=run branchLambda(&mut st.book,scope.asSlice()[j].q,value)
     }
     run selected.append(rows.length())
     run rows.append(CaseRow{patterns:move patterns,term:value,bindings:bindings,scope:move locals})
@@ -2113,7 +2145,7 @@ effect fn matchBody(st:&mut State,m:&Module,scope:&mut List<Binding>,start:usize
   let mut result=split
   let mut j=first
   while j>bound {j=j-1
-    result=run add(&mut st.book,Term.Lam{quantity:scope.asSlice()[j].q,body:result})
+    result=run branchLambda(&mut st.book,scope.asSlice()[j].q,result)
   }
   return result
 }
@@ -3295,6 +3327,10 @@ effect fn foundation(st:&mut State,stateful:bool,advanced:bool) -> () ! ElabErro
     run sourceModule(&mut st.*,b"debits",Source.read("base/debits.bend"))
   }
   if advanced {
+    run sourceModule(&mut st.*,b"division",Source.read("base/division.bend"))
+    run sourceModule(&mut st.*,b"shifts",Source.read("base/shifts.tenet"))
+    run sourceModule(&mut st.*,b"checked_words",Source.read("base/checked_words.tenet"))
+    run sourceModule(&mut st.*,b"word_exact",Source.read("base/word_exact.bend"))
     run sourceModule(&mut st.*,b"map_words",Source.read("base/map_words.tenet"))
   }
   if st.forwards.length()!=0 {fail ElabError.Invalid}

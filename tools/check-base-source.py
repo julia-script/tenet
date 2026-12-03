@@ -126,6 +126,8 @@ def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
              "    case 1n+p 0n: Nat.add(p,p)\n    case 1n+p 1n+q: Nat.sub(p,q)"),
             ("def bad(n: Nat,b: Bool) -> Nat:\n  match n:\n    case 0n: 0n\n"
              "    case 1n+p:\n      match b:\n        case False{}: Nat.add(p,p)\n        case True{}: p"),
+            ("def bad(n: Nat,w: Word(n)) -> Bool:\n  match n w:\n"
+             "    case 0n WCon{h,t}: True{}\n    case 1n+p WCon{h,t}: False{}"),
             "def Nat.sub(n: Nat,m: Nat) -> Nat: n",
         ]:
             source.write_text("import Base\n" + negative + "\n")
