@@ -1,0 +1,23 @@
+# Uniswap v2 Pair LP source replay
+
+The recorder deploys the published `@uniswap/v2-core@1.0.1` Pair in py-evm Cancun. Its creation code has Keccak-256 `96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f`. The genuine factory-only initializer sets the token addresses. An initial mint reads the fixture's two underlying balances of 200,000 and 50,000, producing 100,000 LP shares, including the 1,000 shares locked at the zero address.
+
+The 24 subsequent frames cover all 14 LP and metadata views plus transfers, self-transfers, approvals, finite and unlimited delegated transfers, insufficient balance and allowance, and static write protection. The replay projects all 13 persistent fields, checks the reference domain separator, accounts for every nonzero storage slot, and compares return or revert bytes, successful post-state, and ordered logs in both kernels. A source mutation exchanges the reserves returned by the getter and must fail the corresponding receipt. The direct-constructor adapter, guarded liquidity operations, and swap and flash paths are outside this LP slice.
+
+Use the Python dependencies and Tenet toolchain from CI.
+
+```sh
+git worktree add --detach ../pair-input bb0d788b2402e8b897af1c9642175b66493ea89c
+python tools/pair/check.py --tenet build/x86_64-unknown-linux-gnu/dev/tenet \
+  --source ../pair-input/spike/s2/contracts/pair/pair.tenet
+```
+
+The recorder consumes the upstream release artifact and the same frame recorder used by the S2 controls. To regenerate and compare the compressed snapshots, run the following from the compiler checkout.
+
+```sh
+curl -fsSL https://registry.npmjs.org/@uniswap/v2-core/-/v2-core-1.0.1.tgz -o /tmp/v2-core.tgz
+tar -xOf /tmp/v2-core.tgz package/build/UniswapV2Pair.json > /tmp/UniswapV2Pair.json
+python tools/pair/record.py --artifact /tmp/UniswapV2Pair.json \
+  --anchor-tools ../pair-input/tools --output /tmp/uniswap-lp.json.gz
+cmp /tmp/uniswap-lp.json.gz tools/pair/uniswap-lp.json.gz
+```
