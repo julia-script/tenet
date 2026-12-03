@@ -94,6 +94,44 @@ def main():
             if run.returncode == 0 or expected not in run.stdout:
                 raise ValueError(f"unexpected result for {old}: {run.stdout}")
 
+        register = ROOT / "examples/register"
+        for src in register.glob("*.tenet"):
+            shutil.copyfile(src, project / src.name)
+        subject = project / "register.tenet"
+        original = subject.read_text()
+        for method, old, new, expected in [
+            ("advance", "self.previous := old", "self.previous := self.value",
+             ("storage field module", ".read.previous", f"actual field 0x{1:064x}", f"specified field 0x{0:064x}")),
+            ("credit", "U256.add_wrap(self.value, payment)", "U256.add_wrap(self.value, self.previous)",
+             ("writable, value 0x01", ".read.value", f"actual field 0x{0:064x}", f"specified field 0x{1:064x}")),
+            ("last", "    self.previous\n", "    self.value\n",
+             ("initial U256 fields (in declaration order) 0x0100", f"actual return 0x{1:064x}", f"specified return 0x{0:064x}")),
+            ("credit", "payable entry credit", "entry credit",
+             ("writable, value 0x01", "actual revert 0x", "specified return 0x")),
+        ]:
+            assert original.count(old) == 1
+            subject.write_text(original.replace(old, new))
+            witness = refute(method)
+            assert witness.returncode == 0, witness.stdout
+            for fragment in expected:
+                assert fragment in witness.stdout, witness.stdout
+            certificate = counterexample.read_text()
+            for declaration in ("Refuted.statement :", "Refuted.initial_state :", "Refuted.actual_observation :",
+                                "Refuted.specified_observation :", "Refuted.counterexample :"):
+                assert declaration in certificate
+            subprocess.run([binary, "kernel", counterexample], env=env, check=True)
+        lines = certificate.splitlines(keepends=True)
+        index = next(i for i, line in enumerate(lines) if line.startswith("Refuted.actual_observation :"))
+        lines[index] = lines[index].replace(" == (.False,()):Bool}", " == (.True,()):Bool}")
+        assert "".join(lines) != certificate
+        broken.write_text("".join(lines))
+        forged = subprocess.run([binary, "kernel", broken], env=env, capture_output=True, text=True)
+        assert forged.returncode != 0 and "Refuted.actual_observation" in forged.stderr + forged.stdout
+        subject.write_text(original)
+        honest = refute("advance")
+        assert honest.returncode != 0 and "no counterexample" in honest.stdout, honest.stdout
+        assert counterexample.read_text() == certificate
+
         fixture = ROOT / "tools/fixtures/uniform-execution"
         for name in ("PROOF.tenet", "math.tenet", "LAWS.tenet"):
             shutil.copyfile(fixture / name, project / name)
