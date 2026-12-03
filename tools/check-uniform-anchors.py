@@ -468,6 +468,32 @@ def export_observer(tenet, original_file, original, source, book):
     subprocess.run([tenet, "prove", "--verdict", source, "-o", book], env=env, check=True)
 
 
+def reject_wrong_compression(tenet, book):
+    """Both kernels must reject one changed bit of the untrusted intermediate state."""
+    declarations = []
+    changed = False
+    for line in book.read_text().splitlines(keepends=True):
+        if line.startswith("ShaState1 : "):
+            line, count = re.subn(r"\.((?:True|False)),", lambda m: ".False," if m[1] == "True" else ".True,",
+                                   line, count=1)
+            changed = count == 1
+        declarations.append(line)
+        if line.startswith("ShaStep0 : "):
+            break
+    else:
+        raise ValueError("missing first SHA compression obligation")
+    if not changed:
+        raise ValueError("missing SHA chaining-state witness")
+    mutant = book.with_name("wrong-sha-state.bendtt")
+    mutant.write_text("".join(declarations))
+    official = subprocess.check_output([tenet, "verifier", "--install"], text=True).strip()
+    for command, diagnostic in (([tenet, "kernel", "--native", mutant], "native type check rejected ShaStep0"),
+                                ([official, mutant], "In ShaStep0:")):
+        result = subprocess.run(command, text=True, capture_output=True)
+        if not result.returncode or diagnostic not in result.stdout + result.stderr:
+            raise ValueError(f"changed SHA state did not fail at its compression step: {result.stderr}")
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--tenet", type=Path, required=True)
@@ -597,6 +623,7 @@ def main():
                 yield start, len(cases)
         batches = []
         report_dir = os.environ.get("TENET_FRAME_REPORTS")
+        checked_wrong_state = False
         for start, end in intervals():
             book.write_bytes(source_book)
             pool = BytePool()
@@ -606,6 +633,9 @@ def main():
                     pool.flush(out)
                     out.write(goal)
             subprocess.run([tenet, "kernel", book], check=True)
+            if config.check_negative and not checked_wrong_state and needs_certificate(cases[start]):
+                reject_wrong_compression(tenet, book)
+                checked_wrong_state = True
             if report_dir:
                 batches.append({"start": start, "count": end - start,
                                 "book_sha256": hashlib.sha256(book.read_bytes()).hexdigest()})

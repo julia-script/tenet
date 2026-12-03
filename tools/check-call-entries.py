@@ -59,7 +59,6 @@ def main():
                 sys.executable, TOOLS / "check-uniform-anchors.py", "--tenet", args.tenet,
                 "--replay-tools", args.anchors.parent.parent, "--corpus", corpus, "--solidity-layout", schema, "--source", source,
                 "--state", state, "--fields", str(fields), "--check-negative",
-                *(["--batch-size", "1"] if project == "precompiles" else []),
             ], check=True)
 
 
