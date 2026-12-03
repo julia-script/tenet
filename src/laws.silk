@@ -128,7 +128,39 @@ fn builtin(t: &[u8]) -> &[u8] {
   return t
 }
 
-effect fn token(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> ()
+// Projections are resolved against state-typed parameters. A module may export
+// a definition whose name is also a field of the contract.
+fn named(names:&List<Bytes>,name:&[u8]) -> bool {
+  let mut i:usize=0
+  while i<names.length() {
+    if equal(names.asSlice()[i].asSlice(),name) {return true}
+    i=i+1
+  }
+  return false
+}
+
+effect fn stateParams(header:&[u8],state:&[u8]) -> List<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let mut names=List<Bytes>.make()
+  let mut i:usize=0
+  while i<header.length {
+    if !ident(header[i]) {i=i+1
+      continue}
+    let begin=i
+    while i<header.length && ident(header[i]) {i=i+1}
+    let name=Slice.view(header,begin,i-begin)
+    let mut pos=i
+    while pos<header.length && space(header[pos]) {pos=pos+1}
+    if pos==header.length || header[pos]!=58 {continue}
+    pos=pos+1
+    while pos<header.length && space(header[pos]) {pos=pos+1}
+    let end=pos+state.length
+    if end<=header.length && equal(Slice.view(header,pos,state.length),state) &&
+      (end==header.length || (!ident(header[end]) && header[end]!=46)) {run names.append(run Bytes.copy(name))}
+  }
+  return move names
+}
+
+effect fn token(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8], states:&List<Bytes>) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
   let replacement = builtin(t)
@@ -140,7 +172,7 @@ effect fn token(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> ()
   while dot < t.length && t[dot] != 46 {
     dot = dot + 1
   }
-  if dot != 0 && dot < t.length && !equal(Slice.view(t, 0, dot), alias) {
+  if dot != 0 && dot < t.length && named(states,Slice.view(t,0,dot)) {
     let field = Slice.view(t, dot + 1, t.length - dot - 1)
     let mut i: usize = 0
     while i < c.fields.length() {
@@ -162,7 +194,7 @@ effect fn token(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> ()
   run out.append(t)
 }
 
-effect fn terms(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> ()
+effect fn terms(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8], states:&List<Bytes>) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
   let mut i: usize = 0
@@ -172,11 +204,20 @@ effect fn terms(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> ()
       while i < t.length && t[i] != 10 && t[i] != 13 {
         i = i + 1
       }
+    } else if t[i]==34 || t[i]==39 {
+      let q=t[i]
+      i=i+1
+      while i<t.length && t[i]!=q {
+        if t[i]==92 && i+1<t.length {i=i+1}
+        i=i+1
+      }
+      if i<t.length {i=i+1}
+      run out.append(Slice.view(t,start,i-start))
     } else if ident(t[i]) {
       while i < t.length && (ident(t[i]) || t[i] == 46) {
         i = i + 1
       }
-      run token(&mut out.*, Slice.view(t, start, i - start), c, alias)
+      run token(&mut out.*, Slice.view(t, start, i - start), c, alias,states)
     } else {
       i = i + 1
       run out.append(Slice.view(t, start, 1))
@@ -185,7 +226,7 @@ effect fn terms(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> ()
 }
 
 // The built-in disequality on addresses is checked against all 160 bits.
-effect fn binderType(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> ()
+effect fn binderType(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8], states:&List<Bytes>) -> ()
   ! SourceError | OutOfMemoryError
   ? &mut Allocator {
   let mut sep: usize = 0
@@ -193,7 +234,7 @@ effect fn binderType(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> (
     sep = sep + 1
   }
   if sep + 1 >= t.length {
-    run terms(&mut out.*, t, c, alias)
+    run terms(&mut out.*, t, c, alias,states)
     return
   }
   if t[0] != 123 || t[t.length - 1] != 125 {
@@ -208,14 +249,15 @@ effect fn binderType(out: &mut Bytes, t: &[u8], c: &Contract, alias: &[u8]) -> (
     fail SourceError.ExpectedToken
   }
   run out.append(b"TenetSurface.Different(")
-  run terms(&mut out.*, trim(Slice.view(t, 1, sep - 1)), c, alias)
+  run terms(&mut out.*, trim(Slice.view(t, 1, sep - 1)), c, alias,states)
   run out.append(b",")
-  run terms(&mut out.*, trim(Slice.view(t, sep + 2, colon - sep - 2)), c, alias)
+  run terms(&mut out.*, trim(Slice.view(t, sep + 2, colon - sep - 2)), c, alias,states)
   run out.append(b")")
 }
 
 struct Param<'a> {
   name: &'a [u8],
+  copyable: bool,
   ty: &'a [u8]
 }
 
@@ -241,7 +283,7 @@ effect fn readParam(t: &[u8]) -> Param<'_>
   if ty.length == 0 {
     fail SourceError.ExpectedToken
   }
-  return Param { name: name, ty: ty }
+  return Param { name: name, copyable: starts(raw,b"+"), ty: ty }
 }
 
 effect fn clause<'a>(
@@ -260,6 +302,9 @@ effect fn clause<'a>(
   let mut b: &'a [u8] = b""
   let mut o: &'a [u8] = b"tenetOut"
   let mut quant = Bytes.make()
+  let mut bound=List<Bytes>.make()
+  let mut states=List<Bytes>.make()
+  let mut hasOut=false
   let mut i: usize = 0
   while i < nodes.length {
     let text = line(src, nodes[i])
@@ -273,19 +318,23 @@ effect fn clause<'a>(
     }
     let tag = Slice.view(text, 0, k)
     let p = run readParam(trim(Slice.view(text, k, text.length - k)))
+    if named(&bound,p.name) || equal(p.name,b"ctx") || equal(p.name,b"tenetCaller") || equal(p.name,b"tenetOut") {fail SourceError.ExpectedToken}
+    run bound.append(run Bytes.copy(p.name))
+    if equal(p.ty,state) {run states.append(run Bytes.copy(p.name))}
     if !transition && equal(tag, b"for") && a.length == 0 && equal(p.ty, state) {
       a = p.name
-    } else if !transition && equal(tag, b"for") && b.length == 0 && equal(p.ty, b"U256") {
+    } else if !transition && equal(tag, b"for") && b.length == 0 && equal(p.name,b"balance") && equal(p.ty, b"U256") {
       b = p.name
     } else if transition && equal(tag, b"from") && a.length == 0 && equal(p.ty, state) {
       a = p.name
     } else if transition && equal(tag, b"to") && b.length == 0 && equal(p.ty, state) {
       b = p.name
-    } else if transition && equal(tag, b"out") && equal(o, b"tenetOut") && equal(p.ty, b"Out") {
+    } else if transition && equal(tag, b"out") && !hasOut && equal(p.ty, b"Out") {
+      hasOut=true
       o = p.name
-    } else if equal(tag, b"for") {
-      run template(&mut quant, b"@$0: ", &[p.name])
-      run binderType(&mut quant, p.ty, c, alias)
+    } else if transition && equal(tag, b"for") {
+      run template(&mut quant, if p.copyable {b"@+$0: "} else {b"@$0: "}, &[p.name])
+      run binderType(&mut quant, p.ty, c, alias,&states)
       run quant.append(b" -> ")
     } else {
       fail SourceError.ExpectedToken
@@ -305,8 +354,21 @@ effect fn clause<'a>(
     run template(&mut out.*, b"def $0(+$1: $2,+$3: Word(256n)) -> Type:\n  ", &[name, a, state, b])
   }
   run out.append(quant.asSlice())
-  run terms(&mut out.*, line(src, nodes[i]), c, alias)
+  run terms(&mut out.*, line(src, nodes[i]), c, alias,&states)
   run out.append(b"\n")
+}
+
+fn word<'a>(src:&'a [u8],pos:&mut usize) -> &'a [u8] {
+  while pos.*<src.length && space(src[pos.*]) {pos.*=pos.*+1}
+  let start=pos.*
+  while pos.*<src.length && !space(src[pos.*]) {pos.*=pos.*+1}
+  return Slice.view(src,start,pos.*-start)
+}
+
+fn generated(name:&[u8]) -> bool {
+  return equal(name,b"tenetCaller") || equal(name,b"tenetOut") || equal(name,b"tenetTr") ||
+    equal(name,b"TenetSurface") || equal(name,b"TenetNum") || equal(name,b"TenetFrame") ||
+    equal(name,b"TenetChain") || equal(name,b"TenetSegments") || equal(name,b"TenetRuntime") || equal(name,b"TenetMap")
 }
 
 pub effect fn lower<'a>(src: &'a [u8], c: &Contract, filename: &[u8]) -> Bytes
@@ -317,20 +379,27 @@ pub effect fn lower<'a>(src: &'a [u8], c: &Contract, filename: &[u8]) -> Bytes
   if ds.length() != 0 {
     fail SourceError.ExpectedToken
   }
-  let mut prefix = run Bytes.copy(b"import ./")
-  run prefix.append(filename)
-  run prefix.append(b" as ")
+  let mut contractPath=run Bytes.copy(b"./")
+  run contractPath.append(filename)
   let mut alias: &'a [u8] = b""
-  let mut i: usize = 0
-  while i < tree.nodes.length() {
-    let t = line(src, tree.nodes.get(i))
-    if starts(t, prefix.asSlice()) {
-      alias = trim(Slice.view(t, prefix.length(), t.length - prefix.length()))
-      if !validName(alias) {
-        fail SourceError.ExpectedToken
+  let mut aliases=List<Bytes>.make()
+  let mut i:usize=0
+  while i<tree.nodes.length() {
+    let n=tree.nodes.get(i)
+    if n.parent==Syntax.ROOT && n.form==Form.Import {
+      let text=line(src,n)
+      let mut pos:usize=6
+      let path=word(text,&mut pos)
+      let keyword=word(text,&mut pos)
+      if keyword.length!=0 {
+        let a=word(text,&mut pos)
+        if !equal(keyword,b"as") || !validName(a) || word(text,&mut pos).length!=0 || named(&aliases,a) ||
+          generated(a) || !equal(builtin(a),a) || equal(a,b"ctx") || equal(a,b"Map") || equal(a,b"Request") {fail SourceError.ExpectedToken}
+        run aliases.append(run Bytes.copy(a))
+        if equal(path,contractPath.asSlice()) {alias=a}
       }
     }
-    i = i + 1
+    i=i+1
   }
   if alias.length == 0 || c.fields.length() == 0 {
     fail SourceError.UnsupportedContract
@@ -349,6 +418,33 @@ pub effect fn lower<'a>(src: &'a [u8], c: &Contract, filename: &[u8]) -> Bytes
     let mut j = i + 1
     while j < tree.nodes.length() && tree.nodes.get(j).parent != Syntax.ROOT {
       j = j + 1
+    }
+    if node.form!=Form.Import {
+      let block=Slice.view(src,node.start,tree.nodes.get(j-1).end-node.start)
+      let mut k:usize=0
+      while k<block.length {
+        if block[k]==35 {while k<block.length && block[k]!=10 && block[k]!=13 {k=k+1}
+          continue}
+        if block[k]==34 || block[k]==39 {
+          let q=block[k]
+          k=k+1
+          while k<block.length && block[k]!=q {
+            if block[k]==92 && k+1<block.length {k=k+1}
+            k=k+1
+          }
+          if k<block.length {k=k+1}
+          continue
+        }
+        if !ident(block[k]) {k=k+1
+          continue}
+        let begin=k
+        while k<block.length && (ident(block[k]) || block[k]==46) {k=k+1}
+        let token=Slice.view(block,begin,k-begin)
+        let mut head:usize=0
+        while head<token.length && token[head]!=46 {head=head+1}
+        let first=Slice.view(token,0,head)
+        if named(&aliases,token) || generated(first) {fail SourceError.ExpectedToken}
+      }
     }
     if node.form == Form.Invariant || node.form == Form.Transition {
       let trans = node.form == Form.Transition
@@ -385,7 +481,14 @@ pub effect fn lower<'a>(src: &'a [u8], c: &Contract, filename: &[u8]) -> Bytes
       if node.form == Form.Import {
         run out.append(span)
       } else {
-        run terms(&mut out, span, c, alias)
+        let mut headerEnd=node.end
+        if node.form==Form.Law {
+          let mut q=i+1
+          while q<j && (starts(line(src,tree.nodes.get(q)),b"for ") || starts(line(src,tree.nodes.get(q)),b"exs ")) {headerEnd=tree.nodes.get(q).end
+            q=q+1}
+        }
+        let params=run stateParams(Slice.view(src,node.start,headerEnd-node.start),state.asSlice())
+        run terms(&mut out, span, c, alias,&params)
       }
       run out.append(b"\n")
     }

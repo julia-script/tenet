@@ -12,6 +12,8 @@ import model_properties { Declaration, PropertyError }
 import model_cases as ModelCases
 import core_words
 import kernel_stack as KernelStack
+import law_core as LawCore
+import surface_core as Surface { LawInspection }
 import laws as Laws
 import prelude
 import spec_defs as Spec
@@ -297,40 +299,153 @@ effect fn proofPolicy(scratch: &Path, checker: &Path, entry: &[u8]) -> ProcessOu
 
 // A portable relative URI for each hashed input. Percent encoding preserves
 // arbitrary filesystem bytes and keeps host paths out of the artifact.
-effect fn sourceUris(files: &List<Path>) -> Bytes ! OutOfMemoryError ? &mut Allocator {
-  let root = files.asSlice()[0].rawBytes()
-  let mut end = root.length
-  while end > 0 && root[end - 1] != 47 { end = end - 1 }
-  let mut uris = Bytes.make()
-  let digits = b"0123456789ABCDEF"
-  let mut i: usize = 0
-  while i < files.length() {
-    if i != 0 { run uris.append(b",") }
+pub effect fn sourceUri(root:&[u8],name:&[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut end=root.length
+  while end>0 && root[end-1]!=47 {end=end-1}
+  let digits=b"0123456789ABCDEF"
+  let mut out=Bytes.make()
+  let mut common: usize = 0
+  let mut j: usize = 0
+  while j < end && j < name.length && name[j] == root[j] {
+    if name[j] == 47 { common = j + 1 }
+    j = j + 1
+  }
+  j = common
+  while j < end {
+    if root[j] == 47 { run out.append(b"../") }
+    j = j + 1
+  }
+  j = common
+  while j < name.length {
+    let c = name[j]
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+       c == 45 || c == 46 || c == 47 || c == 95 || c == 126 { run out.append(&[c]) }
+    else { run out.append(&[37, digits[u8.toUsize(c / 16)], digits[u8.toUsize(c % 16)]]) }
+    j = j + 1
+  }
+  return move out
+}
+
+effect fn sourceUris(files:&List<Path>) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut uris=Bytes.make()
+  let mut i:usize=0
+  while i<files.length() {
+    if i!=0 {run uris.append(b",")}
     run uris.append(b"\"")
-    let name = files.asSlice()[i].rawBytes()
-    let mut common: usize = 0
-    let mut j: usize = 0
-    while j < end && j < name.length && name[j] == root[j] {
-      if name[j] == 47 { common = j + 1 }
-      j = j + 1
-    }
-    j = common
-    while j < end {
-      if root[j] == 47 { run uris.append(b"../") }
-      j = j + 1
-    }
-    j = common
-    while j < name.length {
-      let c = name[j]
-      if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
-         c == 45 || c == 46 || c == 47 || c == 95 || c == 126 { run uris.append(&[c]) }
-      else { run uris.append(&[37, digits[u8.toUsize(c / 16)], digits[u8.toUsize(c % 16)]]) }
-      j = j + 1
-    }
+    let uri=run sourceUri(files.asSlice()[0].rawBytes(),files.asSlice()[i].rawBytes())
+    run uris.append(uri.asSlice())
     run uris.append(b"\"")
-    i = i + 1
+    i=i+1
   }
   return move uris
+}
+
+// Stage the same source graph as a build. The root is LAWS.tenet; inspection
+// never imports PROOF.tenet to make an unfinished law appear established.
+effect fn lawReport(scratch:&Path,dir:&Path,laws:&Path,contract:&Path) -> i32
+  ! FileError | HostInputError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
+  let mut files=List<Path>.make()
+  run files.append(run Path.fromBytes(laws.rawBytes()))
+  let mut inputs=Snapshots { properties:List<Declaration>.make(),contracts:List<Contract>.make(),indices:List<usize>.make(),hashes:List<[u8;32]>.make(),laws:Bytes.make() }
+  if !(run snapshot(&mut files,&mut inputs,scratch,false)) {return 1}
+  let mut present=false
+  let mut f:usize=0
+  while f<inputs.indices.length() {present=present || equal(files.asSlice()[inputs.indices.get(f)].rawBytes(),contract.rawBytes())
+    f=f+1}
+  if !present {run write(b"LAWS.tenet must import the named contract\n",true)
+    return 1}
+  let mut info=LawInspection.make()
+  let elaborated=run Effect.result(Surface.inspectLaws(scratch,b"module0",&mut info))
+  let book=match move elaborated {
+    Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Success{value} => move value
+    Result<Book,ElabError | FormatError | FileError | OutOfMemoryError>.Failure{error} => {
+      match move error {
+        ElabError reason => {if reason!=ElabError.Unsupported {run write(b"invalid native law declaration\n",true)
+          return 1}}
+        FormatError format => {drop format
+          return 1}
+        FileError why => {fail move why}
+        OutOfMemoryError why => {fail move why}
+      }
+      let repository=match move run HostInput.variableNamed("TENET_BEND") {
+        Option<Bytes>.Some{value} => run local(dir,value.asSlice())
+        Option<Bytes>.None => {run write(b"set TENET_BEND to inspect laws outside the native frontend\n",true)
+          return 1}
+      }
+      if !(run pinned(&repository)) {run write(b"TENET_BEND does not match the pinned frontend\n",true)
+        return 1}
+      let checker=run Path.join(&repository,"bend2/main.ts")
+      let library=Source.read("base/kernel/library.bendtt")
+      let path=run Path.join(scratch,"library.bendtt")
+      run FileSystem.writeFile(&path,library)
+      let invoke=run Effect.result(frontendExport(scratch,&checker,b"./module0.bend",b"inspect"))
+      if let Result<bool,FileError | ProcessError | HostInputError | WriterError | OutOfMemoryError>.Success{value:okay}=move invoke {
+        if !okay {return 1}
+      } else {run write(b"could not start the inspection frontend\n",true)
+        return 1}
+      let termsPath=run Path.join(scratch,"statements.bendtt")
+      let metaPath=run Path.join(scratch,"statements.meta")
+      let terms=run FileSystem.readFile(&termsPath)
+      let metadata=run FileSystem.readFile(&metaPath)
+      let mut offset:usize=0
+      let parsed=run Effect.result(KernelText.parse(terms.asSlice(),&mut offset))
+      let book=match move parsed {
+        Result<Book,FormatError | OutOfMemoryError>.Success{value} => move value
+        Result<Book,FormatError | OutOfMemoryError>.Failure{error:parseError} => {drop parseError
+          return 1}
+      }
+      info=LawInspection.make()
+      info.digest=Sha256.hash(library)
+      let imported=run Effect.result(LawCore.importMetadata(&book,metadata.asSlice(),&mut info))
+      if let Result<(),FormatError | OutOfMemoryError>.Failure{error:metaError}=move imported {drop metaError
+        run write(b"invalid kernel statement inventory\n",true)
+        return 1}
+      move book
+    }
+  }
+  let stack=KernelStack.acquire()
+  let checked=run Effect.result(checkBook(&book))
+  KernelStack.restore(&stack)
+  if let Result<Bytes,FormatError | LiveError | CheckError | WriterError | OutOfMemoryError>.Failure{error}=move checked {drop error
+    return 1}
+  let mut uris=List<Bytes>.make()
+  f=0
+  while f<files.length() {run uris.append(run sourceUri(laws.rawBytes(),files.asSlice()[f].rawBytes()))
+    f=f+1}
+  let result=run Effect.result(LawCore.render(&book,&info,&uris))
+  let text=match move result {
+    Result<Bytes,FormatError | OutOfMemoryError>.Success{value} => move value
+    Result<Bytes,FormatError | OutOfMemoryError>.Failure{error} => {drop error
+      run write(b"cannot render the kernel statement dependency graph\n",true)
+      return 1}
+  }
+  f=0
+  while f<files.length() {
+    let label=run name(f)
+    run write(b"# ",false)
+    if f==0 {run write(b"root",false)} else {run write(Slice.view(label.asSlice(),0,label.length()-5),false)}
+    run write(b" = ",false)
+    run write(uris.asSlice()[f].asSlice(),false)
+    run write(b"\n",false)
+    f=f+1
+  }
+  run write(text.asSlice(),false)
+  return 0
+}
+pub effect fn lawsCore(dir:&Path,laws:&Path,contract:&Path) -> i32 ! FileError | HostInputError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
+  let tmp=run Path.fromBytes(b"/tmp")
+  let scratch=run FileSystem.temporaryDirectory(&tmp,"tenet-laws-")
+  let result=run Effect.result(lawReport(&scratch.path,dir,laws,contract))
+  run FileSystem.releaseIgnored(move scratch)
+  return match move result {
+    Result<i32,FileError | HostInputError | WriterError | OutOfMemoryError>.Success{value} => {
+      if value!=0 {run write(b"while inspecting ",true)
+        run write(laws.rawBytes(),true)
+        run write(b"\n",true)}
+      value
+    }
+    Result<i32,FileError | HostInputError | WriterError | OutOfMemoryError>.Failure{error} => {fail move error}
+  }
 }
 
 struct CandidateImage { creation: Bytes, runtimeCode: Bytes }
@@ -622,8 +737,9 @@ effect fn checkedModule(scratch:&Path,dir:&Path,module:&[u8],official:bool,build
 
 effect fn frontendExport(scratch:&Path,checker:&Path,entry:&[u8],mode:&[u8]) -> bool
   ! FileError | WriterError | ProcessError | HostInputError | OutOfMemoryError ? &mut FileSystem | &mut HostInput | &mut Allocator {
-  let script=run Path.join(scratch,"trust.mjs")
-  run FileSystem.writeFile(&script,Source.read("runtime/trust.mjs"))
+  let inspect=equal(mode,b"inspect")
+  let script=run Path.join(scratch,if inspect {"law-statements.mjs"} else {"trust.mjs"})
+  run FileSystem.writeFile(&script,if inspect {Source.read("runtime/law-statements.mjs")} else {Source.read("runtime/trust.mjs")})
   let env=run Path.fromBytes(b"/usr/bin/env")
   let mut request=run ChildProcess.requestWithin(&env,scratch)
   run inherit(&mut request,b"PATH")
