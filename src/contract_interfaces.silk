@@ -1,0 +1,94 @@
+//! Resolve qualified interface methods to their declared ABI, mutability and selector.
+import contract_abi as ABI
+import contract_syntax as CS { ContractError, Parameter, Span }
+import keccak { keccak256 }
+import silk.num.usize
+import syntax { Form, Syntax, equal }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub struct Method {pub owner:Span,pub name:Span,pub view:bool,pub solidityV1:bool,pub args:List<Parameter>,pub result:Span,pub selector:[u8;4]}
+
+pub effect fn declarations(source:&[u8],tree:&Syntax,at:&mut Span) -> List<Method> ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut out=List<Method>.make()
+  let mut names=List<Span>.make()
+  let mut i:usize=0
+  while i<tree.nodes.length() {
+    if tree.nodes.get(i).form!=Form.Interface {i=i+1
+      continue}
+    let solidityV1=i>0 && tree.nodes.get(i-1).form==Form.Abi
+    if solidityV1 {
+      let mut attr=CS.row(source,tree,i-1)
+      at.*=Span{start:attr.at,end:attr.end}
+      run CS.need(&mut attr,b"@abi(solidity_v1)")
+      run CS.done(&mut attr)
+    }
+    let limit=CS.after(tree,i)
+    let mut header=CS.row(source,tree,i)
+    at.*=Span{start:header.at,end:header.end}
+    run CS.need(&mut header,b"interface ")
+    let owner=run CS.ident(&mut header)
+    run CS.need(&mut header,b":")
+    run CS.done(&mut header)
+    let mut k:usize=0
+    while k<names.length() {
+      if equal(CS.bytes(source,names.get(k)),CS.bytes(source,owner)) {fail ContractError.Duplicate}
+      k=k+1
+    }
+    run names.append(owner)
+    let begin=out.length()
+    let mut j=i+1
+    while j<limit {
+      let n=tree.nodes.get(j)
+      let mut c=CS.row(source,tree,j)
+      at.*=Span{start:c.at,end:c.end}
+      if n.parent!=i || (n.form!=Form.View && n.form!=Form.Entry) {fail ContractError.Syntax}
+      let view=n.form==Form.View
+      run CS.need(&mut c,if view {b"view "} else {b"entry "})
+      let name=run CS.ident(&mut c)
+      k=begin
+      while k<out.length() {
+        if equal(CS.bytes(source,out.asSlice()[k].name),CS.bytes(source,name)) {fail ContractError.Duplicate}
+        k=k+1
+      }
+      let mut sig=run Bytes.copy(CS.bytes(source,name))
+      run sig.append(b"(")
+      let mut args=List<Parameter>.make()
+      run CS.need(&mut c,b"(")
+      if !CS.take(&mut c,b")") {
+        while true {
+          let p=run CS.parameter(&mut c,&args,false)
+          run ABI.signature(&mut sig,CS.bytes(source,p.typeName))
+          run args.append(p)
+          if CS.take(&mut c,b")") {break}
+          run CS.need(&mut c,b",")
+          run sig.append(b",")
+        }
+      }
+      run sig.append(b")")
+      let hash=keccak256(sig.asSlice())
+      let mut result=Span{start:c.at,end:c.at}
+      if CS.take(&mut c,b"->") {
+        result=run CS.resultType(&mut c)
+        if !ABI.known(CS.bytes(source,result)) {fail ContractError.Unsupported}
+      } else if view {fail ContractError.Syntax}
+      run CS.done(&mut c)
+      run out.append(Method{owner:owner,name:name,view:view,solidityV1:solidityV1,args:move args,result:result,selector:[hash[0],hash[1],hash[2],hash[3]]})
+      j=j+1
+    }
+    if out.length()==begin {fail ContractError.Syntax}
+    i=limit
+  }
+  return move out
+}
+
+pub fn lookup(source:&[u8],methods:&[Method],owner:Span,name:Span) -> usize {
+  let mut i:usize=0
+  while i<methods.length {
+    if equal(CS.bytes(source,methods[i].owner),CS.bytes(source,owner)) &&
+       equal(CS.bytes(source,methods[i].name),CS.bytes(source,name)) {return i}
+    i=i+1
+  }
+  return usize.MAX
+}

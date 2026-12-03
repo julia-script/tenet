@@ -1,0 +1,238 @@
+//! Compile a bounded, two-register pure word loop to an ordinary definition structurally recursive on its remaining fuel.
+import contract_actions as Actions
+import contract_math { Instance }
+import contract_branches as Branch
+import contract_syntax as CS { ContractError, Cursor, Parameter, Span }
+import kernel { Book, Quantity, Term, TermId }
+import kernel_terms { add, apply, arrow, call, intern, lam, nat, reference, variable }
+import syntax { Syntax, equal }
+import silk.collections.list { List }
+import silk.collections.bytes { Bytes }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+
+struct Guard {test:TermId,value:TermId}
+impl Copy for Guard {}
+
+effect fn value(b:&mut Book,c:&mut Cursor<'_>,names:&List<Span>,width:TermId,depth:usize) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if depth>=64 {fail ContractError.Unsupported}
+  CS.skip(&mut c.*)
+  if c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {return run Actions.decimalWord(&mut b.*,&mut c.*,256)}
+  let key=CS.bytes(c.source,run CS.ident(&mut c.*))
+  if equal(key,b"U256") {
+    run CS.need(&mut c.*,b".")
+    let op=CS.bytes(c.source,run CS.ident(&mut c.*))
+    run CS.need(&mut c.*,b"(")
+    let a=run value(&mut b.*,&mut c.*,names,width,depth+1)
+    run CS.need(&mut c.*,b",")
+    let v=run value(&mut b.*,&mut c.*,names,width,depth+1)
+    let term=if equal(op,b"div_or") {
+      run CS.need(&mut c.*,b",")
+      let other=run value(&mut b.*,&mut c.*,names,width,depth+1)
+      run call(&mut b.*,b"access_3a_div__or",&[a,v,other],0)
+    } else if equal(op,b"add_wrap") {run call(&mut b.*,b"Word.add",&[width,a,v],0)}
+      else if equal(op,b"sub_wrap") {run call(&mut b.*,b"Word.sub",&[width,a,v],0)}
+      else if equal(op,b"shr") {run call(&mut b.*,b"shifts_3a_right",&[a,v],0)}
+      else {fail ContractError.Unsupported}
+    run CS.need(&mut c.*,b")")
+    return term
+  }
+  let mut i=names.length()
+  while i>0 {i=i-1
+    if equal(key,CS.bytes(c.source,names.get(i))) {return run variable(&mut b.*,names.length()-i-1)}
+  }
+  fail ContractError.Unknown
+}
+effect fn predicate(b:&mut Book,c:&mut Cursor<'_>,names:&List<Span>,width:TermId) -> TermId
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let a=run value(&mut b.*,&mut c.*,names,width,0)
+  let name=if CS.take(&mut c.*,b"==") {b"Cmp.is__eq"} else if CS.take(&mut c.*,b">=") {b"Cmp.is__ge"}
+    else if CS.take(&mut c.*,b"<=") {b"Cmp.is__le"} else if CS.take(&mut c.*,b"<") {b"Cmp.is__lt"}
+    else if CS.take(&mut c.*,b">") {b"Cmp.is__gt"} else {fail ContractError.Syntax}
+  let rhs=run value(&mut b.*,&mut c.*,names,width,0)
+  let cmp=run call(&mut b.*,b"Word.cmp",&[width,a,rhs],0)
+  return run call(&mut b.*,name,&[cmp],0)
+}
+effect fn identifier(c:&mut Cursor<'_>,name:Span) -> () ! ContractError {
+  let got=run CS.ident(&mut c.*)
+  if !equal(CS.bytes(c.source,got),CS.bytes(c.source,name)) {fail ContractError.Unsupported}
+}
+pub struct Compiled {pub function:Instance,pub name:Bytes,pub signature:TermId,pub body:TermId}
+
+effect fn invoke(b:&mut Book,fnTerm:TermId,fuel:TermId,x:TermId,a:TermId,y:TermId,qs:&[Quantity]) -> TermId
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut result=run apply(&mut b.*,fnTerm,&[fuel],0)
+  let args=[x,a,y]
+  let mut i:usize=0
+  while i<3 {
+    result=run add(&mut b.*,Term.App{quantity:qs[i],function:result,argument:args[i]})
+    i=i+1
+  }
+  return result
+}
+
+pub effect fn compile(b:&mut Book,source:&[u8],tree:&Syntax,node:usize,prefix:&[u8],at:&mut Span) -> Compiled
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let end=CS.after(tree,node)
+  let mut c=CS.row(source,tree,node)
+  at.*=Span{start:c.at,end:c.end}
+  run CS.need(&mut c,b"def ")
+  let fnName=run CS.ident(&mut c)
+  run CS.need(&mut c,b"(")
+  let noArgs=List<Parameter>.make()
+  let arg=run CS.parameter(&mut c,&noArgs,false)
+  if !equal(CS.bytes(source,arg.typeName),b"U256") {fail ContractError.Unsupported}
+  run CS.need(&mut c,b")")
+  run CS.need(&mut c,b"->")
+  run CS.need(&mut c,b"U256:")
+  run CS.done(&mut c)
+  let word=run reference(&mut b.*,b"numbers_3a_U256")
+  let width=run nat(&mut b.*,256)
+  let mut names=List<Span>.make()
+  run names.append(arg.name)
+  let mut guards=List<Guard>.make()
+  let mut pos=node+1
+  while pos<end {
+    c=CS.row(source,tree,pos)
+    at.*=Span{start:c.at,end:c.end}
+    if !CS.take(&mut c,b"if ") {break}
+    if tree.nodes.get(pos).parent!=node {fail ContractError.Syntax}
+    let test=run predicate(&mut b.*,&mut c,&names,width)
+    run CS.need(&mut c,b":")
+    run CS.need(&mut c,b"return ")
+    let result=run value(&mut b.*,&mut c,&names,width,0)
+    run CS.done(&mut c)
+    run guards.append(Guard{test:test,value:result})
+    pos=pos+1
+  }
+  // The binder and initial value are checked before the next register is in scope.
+  let mut starts=List<TermId>.make()
+  let mut quantities=List<Quantity>.make()
+  while starts.length()<2 {
+    if pos>=end || tree.nodes.get(pos).parent!=node {fail ContractError.Syntax}
+    c=CS.row(source,tree,pos)
+    at.*=Span{start:c.at,end:c.end}
+    let q=if CS.take(&mut c,b"+") {Quantity.Copyable} else {Quantity.Affine}
+    let local=run CS.ident(&mut c)
+    let mut i:usize=0
+    while i<names.length() {
+      if equal(CS.bytes(source,local),CS.bytes(source,names.get(i))) {fail ContractError.Duplicate}
+      i=i+1
+    }
+    run CS.need(&mut c,b"=")
+    run starts.append(run value(&mut b.*,&mut c,&names,width,0))
+    run CS.done(&mut c)
+    run names.append(local)
+    run quantities.append(q)
+    pos=pos+1
+  }
+  if pos+5!=end || tree.nodes.get(pos).parent!=node || tree.nodes.get(pos+4).parent!=node {fail ContractError.Unsupported}
+  c=CS.row(source,tree,pos)
+  at.*=Span{start:c.at,end:c.end}
+  run CS.need(&mut c,b"repeat at most ")
+  CS.skip(&mut c)
+  if c.at==c.end || c.source[c.at]<48 || c.source[c.at]>57 {fail ContractError.Syntax}
+  let mut count:usize=0
+  while c.at<c.end && c.source[c.at]>=48 && c.source[c.at]<=57 {
+    count=count*10+u8.toUsize(c.source[c.at]-48)
+    // Match the native source frontend's bound for a closed Peano literal.
+    if count>4096 {fail ContractError.Unsupported}
+    c.at=c.at+1
+  }
+  run CS.need(&mut c,b":")
+  run CS.done(&mut c)
+  let first=names.get(1)
+  let second=names.get(2)
+  let mut iteration=List<Span>.make()
+  run iteration.append(Span{start:0,end:0}) // structural predecessor
+  run iteration.appendSlice(names.asSlice())
+  let mut body=List<TermId>.make()
+  let mut k:usize=1
+  while k<=3 {
+    if tree.nodes.get(pos+k).parent!=pos {fail ContractError.Syntax}
+    c=CS.row(source,tree,pos+k)
+    at.*=Span{start:c.at,end:c.end}
+    let term=if k==1 {
+      run CS.need(&mut c,b"if ")
+      let cond=run predicate(&mut b.*,&mut c,&iteration,width)
+      run CS.need(&mut c,b":")
+      run CS.need(&mut c,b"return ")
+      run identifier(&mut c,first)
+      cond
+    } else {
+      run identifier(&mut c,if k==2 {first} else {second})
+      run CS.need(&mut c,b"=")
+      run value(&mut b.*,&mut c,&iteration,width,0)
+    }
+    run CS.done(&mut c)
+    run body.append(term)
+    if k==2 {run iteration.append(first)}
+    k=k+1
+  }
+  c=CS.row(source,tree,pos+4)
+  at.*=Span{start:c.at,end:c.end}
+  run CS.need(&mut c,b"return ")
+  run identifier(&mut c,first)
+  run CS.done(&mut c)
+  let mut loopName=run Bytes.copy(prefix)
+  run loopName.append(b"bounded.")
+  run loopName.append(CS.bytes(source,fnName))
+  let loopFn=run reference(&mut b.*,loopName.asSlice())
+  let qs=[arg.quantity,quantities.get(0),quantities.get(1)]
+  let pred=run variable(&mut b.*,5)
+  let captured=run variable(&mut b.*,4)
+  let a=run variable(&mut b.*,1)
+  let y=run variable(&mut b.*,0)
+  let recur=run invoke(&mut b.*,loopFn,pred,captured,a,y,&qs)
+  let yValue=run add(&mut b.*,Term.Ann{term:body.get(2),annotation:word})
+  let nextY=run add(&mut b.*,Term.Let{quantity:qs[2],value:yValue,body:recur})
+  let aValue=run add(&mut b.*,Term.Ann{term:body.get(1),annotation:word})
+  let nextA=run add(&mut b.*,Term.Let{quantity:qs[1],value:aValue,body:nextY})
+  let choice=run Branch.choose(&mut b.*,a,nextA)
+  let bool=run reference(&mut b.*,b"Bool")
+  let selectType=run arrow(&mut b.*,Quantity.Affine,bool,word)
+  let typed=run add(&mut b.*,Term.Ann{term:choice,annotation:selectType})
+  let mut succ=run apply(&mut b.*,typed,&[body.get(0)],0)
+  let mut zero=a
+  let mut loopTy=word
+  let mut j:usize=3
+  while j>0 {
+    j=j-1
+    succ=run lam(&mut b.*,qs[j],succ)
+    zero=run lam(&mut b.*,qs[j],zero)
+    loopTy=run arrow(&mut b.*,qs[j],word,loopTy)
+  }
+  let empty=run add(&mut b.*,Term.Efq)
+  let endTag=run intern(&mut b.*,b"()")
+  zero=run add(&mut b.*,Term.Mat{label:endTag,handler:zero,otherwise:empty})
+  succ=run add(&mut b.*,Term.Mat{label:endTag,handler:succ,otherwise:empty})
+  succ=run lam(&mut b.*,Quantity.Affine,succ)
+  succ=run add(&mut b.*,Term.Prj{handler:succ})
+  let succTag=run intern(&mut b.*,b"Succ")
+  let zeroTag=run intern(&mut b.*,b"Zero")
+  let positive=run add(&mut b.*,Term.Mat{label:succTag,handler:succ,otherwise:empty})
+  let arms=run add(&mut b.*,Term.Mat{label:zeroTag,handler:zero,otherwise:positive})
+  let loopBody=run add(&mut b.*,Term.Prj{handler:arms})
+  let natType=run reference(&mut b.*,b"Nat")
+  loopTy=run arrow(&mut b.*,Quantity.Affine,natType,loopTy)
+  let fuel=run nat(&mut b.*,count)
+  let original=run variable(&mut b.*,2)
+  let mut result=run invoke(&mut b.*,loopFn,fuel,original,a,y,&qs)
+  let mut i=starts.length()
+  while i>0 {
+    i=i-1
+    let initial=run add(&mut b.*,Term.Ann{term:starts.get(i),annotation:word})
+    result=run add(&mut b.*,Term.Let{quantity:quantities.get(i),value:initial,body:result})
+  }
+  i=guards.length()
+  while i>0 {
+    i=i-1
+    let g=guards.get(i)
+    result=run call(&mut b.*,b"Bool.pick",&[word,g.test,g.value,result],1)
+  }
+  let raw=run lam(&mut b.*,arg.quantity,result)
+  let fnTy=run arrow(&mut b.*,arg.quantity,word,word)
+  return Compiled{function:Instance{name:fnName,signature:fnTy,body:raw},name:move loopName,signature:loopTy,body:loopBody}
+}

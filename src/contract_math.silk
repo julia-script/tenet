@@ -1,0 +1,108 @@
+//! Closed contract-state instantiations of checked U256 transaction helpers.
+import contract_abi as ABI
+import contract_actions as Actions
+import contract_syntax as CS { ContractError, Cursor, Parameter, Span }
+import kernel { Book, TermId }
+import kernel_terms { call, constructor, lam, reference, variable, arrow }
+import syntax { Syntax, equal }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+
+pub struct Instance {pub name:Span,pub signature:TermId,pub body:TermId}
+
+effect fn operand(c:&mut Cursor<'_>,args:&List<Parameter>) -> usize ! ContractError {
+  let name=run CS.ident(&mut c.*)
+  let mut i:usize=0
+  while i<args.length() {
+    if equal(CS.bytes(c.source,name),CS.bytes(c.source,args.get(i).name)) {return i}
+    i=i+1
+  }
+  fail ContractError.Unknown
+}
+
+effect fn failure(b:&mut Book,c:&mut Cursor<'_>) -> TermId ! ContractError | OutOfMemoryError ? &mut Allocator {
+  if CS.take(&mut c.*,b"Bytes.empty()") {return run constructor(&mut b.*,b"Nil",&[])}
+  run CS.need(&mut c.*,b"Error{")
+  let raw=run Actions.quoted(&mut c.*)
+  run CS.need(&mut c.*,b"}")
+  return run ABI.errorString(&mut b.*,raw.asSlice())
+}
+
+pub effect fn specialize(b:&mut Book,source:&[u8],tree:&Syntax,i:usize,state:TermId,at:&mut Span) -> Instance
+  ! ContractError | OutOfMemoryError ? &mut Allocator {
+  let mut c=CS.row(source,tree,i)
+  at.*=Span{start:c.at,end:c.end}
+  run CS.need(&mut c,b"def ")
+  let name=run CS.ident(&mut c)
+  run CS.need(&mut c,b"<")
+  let stateParam=run CS.ident(&mut c)
+  run CS.need(&mut c,b":")
+  run CS.need(&mut c,b"Type")
+  run CS.need(&mut c,b">")
+  run CS.need(&mut c,b"(")
+  let mut args=List<Parameter>.make()
+  let types=run CS.parameter(&mut c,&args,false)
+  run args.append(types)
+  run CS.need(&mut c,b",")
+  let second=run CS.parameter(&mut c,&args,false)
+  run args.append(second)
+  if !equal(CS.bytes(source,types.typeName),b"U256") || !equal(CS.bytes(source,second.typeName),b"U256") {fail ContractError.Unsupported}
+  run CS.need(&mut c,b")")
+  run CS.need(&mut c,b"->")
+  run CS.need(&mut c,b"Tx<")
+  let resultState=run CS.ident(&mut c)
+  if !equal(CS.bytes(source,stateParam),CS.bytes(source,resultState)) {fail ContractError.Unknown}
+  run CS.need(&mut c,b",")
+  run CS.need(&mut c,b"U256>")
+  run CS.need(&mut c,b":")
+  let mut op:&[u8]=b""
+  let mut left:usize=0
+  let mut right:usize=0
+  let mut reason=TermId{index:0}
+  let end=CS.after(tree,i)
+  if CS.take(&mut c,b"Tx.fit_or(") {
+    if end!=i+1 {fail ContractError.Syntax}
+    left=run operand(&mut c,&args)
+    op=if CS.take(&mut c,b"+?") {b"checked__words_3a_add"} else if CS.take(&mut c,b"-?") {b"checked__words_3a_sub"}
+      else {run CS.need(&mut c,b"*?")
+        b"checked__words_3a_multiply"}
+    right=run operand(&mut c,&args)
+    run CS.need(&mut c,b",")
+    reason=run failure(&mut b.*,&mut c)
+    run CS.need(&mut c,b")")
+  } else {
+    run CS.done(&mut c)
+    if end!=i+3 || tree.nodes.get(i+1).parent!=i || tree.nodes.get(i+2).parent!=i {fail ContractError.Unsupported}
+    c=CS.row(source,tree,i+1)
+    at.*=Span{start:c.at,end:c.end}
+    run CS.need(&mut c,b"Tx.require(")
+    let divisor=run operand(&mut c,&args)
+    run CS.need(&mut c,b"!=")
+    run CS.need(&mut c,b"0")
+    run CS.need(&mut c,b",")
+    reason=run failure(&mut b.*,&mut c)
+    run CS.need(&mut c,b")")
+    run CS.done(&mut c)
+    c=CS.row(source,tree,i+2)
+    at.*=Span{start:c.at,end:c.end}
+    run CS.need(&mut c,b"return U256.div_floor(")
+    left=run operand(&mut c,&args)
+    run CS.need(&mut c,b",")
+    right=run operand(&mut c,&args)
+    if right!=divisor {fail ContractError.Unsupported}
+    run CS.need(&mut c,b")")
+    op=b"checked__words_3a_div"
+  }
+  run CS.done(&mut c)
+  let a=run variable(&mut b.*,1-left)
+  let other=run variable(&mut b.*,1-right)
+  let guarded=run call(&mut b.*,op,&[a,other],0)
+  let fitted=run call(&mut b.*,b"access_3a_fit__or",&[state,guarded,reason],1)
+  let word=run reference(&mut b.*,b"numbers_3a_U256")
+  let tx=run call(&mut b.*,b"chain_3a_Tx",&[state,word],0)
+  let innerType=run arrow(&mut b.*,second.quantity,word,tx)
+  let signature=run arrow(&mut b.*,types.quantity,word,innerType)
+  let inner=run lam(&mut b.*,second.quantity,fitted)
+  let body=run lam(&mut b.*,types.quantity,inner)
+  return Instance{name:name,signature:signature,body:body}
+}

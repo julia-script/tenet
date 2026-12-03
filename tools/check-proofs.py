@@ -2,6 +2,8 @@
 """Check the Tenet Bend books with the exact frontend and kernel from the design."""
 
 import argparse
+import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -78,22 +80,75 @@ def check_books(args, bend, kernel, env, staged):
                 print(result.stdout, file=sys.stderr)
                 failed = True
     if args.tenet:
-        tenet = args.tenet.resolve()
-        env["TENET_BEND"] = str(bend)
-        for source in sorted((ROOT / "spike").glob("*.bend")):
-            reason = OPEN_GOALS.get(source.name)
-            if source.name == "erased.bend":
-                reason = "cheat"
-            for mode in ("--check-only", "--verdict"):
-                result = subprocess.run([tenet, "prove", mode, source], env=env,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                ok = (result.returncode == 1 and reason in result.stdout if reason else
-                      result.returncode == 0 and "ALL PROOFS CHECK" in result.stdout.splitlines())
-                print(f"tenet {source.name} {mode}  {'passed' if ok else 'UNEXPECTED'}", flush=True)
-                if not ok:
-                    print(result.stdout, file=sys.stderr)
-                    failed = True
+        with tempfile.TemporaryDirectory(prefix="tenet-standalone-spikes-") as tmp:
+            failed |= not standalone(args.tenet.resolve(), bend, kernel, env, Path(tmp), args.require_agreement)
     return int(failed)
+
+
+def standalone(tenet, bend, kernel, env, temp, strict):
+    """Exercise both standalone modes and pass complete positive books to the verifier directly."""
+    expected = json.loads((ROOT / "tools/fixtures/standalone-spikes.json").read_text())
+    erased = json.loads((ROOT / "tools/fixtures/erased-verdict.json").read_text())
+    files = {p.name: p for p in (ROOT / "spike").glob("*.bend")}
+    if expected.keys() != files.keys():
+        raise ValueError("standalone inventory differs from the six original spikes")
+    complete = True
+    for name, source in sorted(files.items()):
+        if hashlib.sha256(source.read_bytes()).hexdigest() != expected[name]:
+            raise ValueError(f"{name} differs from the original source")
+        folder = temp / source.stem
+        folder.mkdir()
+        home = folder / "home"
+        home.mkdir()
+        native = {"HOME": str(home), "PATH": "/nonexistent", "TENET_BENDTT": "/nonexistent"}
+        book = folder / "standalone.bendtt"
+        partial = name == "erased.bend"
+        goal = OPEN_GOALS.get(name)
+        for mode in ("--check-only", "--verdict"):
+            cmd = [tenet, "prove", mode, source]
+            if mode == "--verdict":
+                cmd.extend(["-o", book])
+                native["TENET_BENDTT"] = kernel
+            result = subprocess.run(cmd, env=native, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if partial:
+                if (result.returncode != 1 or "set TENET_BEND" not in result.stdout or book.exists()):
+                    raise ValueError(f"standalone erased coverage changed, review the full-source decision: {result.stdout}")
+                print(f"standalone {name} {mode}  incomplete (native frontend requested external elaboration)", flush=True)
+            elif goal:
+                depth = 8 if name == "dao.bend" else 3
+                if (result.returncode != 1 or f"native type check reached {goal} in " not in result.stdout
+                        or f"under {depth} binders" not in result.stdout or book.exists()):
+                    raise ValueError(f"standalone {name} did not reach its typed open goal: {result.stdout}")
+                print(f"standalone {name} {mode}  reached {goal} under {depth} binders", flush=True)
+            elif result.returncode or "ALL PROOFS CHECK" not in result.stdout.splitlines():
+                raise ValueError(f"standalone {name} {mode}: {result.stdout}")
+        if goal:
+            continue
+        upstream = folder / "upstream.bendtt"
+        result = subprocess.run(["bun", bend / "bend2/main.ts", source, "-o", upstream],
+                                env=env, capture_output=True, text=True)
+        if result.returncode:
+            raise ValueError(f"upstream failed to export {source}: {result.stdout}{result.stderr}")
+        public = {key.replace("_", "__") for key in
+                  re.findall(r"(?m)^(?:def|type|law)\s+([A-Za-z0-9_.]+)", source.read_text())}
+        for candidate in ([upstream] if partial else [upstream, book]):
+            body = candidate.read_bytes()
+            names = set(re.findall(r"(?m)^(?:opaque )?([^\s:]+)\s*:", body.decode()))
+            missing = sorted(public - names)
+            if partial:
+                if missing != sorted(erased["omitted_declarations"]) or hashlib.sha256(body).hexdigest() != erased["export_sha256"]:
+                    raise ValueError(f"upstream erased export changed, review omitted declarations: {missing}")
+            elif missing:
+                raise ValueError(f"{candidate.name} omits original {name} declarations: {missing}")
+            direct = subprocess.run([kernel, candidate], env=native, capture_output=True, text=True)
+            if direct.returncode or "ALL PROOFS CHECK" not in (direct.stdout + direct.stderr).splitlines():
+                raise ValueError(f"released verifier rejected {candidate}: {direct.stdout}{direct.stderr}")
+        if partial:
+            complete = False
+            print(f"standalone {name}  no faithful whole-source verdict; upstream omits {', '.join(missing)}", flush=True)
+        else:
+            print(f"standalone {name}  both complete exports passed the external verifier ({len(public)} source declarations)", flush=True)
+    return complete or not strict
 
 
 if __name__ == "__main__":

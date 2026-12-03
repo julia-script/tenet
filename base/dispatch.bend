@@ -1,4 +1,7 @@
 import Base
+import ./signed.bend as Signed
+import ./bytes32.bend as Digest
+import ./cancel.bend as Counter
 import ./boolean_abi.bend as Flags
 import ./abi.bend as A
 import ./trace.bend as F
@@ -9,6 +12,11 @@ import ./runtime.bend as R
 # once, even when several source methods share the same argument types.
 def selected(-T: Data,data: F.Bytes,k: @+id: Word(32n) -> @+args: F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
   R.selector(Maybe<&2,T>,A.Abi.take(4n,data),k,None{})
+# A fallback receives the complete calldata both for a short selector and
+# for a full unknown selector. A recognized selector keeps its own decoder.
+def selected_or(-T: Data,+data: F.Bytes,methods: F.Bytes -> @+id: Word(32n) -> @+args: F.Bytes -> Maybe<&2,T>,
+                fallback: F.Bytes -> T) -> Maybe<&2,T>:
+  R.selector(Maybe<&2,T>,A.Abi.take(4n,data),methods(data),Some{fallback(data)})
 def arm(-T: Data,id: Word(32n),other: Word(32n),yes: Maybe<&2,T>,no: Maybe<&2,T>) -> Maybe<&2,T>:
   Bool.pick(Maybe<&2,T>,Cmp.is_eq(Word.cmp(32n,id,other)),yes,no)
 def split_word(-T: Data,v: A.Decoded<32n>,k: N.U256 -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
@@ -27,19 +35,24 @@ def finish(-T: Data,bs: F.Bytes,value: T) -> Maybe<&2,T>:
 
 # Solidity offsets are relative to the full argument region. A later argument
 # need not follow the preceding tail and only the requested data need exist.
-def minus_one(n: N.U256) -> N.U256: Word.sub(256n,n,Word.inc(256n,Word.zero(256n)))
-def at_offset(data: F.Bytes,+n: N.U256) -> Maybe<&2,F.Bytes>:
-  match data:
-    case Nil{}: Bool.pick(Maybe<&2,F.Bytes>,R.zero(n),Some{Nil{}},None{})
-    case Con{h,+t}: Bool.pick(Maybe<&2,F.Bytes>,R.zero(n),Some{Con{h,t}},at_offset(t,minus_one(n)))
+def offset_count(data: F.Bytes,n: N.Num) -> Maybe<&2,F.Bytes>:
+  match data n:
+    case xs N.NZero{}: Some{xs}
+    case Nil{} N.NPos{p}: None{}
+    case Con{h,t} N.NPos{p}: offset_count(t,Counter.pred_pos(p))
+def at_offset(data: F.Bytes,n: N.U256) -> Maybe<&2,F.Bytes>:
+  offset_count(data,N.Word.num(256n,n))
 def cons_byte(h: Word(8n),xs: Maybe<&2,F.Bytes>) -> Maybe<&2,F.Bytes>:
   match xs:
     case None{}: None{}
     case Some{t}: Some{Con{h,t}}
-def payload(data: F.Bytes,+n: N.U256) -> Maybe<&2,F.Bytes>:
-  match data:
-    case Nil{}: Bool.pick(Maybe<&2,F.Bytes>,R.zero(n),Some{Nil{}},None{})
-    case Con{h,t}: Bool.pick(Maybe<&2,F.Bytes>,R.zero(n),Some{Nil{}},cons_byte(h,payload(t,minus_one(n))))
+def payload_count(data: F.Bytes,n: N.Num) -> Maybe<&2,F.Bytes>:
+  match data n:
+    case xs N.NZero{}: Some{Nil{}}
+    case Nil{} N.NPos{p}: None{}
+    case Con{h,t} N.NPos{p}: cons_byte(h,payload_count(t,Counter.pred_pos(p)))
+def payload(data: F.Bytes,n: N.U256) -> Maybe<&2,F.Bytes>:
+  payload_count(data,N.Word.num(256n,n))
 def field_piece(-T: Data,value: Maybe<&2,F.Bytes>,rest: F.Bytes,k: F.Bytes -> F.Bytes -> Maybe<&2,T>) -> Maybe<&2,T>:
   match value:
     case None{}: None{}
@@ -123,3 +136,22 @@ def same(left: F.Bytes,right: F.Bytes) -> Bool:
     case Con{x,xs}: same_head(x,right,ys => same(xs,ys))
 def canonical(-T: Data,input: F.Bytes,encoding: F.Bytes,value: T) -> Maybe<&2,T>:
   Bool.pick(Maybe<&2,T>,same(input,encoding),Some{value},None{})
+
+
+# A successful foreign return uses the declared result's strict ABI decoder.
+def decode_flag(data: F.Bytes) -> Maybe<&2,Bool>: R.flag_result(A.Abi.word(data))
+def signed_word(value: Maybe<&2,N.U256>) -> Maybe<&2,Signed.I256>:
+  match value:
+    case None{}: None{}
+    case Some{w}: Some{Signed.from_word(w)}
+def decode_signed(data: F.Bytes) -> Maybe<&2,Signed.I256>: signed_word(A.Abi.word(data))
+def digest_word(value: Maybe<&2,N.U256>) -> Maybe<&2,Digest.Bytes32>:
+  match value:
+    case None{}: None{}
+    case Some{w}: Some{Digest.from_word(w)}
+def decode_digest(data: F.Bytes) -> Maybe<&2,Digest.Bytes32>: digest_word(A.Abi.word(data))
+def canonical_blob(data: F.Bytes,+value: F.Bytes) -> Maybe<&2,F.Bytes>:
+  canonical(F.Bytes,data,encode_blob(value),value)
+def decode_canonical_blob(+data: F.Bytes) -> Maybe<&2,F.Bytes>:
+  blob(F.Bytes,data,data,value => rest => canonical_blob(data,value))
+def decode_blob(data: F.Bytes) -> Maybe<&2,F.Bytes>: decode_canonical_blob(data)
