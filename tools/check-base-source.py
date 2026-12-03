@@ -36,19 +36,35 @@ def main():
     foundation_source.check(base, (frontend / "base.bend").read_text())
     declarations = list(foundation_source.declarations(base))
     probes, symbols = ["import Base"], []
+    wrapper_probes = {}
     for i, (kind, name, body) in enumerate(declarations):
         symbol = name.replace("_", "__")
+        if kind == "law":
+            # The pinned exporter represents each member of a mutually recursive
+            # group by a selector, and emits a separate definition for its group.
+            binders = [line.strip()[4:] for line in body.splitlines()[1:-1]]
+            result = body.splitlines()[-1].strip()
+            args = ",".join(arg.split(":")[0].strip().lstrip("+-") for arg in binders)
+            probes.append(f"def probe{i}({','.join(binders)}) -> {result}: {name}({args})")
+            wrapper_probes[symbol] = f"probe{i}"
+            symbols.append(symbol)
+            continue
+        if f"def {name}(" in body and body.splitlines()[0].endswith("):") and symbol in wrapper_probes:
+            continue  # This body fills the signature already probed above.
         symbols.append(symbol)
         if kind == "type":
             sample = {"Maybe": "Maybe<&2,Nat>", "List": "List<&2,Nat>",
                       "Word.Con": "Word.Con<0n>", "Sigma": "Sigma<&2,&2,Nat,_ => Nat>"}.get(name, name)
             probes.append(f"def probe{i}(x: {sample}) -> {sample}: x")
             symbols.append(symbol + ".arms")
+            if "\n" not in body:
+                symbols.append(symbol + ".efq")
         else:
             header = body.split(":\n", 1)[0]
             params = re.search(r"\((.*)\) ->", header)[1]
             args = ",".join(arg.split(":")[0].strip().lstrip("+-") for arg in params.split(","))
             probes.append(header.replace("def " + name + "(", f"def probe{i}(") + f": {name}({args})")
+            wrapper_probes[symbol] = f"probe{i}"
     probes.extend([
         "def sub() -> {Nat.sub(4n,2n) == 2n : Nat}: {==}",
         "def underflow() -> {Nat.sub(1n,3n) == 0n : Nat}: {==}",
@@ -65,21 +81,50 @@ def main():
         run(["bun", frontend / "main.ts", source, "-o", "upstream.bendtt"], directory)
         native = (directory / "native.bendtt").read_text()
         got, expected = definitions(native), definitions((directory / "upstream.bendtt").read_text())
+        groups = {name + ".group" for name in symbols}
+        assert groups.intersection(expected) == groups.intersection(got)
+        symbols.extend(sorted(groups.intersection(expected)))
         # Check the original bodies, including open branches under binders.
         # Each side refers to the same declarations in the same kernel book.
         comparisons = []
         for i, name in enumerate(symbols):
-            signature, body = expected[name]
+            signature, body = expected[name if name in expected else wrapper_probes[name]]
             actual = got[name][1].strip()
             comparisons.append(f"same{i} : {{{actual} == {body.strip()} : {signature}}} =\n  {{==}}")
         same = directory / "comparison.bendtt"
         same.write_text(native + "\n\n".join(comparisons) + "\n")
         run([tenet, "kernel", same], directory)
         run(["bun", ROOT / "runtime/verifier.mjs", same], directory)
+        mutual = """import Base
+law descend:
+  for n: Nat
+  for flag: Bool
+  Nat
+def next(n: Nat, bits: Bool & Bool) -> Nat:
+  (a, b) = bits
+  descend(n, b)
+def descend(n, flag):
+  match n:
+    case 0n: 0n
+    case 1n+p: next(p, (False{},flag))
+def result() -> {descend(5n,True{}) == 0n : Nat}: {==}
+"""
+        # The upstream frontend permits this forward reference only in Base.
+        # Even a structurally decreasing mutual cycle is invalid in a project.
+        for body in [mutual, mutual.replace("next(p,", "next(1n+p,")]:
+            source.write_text(body)
+            run([tenet, "prove", "--check-only", source], directory, native_env, False)
+            run(["bun", frontend / "main.ts", source, "--check-only"], directory, success=False)
+        source.write_text("import Base\nlaw one:\n  Nat\ndef one(): 1n\n"
+                          "def actual() -> {one() == 1n : Nat}: {==}\n")
+        run([tenet, "prove", "--check-only", source], directory, native_env)
+        run(["bun", frontend / "main.ts", source, "-o", "ordinary.bendtt"], directory)
         for negative in [
             "def bad() -> {Nat.sub(2n,3n) == 1n : Nat}: {==}",
             ("def bad(a: Nat,b: Nat) -> Nat:\n  match a b:\n    case 0n _: 0n\n"
              "    case 1n+p 0n: Nat.add(p,p)\n    case 1n+p 1n+q: Nat.sub(p,q)"),
+            ("def bad(n: Nat,b: Bool) -> Nat:\n  match n:\n    case 0n: 0n\n"
+             "    case 1n+p:\n      match b:\n        case False{}: Nat.add(p,p)\n        case True{}: p"),
             "def Nat.sub(n: Nat,m: Nat) -> Nat: n",
         ]:
             source.write_text("import Base\n" + negative + "\n")
