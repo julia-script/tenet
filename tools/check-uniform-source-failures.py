@@ -1,4 +1,4 @@
-"""Reject invalid affine use, unbound variables and mismatched dependent guards."""
+"""Check source diagnostics for invalid uses, dependent guards and Boolean matches."""
 import argparse
 import os
 from pathlib import Path
@@ -16,6 +16,8 @@ def main():
         ("word-views/math.tenet", "U256.add_wrap(x, x)", "U256.add_wrap(x, y)", "unbound contract expression"),
         ("guarded-init/cap.tenet", "accepted: U256.LE(requested,max)", "accepted: U256.LE(max,requested)",
          "native type check rejected action.init"),
+        ("bool/flags.tenet", "case True{}:", "case False{}:", "duplicate contract declaration or selector"),
+        ("bool/flags.tenet", "      case True{}:\n        U256.one()\n", "", "invalid contract declaration"),
     ]
     env = os.environ.copy()
     env.pop("TENET_BEND", None)
@@ -30,7 +32,7 @@ def main():
             p = subprocess.run([binary, "prove", "--check-only", bad], env=env, capture_output=True, text=True)
             if p.returncode == 0 or diagnostic not in p.stderr or "module0.bend bytes " not in p.stderr:
                 raise ValueError(f"wrong diagnostic for {name}: {p.stderr}")
-    print("Three invalid source programs rejected at the original byte spans")
+    print(f"{len(changes)} invalid source programs rejected at the original byte spans")
 
 
 if __name__ == "__main__":
